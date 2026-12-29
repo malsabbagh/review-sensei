@@ -227,16 +227,32 @@ def test_opaque_decision_requires_evidence_to_establish_dispatch(
     )
 
 
-def test_openrouter_reported_charge_survives_rejected_output():
-    raw = b"""{
+@pytest.mark.parametrize(
+    ("outcome", "diagnostic"),
+    [
+        (
+            b'"choices":[{"finish_reason":"length","message":{"content":"discard"}}]',
+            "OpenRouter response was truncated",
+        ),
+        (
+            b'"error":{"message":"fixture error body must stay private"}',
+            "OpenRouter response reported an error",
+        ),
+    ],
+)
+def test_openrouter_reported_charge_survives_rejected_output(outcome, diagnostic):
+    raw = (
+        b"""{
         "model":"observed/model", "provider":"Fixture Upstream",
         "usage":{"prompt_tokens":40,"completion_tokens":10,"total_tokens":50,
           "prompt_tokens_details":{"cached_tokens":15},
           "completion_tokens_details":{"reasoning_tokens":6},
           "cost":0.000012345678901234567890,
           "cost_details":{"upstream_inference_cost":999}},
-        "choices":[{"finish_reason":"length","message":{"content":"discard"}}]
-    }"""
+        """
+        + outcome
+        + b"}"
+    )
     wire = Wire(raw=raw)
     provider = OpenRouterProvider(
         model="requested/model",
@@ -246,7 +262,7 @@ def test_openrouter_reported_charge_survives_rejected_output():
     )
     with (
         capture_provider_usage(clock=lambda: 123) as scope,
-        pytest.raises(ProviderError),
+        pytest.raises(ProviderError, match=diagnostic),
     ):
         dispatch_primary(provider, ProviderRequest("synthetic"), tracker())
     (row,) = scope.snapshot()

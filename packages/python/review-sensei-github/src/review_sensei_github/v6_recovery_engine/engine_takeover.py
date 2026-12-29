@@ -993,7 +993,7 @@ class _V6TakeoverBase:
         comment_ids_by_record_id: dict[str, int] = {}
         owner_comment_ids_by_generation: dict[int, int] = {}
         malformed_app_markers: list[tuple[int | None, str]] = []
-        usage_comment_bodies: list[str] = []
+        usage_comments: list[tuple[int | None, str]] = []
 
         for item in comment_records:
             payload = item.payload
@@ -1033,7 +1033,7 @@ class _V6TakeoverBase:
                     app_marker_comments.append(item)
                 continue
             if USAGE_PREFIX in body or USAGE_APPEND_PREFIX in body:
-                usage_comment_bodies.append(body)
+                usage_comments.append((cid, body))
             if "<!-- reviewsensei:v6:" not in body:
                 continue
             parsed_records: list[V6LedgerRecord] = []
@@ -1139,7 +1139,7 @@ class _V6TakeoverBase:
             batch_outputs=tuple(batch_outputs),
             maintainer_states=tuple(maintainer_states),
             malformed_app_markers=tuple(malformed_app_markers),
-            usage_comment_bodies=tuple(usage_comment_bodies),
+            usage_comments=tuple(usage_comments),
             issue_comment_count=len(comment_records),
         )
 
@@ -1619,7 +1619,7 @@ class _V6TakeoverBase:
                         now_epoch=ts,
                     ),
                 )
-                verify_write_response_readback(
+                hold_cid = verify_write_response_readback(
                     hold_resp,
                     expected_marker=hold_record,
                     expected_app_id=request.expected_app_id,
@@ -1627,7 +1627,12 @@ class _V6TakeoverBase:
                     expected_bot_user_id=request.expected_bot_user_id,
                 )
                 if journal is not None:
-                    journal.confirm(hold_record, hold_resp.body.get("body"), overflow)
+                    journal.confirm(
+                        hold_record,
+                        hold_resp.body.get("body"),
+                        overflow,
+                        comment_id=hold_cid if type(hold_cid) is int else None,
+                    )
             except _ThrottlePausedSignal:
                 if request.required_throttle_checkpoint is not None:
                     raise
@@ -2328,8 +2333,8 @@ class _V6TakeoverBase:
                 rescan.records, request=request, record=record, comment_id=found_cid
             ):
                 if journal is not None:
-                    for usage_body in rescanned.usage_comment_bodies:
-                        journal.read_body(usage_body)
+                    for usage_cid, usage_body in rescanned.usage_comments:
+                        journal.read_body(usage_body, comment_id=usage_cid)
                     journal.confirm(record, None, overflow, comment_id=found_cid)
                 return found_cid
             raise _AmbiguousWriteOutcomeError(

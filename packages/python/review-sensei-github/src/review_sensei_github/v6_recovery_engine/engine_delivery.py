@@ -844,6 +844,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             if progress_guard is not None
             else NoProgressGuard(operation_id=request.operation_id)
         )
+        snapshots: list[_CollectedLedger] = []
         journal = UsageJournal(
             UsageSubject(
                 request.repository_id,
@@ -851,8 +852,11 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 request.ownership_proof.pr_head_sha,
             ),
             request.operation_id,
+            inline_allowed=lambda: (
+                bool(snapshots)
+                and self._usage_scan_can_fit(snapshots[0].issue_comment_count, 1)
+            ),
         )
-        snapshots: list[_CollectedLedger] = []
         token = usage_journal.set(journal)
         try:
             outcome = self._recover_and_publish(
@@ -881,15 +885,15 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         def flush() -> Mapping[str, Any]:
             if not snapshots:
                 return summary()
-            bodies = snapshots[0].usage_comment_bodies
-            for body in bodies:
-                journal.read_body(body)
+            comments = snapshots[0].usage_comments
+            for comment_id, body in comments:
+                journal.read_body(body, comment_id=comment_id)
             # The initial owned scan includes all heads on this PR. Bound its
             # retained supplemental inventory to one ordinary REST page.
             retained = sum(
                 "\n" not in body
                 and body.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX))
-                for body in bodies
+                for _, body in comments
             )
             self._flush_usage_overflow(
                 request,
@@ -905,6 +909,17 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 return replace(outcome, provider_usage=flush())
             request.defer_usage_overflow(outcome.operation_id, flush)
         return replace(outcome, provider_usage=summary())
+
+    def _usage_scan_can_fit(self, scanned_comments: int, added_comments: int) -> bool:
+        # Attempted writes conservatively bound new comments since the scan.
+        comments = (
+            scanned_comments + self.mutation_bound.writes_attempted + added_comments
+        )
+        quota = self.client.workflow_quota
+        remaining = quota.remaining
+        if remaining is None:
+            remaining = quota.limit - quota.observed_requests
+        return rest_scan_request_bound(comments) <= min(quota.limit, remaining)
 
     def _flush_usage_overflow(
         self,
@@ -940,7 +955,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 )
             )
 
-        def append(body: str) -> bool:
+        def append(body: str) -> int | None:
             fence()
             self.mutation_bound.consume(endpoint, "provider_usage")
             try:
@@ -959,9 +974,9 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 pass
             else:
                 if response.status == 201 and owns_body(response.body, body):
-                    return True
+                    return int(response.body["id"])
                 if 400 <= response.status < 500:
-                    return False
+                    return None
             # A lost response may follow a successful append. Only a matching
             # App-authored comment settles it. Never POST again on this path.
             scan = self.paginator.scan_rest(
@@ -974,35 +989,39 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 phase_name="rescan_usage_append",
                 now_epoch=self.now_fn(),
             )
-            return any(owns_body(item.payload, body) for item in scan.records)
+            return next(
+                (
+                    int(item.payload["id"])
+                    for item in scan.records
+                    if owns_body(item.payload, body)
+                ),
+                None,
+            )
 
         for line in dict.fromkeys(journal.overflow):
             if line in journal.lines:
                 continue
             if retained + 2 > REST_PAGE_SIZE:
                 return
-            # All attempted writes are a conservative bound on growth since
-            # the owned scan, including canonical comments and ambiguous POSTs.
-            comments = scanned_comments + self.mutation_bound.writes_attempted + 2
-            quota = self.client.workflow_quota
-            remaining = quota.remaining
-            if remaining is None:
-                remaining = quota.limit - quota.observed_requests
-            if rest_scan_request_bound(comments) > min(quota.limit, remaining):
+            if not self._usage_scan_can_fit(scanned_comments, 2):
                 return
             intent = journal.subject.append_intent(line)
             if intent is None:
                 continue
             try:
-                if intent in journal.standalone or not append(intent):
+                if intent in journal.standalone:
                     return
-                journal.read_body(intent)
-                if not append(line):
+                intent_id = append(intent)
+                if intent_id is None:
+                    return
+                journal.read_body(intent, comment_id=intent_id)
+                part_id = append(line)
+                if part_id is None:
                     return
             except Exception:
                 # An unsettled reporting append leaves its source incomplete.
                 return
-            journal.read_body(line)
+            journal.read_body(line, comment_id=part_id)
             retained += 2
 
     def _recover_and_publish(

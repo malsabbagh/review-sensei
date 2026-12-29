@@ -29,6 +29,7 @@ from review_sensei_github.v6_provider_usage import (
     UsageSubject,
 )
 from review_sensei_github.v6_recovery_ledger import (
+    MAX_MARKER_ENCODED_BYTES,
     BatchDispatchRecord,
     BatchOutputRecord,
     BatchPlanRecord,
@@ -1411,8 +1412,8 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                         ):
                             headers = {
                                 **headers,
-                                "X-RateLimit-Limit": "8",
-                                "X-RateLimit-Remaining": "8",
+                                "X-RateLimit-Limit": "4",
+                                "X-RateLimit-Remaining": "4",
                             }
                     return status, headers, payload
 
@@ -1464,7 +1465,9 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 with (
                     patch(
                         "review_sensei_github.v6_provider_usage.MAX_MARKER_ENCODED_BYTES",
-                        900,
+                        MAX_MARKER_ENCODED_BYTES
+                        if mode == "adaptive_read_budget_exhausted"
+                        else 900,
                     ),
                     patch(
                         "review_sensei_github.v6_recovery_engine.engine_delivery.REST_PAGE_SIZE",

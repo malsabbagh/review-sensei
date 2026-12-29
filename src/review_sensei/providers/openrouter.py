@@ -535,9 +535,6 @@ class OpenRouterProvider:
         except (TypeError, ValueError) as exc:
             raise ProviderError("OpenRouter response was not valid JSON") from exc
 
-        if isinstance(data, dict) and data.get("error") is not None:
-            raise ProviderError("OpenRouter response reported an error")
-
         # Capture allowlisted fields before validating the actual review output.
         # Chat Completions reports the OpenRouter account charge in USD.
         metadata = data if isinstance(data, dict) else {}
@@ -564,6 +561,8 @@ class OpenRouterProvider:
                 tokens=token_usage,
                 charge=charge,
             )
+            if data.get("error") is not None:
+                raise ProviderError("OpenRouter response reported an error")
 
         text: object = None
         finish_reason: object = None

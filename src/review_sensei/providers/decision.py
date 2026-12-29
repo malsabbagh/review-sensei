@@ -175,6 +175,8 @@ class _DecisionHTTP:
         if isinstance(value, dict) and "error" not in value:
             usage = value.get("usage")
             fields = usage if isinstance(usage, dict) else {}
+            input_details = fields.get("input_tokens_details")
+            output_details = fields.get("output_tokens_details")
             report_provider_usage(
                 model=value.get("model"),
                 provider=value.get("provider")
@@ -186,6 +188,12 @@ class _DecisionHTTP:
                     prompt=fields.get("input_tokens"),
                     output=fields.get("output_tokens"),
                     total=fields.get("total_tokens"),
+                    cached=input_details.get("cached_tokens")
+                    if isinstance(input_details, dict)
+                    else None,
+                    reasoning=output_details.get("reasoning_tokens")
+                    if isinstance(output_details, dict)
+                    else None,
                     reasoning_in_completion=True,
                 ),
             )

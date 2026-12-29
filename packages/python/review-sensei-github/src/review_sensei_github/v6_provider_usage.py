@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
@@ -391,12 +391,13 @@ class UsageJournal:
     records: list[V6LedgerRecord] = field(default_factory=list)
     comment_ids_by_record_id: dict[str, int] = field(default_factory=dict)
     lines: set[str] = field(default_factory=set)
-    standalone: set[str] = field(default_factory=set)
+    standalone: dict[str, set[int]] = field(default_factory=dict)
     inline_sources: dict[str, set[str]] = field(default_factory=dict)
     overflow: list[str] = field(default_factory=list)
     scanned: bool = False
+    inline_allowed: Callable[[], bool] | None = field(default=None, repr=False)
 
-    def read_body(self, body: str) -> None:
+    def read_body(self, body: str, *, comment_id: int | None = None) -> None:
         lines = tuple(
             line
             for line in iter_v6_ledger_lines(body)
@@ -406,7 +407,9 @@ class UsageJournal:
             return
         self.lines.update(lines)
         if lines == (body,):
-            self.standalone.add(body)
+            positions = self.standalone.setdefault(body, set())
+            if comment_id is not None:
+                positions.add(comment_id)
             return
         records = extract_v6_record_markers(body, strict=False)
         if len(records) == 1:
@@ -425,7 +428,7 @@ class UsageJournal:
         adoption: str | None = None,
     ) -> tuple[str, tuple[str, ...]]:
         parts = self.subject.parts(source_digest(record), rows, adoption=adoption)
-        if keep_body:
+        if keep_body or (self.inline_allowed is not None and not self.inline_allowed()):
             return body, parts
         overflow = []
         for line in parts:
@@ -449,7 +452,7 @@ class UsageJournal:
         if comment_id is not None and isinstance(record_id, str):
             self.comment_ids_by_record_id.setdefault(record_id, comment_id)
         if isinstance(body, str) and USAGE_PREFIX in body:
-            self.read_body(body)
+            self.read_body(body, comment_id=comment_id)
         self.overflow.extend(overflow)
 
     def observations(
@@ -457,11 +460,10 @@ class UsageJournal:
         sources: Mapping[str, UsageSource],
     ) -> tuple[dict[UsageSource, tuple[ProviderUsageObservation, ...]], set[str], bool]:
         by_source: dict[str, set[_Part]] = defaultdict(set)
-        intended = {
-            append
-            for line in self.standalone
-            if (append := self.subject.parse_append_intent(line)) is not None
-        }
+        intended: dict[tuple[str, int, int, str], set[int]] = defaultdict(set)
+        for line, positions in self.standalone.items():
+            if (append := self.subject.parse_append_intent(line)) is not None:
+                intended[append].update(positions)
         observed: set[tuple[str, int, int, str]] = set()
         unbound: set[str] = set()
         for line in self.lines:
@@ -472,8 +474,14 @@ class UsageJournal:
                     unbound.add(part.source)
                     continue
                 identity = (part.source, part.index, part.parts, canonical_sha256(line))
+                last_part = max(self.standalone.get(line, ()), default=0)
                 if part.source in self.inline_sources.get(line, ()) or (
-                    line in self.standalone and identity in intended
+                    source is not None
+                    and source.comment_id is not None
+                    and any(
+                        source.comment_id < intent < last_part
+                        for intent in intended.get(identity, ())
+                    )
                 ):
                     by_source[part.source].add(part)
                     observed.add(identity)
@@ -482,7 +490,9 @@ class UsageJournal:
         grouped: dict[UsageSource, tuple[ProviderUsageObservation, ...]] = {}
         incomplete: set[str] = set()
         conflicted: set[UsageSource] = set()
-        pending_sources = unbound | {source for source, *_ in intended - observed}
+        pending_sources = unbound | {
+            source for source, *_ in intended.keys() - observed
+        }
         orphan = any(
             source not in sources for source in set(by_source) | pending_sources
         )
@@ -539,6 +549,7 @@ class UsageSource:
     identity: tuple[str | int, ...]
     expected: int | None = field(compare=False)
     adoption: str | None = field(default=None, compare=False)
+    comment_id: int | None = field(default=None, compare=False)
 
 
 @dataclass

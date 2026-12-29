@@ -84,8 +84,12 @@ def row(number, stage, **kwargs):
 def read_detached(journal, marker):
     intent = journal.subject.append_intent(marker)
     assert intent is not None
-    journal.read_body(intent)
-    journal.read_body(marker)
+    previous = max(
+        (position for ids in journal.standalone.values() for position in ids),
+        default=1,
+    )
+    journal.read_body(intent, comment_id=previous + 1)
+    journal.read_body(marker, comment_id=previous + 2)
 
 
 def test_mixed_source_attempt_oracle_prices_cache_and_inclusive_output():
@@ -140,7 +144,7 @@ def test_mixed_source_attempt_oracle_prices_cache_and_inclusive_output():
         ),
     }
     sources = {
-        digest: UsageSource(OP, ("fixture", digest), len(calls))
+        digest: UsageSource(OP, ("fixture", digest), len(calls), comment_id=1)
         for digest, calls in fixtures.items()
     }
     for digest, calls in fixtures.items():
@@ -207,7 +211,11 @@ def test_full_and_partial_annotations_preserve_legacy_marker_at_size_boundary():
     assert extract_v6_record_markers(body, strict=True) == (record,)
     assert len(parts) == 2
     assert all(len(p.encode()) <= MAX_MARKER_ENCODED_BYTES for p in parts)
-    sources = {source_digest(record): UsageSource(OP, ("fixture", "a"), len(rows))}
+    sources = {
+        source_digest(record): UsageSource(
+            OP, ("fixture", "a"), len(rows), comment_id=1
+        )
+    }
     expected = {OP: (len(rows), False)}
     assert (
         summarize_usage(journal, sources, expected)["tokens"]["prompt_tokens"][
@@ -237,7 +245,7 @@ def test_conflicting_receipt_or_orphan_cannot_inflate_known_subtotals():
     subject = UsageSubject(101, 12, HEAD)
     journal = UsageJournal(subject, OP, scanned=True)
     digest = "1" * 64
-    sources = {digest: UsageSource(OP, ("batch", 1), 1)}
+    sources = {digest: UsageSource(OP, ("batch", 1), 1, comment_id=1)}
     for count in (1, 2):
         read_detached(
             journal,
@@ -269,7 +277,9 @@ def test_unobservable_dispatch_is_preserved_without_inflating_physical_count():
     (marker,) = subject.parts(source, (unobserved, response))
     read_detached(journal, marker)
     result = summarize_usage(
-        journal, {source: UsageSource(OP, ("packet", 1), 2)}, {OP: (2, False)}
+        journal,
+        {source: UsageSource(OP, ("packet", 1), 2, comment_id=1)},
+        {OP: (2, False)},
     )
     assert not result["dispatch_inventory_complete"]
     assert result["unobserved_dispatch_attempts"] == 1
@@ -282,7 +292,7 @@ def test_usage_requires_exact_standalone_intent_or_inline_source():
     subject = UsageSubject(101, 12, HEAD)
     origin = BatchAttemptRecord("a", OP, "b", 1, "b" * 64, "failed", 1, "stop")
     digest = source_digest(origin)
-    sources = {digest: UsageSource(OP, ("batch", 1), 1)}
+    sources = {digest: UsageSource(OP, ("batch", 1), 1, comment_id=3)}
     (correct,) = subject.parts(
         digest, (row(1, "primary", tokens=normalize_usage(prompt=7)),)
     )
@@ -296,15 +306,18 @@ def test_usage_requires_exact_standalone_intent_or_inline_source():
         format_v6_record_marker(replace(origin, record_id="other")) + "\n" + correct
     )
     for bodies, expected in (
-        ((correct,), None),
-        ((intent, substitute), None),
-        ((foreign,), None),
-        ((intent, correct), 7),
-        ((inline,), 7),
+        (((5, correct),), None),
+        (((4, intent), (5, substitute)), None),
+        (((4, foreign),), None),
+        (((4, correct), (5, intent)), None),
+        (((2, intent), (5, correct)), None),
+        (((4, intent), (5, correct)), 7),
+        (((5, correct), (4, intent)), 7),
+        (((3, inline),), 7),
     ):
         journal = UsageJournal(subject, OP, scanned=True)
-        for body in bodies:
-            journal.read_body(body)
+        for comment_id, body in bodies:
+            journal.read_body(body, comment_id=comment_id)
         result = summarize_usage(journal, sources, {OP: (1, False)})
         assert result["dispatch_inventory_complete"] is (expected is not None)
         assert result["tokens"]["prompt_tokens"]["known_subtotal"] == expected
@@ -319,7 +332,7 @@ def test_unreported_reasoning_basis_leaves_inclusive_output_and_estimate_unknown
     read_detached(journal, marker)
     result = summarize_usage(
         journal,
-        {digest: UsageSource(OP, ("batch", 1), 1)},
+        {digest: UsageSource(OP, ("batch", 1), 1, comment_id=1)},
         {OP: (1, False)},
         rates=rates(("m1", "USD", 0, "1", "1", "1")),
     )

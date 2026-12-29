@@ -441,6 +441,8 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "different-packet",
         "unproven-adoption-window",
         "matching-annotation-for-later-output",
+        "valid-partitioned-adoption",
+        "late-origin-parts",
         "unrelated-operation",
     ],
 )
@@ -455,11 +457,12 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
     packed, parts = _partition_batch_output(s, output)
     op = output.operation_id
     plans = (s.plan,)
-    if case in (
-        "unproven-adoption-window",
+    adoption_cases = (
         "matching-annotation-for-later-output",
-        "unrelated-operation",
-    ):
+        "valid-partitioned-adoption",
+        "late-origin-parts",
+    )
+    if case in (*adoption_cases, "unproven-adoption-window", "unrelated-operation"):
         op = op.removesuffix(":7001") + ":7002"
         plans = (*plans, replace(s.plan, operation_id=op, record_id=f"batch-plan:{op}"))
     prefix = deferred_decision_prefix(op)
@@ -481,7 +484,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         ),
     }
     windows = ()
-    if case in ("unproven-adoption-window", "matching-annotation-for-later-output"):
+    if case in (*adoption_cases, "unproven-adoption-window"):
         windows = (
             ReassessmentPartRecord(
                 record_id=f"{prefix}window:{batch}",
@@ -520,7 +523,13 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         },
     )
     pr = _SimulatedPRSurface(head_sha=HEAD_A)
-    for record in (*plans, dispatch, *parts, packed, *windows, intent, outcome):
+    if case == "valid-partitioned-adoption":
+        primary = (plans[0], dispatch, *parts, packed, plans[1])
+    elif case == "late-origin-parts":
+        primary = (plans[0], dispatch, packed, plans[1], *parts)
+    else:
+        primary = (*plans, dispatch, *parts, packed)
+    for record in (*primary, *windows, intent, outcome):
         body = format_v6_record_marker(record)
         if record in (packed, outcome):
             row = ProviderUsageObservation(
@@ -535,7 +544,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
             )
             adoption = (
                 adoption_digest(outcome, packed)
-                if record is outcome and case == "matching-annotation-for-later-output"
+                if record is outcome and case in adoption_cases
                 else None
             )
             body += "\n" + "\n".join(
@@ -560,7 +569,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         repository=f"{s.request.owner}/{s.request.repo}",
         expected_app_id=s.request.expected_app_id,
     )
-    complete = case in ("complete", "same-run")
+    complete = case in ("complete", "same-run", "valid-partitioned-adoption")
     assert result["dispatch_inventory_complete"] is complete
     assert result["dispatched_attempts"] == (2 if complete else 1)
     assert result["tokens"]["prompt_tokens"]["known_subtotal"] == (

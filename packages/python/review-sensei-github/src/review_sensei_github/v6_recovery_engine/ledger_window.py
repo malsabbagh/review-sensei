@@ -167,7 +167,7 @@ class _CollectedLedger:
     batch_outputs: tuple[BatchOutputRecord, ...] = ()
     maintainer_states: tuple[MaintainerStateRecord, ...] = ()
     malformed_app_markers: tuple[tuple[int | None, str], ...] = ()
-    usage_comment_bodies: tuple[str, ...] = ()
+    usage_comments: tuple[tuple[int | None, str], ...] = ()
     issue_comment_count: int = 0
 
     def verified_plan_and_prompts(

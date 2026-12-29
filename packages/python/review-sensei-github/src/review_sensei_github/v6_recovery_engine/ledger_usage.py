@@ -129,8 +129,8 @@ def _read_usage_summary(
             journal, {}, {journal.operation: (None, True)}, rates=rates
         )
 
-    for body in collected.usage_comment_bodies:
-        journal.read_body(body)
+    for comment_id, body in collected.usage_comments:
+        journal.read_body(body, comment_id=comment_id)
     additions: dict[str, list[Any]] = defaultdict(list)
     for record in journal.records:
         field = _RECORD_FIELDS.get(type(record))
@@ -215,6 +215,7 @@ def _read_usage_summary(
     for key in conflicting_dispatches:
         dispatches.pop(key)
     exact["batch_dispatches"] = tuple(dispatches.values())
+    positions = collected.comment_ids_by_record_id
     sources: dict[str, UsageSource] = {}
     canonical_outputs: dict[str, BatchOutputRecord] = {}
     for field in ("batch_attempts", "batch_outputs"):
@@ -231,7 +232,10 @@ def _read_usage_summary(
             records.append(record)
             digest = source_digest(record)
             sources[digest] = UsageSource(
-                record.operation_id, ("batch", *key[1:]), record.provider_calls
+                record.operation_id,
+                ("batch", *key[1:]),
+                record.provider_calls,
+                comment_id=positions.get(record.record_id),
             )
             if isinstance(record, BatchOutputRecord):
                 canonical_outputs[record.record_id] = record
@@ -258,14 +262,17 @@ def _read_usage_summary(
             records[record.record_id] = record
         return {key: record for key, record in records.items() if key not in conflicts}
 
-    partitioned_origins: dict[str, str | None] = {}
+    partitioned_origins: dict[tuple[str, int | None], str | None] = {}
 
-    def verify_origin(output: BatchOutputRecord) -> str | None:
+    def verify_origin(
+        output: BatchOutputRecord, *, before: int | None = None
+    ) -> str | None:
         if not output.summary.startswith("__partitioned__:"):
             return originating_output_digest(output, output.decision_pass)
         if output.findings or output.decision_pass is not None:
             return None
-        if output.record_id not in partitioned_origins:
+        key = (output.record_id, before)
+        if key not in partitioned_origins:
             commitment = None
             try:
                 result_parts = tuple(
@@ -274,6 +281,10 @@ def _read_usage_summary(
                         for part in collected.result_parts
                         if part.operation_id == output.operation_id
                         and part.pr_head_sha == head
+                        and (
+                            before is None
+                            or 0 < positions.get(part.record_id, 0) < before
+                        )
                     }.values()
                 )
                 restored = _read_partitioned_batch_output_for_plan(
@@ -300,11 +311,10 @@ def _read_usage_summary(
             except (ReviewInputError, TypeError, ValueError, KeyError, IndexError):
                 # A failed proof excludes this packet and leaves other sources intact.
                 pass
-            partitioned_origins[output.record_id] = commitment
-        return partitioned_origins[output.record_id]
+            partitioned_origins[key] = commitment
+        return partitioned_origins[key]
 
     parts = unique_records("assessment_parts")
-    positions = collected.comment_ids_by_record_id
     plan_positions: dict[str, int] = {}
     for field in ("batch_plans", "batch_plan_manifests"):
         for plan in exact[field]:
@@ -417,7 +427,13 @@ def _read_usage_summary(
                 or not isinstance(origin_sha, str)
                 or type(calls) is not int
                 or calls < 0
-                or origin_sha != verify_origin(origin)
+                or origin_sha
+                != verify_origin(
+                    origin,
+                    before=plan_positions.get(op, 0)
+                    if origin.operation_id != op
+                    else None,
+                )
                 or (
                     origin.operation_id != op
                     and not verifies_adoption(record, intent, origin, origin_sha)
@@ -432,12 +448,18 @@ def _read_usage_summary(
                 adoption=adoption_digest(record, origin)
                 if origin.operation_id != op
                 else None,
+                comment_id=positions.get(record.record_id),
             )
         elif (
             record.record_id.startswith(PartJournal.prefix(op))
             and "response_bytes" in payload
         ):
-            sources[digest] = UsageSource(op, ("mention-part", record.record_id), 1)
+            sources[digest] = UsageSource(
+                op,
+                ("mention-part", record.record_id),
+                1,
+                comment_id=positions.get(record.record_id),
+            )
 
     for field in ("unresolved_results", "result_manifests"):
         for record in unique_records(field).values():
@@ -445,6 +467,7 @@ def _read_usage_summary(
                 record.operation_id,
                 ("result", record.record_id.partition(":")[2]),
                 None,
+                comment_id=positions.get(record.record_id),
             )
     for record in unique_records("holds").values():
         if _MENTION_EFFECT.fullmatch(record.operation_id):
@@ -452,6 +475,7 @@ def _read_usage_summary(
                 record.operation_id,
                 ("mention-hold", record.record_id),
                 None,
+                comment_id=positions.get(record.record_id),
             )
 
     exact_collected = replace(collected, **exact)
