@@ -26,7 +26,12 @@ from ..provider_usage import (
     ollama_token_usage,
     report_provider_usage,
 )
-from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..request_packing import (
+    EncodedRequest,
+    consume_transport,
+    observes_provider_transport,
+    primary_adapter,
+)
 from ..stage_limits import StageLimits, valid_tokens
 from ..validation import validate_bounded_text
 from .transport import (
@@ -277,6 +282,7 @@ class OllamaProvider:
             return "cloud-ollama"
         return self.name
 
+    @observes_provider_transport
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         self._require_completion_binding()

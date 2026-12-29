@@ -17,6 +17,7 @@ from review_sensei_github.v6_pagination import PaginatedRecord
 from review_sensei_github.v6_provider_usage import (
     UsageJournal,
     UsageSubject,
+    adoption_digest,
     source_digest,
 )
 from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
@@ -439,6 +440,7 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "wrong-batch",
         "different-packet",
         "unproven-adoption-window",
+        "matching-annotation-for-later-output",
         "unrelated-operation",
     ],
 )
@@ -453,7 +455,11 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
     packed, parts = _partition_batch_output(s, output)
     op = output.operation_id
     plans = (s.plan,)
-    if case in ("unproven-adoption-window", "unrelated-operation"):
+    if case in (
+        "unproven-adoption-window",
+        "matching-annotation-for-later-output",
+        "unrelated-operation",
+    ):
         op = op.removesuffix(":7001") + ":7002"
         plans = (*plans, replace(s.plan, operation_id=op, record_id=f"batch-plan:{op}"))
     prefix = deferred_decision_prefix(op)
@@ -475,7 +481,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         ),
     }
     windows = ()
-    if case == "unproven-adoption-window":
+    if case in ("unproven-adoption-window", "matching-annotation-for-later-output"):
         windows = (
             ReassessmentPartRecord(
                 record_id=f"{prefix}window:{batch}",
@@ -527,7 +533,14 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
                 100,
                 tokens=normalize_usage(prompt=7 if record is packed else 11),
             )
-            body += "\n" + "\n".join(subject.parts(source_digest(record), (row,)))
+            adoption = (
+                adoption_digest(outcome, packed)
+                if record is outcome and case == "matching-annotation-for-later-output"
+                else None
+            )
+            body += "\n" + "\n".join(
+                subject.parts(source_digest(record), (row,), adoption=adoption)
+            )
         if record in parts and case == "same-run":
             journal.confirm(record, body)
         elif record not in parts or case != "missing-part":

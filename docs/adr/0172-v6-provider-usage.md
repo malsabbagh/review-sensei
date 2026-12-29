@@ -38,9 +38,11 @@ append after a lost response. An unsettled append leaves the inventory incomplet
 The reader accepts a part beside its canonical source or through an intent
 that commits to the exact bytes of a standalone part.
 Standalone reporting comments across all heads are limited to one existing
-REST comment page per PR. The reader reports deferred usage as incomplete
-when a packet cites a different operation and the ledger lacks verified
-adoption evidence.
+REST comment page per PR. Before an append, the writer also checks that the
+observed workflow read quota can cover the comment scan through every adaptive
+page size. The reader verifies cross-operation adoption against the retained
+coverage available when the destination plan was posted, with the exact source,
+window, intent and outcome ordered in the ledger.
 The summary can retain verified portions of a missing manifest. Its complete
 totals require the whole inventory. Canonical V6 records and resource
 accounting still govern recovery, allowance and approval.

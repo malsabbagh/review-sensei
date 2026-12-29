@@ -29,7 +29,12 @@ from ..provider_usage import (
     ollama_token_usage,
     report_provider_usage,
 )
-from ..request_packing import EncodedRequest, consume_transport, decision_adapter
+from ..request_packing import (
+    EncodedRequest,
+    consume_transport,
+    decision_adapter,
+    observes_provider_transport,
+)
 from ..review_decision_contract import (
     PROBABILITY_TOLERANCE,
     ReviewDecisionAnswer,
@@ -219,6 +224,7 @@ class OllamaDecisionProvider(_DecisionHTTP):
             "options": {"temperature": 0, "num_predict": 1024},
         }
 
+    @observes_provider_transport
     @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
@@ -341,6 +347,7 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
             **self._routing(),
         }
 
+    @observes_provider_transport
     @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
@@ -447,6 +454,7 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
             ],
         }
 
+    @observes_provider_transport
     @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution

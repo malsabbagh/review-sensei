@@ -35,6 +35,13 @@ REST_PAGE_SIZE = 100
 _ADAPTIVE_PAGE_SIZES: tuple[int, ...] = (REST_PAGE_SIZE, 12, 5, 1)
 
 
+def rest_scan_request_bound(record_count: int) -> int:
+    """Bound scan requests even if every adaptive size restarts at page one."""
+    return sum(
+        max(1, (record_count + size - 1) // size) for size in _ADAPTIVE_PAGE_SIZES
+    )
+
+
 class RecoveryStalledError(ReviewInputError):
     """Raised when recovery makes zero measurable progress across allowed steps."""
 

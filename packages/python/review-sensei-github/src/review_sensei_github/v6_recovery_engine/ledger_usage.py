@@ -33,10 +33,13 @@ from ..v6_recovery_ledger import (
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
+    record_to_dict,
 )
+from ..v6_remaining_review import inspect_retained_batch_coverage
 from .batch_planning import _read_partitioned_batch_output_for_plan
 from .ledger_window import (
     _CollectedLedger,
+    _plan_content_sha256,
     _summarize_operation_provider_calls,
 )
 from .models import _MENTION_EFFECT
@@ -137,7 +140,14 @@ def _read_usage_summary(
         field: (*getattr(collected, field), *records)
         for field, records in additions.items()
     }
-    collected = replace(collected, **changes)
+    collected = replace(
+        collected,
+        comment_ids_by_record_id={
+            **journal.comment_ids_by_record_id,
+            **collected.comment_ids_by_record_id,
+        },
+        **changes,
+    )
     head = journal.subject.head
     explicit_fields = (
         "owners",
@@ -294,6 +304,82 @@ def _read_usage_summary(
         return partitioned_origins[output.record_id]
 
     parts = unique_records("assessment_parts")
+    positions = collected.comment_ids_by_record_id
+    plan_positions: dict[str, int] = {}
+    for field in ("batch_plans", "batch_plan_manifests"):
+        for plan in exact[field]:
+            position = positions.get(plan.record_id)
+            if position is not None:
+                op = plan.operation_id
+                plan_positions[op] = min(position, plan_positions.get(op, position))
+    adopted_by_operation: dict[str, dict[str, Mapping[str, Any]]] = {}
+
+    def verifies_adoption(
+        outcome: ReassessmentPartRecord,
+        intent: ReassessmentPartRecord,
+        origin: BatchOutputRecord,
+        origin_sha: str,
+    ) -> bool:
+        op = outcome.operation_id
+        start = plan_positions.get(op, 0)
+        window = parts.get(f"{deferred_decision_prefix(op)}window:{origin.batch_id}")
+        destination = verified_plans.get(op)
+        if (
+            destination is None
+            or window is None
+            or window.operation_id != op
+            or window.part_payload.get("kind") != "window"
+            or window.part_payload.get("originating_batch_id") != origin.batch_id
+            or window.part_payload.get("originating_output_record_id")
+            != origin.record_id
+            or window.part_payload.get("originating_output_sha256") != origin_sha
+            or any(
+                dispatch.operation_id == op and dispatch.batch_id == origin.batch_id
+                for dispatch in collected.batch_dispatches
+            )
+        ):
+            return False
+        source_position = positions.get(origin.record_id, 0)
+        window_position = positions.get(window.record_id, 0)
+        intent_position = positions.get(intent.record_id, 0)
+        outcome_position = positions.get(outcome.record_id, 0)
+        if (
+            not 0
+            < source_position
+            < start
+            < window_position
+            < intent_position
+            < outcome_position
+        ):
+            return False
+        if op not in adopted_by_operation:
+            plan = destination[0]
+            earlier_plans = [
+                verified_plans[source][0]
+                for source, position in sorted(
+                    plan_positions.items(), key=lambda item: item[1]
+                )
+                if position < start and source in verified_plans
+            ]
+            coverage = inspect_retained_batch_coverage(
+                pr_head_sha=head,
+                policy_digest=plan.policy_digest,
+                configuration_digest=plan.configuration_digest,
+                inventory_sha256=plan.inventory_sha256,
+                plan_sha256=_plan_content_sha256(plan),
+                base_sha=plan.base_sha,
+                merge_base_sha=plan.merge_base_sha,
+                primary_coverage_only=True,
+                batch_plans=earlier_plans,
+                batch_outputs=tuple(
+                    candidate
+                    for candidate in canonical_outputs.values()
+                    if 0 < positions.get(candidate.record_id, 0) < start
+                ),
+            )
+            adopted_by_operation[op] = dict(coverage.adopted_outputs_by_batch)
+        return adopted_by_operation[op].get(origin.batch_id) == record_to_dict(origin)
+
     for record in parts.values():
         payload = record.part_payload
         op = record.operation_id
@@ -332,6 +418,10 @@ def _read_usage_summary(
                 or type(calls) is not int
                 or calls < 0
                 or origin_sha != verify_origin(origin)
+                or (
+                    origin.operation_id != op
+                    and not verifies_adoption(record, intent, origin, origin_sha)
+                )
             ):
                 conflicted.add(op)
                 continue

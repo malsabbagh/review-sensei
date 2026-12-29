@@ -18,9 +18,11 @@ from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.response import addinfourl
 
 from review_sensei_github import v6_pilot_runner
+from review_sensei_github.errors import GitHubResponseTooLargeError
 from review_sensei_github.v6_provider_usage import (
     USAGE_APPEND_PREFIX,
     USAGE_PREFIX,
@@ -1342,7 +1344,9 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             "usage_not_committed",
             "lost_intent_response",
             "intent_not_committed",
+            "unbound_part",
             "capacity_exhausted",
+            "adaptive_read_budget_exhausted",
         ):
             with (
                 self.subTest(mode=mode),
@@ -1375,15 +1379,22 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 intent_readbacks = []
                 usage_attempts = []
                 usage_readbacks = []
+                replay_small_pages = False
+                replay_page_sizes = set()
 
                 def handle_read(call):
-                    status, headers, payload = original_read(call)
-                    if (
+                    issue_comments = (
                         call["method"] == "GET"
                         and f"/issues/{PR_NUMBER}/comments" in call["path"]
-                        and status == 200
-                        and isinstance(payload, list)
-                    ):
+                    )
+                    if issue_comments and replay_small_pages:
+                        query = parse_qs(urlsplit(call["path"]).query)
+                        size = int(query.get("per_page", ["100"])[0])
+                        replay_page_sizes.add(size)
+                        if size > 1:
+                            raise GitHubResponseTooLargeError("fixture oversized page")
+                    status, headers, payload = original_read(call)
+                    if issue_comments and status == 200 and isinstance(payload, list):
                         owned = {
                             c["body"]
                             for c in payload
@@ -1394,6 +1405,15 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                             intent_readbacks.append(intent_attempts[-1] in owned)
                         if usage_attempts:
                             usage_readbacks.append(usage_attempts[-1] in owned)
+                        if (
+                            mode == "adaptive_read_budget_exhausted"
+                            and not replay_small_pages
+                        ):
+                            headers = {
+                                **headers,
+                                "X-RateLimit-Limit": "8",
+                                "X-RateLimit-Remaining": "8",
+                            }
                     return status, headers, payload
 
                 def handle_app(call):
@@ -1455,10 +1475,12 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                         h, "pull_request", run_id=5002, plan_sha=plan["plan_sha"]
                     )
                 self.assertEqual(rc, 0, first)
-                expected_posts = int(
-                    mode not in ("intent_not_committed", "capacity_exhausted")
+                admitted = mode not in (
+                    "capacity_exhausted",
+                    "adaptive_read_budget_exhausted",
                 )
-                expected_intents = int(mode != "capacity_exhausted")
+                expected_posts = int(admitted and mode != "intent_not_committed")
+                expected_intents = int(admitted)
                 self.assertEqual(
                     [r["state"] for r in h.pr.reviews], ["COMMENTED", "APPROVED"]
                 )
@@ -1473,7 +1495,12 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     self.assertTrue(usage_readbacks)
                     self.assertIs(any(usage_readbacks), mode == "lost_response")
                 self.assertEqual(len(requests), 1)
-                retained = mode in ("retained", "lost_response", "lost_intent_response")
+                retained = mode in (
+                    "retained",
+                    "lost_response",
+                    "lost_intent_response",
+                    "unbound_part",
+                )
                 first_usage = first["provider_usage"]
                 self.assertIs(first_usage["dispatch_inventory_complete"], retained)
                 self.assertEqual(first_usage["dispatched_attempts"], int(retained))
@@ -1487,14 +1514,34 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                         count if retained else None,
                     )
 
+                if mode == "unbound_part":
+                    (line,) = usage_attempts
+                    self.assertEqual(
+                        [c["body"] for c in h.pr.comments if line in c["body"]],
+                        [line],
+                    )
+                    h.pr.comments[:] = [
+                        c for c in h.pr.comments if c["body"] not in intent_attempts
+                    ]
+                replay_small_pages = mode == "adaptive_read_budget_exhausted"
                 rc, replay = self.invoke_v6(
                     h, "pull_request", run_id=5003, plan_sha=plan["plan_sha"]
                 )
                 self.assertEqual(rc, 0, replay)
                 self.assertEqual(len(requests), 1)
-                self.assertEqual(replay["provider_usage"], first_usage)
+                if mode == "unbound_part":
+                    usage = replay["provider_usage"]
+                    self.assertFalse(usage["dispatch_inventory_complete"])
+                    self.assertEqual(usage["dispatched_attempts"], 0)
+                    for field in ("prompt_tokens", "completion_tokens"):
+                        self.assertIsNone(usage["tokens"][field]["known_subtotal"])
+                        self.assertIsNone(usage["tokens"][field]["complete_total"])
+                else:
+                    self.assertEqual(replay["provider_usage"], first_usage)
                 self.assertEqual(len(state_on_usage_write), expected_posts)
                 self.assertEqual(len(intent_attempts), expected_intents)
+                if replay_small_pages:
+                    self.assertEqual(replay_page_sizes, {100, 12, 5, 1})
 
     def test_usage_keeps_the_unknown_first_transport_attempt(self):
         attempts = 0

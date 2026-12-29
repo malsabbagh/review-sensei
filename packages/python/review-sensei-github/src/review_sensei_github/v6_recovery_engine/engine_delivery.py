@@ -27,6 +27,7 @@ from ..v6_pagination import (
     REST_PAGE_SIZE,
     NoProgressGuard,
     PaginatedRecord,
+    rest_scan_request_bound,
 )
 from ..v6_provider_usage import (
     USAGE_APPEND_PREFIX,
@@ -890,7 +891,13 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 and body.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX))
                 for body in bodies
             )
-            self._flush_usage_overflow(request, guard, journal, retained=retained)
+            self._flush_usage_overflow(
+                request,
+                guard,
+                journal,
+                retained=retained,
+                scanned_comments=snapshots[0].issue_comment_count,
+            )
             return summary()
 
         if journal.overflow and request.has_active_write_lease:
@@ -906,6 +913,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         journal: UsageJournal,
         *,
         retained: int,
+        scanned_comments: int,
     ) -> None:
         """Settle optional usage appends without changing publication recovery."""
         path = f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
@@ -972,6 +980,15 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             if line in journal.lines:
                 continue
             if retained + 2 > REST_PAGE_SIZE:
+                return
+            # All attempted writes are a conservative bound on growth since
+            # the owned scan, including canonical comments and ambiguous POSTs.
+            comments = scanned_comments + self.mutation_bound.writes_attempted + 2
+            quota = self.client.workflow_quota
+            remaining = quota.remaining
+            if remaining is None:
+                remaining = quota.limit - quota.observed_requests
+            if rest_scan_request_bound(comments) > min(quota.limit, remaining):
                 return
             intent = journal.subject.append_intent(line)
             if intent is None:

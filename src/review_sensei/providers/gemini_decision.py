@@ -7,7 +7,12 @@ from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ReviewInputError
 from ..provider_usage import normalize_usage, report_provider_usage
-from ..request_packing import EncodedRequest, consume_transport, decision_adapter
+from ..request_packing import (
+    EncodedRequest,
+    consume_transport,
+    decision_adapter,
+    observes_provider_transport,
+)
 from ..review_decision_contract import (
     PROBABILITY_TOLERANCE,
     ReviewDecisionAnswer,
@@ -62,6 +67,7 @@ class GeminiDecisionProvider:
             self.serialize_request(request).encode("utf-8"),
         )
 
+    @observes_provider_transport
     @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution

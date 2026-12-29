@@ -28,8 +28,11 @@ from review_sensei.request_gateway import (
 )
 from review_sensei.request_packing import (
     RequestHeld,
+    consume_transport,
+    decision_adapter,
     dispatch_decision,
     dispatch_primary,
+    primary_adapter,
     verify_primary,
 )
 from review_sensei.review_decision_contract import (
@@ -125,6 +128,49 @@ def test_opaque_primary_local_refusal_does_not_establish_dispatch():
     assert work.provider_calls == len(calls) == 1
     (row,) = scope.snapshot()
     assert (row.state, row.dispatched_at_ms) == ("not_dispatched", None)
+
+
+def test_admission_wrappers_do_not_certify_unwitnessed_transport():
+    sent = []
+
+    def lose_response(encoded, timeout):
+        body, _ = consume_transport(encoded, timeout)
+        sent.append(body)
+        raise ProviderError("fixture transport lost response")
+
+    class PrimaryExtension(OllamaProvider):
+        @primary_adapter
+        def complete(self, request):
+            return lose_response(self.encode_request(request), request.timeout_seconds)
+
+    class DecisionExtension(OllamaDecisionProvider):
+        @decision_adapter
+        def evaluate(self, request, execution):
+            encoded = self.encode_request(request)
+            return execution.execute(
+                encoded.body.decode("utf-8"),
+                lambda timeout, _maximum: lose_response(encoded, timeout),
+            )
+
+    config = settings()
+    with capture_provider_usage() as scope:
+        with pytest.raises(ProviderError, match="fixture transport lost response"):
+            dispatch_primary(
+                PrimaryExtension(model="fixture:1"),
+                ProviderRequest("synthetic"),
+                tracker(),
+            )
+        with pytest.raises(ProviderError, match="fixture transport lost response"):
+            dispatch_decision(
+                DecisionExtension(config),
+                request_for(config),
+                DecisionExecution(tracker(), config, 8),
+            )
+    assert len(sent) == 2
+    assert [(r.stage, r.state, r.dispatched_at_ms) for r in scope.snapshot()] == [
+        ("primary", "dispatch_unobserved", None),
+        ("decision", "dispatch_unobserved", None),
+    ]
 
 
 @pytest.mark.parametrize(

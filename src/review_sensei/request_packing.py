@@ -125,6 +125,12 @@ def primary_wire_adapter(complete: _Completion) -> _Completion:
     return complete
 
 
+def observes_provider_transport(adapter: _Completion) -> _Completion:
+    """Declare that this implementation witnesses its own provider transport."""
+    setattr(adapter, "observes_provider_transport", True)
+    return adapter
+
+
 def has_primary_wire_encoder(provider: ReviewProvider) -> bool:
     """An extension can measure bodies without adopting the dispatch contract."""
     return getattr(
@@ -452,7 +458,6 @@ def primary_adapter(
             lambda _: complete(provider, sanitized),
         )
 
-    setattr(guarded, "observes_provider_transport", True)
     return primary_wire_adapter(guarded)
 
 
@@ -1022,7 +1027,6 @@ def decision_adapter(
             raise ReviewInputError("decision adapter identity conflicts")
         return dispatch_decision(provider, request, execution)
 
-    setattr(guarded, "observes_provider_transport", True)
     return guarded
 
 

@@ -1140,6 +1140,7 @@ class _V6TakeoverBase:
             maintainer_states=tuple(maintainer_states),
             malformed_app_markers=tuple(malformed_app_markers),
             usage_comment_bodies=tuple(usage_comment_bodies),
+            issue_comment_count=len(comment_records),
         )
 
     def _collect_ledger_records(
@@ -2281,7 +2282,9 @@ class _V6TakeoverBase:
             )
             if type(eff_id) is int and eff_id > 0:
                 if journal is not None:
-                    journal.confirm(record, resp.body.get("body"), overflow)
+                    journal.confirm(
+                        record, resp.body.get("body"), overflow, comment_id=eff_id
+                    )
                 return eff_id
             raise _AmbiguousWriteOutcomeError(
                 "ledger comment response missing positive integer id"
@@ -2327,7 +2330,7 @@ class _V6TakeoverBase:
                 if journal is not None:
                     for usage_body in rescanned.usage_comment_bodies:
                         journal.read_body(usage_body)
-                    journal.confirm(record, None, overflow)
+                    journal.confirm(record, None, overflow, comment_id=found_cid)
                 return found_cid
             raise _AmbiguousWriteOutcomeError(
                 f"ledger marker write unconfirmed for {effect_kind_label}"

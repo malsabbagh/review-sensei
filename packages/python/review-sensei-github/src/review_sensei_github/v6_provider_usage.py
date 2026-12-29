@@ -389,6 +389,7 @@ class UsageJournal:
     subject: UsageSubject
     operation: str
     records: list[V6LedgerRecord] = field(default_factory=list)
+    comment_ids_by_record_id: dict[str, int] = field(default_factory=dict)
     lines: set[str] = field(default_factory=set)
     standalone: set[str] = field(default_factory=set)
     inline_sources: dict[str, set[str]] = field(default_factory=dict)
@@ -436,9 +437,17 @@ class UsageJournal:
         return body, tuple(overflow)
 
     def confirm(
-        self, record: V6LedgerRecord, body: object, overflow: Sequence[str] = ()
+        self,
+        record: V6LedgerRecord,
+        body: object,
+        overflow: Sequence[str] = (),
+        *,
+        comment_id: int | None = None,
     ) -> None:
         self.records.append(record)
+        record_id = getattr(record, "record_id", None)
+        if comment_id is not None and isinstance(record_id, str):
+            self.comment_ids_by_record_id.setdefault(record_id, comment_id)
         if isinstance(body, str) and USAGE_PREFIX in body:
             self.read_body(body)
         self.overflow.extend(overflow)

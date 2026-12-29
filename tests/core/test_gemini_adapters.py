@@ -20,6 +20,10 @@ from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers.decision import default_decision_registry
 from review_sensei.providers.gemini import GEMINI_BASE_URL, GeminiProvider
 from review_sensei.providers.registry import ProviderSettings, default_registry
+from review_sensei.request_gateway import (
+    BoundedInMemoryRequestCache,
+    with_request_cache,
+)
 from review_sensei.request_packing import (
     RequestHeld,
     dispatch_decision,
@@ -401,6 +405,7 @@ class GeminiAdapterTests(unittest.TestCase):
                 "usageMetadata": {
                     "promptTokenCount": 10,
                     "candidatesTokenCount": 5,
+                    "cachedContentTokenCount": 3,
                     "thoughtsTokenCount": 4,
                     "totalTokenCount": reported,
                 },
@@ -408,18 +413,29 @@ class GeminiAdapterTests(unittest.TestCase):
             with (
                 self.subTest(reported=reported),
                 capture_provider_usage() as scope,
+                with_request_cache(BoundedInMemoryRequestCache()),
                 patch(
                     "review_sensei.providers.gemini.GeminiAPI.post",
                     return_value=json.dumps(value),
-                ),
+                ) as post,
             ):
-                dispatch_primary(
+                response = dispatch_primary(
                     provider,
                     ProviderRequest("input"),
                     ResourceBudgetTracker(ResourceBudget.create()),
                 )
+                cached = dispatch_primary(
+                    provider,
+                    ProviderRequest("input"),
+                    ResourceBudgetTracker(ResourceBudget.create()),
+                )
+                post.assert_called_once()
                 (attempt,) = scope.snapshot()
                 usage = attempt.tokens
+                self.assertEqual(response.token_usage, usage)
+                self.assertEqual(cached.token_usage, usage)
+                self.assertEqual(usage.cached_prompt_tokens, 3)
+                self.assertIs(usage.reasoning_in_completion, False)
                 self.assertEqual(
                     (usage.completion_tokens, usage.reasoning_tokens), (5, 4)
                 )
