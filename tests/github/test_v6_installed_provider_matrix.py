@@ -22,7 +22,10 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.response import addinfourl
 
 from review_sensei_github import v6_pilot_runner
-from review_sensei_github.errors import GitHubResponseTooLargeError
+from review_sensei_github.errors import (
+    GitHubHTTPResponseTooLargeError,
+    GitHubResponseTooLargeError,
+)
 from review_sensei_github.v6_pagination import NoProgressGuard
 from review_sensei_github.v6_provider_usage import (
     USAGE_APPEND_PREFIX,
@@ -1349,6 +1352,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             "lost_response_readback_unavailable",
             "usage_not_committed",
             "lost_intent_response",
+            "oversized_append_responses",
             "lost_intent_exhausted_read_budget",
             "intent_not_committed",
             "unbound_part",
@@ -1479,6 +1483,11 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                             raise TimeoutError(
                                 "fixture failed before storing the intent"
                             )
+                        if mode == "oversized_append_responses":
+                            original(call)
+                            raise GitHubHTTPResponseTooLargeError(
+                                "fixture oversized intent transport response"
+                            )
                     if call["method"] == "POST" and body.startswith(USAGE_PREFIX):
                         usage_attempts.append(body)
                         state_on_usage_write.append([r["state"] for r in h.pr.reviews])
@@ -1489,8 +1498,16 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                             ),
                             1,
                         )
-                        if mode == "lost_intent_response":
+                        if mode in (
+                            "lost_intent_response",
+                            "oversized_append_responses",
+                        ):
                             self.assertTrue(any(intent_readbacks))
+                        if mode == "oversized_append_responses":
+                            original(call)
+                            raise GitHubResponseTooLargeError(
+                                "fixture oversized usage client response"
+                            )
                         if mode in (
                             "lost_response",
                             "lost_response_readback_unavailable",
@@ -1563,6 +1580,8 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 if mode in ("lost_response", "usage_not_committed"):
                     self.assertTrue(usage_readbacks)
                     self.assertIs(any(usage_readbacks), mode == "lost_response")
+                if mode == "oversized_append_responses":
+                    self.assertTrue(any(usage_readbacks))
                 if mode == "lost_response":
                     (effective_guard,) = flushed_guards
                     self.assertTrue(
@@ -1573,6 +1592,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     "retained",
                     "lost_response",
                     "lost_intent_response",
+                    "oversized_append_responses",
                     "unbound_part",
                     "inline_growth_reserved",
                 )

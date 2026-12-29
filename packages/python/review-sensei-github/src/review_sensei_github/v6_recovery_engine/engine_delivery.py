@@ -14,7 +14,9 @@ from ..errors import (
     GitHubHTTPError,
     GitHubHTTPPermissionError,
     GitHubHTTPRateLimitError,
+    GitHubHTTPResponseTooLargeError,
     GitHubHTTPTransientError,
+    GitHubResponseTooLargeError,
 )
 from ..v6_credential_matrix import (
     CredentialKind,
@@ -974,7 +976,13 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     body={"body": body},
                     now_epoch=self.now_fn(),
                 )
-            except (TimeoutError, ConnectionError, GitHubHTTPTransientError):
+            except (
+                TimeoutError,
+                ConnectionError,
+                GitHubHTTPTransientError,
+                GitHubHTTPResponseTooLargeError,
+                GitHubResponseTooLargeError,
+            ):
                 pass
             else:
                 if response.status == 201 and owns_body(response.body, body):

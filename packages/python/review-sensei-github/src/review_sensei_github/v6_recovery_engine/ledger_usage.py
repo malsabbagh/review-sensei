@@ -38,6 +38,7 @@ from ..v6_recovery_ledger import (
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
+    V6LedgerRecord,
     record_to_dict,
 )
 from ..v6_remaining_review import inspect_retained_batch_coverage
@@ -145,14 +146,14 @@ def _read_usage_summary(
         field: (*getattr(collected, field), *records)
         for field, records in additions.items()
     }
-    collected = replace(
-        collected,
-        comment_ids_by_record_id={
-            **journal.comment_ids_by_record_id,
-            **collected.comment_ids_by_record_id,
-        },
-        **changes,
-    )
+    collected = replace(collected, **changes)
+    positions = dict(collected.usage_comment_ids_by_digest)
+    for digest, comment_id in journal.comment_ids_by_digest.items():
+        positions[digest] = min(comment_id, positions.get(digest, comment_id))
+
+    def position_of(record: V6LedgerRecord) -> int:
+        return positions.get(source_digest(record), 0)
+
     head = journal.subject.head
     explicit_fields = (
         "owners",
@@ -200,7 +201,6 @@ def _read_usage_summary(
             record.attempt,
         )
 
-    positions = collected.comment_ids_by_record_id
     dispatches: dict[tuple[str, str, str, int], BatchDispatchRecord] = {}
     conflicting_dispatches: set[tuple[str, str, str, int]] = set()
     for dispatch in collected.batch_dispatches:
@@ -214,7 +214,8 @@ def _read_usage_summary(
         historical_plan = collected.verified_plan_and_prompts(
             operation_id=dispatch.operation_id,
             pr_head_sha=head,
-            before_comment_id=positions.get(dispatch.record_id, 0),
+            before_comment_id=position_of(dispatch),
+            comment_position=position_of,
         )
         if historical_plan is None or historical_plan[1] != dispatch.plan_sha256:
             conflicted.add(dispatch.operation_id)
@@ -236,9 +237,9 @@ def _read_usage_summary(
         for record in getattr(collected, field):
             key = batch_key(record)
             paired_dispatch = dispatches.get(key)
-            source_comment_id = positions.get(record.record_id, 0)
+            source_comment_id = position_of(record)
             if paired_dispatch is None or not (
-                0 < positions.get(paired_dispatch.record_id, 0) < source_comment_id
+                0 < position_of(paired_dispatch) < source_comment_id
             ):
                 if (
                     record.operation_id in verified_plans
@@ -286,7 +287,7 @@ def _read_usage_summary(
             return originating_output_digest(output, output.decision_pass)
         if output.findings or output.decision_pass is not None:
             return None
-        key = (output.record_id, before)
+        key = (source_digest(output), before)
         if key not in partitioned_origins:
             commitment = None
             try:
@@ -296,7 +297,7 @@ def _read_usage_summary(
                         for part in collected.result_parts
                         if part.operation_id == output.operation_id
                         and part.pr_head_sha == head
-                        and 0 < positions.get(part.record_id, 0) < before
+                        and 0 < position_of(part) < before
                     }.values()
                 )
                 restored = _read_partitioned_batch_output_for_plan(
@@ -330,8 +331,8 @@ def _read_usage_summary(
     plan_positions: dict[str, int] = {}
     for field in ("batch_plans", "batch_plan_manifests"):
         for plan in exact[field]:
-            position = positions.get(plan.record_id)
-            if position is not None:
+            position = position_of(plan)
+            if position:
                 op = plan.operation_id
                 plan_positions[op] = min(position, plan_positions.get(op, position))
     adopted_by_operation: dict[str, dict[str, Mapping[str, Any]]] = {}
@@ -343,7 +344,7 @@ def _read_usage_summary(
         plan: BatchPlanRecord,
     ) -> bool:
         start = plan_positions.get(op, 0)
-        if not 0 < positions.get(origin.record_id, 0) < start < window_position or any(
+        if not 0 < position_of(origin) < start < window_position or any(
             dispatch.operation_id == op and dispatch.batch_id == origin.batch_id
             for dispatch in collected.batch_dispatches
         ):
@@ -360,6 +361,7 @@ def _read_usage_summary(
                         operation_id=source,
                         pr_head_sha=head,
                         before_comment_id=start,
+                        comment_position=position_of,
                     )
                 )
                 is not None
@@ -377,7 +379,7 @@ def _read_usage_summary(
                 batch_outputs=tuple(
                     candidate
                     for candidate in canonical_outputs.values()
-                    if 0 < positions.get(candidate.record_id, 0) < start
+                    if 0 < position_of(candidate) < start
                 ),
             )
             adopted_by_operation[op] = dict(coverage.adopted_outputs_by_batch)
@@ -413,10 +415,10 @@ def _read_usage_summary(
                 if origin is not None
                 else None
             )
-            origin_position = positions.get(origin.record_id, 0) if origin else 0
-            window_position = positions.get(window.record_id, 0) if window else 0
-            intent_position = positions.get(intent.record_id, 0)
-            outcome_position = positions.get(record.record_id, 0)
+            origin_position = position_of(origin) if origin else 0
+            window_position = position_of(window) if window else 0
+            intent_position = position_of(intent)
+            outcome_position = position_of(record)
             if (
                 intent.part_payload.get("kind") != "intent"
                 or packet is None
@@ -454,7 +456,10 @@ def _read_usage_summary(
                 conflicted.add(op)
                 continue
             destination = collected.verified_plan_and_prompts(
-                operation_id=op, pr_head_sha=head, before_comment_id=window_position
+                operation_id=op,
+                pr_head_sha=head,
+                before_comment_id=window_position,
+                comment_position=position_of,
             )
             if (
                 destination is None
@@ -475,7 +480,7 @@ def _read_usage_summary(
                 adoption=adoption_digest(record, origin)
                 if origin.operation_id != op
                 else None,
-                comment_id=positions.get(record.record_id),
+                comment_id=outcome_position,
                 matches_decision_policy=partial(
                     deferred_usage_bindings_match,
                     plan=destination[0],
@@ -492,7 +497,7 @@ def _read_usage_summary(
                 op,
                 ("mention-part", record.record_id),
                 1,
-                comment_id=positions.get(record.record_id),
+                comment_id=position_of(record) or None,
             )
 
     for field in ("unresolved_results", "result_manifests"):
@@ -501,7 +506,7 @@ def _read_usage_summary(
                 record.operation_id,
                 ("result", record.record_id.partition(":")[2]),
                 None,
-                comment_id=positions.get(record.record_id),
+                comment_id=position_of(record) or None,
             )
     for record in unique_records("holds").values():
         if _MENTION_EFFECT.fullmatch(record.operation_id):
@@ -509,7 +514,7 @@ def _read_usage_summary(
                 record.operation_id,
                 ("mention-hold", record.record_id),
                 None,
-                comment_id=positions.get(record.record_id),
+                comment_id=position_of(record) or None,
             )
 
     exact_collected = replace(collected, **exact)

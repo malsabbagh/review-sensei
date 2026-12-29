@@ -50,6 +50,7 @@ from ..v6_provider_usage import (
     USAGE_PREFIX,
     UsageJournal,
     UsageSubject,
+    source_digest,
     usage_journal,
 )
 from ..v6_reassessment_parts import (
@@ -994,6 +995,7 @@ class _V6TakeoverBase:
         owner_comment_ids_by_generation: dict[int, int] = {}
         malformed_app_markers: list[tuple[int | None, str]] = []
         usage_comments: list[tuple[int | None, str]] = []
+        usage_comment_ids_by_digest: dict[str, int] = {}
 
         for item in comment_records:
             payload = item.payload
@@ -1063,6 +1065,10 @@ class _V6TakeoverBase:
                 rec_id = getattr(rec, "record_id", None)
                 if isinstance(rec_id, str) and cid is not None:
                     comment_ids_by_record_id.setdefault(rec_id, cid)
+                    digest = source_digest(rec)
+                    usage_comment_ids_by_digest[digest] = min(
+                        cid, usage_comment_ids_by_digest.get(digest, cid)
+                    )
                 if isinstance(rec, OwnerMarkerRecord):
                     owners.append(rec)
                     if cid is not None:
@@ -1140,6 +1146,7 @@ class _V6TakeoverBase:
             maintainer_states=tuple(maintainer_states),
             malformed_app_markers=tuple(malformed_app_markers),
             usage_comments=tuple(usage_comments),
+            usage_comment_ids_by_digest=usage_comment_ids_by_digest,
             issue_comment_count=len(comment_records),
         )
 

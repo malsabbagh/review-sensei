@@ -441,9 +441,12 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "wrong-batch",
         "different-packet",
         "dispatch-after-source",
+        "displaced-dispatch",
         "plan-part-after-dispatch",
+        "displaced-plan-parts",
         "outcome-precedes-intent",
         "same-operation-late-parts",
+        "displaced-origin-parts",
         "same-operation-missing-window",
         "same-operation-conflicting-window",
         "wrong-window-binding",
@@ -480,6 +483,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "valid-split-plan-adoption",
         "late-plan-parts",
         "plan-part-after-dispatch",
+        "displaced-plan-parts",
         "valid-split-destination",
         "late-destination-plan-part",
     )
@@ -604,6 +608,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "valid-split-plan-adoption",
         "late-plan-parts",
         "plan-part-after-dispatch",
+        "displaced-plan-parts",
     ):
         plan_sha, plan_parts, manifest = _split_batch_plan_into_parts(
             plans[0], input_digest="a" * 64
@@ -613,18 +618,35 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
             primary = (*plan_parts, manifest, dispatch, *parts, packed, plans[1])
         elif case == "plan-part-after-dispatch":
             primary = (manifest, dispatch, *plan_parts, *parts, packed, plans[1])
+        elif case == "displaced-plan-parts":
+            other_parts = tuple(replace(p, operation_id=op) for p in plan_parts)
+            primary = (
+                *other_parts,
+                manifest,
+                dispatch,
+                *plan_parts,
+                *parts,
+                packed,
+                plans[1],
+            )
         else:
             primary = (manifest, dispatch, *parts, packed, plans[1], *plan_parts)
     elif case == "same-operation-late-parts":
         primary = (*plans, dispatch, packed)
+    elif case == "displaced-origin-parts":
+        other_parts = tuple(replace(p, pr_head_sha="b" * 40) for p in parts)
+        primary = (*plans, dispatch, *other_parts, packed)
     elif case == "dispatch-after-source":
         primary = (*plans, *parts, packed, dispatch)
+    elif case == "displaced-dispatch":
+        other_dispatch = replace(dispatch, operation_id=f"{op}:other")
+        primary = (*plans, other_dispatch, *parts, packed, dispatch)
     else:
         primary = (*plans, dispatch, *parts, packed)
     packet = (intent, outcome)
     if case == "outcome-precedes-intent":
         packet = (outcome, intent)
-    elif case == "same-operation-late-parts":
+    elif case in ("same-operation-late-parts", "displaced-origin-parts"):
         packet = (intent, *parts, outcome)
     elif case == "window-after-intent":
         packet = (intent, *windows, outcome)
@@ -665,7 +687,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         if record in parts and case == "missing-part":
             continue
         comment = pr.add_comment(body, is_app=True)
-        if record in parts and case == "same-run":
+        if record in parts and case in ("same-run", "displaced-origin-parts"):
             journal.confirm(record, body, comment_id=comment["id"])
             after_scan.add(comment["id"])
     collected = V6RecoveryEngine._collect_full_ledger(
@@ -695,7 +717,13 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "valid-split-destination",
     )
     assert result["dispatch_inventory_complete"] is complete
-    if case in ("dispatch-after-source", "late-plan-parts", "plan-part-after-dispatch"):
+    if case in (
+        "dispatch-after-source",
+        "displaced-dispatch",
+        "late-plan-parts",
+        "plan-part-after-dispatch",
+        "displaced-plan-parts",
+    ):
         assert result["dispatched_attempts"] == 0
         assert result["tokens"]["prompt_tokens"]["known_subtotal"] is None
     else:
