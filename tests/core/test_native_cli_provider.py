@@ -589,19 +589,77 @@ def test_native_executable_admission_limits_do_not_launch_even_version_probe(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_oversized_native_answer_preserves_reported_usage(tmp_path, monkeypatch):
+    from review_sensei.provider_usage import (
+        admit_provider_usage,
+        capture_provider_usage,
+        new_usage_route,
+        observe_usage_route,
+    )
+
+    model = ROUTES["codex"][0]
+    events = _terminal_events("codex", model)
+    events[-1]["model"] = model
+    binding, log, _, effort = _binding(tmp_path, monkeypatch, "codex", events=events)
+    provider = NativeCLIProvider(
+        name="codex",
+        model=model,
+        reasoning_effort=effort,
+        timeout_seconds=15,
+        binding=binding,
+    )
+    with capture_provider_usage() as capture:
+        route = new_usage_route(provider, model)
+        admit_provider_usage(route)
+        with observe_usage_route(route):
+            with pytest.raises(
+                ProviderError, match="answer exceeded its response limit"
+            ):
+                provider.complete(
+                    ProviderRequest(
+                        "Synthetic review",
+                        model=model,
+                        max_response_bytes=8,
+                    )
+                )
+        (attempt,) = capture.snapshot()
+    assert attempt.state == "response_received"
+    assert attempt.observed_model == model
+    assert attempt.tokens is not None
+    assert attempt.tokens.prompt_tokens == 22
+    assert attempt.tokens.completion_tokens == 7
+    assert log.read_text() == "launch\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
 def test_native_cli_child_without_pipes_is_stopped_after_valid_terminal_output(
     tmp_path, monkeypatch
 ):
+    import fcntl
+    from time import monotonic, sleep
+
     pidfile = tmp_path / "child-pid"
+    child_lock = tmp_path / "child-lock"
+    child_ready = tmp_path / "child-ready"
+    child_script = (
+        "import fcntl, time; from pathlib import Path; "
+        f"lock = open({str(child_lock)!r}, 'a'); "
+        "fcntl.flock(lock, fcntl.LOCK_EX); "
+        f"Path({str(child_ready)!r}).touch(); time.sleep(30)"
+    )
     binding, log, model, effort = _binding(
         tmp_path,
         monkeypatch,
         "codex",
         extra=(
-            "import subprocess\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], "
+            "import subprocess, time\n"
+            f"child = subprocess.Popen([sys.executable, '-c', {child_script!r}], "
             "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             f"Path({str(pidfile)!r}).write_text(str(child.pid))\n"
+            "ready_deadline = time.monotonic() + 3\n"
+            f"while not Path({str(child_ready)!r}).exists():\n"
+            "    assert time.monotonic() < ready_deadline\n"
+            "    time.sleep(0.01)\n"
         ),
     )
     provider = NativeCLIProvider(
@@ -611,13 +669,25 @@ def test_native_cli_child_without_pipes_is_stopped_after_valid_terminal_output(
         timeout_seconds=15,
         binding=binding,
     )
+    released = False
     try:
         with pytest.raises(ProviderError, match="child processes stopped"):
             provider.complete(ProviderRequest("Synthetic review", model=model))
         assert log.read_text() == "launch\n"
-        assert pidfile.is_file()
+        assert child_ready.is_file()
+        with child_lock.open("r+") as stream:
+            deadline = monotonic() + 2
+            while True:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    assert monotonic() < deadline, "native CLI leaked a running child"
+                    sleep(0.01)
+                else:
+                    released = True
+                    break
     finally:
-        if pidfile.is_file():
+        if not released and pidfile.is_file():
             try:
                 os.kill(int(pidfile.read_text()), signal.SIGKILL)
             except ProcessLookupError:

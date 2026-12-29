@@ -637,6 +637,9 @@ class NativeCLIProvider:
         }[self.name]
         completion = decode(_events(raw), self._bound_model)
         if len(completion.text.encode("utf-8")) > request.max_response_bytes:
+            report_provider_usage(
+                model=completion.observed_model, tokens=completion.usage
+            )
             raise ProviderError("native CLI review answer exceeded its response limit")
         return ProviderResponse(
             text=completion.text,
