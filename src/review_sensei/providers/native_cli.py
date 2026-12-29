@@ -9,7 +9,7 @@ import signal
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -30,6 +30,8 @@ _CODEX_MODELS = frozenset({"gpt-6.2-sol", "gpt-6.3-astra"})
 _MUSE_MODEL = "muse-wonder-full-1.0"
 _EFFORTS = frozenset({"low", "medium", "high"})
 _MAX_EVENT_FRAMING = 65_536
+_MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024
+_DIGEST_CHUNK_BYTES = 1024 * 1024
 
 
 def native_cli_endpoint(backend: str) -> str:
@@ -155,13 +157,30 @@ class NativeCLIBinding:
                     values[key] = configured
         return values
 
-    def check_digest(self) -> None:
+    def check_digest(self, deadline: float) -> None:
+        digest = sha256()
+        count = 0
         try:
             with self.executable.open("rb") as stream:
-                actual = file_digest(stream, "sha256").hexdigest()
+                if os.fstat(stream.fileno()).st_size > _MAX_EXECUTABLE_BYTES:
+                    raise ProviderError("native CLI executable exceeded its size limit")
+                while True:
+                    if deadline <= monotonic():
+                        raise ProviderError("native CLI time allowance was exhausted")
+                    chunk = stream.read(_DIGEST_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    count += len(chunk)
+                    if count > _MAX_EXECUTABLE_BYTES:
+                        raise ProviderError(
+                            "native CLI executable exceeded its size limit"
+                        )
+                    digest.update(chunk)
         except OSError as exc:
             raise ProviderError("native CLI executable is unavailable") from exc
-        if actual != self.sha256:
+        if deadline <= monotonic():
+            raise ProviderError("native CLI time allowance was exhausted")
+        if digest.hexdigest() != self.sha256:
             raise ProviderError(
                 "native CLI executable does not match the pinned digest"
             )
@@ -194,7 +213,7 @@ def _execute(
     assert process.stdin is not None and process.stdout is not None
     buffer = bytearray()
     offset = 0
-    completed = False
+    group_cleaned = False
     try:
         with selectors.DefaultSelector() as selector:
             os.set_blocking(process.stdout.fileno(), False)
@@ -241,12 +260,17 @@ def _execute(
                 raise ProviderError(
                     "native CLI did not complete the admitted invocation"
                 )
-            completed = True
-            return bytes(buffer)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                group_cleaned = True
+                return bytes(buffer)
+            group_cleaned = True
+            raise ProviderError("native CLI exited before its child processes stopped")
     except subprocess.TimeoutExpired as exc:
         raise ProviderError("native CLI time allowance was exhausted") from exc
     finally:
-        if not completed:
+        if not group_cleaned:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -258,9 +282,7 @@ def _execute(
 
 def _events(raw: bytes) -> list[dict[str, Any]]:
     try:
-        result = [
-            strict_json(line) for line in raw.decode("utf-8").splitlines() if line
-        ]
+        result = [strict_json(line) for line in raw.decode("utf-8").split("\n") if line]
     except (UnicodeError, ReviewInputError) as exc:
         raise ProviderError("invalid native CLI event stream") from exc
     if not result or not all(isinstance(item, dict) for item in result):
@@ -555,7 +577,7 @@ class NativeCLIProvider:
             ),
         )
         deadline = monotonic() + timeout
-        self.binding.check_digest()
+        self.binding.check_digest(deadline)
         with TemporaryDirectory(prefix="review-sensei-cli-") as directory:
             cwd = Path(directory)
             env = self.binding.environment(cwd, self.name)

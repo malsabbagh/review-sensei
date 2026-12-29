@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
 from hashlib import sha256
@@ -17,6 +18,7 @@ from review_sensei.inference_transport_eval import (
     TransportRequest,
 )
 from review_sensei.models import ProviderRequest
+from review_sensei.providers import native_cli
 from review_sensei.providers.native_cli import NativeCLIBinding, NativeCLIProvider
 
 PATCH = (
@@ -83,11 +85,82 @@ def _terminal_events(route, model, *, text=None):
     ]
 
 
+def _model_arguments(route, model, effort):
+    if route == "codex":
+        return [
+            "--no-daemon",
+            "--ask-for-approval",
+            "never",
+            "exec",
+            "--json",
+            "--ephemeral",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            "--disable",
+            "shell_tool",
+            "--disable",
+            "plugins",
+            "-c",
+            'web_search="disabled"',
+            "-c",
+            'model_provider="openai"',
+            "-c",
+            f'model_reasoning_effort="{effort}"',
+            "--model",
+            model,
+            "-",
+        ]
+    if route == "gemini-cli":
+        return [
+            "--output-format",
+            "stream-json",
+            "--approval-mode",
+            "default",
+            "--sandbox",
+            "--model",
+            model,
+            "--prompt",
+            "Return the review JSON requested in stdin. Do not use tools.",
+        ]
+    assert route == "muse-cli"
+    return [
+        "exec",
+        "--provider",
+        "meta",
+        "--preset",
+        "empty",
+        "--json",
+        "--disable-shell",
+        "--disable-write",
+        "--disable-web-tools",
+        "--disable-reminders",
+        "--disable-request-user-input",
+        "--no-foreign-personal-context",
+        "--no-session-log",
+        "--approval-mode",
+        "never",
+        "--approval-judge",
+        "off",
+        "--max-model-steps",
+        "1",
+        "--model",
+        model,
+        "--reasoning-effort",
+        effort,
+        "--prompt-file",
+        "/dev/stdin",
+    ]
+
+
 def _binding(
     tmp_path, monkeypatch, route, *, events=None, version_banner=None, extra=None
 ):
     model, effort, version, banner = ROUTES[route]
     log = tmp_path / "launches"
+    probes = log.with_suffix(".probes")
     home = tmp_path / "native-account"
     home.mkdir()
     executable = tmp_path / "review-cli-fixture"
@@ -95,15 +168,17 @@ def _binding(
         f"#!{sys.executable}\n"
         "import json,os,sys\n"
         "from pathlib import Path\n"
-        f"if '--version' in sys.argv:\n    print({(version_banner or banner)!r})\n    sys.exit(0)\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        f"    Path({str(probes)!r}).open('a').write('probe\\n')\n"
+        f"    print({(version_banner or banner)!r})\n    sys.exit(0)\n"
         f"Path({str(log)!r}).open('a').write('launch\\n')\n"
         "request=sys.stdin.read()\n"
         "assert request.strip()\n"
         "assert 'OPENAI_API_KEY' not in os.environ and 'OLLAMA_API_KEY' not in os.environ\n"
-        f"assert '--model' in sys.argv and {model!r} in sys.argv\n"
+        f"assert sys.argv[1:] == {_model_arguments(route, model, effort)!r}\n"
         + (extra or "")
         + f"for event in {(events if events is not None else _terminal_events(route, model))!r}:\n"
-        "    print(json.dumps(event))\n"
+        "    print(json.dumps(event, ensure_ascii=False))\n"
     )
     executable.chmod(0o700)
     prefix = "REVIEWSENSEI_" + route.removesuffix("-cli").upper() + "_CLI_"
@@ -147,6 +222,13 @@ def test_standalone_native_provider_routes_dispatch_bound_process_once(
     assert cli.main(["config", "show", "--explain", "--config", str(config)]) == 0
     assert "native CLI host binding: configured-not-probed" in capsys.readouterr().out
     assert not log.exists()
+    assert not log.with_suffix(".probes").exists()
+    assert (
+        cli.main(["plan", "--config", str(config), "--diff", str(diff), "--json"]) == 0
+    ), capsys.readouterr().err
+    assert not log.exists()
+    assert not log.with_suffix(".probes").exists()
+    capsys.readouterr()
     result = tmp_path / "result.json"
     outcome = tmp_path / "outcome.json"
     assert (
@@ -168,6 +250,7 @@ def test_standalone_native_provider_routes_dispatch_bound_process_once(
     ), capsys.readouterr().err
     assert json.loads(result.read_text())["comments"] == []
     assert json.loads(outcome.read_text())["provider_calls"] == 1
+    assert log.with_suffix(".probes").read_text() == "probe\n"
     assert log.read_text() == "launch\n"
 
 
@@ -241,6 +324,93 @@ def test_native_provider_holds_invalid_before_or_after_the_only_launch(
     assert log.exists() is (failure not in {"digest", "version"})
     if log.exists():
         assert log.read_text() == "launch\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_jsonl_keeps_unicode_line_separator_inside_review_text(
+    tmp_path, monkeypatch
+):
+    text = json.dumps(
+        {"summary": "Before\u2028after", "comments": []}, ensure_ascii=False
+    )
+    binding, _, model, effort = _binding(
+        tmp_path,
+        monkeypatch,
+        "codex",
+        events=_terminal_events("codex", ROUTES["codex"][0], text=text),
+    )
+    provider = NativeCLIProvider(
+        name="codex",
+        model=model,
+        reasoning_effort=effort,
+        timeout_seconds=15,
+        binding=binding,
+    )
+    assert (
+        provider.complete(ProviderRequest("Synthetic review", model=model)).text == text
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+@pytest.mark.parametrize("limit", ["deadline", "size"])
+def test_native_executable_admission_limits_do_not_launch_even_version_probe(
+    tmp_path, monkeypatch, limit
+):
+    binding, log, model, effort = _binding(tmp_path, monkeypatch, "codex")
+    if limit == "deadline":
+        monotonic = iter([0.0, 20.0])
+        monkeypatch.setattr(native_cli, "monotonic", lambda: next(monotonic))
+        expected = "time allowance"
+    else:
+        monkeypatch.setattr(native_cli, "_MAX_EXECUTABLE_BYTES", 1)
+        expected = "executable exceeded its size"
+    provider = NativeCLIProvider(
+        name="codex",
+        model=model,
+        reasoning_effort=effort,
+        timeout_seconds=15,
+        binding=binding,
+    )
+    with pytest.raises(ProviderError, match=expected):
+        provider.complete(ProviderRequest("Synthetic review", model=model))
+    assert not log.exists()
+    assert not log.with_suffix(".probes").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_cli_child_without_pipes_is_stopped_after_valid_terminal_output(
+    tmp_path, monkeypatch
+):
+    pidfile = tmp_path / "child-pid"
+    binding, log, model, effort = _binding(
+        tmp_path,
+        monkeypatch,
+        "codex",
+        extra=(
+            "import subprocess\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)'], "
+            "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"Path({str(pidfile)!r}).write_text(str(child.pid))\n"
+        ),
+    )
+    provider = NativeCLIProvider(
+        name="codex",
+        model=model,
+        reasoning_effort=effort,
+        timeout_seconds=15,
+        binding=binding,
+    )
+    try:
+        with pytest.raises(ProviderError, match="child processes stopped"):
+            provider.complete(ProviderRequest("Synthetic review", model=model))
+        assert log.read_text() == "launch\n"
+        assert pidfile.is_file()
+    finally:
+        if pidfile.is_file():
+            try:
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
