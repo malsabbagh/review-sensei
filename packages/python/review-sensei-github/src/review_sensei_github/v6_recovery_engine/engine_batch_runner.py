@@ -16,6 +16,7 @@ from review_sensei.budgets import (
     MAX_TOTAL_OUTPUT_BYTES,
     ReviewWorkBudgets,
 )
+from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.models import ReviewResult
 from review_sensei.outcomes import (
@@ -3124,6 +3125,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         else ()
                     )
                     adoption = None
+                    settings = getattr(context.service, "decision_configuration", None)
                     if (
                         usage_rows
                         and scoped_request.review_remaining
@@ -3150,6 +3152,9 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         effect_kind_label="deferred_decision_part",
                         usage_rows=usage_rows,
                         usage_adoption=adoption,
+                        usage_decision_policy=settings.digest()
+                        if usage_rows and isinstance(settings, DecisionConfiguration)
+                        else None,
                         find_existing_cid=lambda snap: (
                             snap.comment_ids_by_record_id.get(part_rec.record_id)
                         ),

@@ -486,12 +486,12 @@ class OpenRouterProvider:
                 response_ctx = self._call_test_opener(http_request, timeout=timeout)
             opened = True
             with response_ctx as response:
+                mark_provider_response_received()
                 body = read_bounded_body(
                     response,
                     request.max_response_bytes,
                     label="OpenRouter response",
                 )
-                mark_provider_response_received()
         except ProviderError:
             raise
         except HTTPError as exc:

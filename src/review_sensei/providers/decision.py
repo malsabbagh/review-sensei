@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import ssl
 from collections.abc import Callable, Mapping
+from decimal import Decimal, InvalidOperation, localcontext
 from http.client import HTTPException, HTTPResponse
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -23,6 +25,7 @@ from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
 from ..provider_usage import (
+    ProviderCharge,
     mark_provider_response_received,
     mark_provider_sent,
     normalize_usage,
@@ -136,8 +139,8 @@ class _DecisionHTTP:
             try:
                 mark_provider_sent()
                 with opener(request, timeout=timeout) as response:
+                    mark_provider_response_received()
                     if getattr(response, "status", 200) != 200:
-                        mark_provider_response_received()
                         raise DecisionUnavailable(
                             DecisionReason.HTTP_ERROR,
                             "decision HTTP response was unsuccessful",
@@ -148,7 +151,6 @@ class _DecisionHTTP:
                     # Sized HTTPResponse reads can return EOF with declared bytes outstanding.
                     if isinstance(response, HTTPResponse) and response.length:
                         raise ProviderError("decision HTTP response was truncated")
-                    mark_provider_response_received()
                     return raw.decode("utf-8", errors="strict")
             except HTTPError as exc:
                 mark_provider_response_received()
@@ -179,6 +181,17 @@ class _DecisionHTTP:
             fields = usage if isinstance(usage, dict) else {}
             input_details = fields.get("input_tokens_details")
             output_details = fields.get("output_tokens_details")
+            charge = None
+            if self.name == "openrouter":
+                cost = fields.get("cost")
+                if type(cost) is float:
+                    # Read the numeric charge exactly without changing Decision
+                    # answer validation's handling of JSON probabilities.
+                    with localcontext() as context:
+                        context.traps[InvalidOperation] = False
+                        cost = json.loads(raw, parse_float=Decimal)["usage"]["cost"]
+                if isinstance(cost, (int, Decimal)):
+                    charge = ProviderCharge.from_report(cost, "USD")
             report_provider_usage(
                 model=value.get("model"),
                 provider=value.get("provider")
@@ -198,6 +211,7 @@ class _DecisionHTTP:
                     else None,
                     reasoning_in_completion=True,
                 ),
+                charge=charge,
             )
         return value
 

@@ -258,6 +258,7 @@ class UsageSubject:
         rows: Sequence[ProviderUsageObservation],
         *,
         adoption: str | None = None,
+        decision_policy: str | None = None,
     ) -> tuple[str, ...]:
         payload = [_row_doc(row) for row in rows]
         total_parts = (len(payload) + ROWS_PER_PART - 1) // ROWS_PER_PART
@@ -272,6 +273,8 @@ class UsageSubject:
         }
         if adoption is not None:
             doc["adoption"] = adoption
+        if decision_policy is not None:
+            doc["decision_policy"] = decision_policy
         markers = []
         for index in range(total_parts):
             start = index * ROWS_PER_PART
@@ -297,14 +300,20 @@ class UsageSubject:
             return None
         try:
             doc = strict_json(matched[2])
-            if not isinstance(doc, dict) or set(doc) not in (
-                _PART_FIELDS,
-                _PART_FIELDS | {"adoption"},
+            if not isinstance(doc, dict) or not (
+                _PART_FIELDS
+                <= doc.keys()
+                <= _PART_FIELDS | {"adoption", "decision_policy"}
             ):
                 return None
             adoption = doc.get("adoption")
-            if "adoption" in doc and (
-                not isinstance(adoption, str) or not _SHA.fullmatch(adoption)
+            decision_policy = doc.get("decision_policy")
+            if any(
+                key in doc and (not isinstance(value, str) or not _SHA.fullmatch(value))
+                for key, value in (
+                    ("adoption", adoption),
+                    ("decision_policy", decision_policy),
+                )
             ):
                 return None
             if (
@@ -345,6 +354,7 @@ class UsageSubject:
             doc["parts"],
             tuple(valid),
             adoption,
+            decision_policy,
         )
 
     def append_intent(self, line: str) -> str | None:
@@ -380,6 +390,7 @@ class _Part:
     parts: int
     rows: tuple[ProviderUsageObservation, ...]
     adoption: str | None
+    decision_policy: str | None
 
 
 @dataclass
@@ -426,8 +437,14 @@ class UsageJournal:
         *,
         keep_body: bool = False,
         adoption: str | None = None,
+        decision_policy: str | None = None,
     ) -> tuple[str, tuple[str, ...]]:
-        parts = self.subject.parts(source_digest(record), rows, adoption=adoption)
+        parts = self.subject.parts(
+            source_digest(record),
+            rows,
+            adoption=adoption,
+            decision_policy=decision_policy,
+        )
         if keep_body or (self.inline_allowed is not None and not self.inline_allowed()):
             return body, parts
         overflow = []
@@ -470,7 +487,14 @@ class UsageJournal:
             part = self.subject.parse(line)
             if part is not None:
                 source = sources.get(part.source)
-                if source is not None and part.adoption != source.adoption:
+                if source is not None and (
+                    part.adoption != source.adoption
+                    or (
+                        not source.matches_decision_policy(part.decision_policy)
+                        if source.matches_decision_policy is not None
+                        else part.decision_policy is not None
+                    )
+                ):
                     unbound.add(part.source)
                     continue
                 identity = (part.source, part.index, part.parts, canonical_sha256(line))
@@ -552,6 +576,9 @@ class UsageSource:
     expected: int | None = field(compare=False)
     adoption: str | None = field(default=None, compare=False)
     comment_id: int | None = field(default=None, compare=False)
+    matches_decision_policy: Callable[[str | None], bool] | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 @dataclass

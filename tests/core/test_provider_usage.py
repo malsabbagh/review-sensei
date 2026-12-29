@@ -7,7 +7,11 @@ from urllib.error import HTTPError
 import pytest
 
 from review_sensei.budgets import ReviewWorkBudgets
-from review_sensei.decision_diagnostics import DecisionReason, DecisionUnavailable
+from review_sensei.decision_diagnostics import (
+    DecisionAnswerError,
+    DecisionReason,
+    DecisionUnavailable,
+)
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.execution import execute_call
@@ -18,7 +22,10 @@ from review_sensei.provider_usage import (
     ProviderCharge,
     capture_provider_usage,
 )
-from review_sensei.providers.decision import OllamaDecisionProvider
+from review_sensei.providers.decision import (
+    OllamaDecisionProvider,
+    OpenRouterDecisionProvider,
+)
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.providers.openrouter import (
     OpenRouterProvider,
@@ -289,26 +296,40 @@ def test_openrouter_reported_charge_survives_rejected_output(outcome, diagnostic
 
 
 @pytest.mark.parametrize(
-    ("error", "reason", "state"),
+    ("error", "timeout_after_headers", "reason", "state"),
     [
         (
             HTTPError("https://example.invalid", 429, "fixture", {}, None),
+            False,
             DecisionReason.HTTP_ERROR,
             "response_received",
         ),
         (
             TimeoutError("fixture"),
+            False,
             DecisionReason.TRANSPORT_TIMEOUT,
             "outcome_unknown",
         ),
+        (None, True, DecisionReason.TRANSPORT_TIMEOUT, "response_received"),
     ],
 )
 def test_native_decision_distinguishes_http_rejection_from_timeout(
-    error, reason, state
+    error, timeout_after_headers, reason, state, monkeypatch
 ):
     config = settings()
     wire = Wire(error=error)
-    provider = OllamaDecisionProvider(config, opener=wire)
+
+    def open_response(request, *, timeout):
+        response = wire(request, timeout=timeout)
+        if timeout_after_headers:
+
+            def read(_size):
+                raise TimeoutError("fixture body timed out")
+
+            monkeypatch.setattr(response, "read", read)
+        return response
+
+    provider = OllamaDecisionProvider(config, opener=open_response)
     work = DecisionExecution(tracker(), config, 8)
     with (
         capture_provider_usage(clock=lambda: 123) as scope,
@@ -320,6 +341,44 @@ def test_native_decision_distinguishes_http_rejection_from_timeout(
     (row,) = scope.snapshot()
     assert (row.state, row.dispatched_at_ms) == (state, 123_000)
     assert row.tokens is None and row.charge is None
+
+
+@pytest.mark.parametrize(
+    ("cost", "expected"),
+    [
+        (b"0.000012345678901234567890", Decimal("0.000012345678901234567890")),
+        (b"1e999999999999999999999", None),
+    ],
+)
+def test_openrouter_native_decision_keeps_system_one_usage_before_answer_validation(
+    cost, expected
+):
+    config = settings("openrouter")
+    wire = Wire(
+        raw=b"""{
+          "model":"fixture/observed", "provider":"Fixture Upstream",
+          "usage":{"input_tokens":9,"input_tokens_details":{"cached_tokens":3},
+            "output_tokens":0,"cost":COST,"cost_details":{"upstream_inference_cost":999}},
+          "answers":null
+        }""".replace(b"COST", cost),
+    )
+    provider = OpenRouterDecisionProvider(config, key="fixture", opener=wire)
+    with capture_provider_usage() as scope, pytest.raises(DecisionAnswerError):
+        dispatch_decision(
+            provider, request_for(config), DecisionExecution(tracker(), config, 8)
+        )
+    ((request, _timeout),) = wire.requests
+    assert request.full_url.endswith("/systemone")
+    (row,) = scope.snapshot()
+    assert row.state == "response_received"
+    assert (row.observed_model, row.observed_provider) == (
+        "fixture/observed",
+        "Fixture Upstream",
+    )
+    assert row.token_counts() == dict(zip(TOKEN_FIELDS, (9, 0, None, 3, None)))
+    assert row.charge == (
+        ProviderCharge(expected, "USD") if expected is not None else None
+    )
 
 
 def test_ollama_error_envelope_keeps_reported_usage():

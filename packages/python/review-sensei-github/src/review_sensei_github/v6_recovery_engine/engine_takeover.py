@@ -2226,6 +2226,7 @@ class _V6TakeoverBase:
         exception_caption: str | None = None,
         usage_rows: Sequence[ProviderUsageObservation] = (),
         usage_adoption: str | None = None,
+        usage_decision_policy: str | None = None,
     ) -> int:
         marker_body = format_v6_record_comment(
             record, legacy_checkpoint_guidance=exception_caption is None
@@ -2248,6 +2249,7 @@ class _V6TakeoverBase:
                 usage_rows,
                 keep_body=keep_body,
                 adoption=usage_adoption,
+                decision_policy=usage_decision_policy,
             )
         marker_path = (
             f"/repos/{request.owner}/{request.repo}/issues/"

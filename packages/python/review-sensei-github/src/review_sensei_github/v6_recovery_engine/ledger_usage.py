@@ -5,13 +5,18 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 from review_sensei.decision_provider import sha256
 from review_sensei.errors import ReviewInputError
 from review_sensei.review_decision_receipt import canonical_decision_receipt
 
-from ..v6_deferred_decision import deferred_decision_prefix, originating_output_digest
+from ..v6_deferred_decision import (
+    deferred_decision_prefix,
+    deferred_usage_bindings_match,
+    originating_output_digest,
+)
 from ..v6_provider_pricing import ProviderRateTable
 from ..v6_provider_usage import (
     UsageJournal,
@@ -335,23 +340,15 @@ def _read_usage_summary(
         op: str,
         origin: BatchOutputRecord,
         window_position: int,
+        plan: BatchPlanRecord,
     ) -> bool:
         start = plan_positions.get(op, 0)
-        destination = collected.verified_plan_and_prompts(
-            operation_id=op, pr_head_sha=head, before_comment_id=window_position
-        )
-        if (
-            destination is None
-            or destination != verified_plans.get(op)
-            or not 0 < positions.get(origin.record_id, 0) < start < window_position
-            or any(
-                dispatch.operation_id == op and dispatch.batch_id == origin.batch_id
-                for dispatch in collected.batch_dispatches
-            )
+        if not 0 < positions.get(origin.record_id, 0) < start < window_position or any(
+            dispatch.operation_id == op and dispatch.batch_id == origin.batch_id
+            for dispatch in collected.batch_dispatches
         ):
             return False
         if op not in adopted_by_operation:
-            plan = destination[0]
             earlier_plans = [
                 earlier[0]
                 for source, position in sorted(
@@ -453,9 +450,20 @@ def _read_usage_summary(
                     if origin.operation_id != op
                     else window_position,
                 )
+            ):
+                conflicted.add(op)
+                continue
+            destination = collected.verified_plan_and_prompts(
+                operation_id=op, pr_head_sha=head, before_comment_id=window_position
+            )
+            if (
+                destination is None
+                or destination != verified_plans.get(op)
                 or (
                     origin.operation_id != op
-                    and not verifies_adoption(op, origin, window_position)
+                    and not verifies_adoption(
+                        op, origin, window_position, destination[0]
+                    )
                 )
             ):
                 conflicted.add(op)
@@ -468,6 +476,13 @@ def _read_usage_summary(
                 if origin.operation_id != op
                 else None,
                 comment_id=positions.get(record.record_id),
+                matches_decision_policy=partial(
+                    deferred_usage_bindings_match,
+                    plan=destination[0],
+                    plan_sha256=destination[1],
+                    window=window,
+                    intent=intent,
+                ),
             )
         elif (
             record.record_id.startswith(PartJournal.prefix(op))

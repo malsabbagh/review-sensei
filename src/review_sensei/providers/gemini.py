@@ -100,13 +100,12 @@ class GeminiAPI:
             response_ctx = self._opener.open(request, timeout=timeout)
             opened = True
             with response_ctx as response:
+                mark_provider_response_received()
                 if response.status != 200:
-                    mark_provider_response_received()
                     raise ProviderError("Gemini HTTP response was unsuccessful")
                 raw = read_bounded_body(response, maximum, label="Gemini response")
                 if isinstance(response, HTTPResponse) and response.length:
                     raise ProviderError("Gemini HTTP response was truncated")
-                mark_provider_response_received()
                 return raw.decode("utf-8", errors="strict")
         except HTTPError as exc:
             mark_provider_response_received()

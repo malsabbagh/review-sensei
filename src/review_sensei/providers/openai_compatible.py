@@ -700,6 +700,8 @@ class OpenAICompatibleProvider:
                         raise ProviderError(
                             "OpenAI-compatible response has an unexpected HTTP status"
                         )
+                    if evidence.status is not None:
+                        mark_provider_response_received()
                     if self._require_completion_metadata and not has_request_deadline(
                         response
                     ):
@@ -711,7 +713,8 @@ class OpenAICompatibleProvider:
                         request.max_response_bytes,
                         hosted=self._require_completion_metadata,
                     )
-                    mark_provider_response_received()
+                    if evidence.status is None:
+                        mark_provider_response_received()
         except ProviderError:
             raise
         except HTTPError as exc:

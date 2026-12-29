@@ -71,6 +71,7 @@ from .v6_decision_evidence import (
 )
 from .v6_recovery_ledger import (
     BatchOutputRecord,
+    BatchPlanRecord,
     ReassessmentPartRecord,
     canonical_sha256,
     record_to_dict,
@@ -248,6 +249,31 @@ def _originating_output_proof(
     )
 
 
+def _deferred_binding_scope(
+    *,
+    plan_sha256: str,
+    context: V6FreshAnalysisContext | BatchPlanRecord,
+    decision_policy_digest: str,
+    batch_id: str,
+    orig_output_record_id: str,
+    orig_output_sha256: str,
+) -> dict[str, str]:
+    return {
+        "plan_sha256": plan_sha256,
+        "base_sha": context.base_sha,
+        "merge_base_sha": context.merge_base_sha,
+        "head_sha": context.pr_head_sha
+        if isinstance(context, BatchPlanRecord)
+        else context.head_sha,
+        "policy_digest": context.policy_digest,
+        "configuration_digest": context.configuration_digest,
+        "decision_policy_digest": decision_policy_digest,
+        "originating_batch_id": batch_id,
+        "originating_output_record_id": orig_output_record_id,
+        "originating_output_sha256": orig_output_sha256,
+    }
+
+
 def _batch_checkpoint_binding(
     *,
     kind: str,
@@ -266,16 +292,14 @@ def _batch_checkpoint_binding(
     return canonical_sha256(
         {
             "kind": kind,
-            "plan_sha256": plan_sha256,
-            "base_sha": context.base_sha,
-            "merge_base_sha": context.merge_base_sha,
-            "head_sha": context.head_sha,
-            "policy_digest": context.policy_digest,
-            "configuration_digest": context.configuration_digest,
-            "decision_policy_digest": settings.digest(),
-            "originating_batch_id": batch_id,
-            "originating_output_record_id": orig_output_record_id,
-            "originating_output_sha256": orig_output_sha256,
+            **_deferred_binding_scope(
+                plan_sha256=plan_sha256,
+                context=context,
+                decision_policy_digest=settings.digest(),
+                batch_id=batch_id,
+                orig_output_record_id=orig_output_record_id,
+                orig_output_sha256=orig_output_sha256,
+            ),
         }
     )
 
@@ -339,16 +363,14 @@ def _request_binding(
     return canonical_sha256(
         {
             "kind": "deferred-decision-request-v1",
-            "plan_sha256": plan_sha256,
-            "base_sha": context.base_sha,
-            "merge_base_sha": context.merge_base_sha,
-            "head_sha": context.head_sha,
-            "policy_digest": context.policy_digest,
-            "configuration_digest": context.configuration_digest,
-            "decision_policy_digest": settings.digest(),
-            "originating_batch_id": batch_id,
-            "originating_output_record_id": orig_output_record_id,
-            "originating_output_sha256": orig_output_sha256,
+            **_deferred_binding_scope(
+                plan_sha256=plan_sha256,
+                context=context,
+                decision_policy_digest=settings.digest(),
+                batch_id=batch_id,
+                orig_output_record_id=orig_output_record_id,
+                orig_output_sha256=orig_output_sha256,
+            ),
             "request_kind": request_kind,
             "request_seq": request_seq,
             "candidate_ids": list(candidate_ids),
@@ -358,6 +380,48 @@ def _request_binding(
             "request_digest": request_digest,
             "wire_sha256": wire_sha256,
             "wire_bytes": wire_bytes,
+        }
+    )
+
+
+def deferred_usage_bindings_match(
+    decision_policy_digest: str | None,
+    *,
+    plan: BatchPlanRecord,
+    plan_sha256: str,
+    window: ReassessmentPartRecord,
+    intent: ReassessmentPartRecord,
+) -> bool:
+    """Check the window and packet bindings against the same verified plan."""
+    if decision_policy_digest is None:
+        return False
+    payload = intent.part_payload
+    request_fields = (
+        "request_kind",
+        "request_seq",
+        "candidate_ids",
+        "evidence_digests",
+        "request_digest",
+        "wire_sha256",
+        "wire_bytes",
+    )
+    if not all(key in payload for key in request_fields):
+        return False
+    scope = _deferred_binding_scope(
+        plan_sha256=plan_sha256,
+        context=plan,
+        decision_policy_digest=decision_policy_digest,
+        batch_id=payload["originating_batch_id"],
+        orig_output_record_id=payload["originating_output_record_id"],
+        orig_output_sha256=payload["originating_output_sha256"],
+    )
+    return window.binding == canonical_sha256(
+        {"kind": "deferred-decision-window-v1", **scope}
+    ) and intent.binding == canonical_sha256(
+        {
+            "kind": "deferred-decision-request-v1",
+            **scope,
+            **{key: payload[key] for key in request_fields},
         }
     )
 

@@ -446,6 +446,10 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "same-operation-late-parts",
         "same-operation-missing-window",
         "same-operation-conflicting-window",
+        "wrong-window-binding",
+        "wrong-intent-binding",
+        "missing-decision-policy",
+        "wrong-decision-policy",
         "window-after-intent",
         "unproven-adoption-window",
         "matching-annotation-for-later-output",
@@ -500,6 +504,24 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
             {"output_record": record_to_dict(packed), "decision_pass": receipt}
         ),
     }
+    destination = plans[-1]
+    decision_policy = "a" * 64
+    binding_scope = {
+        **origin,
+        "plan_sha256": canonical_sha256(record_to_dict(destination)),
+        "base_sha": destination.base_sha,
+        "merge_base_sha": destination.merge_base_sha,
+        "head_sha": HEAD_A,
+        "policy_digest": destination.policy_digest,
+        "configuration_digest": destination.configuration_digest,
+        "decision_policy_digest": decision_policy,
+    }
+    request_wire = {
+        "candidate_ids": ["fixture-candidate"],
+        "evidence_digests": {"fixture-candidate": "b" * 64},
+        "wire_sha256": "c" * 64,
+        "wire_bytes": 140,
+    }
     windows = ()
     if case not in ("same-operation-missing-window", "unrelated-operation"):
         windows = (
@@ -507,7 +529,11 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
                 record_id=f"{prefix}window:{batch}",
                 operation_id=op,
                 pr_head_sha=HEAD_A,
-                binding="d" * 64,
+                binding="d" * 64
+                if case == "wrong-window-binding"
+                else canonical_sha256(
+                    {"kind": "deferred-decision-window-v1", **binding_scope}
+                ),
                 part_payload={
                     **origin,
                     "kind": "window",
@@ -523,10 +549,20 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         record_id=f"{prefix}intent:{batch}:001:eeeeeeeeeeee",
         operation_id=op,
         pr_head_sha=HEAD_A,
-        binding="f" * 64,
+        binding="f" * 64
+        if case == "wrong-intent-binding"
+        else canonical_sha256(
+            {
+                "kind": "deferred-decision-request-v1",
+                **binding_scope,
+                **request_key,
+                **request_wire,
+            }
+        ),
         part_payload={
             **request_key,
             **origin,
+            **request_wire,
             "kind": "intent",
         },
     )
@@ -537,6 +573,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         binding=intent.binding,
         part_payload={
             **request_key,
+            "candidate_ids": request_wire["candidate_ids"],
             **(
                 {"request_digest": "e" * 12 + "d" * 52}
                 if case == "different-packet"
@@ -612,7 +649,18 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
                 else None
             )
             body += "\n" + "\n".join(
-                subject.parts(source_digest(record), (row,), adoption=adoption)
+                subject.parts(
+                    source_digest(record),
+                    (row,),
+                    adoption=adoption,
+                    decision_policy=(
+                        None
+                        if record is not outcome or case == "missing-decision-policy"
+                        else "b" * 64
+                        if case == "wrong-decision-policy"
+                        else decision_policy
+                    ),
+                )
             )
         if record in parts and case == "missing-part":
             continue

@@ -314,12 +314,12 @@ class OllamaProvider:
                 response_ctx = self._call_custom_opener(http_request, timeout=timeout)
             opened = True
             with response_ctx as response:
+                mark_provider_response_received()
                 body = read_bounded_body(
                     response,
                     request.max_response_bytes,
                     label="Ollama response",
                 )
-                mark_provider_response_received()
         except HTTPError as exc:
             mark_provider_response_received()
             transient = exc.code == 429 or 500 <= exc.code < 600
