@@ -1074,6 +1074,10 @@ class ConsumerApprovalTest(ConsumerApprovalFixture):
             self.assertGreater(allowance, available)
             for _ in range(allowance - available):
                 workflow_token_transport.request("GET", "/user")
+            self.assertIsNotNone(config.usage_caller_allowance)
+            self.assertEqual(
+                config.usage_caller_allowance(), available - runner.EVENT_READ_ATTEMPTS
+            )
             expected = ["user"] * (allowance - available)
             if available == 4:
                 grant = coordinator.acquire(

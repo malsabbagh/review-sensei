@@ -184,6 +184,7 @@ class _V6TakeoverBase:
         broker_fence_verifier: Callable[[WriterOwnershipProof], Mapping[str, Any]]
         | None = None,
         throttle_ledger: ThrottleLedger | None = None,
+        usage_caller_allowance: Callable[[], int] | None = None,
     ) -> None:
         if not isinstance(client, DualCredentialGitHubClient):
             raise TypeError("client must be a DualCredentialGitHubClient")
@@ -199,6 +200,7 @@ class _V6TakeoverBase:
         self.remaining_job_seconds = float(remaining_job_seconds)
         self.now_fn = now_fn
         self.broker_fence_verifier = broker_fence_verifier
+        self.usage_caller_allowance = usage_caller_allowance
         self._known_owner_comment_ids: dict[tuple[str, int, int, str], int] = {}
         if throttle_ledger is not None:
             self.client.throttle_ledger = throttle_ledger

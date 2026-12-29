@@ -395,6 +395,43 @@ class GeminiAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ReviewInputError, "fixed HTTPS endpoint"):
             resolve_inference(cfg, environ={})
 
+    def test_output_cap_includes_separately_reported_thoughts(self):
+        value = {
+            "candidates": [
+                {"finishReason": "STOP", "content": {"parts": [{"text": "review"}]}}
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 4,
+                "totalTokenCount": 19,
+            },
+        }
+        for limit in (6, 9):
+            provider = GeminiProvider(
+                model="gemini-3.8-flash", api_key="synthetic", max_output_tokens=limit
+            )
+            with (
+                self.subTest(limit=limit),
+                capture_provider_usage() as scope,
+                patch(
+                    "review_sensei.providers.gemini.GeminiAPI.post",
+                    return_value=json.dumps(value),
+                ),
+            ):
+                request = ProviderRequest("input")
+                tracker = ResourceBudgetTracker(ResourceBudget.create())
+                if limit == 6:
+                    with self.assertRaisesRegex(ProviderError, "output token bound"):
+                        dispatch_primary(provider, request, tracker)
+                else:
+                    self.assertEqual(
+                        dispatch_primary(provider, request, tracker).text, "review"
+                    )
+                (attempt,) = scope.snapshot()
+                self.assertEqual(attempt.tokens.completion_tokens, 5)
+                self.assertEqual(attempt.tokens.reasoning_tokens, 4)
+
     def test_review_total_must_include_separately_reported_thoughts(self):
         provider = GeminiProvider(model="gemini-3.8-flash", api_key="synthetic")
         for reported, expected in ((15, None), (19, 19)):

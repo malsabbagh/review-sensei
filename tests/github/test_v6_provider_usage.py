@@ -29,6 +29,7 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 
 from review_sensei.errors import ReviewInputError
+from review_sensei.models import ProviderTokenUsage
 from review_sensei.provider_usage import (
     ProviderCharge,
     ProviderUsageObservation,
@@ -114,9 +115,25 @@ def test_invalid_direct_charge_preserves_the_attempt_without_formatting_it():
     assert parsed.rows == (replace(attempt, charge=None),)
 
 
+def test_direct_token_report_round_trips_with_adjacent_valid_usage():
+    subject = UsageSubject(101, 12, HEAD)
+    reported = row(
+        1, "primary", tokens=ProviderTokenUsage(3, 2, reasoning_in_completion=True)
+    )
+    valid = row(2, "decision", tokens=normalize_usage(prompt=11, output=4))
+    (marker,) = subject.parts("1" * 64, (reported, valid))
+    parsed = subject.parse(marker)
+    assert parsed is not None
+    assert parsed.rows == (
+        replace(reported, tokens=normalize_usage(prompt=3, output=2)),
+        valid,
+    )
+
+
 def test_usage_quota_reserves_observed_non_comment_workflow_reads():
     comment_count = 12
     budget = rest_scan_request_bound(comment_count)
+    caller_budget = 100
 
     def wf_request(*_args, **_kwargs):
         return (
@@ -129,7 +146,9 @@ def test_usage_quota_reserves_observed_non_comment_workflow_reads():
     client = DualCredentialGitHubClient(
         workflow_token_transport=wire, broker_app_transport=wire
     )
-    engine = SimpleNamespace(client=client)
+    engine = SimpleNamespace(
+        client=client, usage_caller_allowance=lambda: caller_budget
+    )
     auth = {
         "event": GitHubEventKind.PULL_REQUEST,
         "visibility": RepositoryVisibility.PUBLIC,
@@ -153,6 +172,21 @@ def test_usage_quota_reserves_observed_non_comment_workflow_reads():
         **auth,
     )
     assert V6RecoveryEngine._usage_scan_can_fit(engine, comment_count)
+    budget = 100
+    client.execute(
+        "pr_issue_comments",
+        method="GET",
+        path="/repos/o/r/issues/1/comments",
+        **auth,
+    )
+    caller_budget = rest_scan_request_bound(comment_count)
+    assert not V6RecoveryEngine._usage_scan_can_fit(engine, comment_count)
+    caller_budget += 1
+    assert V6RecoveryEngine._usage_scan_can_fit(engine, comment_count)
+    assert not V6RecoveryEngine._usage_scan_can_fit(engine, comment_count, appends=1)
+    caller_budget += 4
+    assert V6RecoveryEngine._usage_scan_can_fit(engine, comment_count, appends=1)
+    assert not V6RecoveryEngine._usage_scan_can_fit(engine, comment_count, appends=2)
 
 
 def test_mixed_source_attempt_oracle_prices_cache_and_inclusive_output():

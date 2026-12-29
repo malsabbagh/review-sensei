@@ -920,7 +920,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             request.defer_usage_overflow(outcome.operation_id, flush)
         return replace(outcome, provider_usage=summary())
 
-    def _usage_scan_can_fit(self, comment_count: int) -> bool:
+    def _usage_scan_can_fit(self, comment_count: int, *, appends: int = 0) -> bool:
         quota = self.client.workflow_quota
         remaining = quota.remaining
         if remaining is None:
@@ -931,7 +931,13 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             rest_scan_request_bound(comment_count)
             + self.client.workflow_core_non_comment_reads
         )
-        return required <= min(quota.limit, remaining)
+        if required > min(quota.limit, remaining):
+            return False
+        if self.usage_caller_allowance is None:
+            return True
+        # The hosted write fence needs a GitHub read and a two-request
+        # coordinator exchange. Each append adds the comment POST itself.
+        return required + appends * 4 <= self.usage_caller_allowance()
 
     def _flush_usage_overflow(
         self,
@@ -1023,7 +1029,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 return
             # After publication the attempted writes bound new comments.
             comment_count = scanned_comments + self.mutation_bound.writes_attempted + 2
-            if not self._usage_scan_can_fit(comment_count):
+            if not self._usage_scan_can_fit(comment_count, appends=2):
                 return
             intent = journal.subject.append_intent(line)
             if intent is None:
@@ -1038,7 +1044,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 comment_count = (
                     scanned_comments + self.mutation_bound.writes_attempted + 1
                 )
-                if not self._usage_scan_can_fit(comment_count):
+                if not self._usage_scan_can_fit(comment_count, appends=1):
                     return
                 part_id = append(line)
                 if part_id is None:

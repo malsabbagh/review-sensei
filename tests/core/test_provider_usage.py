@@ -475,12 +475,16 @@ def test_ollama_primary_partial_counts_do_not_derive_totals(raw_counts, expected
     wire = Wire({"model": "physical:1", "response": "result", **raw_counts})
     provider = ollama("requested:1", wire)
     with capture_provider_usage() as scope:
-        # Omitted optional metadata is supported by the local adapter.
-        try:
-            dispatch_primary(provider, ProviderRequest("synthetic"), tracker())
-        except ProviderError:
-            # Explicit malformed completion counters still fail output validation.
-            assert raw_counts.get("eval_count") == "invalid"
+        if raw_counts.get("eval_count") == "invalid":
+            with pytest.raises(
+                ProviderError, match="output token accounting is invalid"
+            ):
+                dispatch_primary(provider, ProviderRequest("synthetic"), tracker())
+        else:
+            response = dispatch_primary(
+                provider, ProviderRequest("synthetic"), tracker()
+            )
+            assert response.text == "result"
     (row,) = scope.snapshot()
     assert row.observed_model == "physical:1"
     assert row.token_counts() == dict(zip(TOKEN_FIELDS, (*expected, None, None, None)))

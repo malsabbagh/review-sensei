@@ -650,6 +650,7 @@ class V6PilotRunConfig:
     correlation_id: str | None = None
     story_id: str | None = None
     provider_rates: ProviderRateTable | None = None
+    usage_caller_allowance: Callable[[], int] | None = None
 
 
 def _historical_remaining_dispositions(
@@ -3923,6 +3924,7 @@ class V6PilotRunner:
                 sleeper=self.sleeper,
                 now_fn=self.clock,
                 broker_fence_verifier=fence_verifier,
+                usage_caller_allowance=config.usage_caller_allowance,
                 mutation_bound=MutationSanityBound(
                     # Accommodate up to ~250 batches (2 ledger writes each) plus
                     # owner, plan, result, intent, and receipt writes.
@@ -5798,11 +5800,27 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         reserve_exchange=retry_requests.reserve_exchange if retry_requests else None,
     )
     writes_enabled = True
+    usage_caller_allowance: Callable[[], int] | None = None
     if options.policy_root is not None:
         try:
-            writes_enabled = _load_trusted_configuration(
-                options.policy_root
-            ).github.writes
+            trusted_policy = _load_trusted_configuration(options.policy_root)
+            writes_enabled = trusted_policy.github.writes
+            if downstream and options.event == "pull_request":
+                # Ordinary consumer retries share a caller allowance with the
+                # App and coordinator. Keep event verification reserved
+                # when sizing the ledger retained by the first run.
+                future_allowance = (
+                    trusted_policy.api_request_limit - 2 * EVENT_READ_ATTEMPTS
+                )
+
+                def review_caller_allowance() -> int:
+                    if retry_requests is None:
+                        return future_allowance
+                    return min(
+                        future_allowance, retry_requests.remaining - EVENT_READ_ATTEMPTS
+                    )
+
+                usage_caller_allowance = review_caller_allowance
         except ReviewInputError:
             writes_enabled = False
 
@@ -5943,6 +5961,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         step_summary_sink=options.step_summary_path,
         outcome_path=options.outcome,
         provider_rates=provider_rates,
+        usage_caller_allowance=usage_caller_allowance,
         initial_findings_path=options.initial_findings_json,
         analyze_fresh_pr=options.analyze_fresh_pr,
         require_published_verdict=bool(

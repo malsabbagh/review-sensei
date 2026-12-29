@@ -289,9 +289,9 @@ class GeminiProvider:
                 raise ReviewInputError("provider-reported token count is invalid")
             if (
                 tokens is not None
-                and tokens.completion_tokens is not None
                 and output_limit is not None
-                and tokens.completion_tokens > output_limit
+                and (tokens.completion_tokens or 0) + (tokens.reasoning_tokens or 0)
+                > output_limit
             ):
                 raise ProviderError("Gemini review exceeded its output token bound")
             return ProviderResponse(

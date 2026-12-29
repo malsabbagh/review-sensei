@@ -116,6 +116,16 @@ def _row_doc(row: ProviderUsageObservation) -> dict[str, Any]:
     charge = row.charge
     if charge is not None:
         charge = ProviderCharge.from_report(charge.amount, charge.currency)
+    tokens = row.tokens
+    if tokens is not None:
+        tokens = normalize_usage(
+            prompt=tokens.prompt_tokens,
+            output=tokens.completion_tokens,
+            total=tokens.total_tokens,
+            cached=tokens.cached_prompt_tokens,
+            reasoning=tokens.reasoning_tokens,
+            reasoning_in_completion=tokens.reasoning_in_completion,
+        )
     return {
         "ordinal": row.ordinal,
         "stage": row.stage,
@@ -127,10 +137,10 @@ def _row_doc(row: ProviderUsageObservation) -> dict[str, Any]:
         "observed_provider": _identifier(row.observed_provider, 128),
         "observed_model": _identifier(row.observed_model, 256),
         "tokens": {
-            **row.token_counts(),
-            "reasoning_in_completion": row.tokens.reasoning_in_completion,
+            key: getattr(tokens, key)
+            for key in (*TOKEN_FIELDS, "reasoning_in_completion")
         }
-        if row.tokens is not None
+        if tokens is not None
         else None,
         "charge": {
             "amount": format(charge.amount, "f"),
