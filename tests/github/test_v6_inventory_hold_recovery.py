@@ -320,13 +320,14 @@ def _published_split_successor(h):
     # part, manifest, review and check all go through their normal writers.
     with _carried_work(h, (5,)), patch(SPLIT_AGGREGATE, 1):
         rc, result, prepared, calls = _run(h, NEW, blocking=True, needs_human=True)
-    # Publication is settled even though the partial review cannot approve.
-    assert (rc, result["status"], prepared, calls) == (1, "hold", 1, 1), result
-    assert result["diagnostic"] == "v6_published_verdict_unverified"
+    # Reportable comment-only outcome completes the job with verdict 2 even
+    # though the partial review cannot approve.
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["diagnostic"] is None
     assert result["check_conclusion"] == "failure"
     assert result["generation"] == 5
     assert result["lease_released"] and h.store.state == "IDLE"
-    assert "published_review_verdict" not in result
+    assert result["published_review_verdict"] == 2
     assert h.pr.comments[: len(old_ledger)] == old_ledger
     assert h.pr.check_runs[: len(old_checks)] == old_checks
     assert len(h.pr.comments) == 44

@@ -675,7 +675,7 @@ class BootstrapContracts(unittest.TestCase):
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 62), ("operation_state", 130)):
+            for name, count in (("operations", 62), ("operation_state", 133)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
                 if name == "operations":
@@ -723,6 +723,9 @@ class BootstrapContracts(unittest.TestCase):
                             "test_an_approval_on_the_origin_does_not_retire_a_different_open_thread",
                             "test_workspace_rebuild_reports_native_approval_and_preserves_batches",
                             "test_workspace_rebuild_uses_the_two_native_instances_without_copying_prose",
+                            "test_reportable_comment_outcomes_exit_zero_across_policies",
+                            "test_tampered_comment_review_state_still_fails_closed",
+                            "test_mixed_coverage_approval_requires_finding_review_in_final_readback",
                             "test_workspace_rebuild_needs_both_native_surfaces_and_a_stable_writer",
                         )
                     }

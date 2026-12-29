@@ -179,16 +179,17 @@ class InstalledWorkflowVerdicts(InstalledPRCase):
     def test_blocking_policy_keeps_its_failing_check_and_comment(self):
         self.use_policy(POLICY.replace("reviews: auto-approve", "reviews: blocking"))
         out = self.review(6109, blocker=True)
-        self.assertEqual(out["rc"], 1)
-        self.assertNotIn("published_review_verdict", out["outcome"])
+        self.assertEqual(out["rc"], 0)
+        self.assertEqual(out["outcome"].get("published_review_verdict"), 2)
         self.assertEqual(out["outcome"]["check_conclusion"], "failure")
         self.assertEqual([r["state"] for r in out["pr"]["reviews"]], ["COMMENTED"])
 
     def test_human_decision_does_not_complete_the_job(self):
         self.use_policy(POLICY + "review:\n  quality: high-signal\n")
         out = self.review(6107, scenario={"findings": [finding(B, 8)]})
-        self.assertEqual(out["rc"], 1)
-        self.assertNotIn("published_review_verdict", out["outcome"])
+        self.assertEqual(out["rc"], 0)
+        self.assertEqual(out["outcome"].get("published_review_verdict"), 2)
+        self.assertEqual(out["outcome"]["check_conclusion"], "action_required")
         self.assertIn(
             "human_adjudication_open",
             out["outcome"].get("post_delivery_diagnostics", []),
