@@ -190,7 +190,7 @@ makes better verdicts.
 
 | `decision.provider` | Operation | Model example | Wire contract |
 | --- | --- | --- | --- |
-| `ollama-cli` | `ollama run` with `--ask`, `--choice` and `--format json` | `clef:cloud` | Standalone. Native System One choice answers through the existing Ollama daemon. |
+| `ollama-cli` | `ollama run` with `--ask`, `--choice` and `--format json` | `clef:cloud` | Standalone on POSIX. Native System One choice answers through the existing Ollama daemon. |
 | `cloud-ollama` | `POST https://ollama.com/v1/systemone` | `clef` | Structured `state` and keyed `questions`; returns keyed choice answers. No upstream router. |
 | `openrouter` | `POST https://openrouter.ai/api/v1/systemone` | `typesafe/jev-1.13` | System One plus explicit upstream and privacy policy. |
 | `openai` | `POST https://api.openai.com/v1/decisions` | `gpt-6-luna` | User `input_json` plus a list of named choice questions; answers and probabilities are lists. No chat, Responses API, or generated-JSON fallback. |

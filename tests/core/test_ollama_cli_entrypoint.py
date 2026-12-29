@@ -50,6 +50,10 @@ if command == "show":
 assert command == "run"
 assert "--format=json" in flags or flags[flags.index("--format") + 1] == "json"
 prompt = sys.stdin.read()
+if prompt.startswith("Decode this JSON string as the review prompt."):
+    serialized = prompt.split("\n", 1)[1]
+    assert "logo.png" not in serialized
+    prompt = json.loads(serialized)
 question_options = []
 for index, flag in enumerate(flags):
     key, _, value = flag.partition("=")
@@ -105,6 +109,8 @@ else:
     else:
         role = "primary"
         response = {"summary": "Reviewed the supplied fixture.", "comments": []}
+        if options["mode"] == "media":
+            assert "a/docs/logo.png" in prompt and "b/docs/logo.png" in prompt
         if options["mode"] != "clean":
             assert "start + page_size - 2" in prompt
             response["comments"].append({
@@ -281,6 +287,29 @@ def test_registered_discovery_stage_uses_its_configured_ollama_model(
     )
     assert json.loads(capsys.readouterr().out)["comments"] == []
     assert calls() == [("primary", stage_model)]
+
+
+def test_standalone_ollama_reviews_source_alongside_a_media_path(
+    ollama_fixture, tmp_path, capsys
+):
+    configure, calls = ollama_fixture
+    config = configure("media")
+    diff = tmp_path / "media.patch"
+    diff.write_text(
+        "diff --git a/docs/logo.png b/docs/logo.png\n"
+        "index 3e7aba0..a68261a 100644\n"
+        "Binary files a/docs/logo.png and b/docs/logo.png differ\n"
+        + BLOCKING.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    code = cli.main(["--config", str(config), "--diff", str(diff), "--format", "json"])
+    output = capsys.readouterr()
+    assert code == 2 and "partial_coverage" in output.err
+    assert any(
+        item["path"] == "src/pagination.py" and item["line"] == 3
+        for item in json.loads(output.out)["comments"]
+    )
+    assert calls()[0] == ("primary", REVIEW_MODEL)
 
 
 def test_standalone_ollama_restart_after_checkpoint_spends_no_more_calls(

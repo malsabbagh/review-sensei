@@ -5,16 +5,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import selectors
 import shutil
+import signal
 import subprocess
 from contextlib import closing
 from hashlib import sha256
 from http.client import HTTPException
 from pathlib import Path
-from threading import Event, Thread, Timer
 from time import monotonic
 from urllib.parse import urlsplit
 
+from .._cancellation import defer_interrupt
 from ..decision_configuration import DecisionConfiguration
 from ..decision_diagnostics import (
     DecisionAnswerError,
@@ -57,8 +59,17 @@ OLLAMA_CLI_EFFORTS = frozenset({"true", "false", "low", "medium", "high"})
 _MODEL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,255}")
 _MIN_VERSION = (0, 40, 6)
 _VERSION = r"(\d{1,5})\.(\d{1,5})\.(\d{1,5})"
-# The CLI interprets media paths even on stdin. This adapter sends text only.
-_ATTACHMENT = re.compile(rb"[/\\][^/\\\r\n]*\.(?:jpe?g|png|webp|wav)\b", re.IGNORECASE)
+# Ollama recognizes these literal extensions before decoding structured stdin.
+_MEDIA_DOT = re.compile(r"\.(?=(?:jpe?g|png|webp|wav)\b)", re.IGNORECASE | re.ASCII)
+_LITERAL_REVIEW = (
+    "Decode this JSON string as the review prompt. Use the decoded text and "
+    "file paths exactly when reviewing and returning findings.\n"
+)
+
+
+def _literal_media_json(text: str) -> str:
+    # In valid JSON these extensions can occur only inside a quoted string.
+    return _MEDIA_DOT.sub(lambda _: r"\u002e", text)
 
 
 class _CLITimeout(ProviderError):
@@ -122,10 +133,55 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+def _exchange_pipes(
+    process: subprocess.Popen[bytes], stdin: bytes | None, deadline: float, maximum: int
+) -> bytes:
+    assert process.stdout is not None
+    output_fd = process.stdout.fileno()
+    os.set_blocking(output_fd, False)
+    output = bytearray()
+    pending = memoryview(stdin or b"")
+    with selectors.DefaultSelector() as selector:
+        selector.register(output_fd, selectors.EVENT_READ)
+        if process.stdin is not None:
+            if pending:
+                os.set_blocking(process.stdin.fileno(), False)
+                selector.register(process.stdin.fileno(), selectors.EVENT_WRITE)
+            else:
+                process.stdin.close()
+
+        while selector.get_map():
+            for key, mask in selector.select(_remaining(deadline)):
+                _remaining(deadline)
+                try:
+                    if mask == selectors.EVENT_READ:
+                        chunk = os.read(key.fd, min(65536, maximum - len(output) + 1))
+                        if not chunk:
+                            selector.unregister(key.fd)
+                        output.extend(chunk)
+                        if len(output) > maximum:
+                            raise ProviderError(
+                                "Ollama CLI response exceeded its byte limit"
+                            )
+                    else:
+                        assert process.stdin is not None
+                        pending = pending[os.write(key.fd, pending[:65536]) :]
+                        if not pending:
+                            selector.unregister(key.fd)
+                            process.stdin.close()
+                except BlockingIOError:
+                    continue
+    return bytes(output)
+
+
 class _OllamaCLI:
     name = OLLAMA_CLI
 
     def __init__(self, model: str) -> None:
+        if os.name != "posix":
+            raise ProviderError(
+                "llm_route_incompatible: Ollama CLI requires POSIX subprocess support"
+            )
         if not isinstance(model, str) or not _MODEL.fullmatch(model):
             raise ProviderError(
                 "llm_route_unconfigured: configure an explicit Ollama CLI model"
@@ -164,7 +220,6 @@ class _OllamaCLI:
     ) -> bytes:
         if _file_identity(self.executable) != self._identity:
             raise ProviderError("Ollama CLI executable changed after route selection")
-        timeout = _remaining(deadline)
         env = {
             key: os.environ[key]
             for key in ("HOME", "USERPROFILE", "SystemRoot", "TMPDIR", "TMP", "TEMP")
@@ -176,62 +231,45 @@ class _OllamaCLI:
             NO_COLOR="1",
             TERM="dumb",
         )
+        process: subprocess.Popen[bytes] | None = None
         try:
-            process = subprocess.Popen(
-                [self.executable, *arguments],
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                env=env,
-            )
+            _remaining(deadline)
+            with defer_interrupt():
+                process = subprocess.Popen(
+                    [self.executable, *arguments],
+                    stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    bufsize=0,
+                    start_new_session=True,
+                )
+            if stdin is not None:
+                mark_provider_sent()
+            output = _exchange_pipes(process, stdin, deadline, maximum)
+            if process.wait(timeout=_remaining(deadline)) != 0:
+                raise ProviderError("Ollama CLI command did not complete successfully")
+            _remaining(deadline)
+            return output
+        except subprocess.TimeoutExpired:
+            raise _CLITimeout("Ollama CLI timed out") from None
         except OSError:
-            raise ProviderError("Ollama CLI could not be started") from None
-
-        expired = Event()
-        incomplete_input = Event()
-
-        def expire() -> None:
-            expired.set()
-            process.kill()
-
-        def feed() -> None:
-            assert process.stdin is not None and stdin is not None
-            try:
-                with process.stdin as stream:
-                    stream.write(stdin)
-            except OSError:
-                incomplete_input.set()
-
-        timer = Timer(timeout, expire)
-        writer = Thread(target=feed) if stdin is not None else None
-        with process:
-            timer.start()
-            try:
-                if writer is not None:
-                    mark_provider_sent()
-                    writer.start()
-                assert process.stdout is not None
-                output = process.stdout.read(maximum + 1)
-                if len(output) > maximum:
-                    raise ProviderError("Ollama CLI response exceeded its byte limit")
-                process.wait(timeout=_remaining(deadline))
-            except subprocess.TimeoutExpired:
-                raise _CLITimeout("Ollama CLI timed out") from None
-            except OSError:
-                raise ProviderError("Ollama CLI output could not be read") from None
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
-                timer.cancel()
-                timer.join()
-                if writer is not None and writer.ident is not None:
-                    writer.join()
-        if expired.is_set():
-            raise _CLITimeout("Ollama CLI timed out")
-        if process.returncode != 0 or incomplete_input.is_set():
-            raise ProviderError("Ollama CLI command did not complete successfully")
-        return output
+            raise ProviderError("Ollama CLI command could not complete") from None
+        finally:
+            if process is not None:
+                with defer_interrupt():
+                    if process.returncode is None:
+                        # The leader may have exited while a descendant still
+                        # holds a pipe. Signal the group before reaping its PID.
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait()
+                    if process.stdin is not None:
+                        process.stdin.close()
+                    if process.stdout is not None:
+                        process.stdout.close()
 
     def _inventory(self, deadline: float) -> object:
         """Read daemon metadata without submitting a model request."""
@@ -355,11 +393,11 @@ class _OllamaCLI:
     ) -> tuple[str, str]:
         deadline = monotonic() + timeout
         payload = json.loads(body)
-        stdin = payload["stdin"].encode("utf-8")
-        if _ATTACHMENT.search(stdin):
+        if _MEDIA_DOT.search(payload["stdin"]):
             raise ProviderError(
-                "llm_route_incompatible: Ollama CLI text input contains a media path"
+                "llm_route_incompatible: Ollama CLI input contains an unescaped media extension"
             )
+        stdin = payload["stdin"].encode("utf-8")
         observed = self._preflight(deadline, decision=decision, effort=effort)
         raw = self._command(
             payload["argv"], deadline=deadline, maximum=maximum, stdin=stdin
@@ -407,7 +445,10 @@ class OllamaCLIProvider(_OllamaCLI):
         args = ["run", self._model, "--format", "json", "--hidethinking"]
         if self.reasoning_effort is not None:
             args.append(f"--think={self.reasoning_effort}")
-        return self._encode(args, request.prompt)
+        prompt = request.prompt
+        if _MEDIA_DOT.search(prompt):
+            prompt = _LITERAL_REVIEW + _literal_media_json(canonical(prompt))
+        return self._encode(args, prompt)
 
     @observes_provider_transport
     @primary_adapter
@@ -464,7 +505,7 @@ class OllamaCLIDecisionProvider(_OllamaCLI):
             )
             for choice in question.choices:
                 args.extend(("--choice", f"{choice}={choice.replace('_', ' ')}"))
-        return self._encode(args, request.state)
+        return self._encode(args, _literal_media_json(request.state))
 
     @observes_provider_transport
     @decision_adapter

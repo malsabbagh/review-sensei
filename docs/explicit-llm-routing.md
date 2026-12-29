@@ -112,13 +112,14 @@ primary model. A named remote run can narrow a stage to its declared
 `local-private` profile with an explicit, matching local route. Neither
 transaction nor recovery operations accept changed stage bindings.
 
-`ollama-cli` selects the native `ollama run` transport for standalone review.
+`ollama-cli` selects the native `ollama run` transport for standalone review on
+POSIX systems.
 Select an installed model explicitly with `--provider ollama-cli --model <id>`
 or `inference.backend` and `inference.model`. The adapter connects to the
 loopback Ollama daemon. It reads the daemon's installed model inventory before
-passing the prompt to `ollama run`. Use `local-ollama` or `cloud-ollama` to select the
-respective HTTP API. Those backends keep their existing endpoint and credential
-settings.
+passing the prompt to `ollama run`. ReviewSensei JSON-encodes prompts containing
+media extensions so the CLI receives the filenames as text. Use `local-ollama`
+or `cloud-ollama` to select the respective HTTP API.
 
 The CLI accepts a native `think` value in `provider_options.ollama-cli`. The
 allowed flag values are `true`, `false`, `low`, `medium` and `high`, subject to

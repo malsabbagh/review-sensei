@@ -6,7 +6,9 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from select import select
 from time import monotonic
 from unittest.mock import Mock, patch
 
@@ -250,8 +252,6 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ProviderError, "output token cap"):
             OllamaCLIProvider(model="review-example:latest", max_output_tokens=1024)
         provider = OllamaCLIProvider(model="review-example:latest")
-        with self.assertRaisesRegex(ProviderError, "media path"):
-            provider.complete(ProviderRequest(prompt="synthetic path ./test-image.png"))
         self.fake_cli(response='{"updated": true}')
         with self.assertRaisesRegex(ProviderError, "executable changed"):
             provider.complete(ProviderRequest(prompt="synthetic prompt"))
@@ -274,6 +274,54 @@ class OllamaCLIAdapterTests(unittest.TestCase):
                 self.assertEqual(run["argv"][0], "run")
                 with self.assertRaises(ProcessLookupError):
                     os.kill(run["pid"], 0)
+
+    def test_deadline_terminates_descendant_that_inherits_both_pipes(self):
+        fifo = self.directory / "descendant-witness"
+        pids = self.directory / "pids"
+        os.mkfifo(fifo)
+        self.executable.write_text(
+            f"#!{sys.executable}\n"
+            "import os, time\n"
+            f"witness = os.open({str(fifo)!r}, os.O_WRONLY)\n"
+            "os.write(witness, b'x')\n"
+            "descendant = os.fork()\n"
+            "if descendant == 0:\n"
+            "    time.sleep(4)\n"
+            "    os._exit(0)\n"
+            f"with open({str(pids)!r}, 'w') as target:\n"
+            "    print(os.getpid(), descendant, file=target)\n",
+            encoding="utf-8",
+        )
+        self.executable.chmod(0o755)
+        provider = OllamaCLIProvider(model="review-example:latest")
+        witness = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, witness)
+        started = monotonic()
+        with self.assertRaisesRegex(ProviderError, "timed out"):
+            provider._command(
+                ["run"], deadline=started + 1.0, maximum=80, stdin=b"x" * 1_048_576
+            )
+        self.assertLess(monotonic() - started, 3.0)
+        leader, descendant = map(int, pids.read_text().split())
+        self.assertNotEqual(leader, descendant)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(leader, 0)
+        # EOF on a separate pipe proves the descendant released its own fd;
+        # the platform may still be reaping that orphaned exit status.
+        self.assertEqual(os.read(witness, 2), b"x")
+        self.assertEqual(select([witness], [], [], 1.0)[0], [witness])
+        self.assertEqual(os.read(witness, 1), b"")
+
+    def test_unsupported_subprocess_platform_held_before_executable_lookup(self):
+        with (
+            patch("review_sensei.providers.ollama_cli.os.name", "nt"),
+            patch(
+                "review_sensei.providers.ollama_cli.shutil.which"
+            ) as executable_lookup,
+            self.assertRaisesRegex(ProviderError, "requires POSIX"),
+        ):
+            OllamaCLIProvider(model="review-example:latest")
+        executable_lookup.assert_not_called()
 
     def test_native_decision_binds_ordered_questions_actual_model_and_usage(self):
         model = "decision-example:cloud"
@@ -302,6 +350,8 @@ class OllamaCLIAdapterTests(unittest.TestCase):
             thinking=False,
         )
         provider, request, work = self.decision(model)
+        state = {"file": "/docs/logo.PNG", "weight": 0.25, "example": r"\u002e"}
+        request = replace(request, state=json.dumps(state))
         encoded = provider.encode_request(request)
         self.assertFalse(self.observed())
         result = provider.evaluate(request, work)
@@ -319,7 +369,8 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         self.assertEqual(run["argv"], json.loads(encoded.body)["argv"])
         self.assertEqual(run["argv"].count("--ask"), 2)
         self.assertEqual(run["argv"].count("--choice"), 4)
-        self.assertEqual(run["stdin"], request.state)
+        self.assertNotIn("logo.PNG", run["stdin"])
+        self.assertEqual(json.loads(run["stdin"]), state)
 
         reply["model"] = "unbound-model"
         self.fake_cli(
