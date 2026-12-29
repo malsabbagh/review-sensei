@@ -38,7 +38,10 @@ from .convergence import (
 from .diff import analyze_diff
 from .errors import ReviewInputError, ReviewSenseiError
 from .llm_routing import LLMRouteError, review_route_environment_names
-from .local_decision_route import resolve_local_decision_model
+from .local_decision_route import (
+    require_pinned_deep_verification,
+    resolve_local_decision_model,
+)
 from .provider_config import (
     LOCAL_LOOPBACK_HOSTS,
     is_allowlisted_openrouter_endpoint,
@@ -155,6 +158,10 @@ def _diagnostic_provider_configuration(
             environ=environment,
             defer_credentials=True,
         )
+        if selected_profile is not None:
+            require_pinned_deep_verification(
+                selected_profile.name, resolved_profile.model, decision
+            )
         configuration = resolve_effective_provider_configuration(
             profile=profile,
             provider=(

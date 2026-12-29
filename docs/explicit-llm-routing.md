@@ -435,3 +435,9 @@ and [ADR 0171](adr/0171-explicit-stage-budgets.md).
 
 See [standalone native CLI review](native-cli-review.md) for the operator-only
 binding and unavailable hosted or protocol combinations.
+
+For an already enabled standalone native OpenAI Decision role, the role route
+selector accepts either `openai` or the legacy `openai-compatible` spelling.
+Both still select the admitted first-party native Decision protocol, model and
+credential, never Chat, a compatible gateway, or Codex. An override cannot
+enable the role, change its remote model, or attach Chat provider options.

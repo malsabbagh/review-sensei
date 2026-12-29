@@ -383,14 +383,16 @@ def resolve_effective_provider_configuration(
         validate_profile_provider_match(profile_name=profile, provider_name=provider)
         selected_profile = get_provider_profile(profile)
         provider_name = selected_profile.provider
-        if resolved_model != selected_profile.model:
+        if not selected_profile.accepts_review_model(resolved_model):
             raise ReviewInputError(
                 "llm_route_incompatible: selected model is not qualified for the profile",
                 diagnostic="llm_route_incompatible",
             )
         resolved_base_url = selected_profile.base_url
         credential_env = selected_profile.api_key_env
-        qualification_status: str = selected_profile.qualification_status
+        qualification_status: str = selected_profile.qualification_for_model(
+            resolved_model
+        )
         openrouter_policy = selected_profile.openrouter_policy
         timeout_seconds = selected_profile.timeout_seconds
     else:

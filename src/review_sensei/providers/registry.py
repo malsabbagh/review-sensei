@@ -215,7 +215,7 @@ class ProviderRegistry:
                 raise ProviderError("provider profile model cannot be overridden")
             if (
                 settings.model is not None
-                and settings.model != profile.model
+                and not profile.accepts_review_model(settings.model)
                 and not stage_routed
             ):
                 raise ProviderError(

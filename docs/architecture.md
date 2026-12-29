@@ -1141,6 +1141,10 @@ Unified review derives the default Decision allowance from the same
 configured provider call limit as primary analysis. The Decision pass uses the
 original run tracker and deadline. Effective limits enter the Decision policy
 identity used for continuation and recovery. [ADR 0124](adr/archive/0124-review-engine-decision-providers.md)
+The pinned standalone DeepSeek categorical adapter observes the same bounds,
+requires an explicit same-model Decision grant, and does not provide System
+One probabilities. [ADR 0173](adr/0173-pinned-deepseek-categorical-decision.md)
+leaves hosted V6 and shadow outside the new route.
 
 Closed context requests permit one host-validated joint or discovery wave using
 the same planner and tracker. Broader discovery uses configured full-review policy and its normal publisher; the merged eligibility retains exact prior findings, blockers, coverage and qualification. Source reply, latest authority

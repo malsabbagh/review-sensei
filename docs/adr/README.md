@@ -13,6 +13,7 @@ Process: `docs/process/adr-process.md`
 | --- | --- | --- | --- | --- |
 | [0174](0174-standalone-native-cli-review.md) | Proposed | Bounded standalone native CLI review transport | [#930](https://github.com/malsabbagh/review-sensei/issues/930) | Preserve review validation, receipts and unsupported hosted boundaries |
 | [0172](0172-v6-provider-usage.md) | Proposed | Retain per-dispatch usage in the V6 PR ledger | [#927](https://github.com/malsabbagh/review-sensei/issues/927) | Exact-head reporting and optional offline prices. |
+| [0173](0173-pinned-deepseek-categorical-decision.md) | Proposed | Pinned standalone DeepSeek categorical Decision | #931 | Keeps native System One distinct; preserves verification and held hosted scope |
 | [0171](0171-explicit-stage-budgets.md) | Proposed | Separate generation allowances from review work budgets | [#42](https://github.com/malsabbagh/review-sensei/issues/42) (background) | Per-stage generation, response space, evidence coverage and accounting. |
 | [0170](0170-v6-source-compatibility-and-drain.md) | Superseded | Prove compatibility before automatic bare v6 promotion | [#146](https://github.com/malsabbagh/review-sensei/issues/146) | Superseded 2026-12-28; bare `v6` always auto-promotes on exact green protected-`main` CI while `v6-stable` keeps the PyPI release gate. |
 | [0169](0169-explicit-inference-routes.md) | Proposed | Resolve explicit inference routes before dispatch | [#42](https://github.com/malsabbagh/review-sensei/issues/42) (background) | Stage selection, precedence and adapter capability evidence. |
