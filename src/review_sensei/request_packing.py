@@ -131,6 +131,18 @@ def observes_provider_transport(adapter: _Completion) -> _Completion:
     return adapter
 
 
+def bind_primary_model(
+    provider: ReviewProvider, request: ProviderRequest
+) -> ProviderRequest:
+    """Apply a frozen stage model before sizing and dispatch."""
+    if (
+        getattr(provider, "allow_model_override", True)
+        or request.model == provider.model
+    ):
+        return request
+    return replace(request, model=provider.model)
+
+
 def has_primary_wire_encoder(provider: ReviewProvider) -> bool:
     """An extension can measure bodies without adopting the dispatch contract."""
     return getattr(
