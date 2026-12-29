@@ -1227,6 +1227,55 @@ decision:
     never_dispatch.assert_not_called()
 
 
+@pytest.mark.parametrize("decision_route", [None, "cloud-ollama"])
+def test_pinned_deep_review_holds_missing_or_system_one_grant_before_provider_setup(
+    decision_route, tmp_path, monkeypatch, capsys
+):
+    from review_sensei.decision_configuration import DEEPSEEK_CLOUD_PIN
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OLLAMA_API_KEY", "synthetic-only")
+    config = tmp_path / "review.yml"
+    policy = "schema: 1\n"
+    if decision_route is not None:
+        policy += f"""decision:
+  enabled: true
+  provider: {decision_route}
+  model: {DEEPSEEK_CLOUD_PIN}
+  allow_remote: true
+  api_key_env: OLLAMA_API_KEY
+"""
+    config.write_text(policy)
+    diff = tmp_path / "input.patch"
+    diff.write_text("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n")
+    review_registry = Mock(side_effect=AssertionError("review setup forbidden"))
+    decision_registry = Mock(side_effect=AssertionError("Decision setup forbidden"))
+    monkeypatch.setattr(cli, "default_registry", review_registry)
+    monkeypatch.setattr(cli, "default_decision_registry", decision_registry)
+    status = cli.main(
+        [
+            "--config",
+            str(config),
+            "--provider",
+            "cloud-ollama",
+            "--profile",
+            "deep-verification",
+            "--model",
+            DEEPSEEK_CLOUD_PIN,
+            "--allow-unqualified-profile",
+            "--diff",
+            str(diff),
+            "--format",
+            "json",
+        ]
+    )
+    assert status == 2
+    assert "explicitly enabled cloud-ollama-deepseek-choice" in capsys.readouterr().err
+    review_registry.assert_not_called()
+    decision_registry.assert_not_called()
+
+
 def test_pinned_deep_review_cli_dispatches_both_model_roles(
     tmp_path, monkeypatch, capsys
 ):

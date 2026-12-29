@@ -926,6 +926,42 @@ class HostedRoleAdmissionTest(unittest.TestCase):
         self.assertEqual(snapshot().named_stages, ())
 
 
+class HostedStandaloneDecisionAdmissionTest(unittest.TestCase):
+    def test_bound_v6_route_refuses_the_pinned_standalone_only_decision(self):
+        from review_sensei.decision_configuration import (
+            DEEPSEEK_CLOUD_CHOICE,
+            DEEPSEEK_CLOUD_PIN,
+        )
+
+        configuration = parse_configuration_text(
+            f"""schema: 1
+inference:
+  backend: cloud-ollama
+  model: {DEEPSEEK_CLOUD_PIN}
+decision:
+  enabled: true
+  provider: {DEEPSEEK_CLOUD_CHOICE}
+  model: {DEEPSEEK_CLOUD_PIN}
+  allow_remote: true
+  api_key_env: OLLAMA_API_KEY
+"""
+        )
+        environment = ObservedEnvironment(OLLAMA_API_KEY="synthetic-only")
+        with self.assertRaises(ReviewInputError) as initial:
+            bind_routes(configuration, stages=(), environ=environment)
+        self.assertEqual(initial.exception.diagnostic, "llm_route_incompatible")
+        # Isolate the second admission boundary by substituting the earlier
+        # core credential validator; no transport or real credentials are used.
+        with (
+            patch("review_sensei.hosted.validate_hosted_decision_credential") as core,
+            self.assertRaises(ReviewInputError) as held,
+        ):
+            bind_routes(configuration, stages=(), environ=environment)
+        core.assert_called_once()
+        self.assertEqual(held.exception.diagnostic, "v6_invalid_hosted_route")
+        self.assertEqual(environment.lookups, [])
+
+
 class HostedRoutingWireTest(unittest.TestCase):
     def test_retained_verify_with_role_overrides_never_requires_inference(self):
         from tests.github import test_v6_operation_provider_routes as operations
