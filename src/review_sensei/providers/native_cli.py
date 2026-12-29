@@ -341,6 +341,8 @@ def _has_live_group_children(leader_pid: int, deadline: float) -> bool:
         return True
     if deadline <= monotonic():
         raise subprocess.TimeoutExpired(ps_bin, 0)
+    if result.returncode != 0:
+        return True
     for token in result.stdout.split():
         try:
             if int(token) != leader_pid:
@@ -453,8 +455,12 @@ def _is_within(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 
 
+def _inside_git_checkout(path: Path) -> bool:
+    return any((ancestor / ".git").exists() for ancestor in (path, *path.parents))
+
+
 def _isolated_temp_root() -> tuple[Path, Path, Path]:
-    """Return (temp_root, cwd_resolved, repo_root) with temp_root outside the repo."""
+    """Return (temp_root, cwd_resolved, repo_root) with temp_root outside any repo."""
     cwd_resolved = Path.cwd().resolve()
     repo_root = cwd_resolved
     for candidate_root in (cwd_resolved, *cwd_resolved.parents):
@@ -462,12 +468,17 @@ def _isolated_temp_root() -> tuple[Path, Path, Path]:
             repo_root = candidate_root
             break
     candidate = Path(gettempdir()).resolve()
-    if _is_within(candidate, repo_root) or _is_within(candidate, cwd_resolved):
+    if (
+        _is_within(candidate, repo_root)
+        or _is_within(candidate, cwd_resolved)
+        or _inside_git_checkout(candidate)
+    ):
         fallback = Path("/tmp").resolve()
         if (
             fallback.is_dir()
             and not _is_within(fallback, repo_root)
             and not _is_within(fallback, cwd_resolved)
+            and not _inside_git_checkout(fallback)
         ):
             return fallback, cwd_resolved, repo_root
         raise ProviderError(
@@ -901,15 +912,10 @@ class NativeCLIProvider:
                 raise ProviderError(
                     "native CLI temporary workspace must lie outside the reviewed repository"
                 )
-            ancestor = cwd
-            while True:
-                if (ancestor / ".git").exists():
-                    raise ProviderError(
-                        "native CLI temporary workspace must lie outside any git checkout"
-                    )
-                if ancestor == temp_root or ancestor.parent == ancestor:
-                    break
-                ancestor = ancestor.parent
+            if _inside_git_checkout(cwd):
+                raise ProviderError(
+                    "native CLI temporary workspace must lie outside any git checkout"
+                )
             env = self.binding.environment(cwd, self.name)
             version = (
                 _execute(

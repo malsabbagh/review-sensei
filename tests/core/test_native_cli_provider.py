@@ -1207,3 +1207,46 @@ def test_native_execute_bounded_reap_does_not_block_on_stuck_wait(
     finally:
         released.set()
         assert reaped.wait(2), "native CLI reaper thread did not finish"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_cli_rejects_temp_root_nested_inside_separate_git_checkout(
+    tmp_path, monkeypatch
+):
+    import tempfile
+
+    current_repo = tmp_path / "reviewed-repo"
+    (current_repo / ".git").mkdir(parents=True)
+    other_repo = tmp_path / "other-repo"
+    (other_repo / ".git").mkdir(parents=True)
+    nested_tmp = other_repo / "deep" / "tmp"
+    nested_tmp.mkdir(parents=True)
+    monkeypatch.chdir(current_repo)
+    monkeypatch.setenv("TMPDIR", str(nested_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    temp_root, cwd_resolved, repo_root = native_cli._isolated_temp_root()
+    assert repo_root == current_repo.resolve()
+    assert cwd_resolved == current_repo.resolve()
+    assert not native_cli._inside_git_checkout(temp_root)
+    assert temp_root != nested_tmp.resolve()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_has_live_group_children_fails_closed_on_nonzero_ps(monkeypatch):
+    from pathlib import Path
+    from time import monotonic
+
+    orig_is_dir = Path.is_dir
+    monkeypatch.setattr(
+        Path,
+        "is_dir",
+        lambda self: False if str(self) == "/proc" else orig_is_dir(self),
+    )
+    monkeypatch.setattr(
+        native_cli.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            args=a[0] if a else (), returncode=1, stdout=""
+        ),
+    )
+    assert native_cli._has_live_group_children(12345, monotonic() + 5.0) is True
