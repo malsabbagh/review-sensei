@@ -10,9 +10,9 @@ credential bindings are unchanged.
 
 | Selector | Explicit model | Effort | Result contract |
 | --- | --- | --- | --- |
-| `codex` | `gpt-6.2-sol` or `gpt-6.3-astra` | explicit `low`, `medium` or `high` | one native completed text turn; no daemon, persisted session, tools or gateway fallback |
-| `gemini-cli` | bare explicitly named Gemini model, not an automatic selector | no portable effort control | one native successful text result from the selected model route; tool results and route conflicts refused |
-| `muse-cli` | `muse-wonder-full-1.0` | explicit `low`, `medium` or `high` | one text-only model task and completed native run; no active workspace tools or persisted session log |
+| `codex` | Configured model ID | explicit `low`, `medium` or `high` | one native completed text turn; no daemon, persisted session, tools or gateway fallback |
+| `gemini-cli` | Configured model ID | no portable effort control | one native successful text result from the selected model route; tool results and route conflicts refused |
+| `muse-cli` | Configured model ID | explicit `low`, `medium` or `high` | one text-only model task and completed native run; no active workspace tools or persisted session log |
 
 The native child runs with a temporary working directory, not the repository,
 and receives only the admitted review prompt on standard input. The installed
@@ -39,8 +39,9 @@ the executable, credentials, arguments or egress destination.
 - `HOME`: a separately provisioned, operator-approved isolated login home
   using the native CLI's authentication, not the current user's home.
 
-Select an explicit model and, if applicable, effort in the existing shared
-routing syntax:
+The transport passes the configured model ID unchanged. The operator qualifies
+that model and protocol against the pinned executable version. Use the existing
+shared routing syntax for the model and any supported effort.
 
 ```yaml
 schema: 1
@@ -50,7 +51,7 @@ llm:
       stages:
         primary:
           provider: codex
-          model: gpt-6.2-sol
+          model: example-review-model
           reasoning: medium
 ```
 
@@ -73,10 +74,13 @@ subscription charges occurred. Keep model identity and usage unknown when not
 reported, and keep provider counters distinct from the original engine limits.
 The terminal output must unambiguously complete one text-only result; model
 conflicts, unsuccessful or ambiguous output, timeouts, and tool evidence hold
-without automatic correction or retry. Completed local-session replay cannot
+without automatic correction or retry. Gemini holds a result if the terminal
+output does not explicitly attribute it to the requested model. Aggregate usage
+can include utility models and is recorded without a primary model attribution.
+Completed local-session replay cannot
 relaunch the same attempt. The native version, executable digest, isolated
-operator binding and effort participate in the existing transaction identity
-without publishing a filesystem path or secret. Supplying a different login
+operator binding, canonical executable path and effort participate in the
+existing transaction identity. The identity stores path hashes. Supplying a different login
 home or executable is not a recovery route for an old review.
 
 Run `tests/core/test_native_cli_provider.py` with the exact installed candidate

@@ -227,7 +227,9 @@ def _render_stage_request(
     def prepare(prompt: str) -> ProviderRequest:
         return ProviderRequest(
             prompt=prompt,
-            model=request.model,
+            model=request.model
+            if getattr(provider, "allow_model_override", True)
+            else provider.model,
             limits=request.limits,
             max_prompt_bytes=budgets.batch_prompt_bytes,
             max_response_bytes=budgets.batch_output_bytes,

@@ -2605,9 +2605,15 @@ def resolve_inference(
         reasoning=reasoning_value.value if reasoning_value is not None else None,
         reasoning_effort=effective_reasoning,
         discarded_option_sources=tuple(discarded),
-        capability_profile=CHAT_PROFILE if effective_reasoning is not None else None,
+        capability_profile=(
+            CHAT_PROFILE
+            if effective_reasoning is not None and backend in OPENAI_CHAT_BACKENDS
+            else None
+        ),
         capability_catalog_digest=(
-            capability_catalog_sha256() if effective_reasoning is not None else None
+            capability_catalog_sha256()
+            if effective_reasoning is not None and backend in OPENAI_CHAT_BACKENDS
+            else None
         ),
     )
 

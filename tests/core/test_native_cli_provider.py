@@ -5,9 +5,12 @@ import os
 import signal
 import subprocess
 import sys
+from dataclasses import replace
 from hashlib import sha256
+from importlib.resources import files
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from review_sensei import cli
 from review_sensei.configuration import load_configuration
@@ -62,6 +65,7 @@ def _terminal_events(route, model, *, text=None):
             {
                 "type": "result",
                 "status": "success",
+                "model": model,
                 "stats": {"input_tokens": 22, "output_tokens": 7, "tool_calls": 0},
             },
         ]
@@ -156,9 +160,22 @@ def _model_arguments(route, model, effort):
 
 
 def _binding(
-    tmp_path, monkeypatch, route, *, events=None, version_banner=None, extra=None
+    tmp_path,
+    monkeypatch,
+    route,
+    *,
+    events=None,
+    version_banner=None,
+    extra=None,
+    model_id=None,
+    additional_models=(),
+    configured_version=None,
 ):
     model, effort, version, banner = ROUTES[route]
+    model = model if model_id is None else model_id
+    if configured_version is not None:
+        banner = banner.replace(version, configured_version)
+        version = configured_version
     log = tmp_path / "launches"
     probes = log.with_suffix(".probes")
     home = tmp_path / "native-account"
@@ -175,7 +192,7 @@ def _binding(
         "request=sys.stdin.read()\n"
         "assert request.strip()\n"
         "assert 'OPENAI_API_KEY' not in os.environ and 'OLLAMA_API_KEY' not in os.environ\n"
-        f"assert sys.argv[1:] == {_model_arguments(route, model, effort)!r}\n"
+        f"assert sys.argv[1:] in {[_model_arguments(route, item, effort) for item in (model, *additional_models)]!r}\n"
         + (extra or "")
         + f"for event in {(events if events is not None else _terminal_events(route, model))!r}:\n"
         "    print(json.dumps(event, ensure_ascii=False))\n"
@@ -208,14 +225,24 @@ def _active_config(tmp_path, route, model, effort):
 
 @pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
 @pytest.mark.parametrize("native_route", ROUTES)
+@pytest.mark.parametrize(
+    ("configured_model", "configured_version"),
+    [("example-review-a", "4.28.17"), ("team/example-review-b", "8.3.29")],
+)
 def test_standalone_native_provider_routes_dispatch_bound_process_once(
-    tmp_path, monkeypatch, capsys, native_route
+    tmp_path, monkeypatch, capsys, native_route, configured_model, configured_version
 ):
     monkeypatch.chdir(tmp_path)
     for key in tuple(os.environ):
         if key.startswith(("SENSEI_", "REVIEWSENSEI_")):
             monkeypatch.delenv(key)
-    _, log, model, effort = _binding(tmp_path, monkeypatch, native_route)
+    _, log, model, effort = _binding(
+        tmp_path,
+        monkeypatch,
+        native_route,
+        model_id=configured_model,
+        configured_version=configured_version,
+    )
     config = _active_config(tmp_path, native_route, model, effort)
     diff = tmp_path / "diff.patch"
     diff.write_text(PATCH)
@@ -249,9 +276,142 @@ def test_standalone_native_provider_routes_dispatch_bound_process_once(
         == 0
     ), capsys.readouterr().err
     assert json.loads(result.read_text())["comments"] == []
-    assert json.loads(outcome.read_text())["provider_calls"] == 1
+    receipt = json.loads(outcome.read_text())
+    schema = files("review_sensei").joinpath("schemas/run-outcome.schema.json")
+    Draft202012Validator(json.loads(schema.read_text())).validate(receipt)
+    assert receipt["provider_calls"] == 1
     assert log.with_suffix(".probes").read_text() == "probe\n"
     assert log.read_text() == "launch\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+@pytest.mark.parametrize("mode", ["legacy", "unified"])
+def test_cli_reconfigures_one_native_stage_without_changing_its_sibling(
+    tmp_path,
+    monkeypatch,
+    capsys,
+    mode,
+):
+    monkeypatch.chdir(tmp_path)
+    for key in tuple(os.environ):
+        if key.startswith(("SENSEI_", "REVIEWSENSEI_")):
+            monkeypatch.delenv(key)
+    model_log = tmp_path / "models"
+    _, launch_log, primary, effort = _binding(
+        tmp_path,
+        monkeypatch,
+        "codex",
+        model_id="synthetic-fixed",
+        additional_models=("synthetic-first", "synthetic-next"),
+        extra=f"Path({str(model_log)!r}).open('a').write(sys.argv[sys.argv.index('--model')+1]+'\\n')\n",
+    )
+    config = _active_config(tmp_path, "codex", primary, effort)
+    with config.open("a") as stream:
+        stream.write(f"advanced:\n  review_work:\n    mode: {mode}\n")
+    stages = tmp_path / "stages"
+    stages.mkdir()
+    for number, stage in enumerate(("fixed", "variant")):
+        (stages / f"{number}.json").write_text(
+            json.dumps(
+                {
+                    "id": stage,
+                    "name": stage,
+                    "prompt_template": "{diff}",
+                    "outputs": ["summary", "comments"],
+                }
+            )
+        )
+    diff = tmp_path / "diff.patch"
+    diff.write_text(PATCH)
+    receipt_data = []
+    schema = files("review_sensei").joinpath("schemas/run-outcome.schema.json")
+    validator = Draft202012Validator(json.loads(schema.read_text()))
+    for i, model in enumerate(("synthetic-first", "synthetic-next")):
+        monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_VARIANT_MODEL", model)
+        monkeypatch.setenv("SENSEI_REVIEW_PRIMARY_VARIANT_REASONING", effort)
+        receipt = tmp_path / f"receipt-{i}.json"
+        assert (
+            cli.main(
+                [
+                    "--config",
+                    str(config),
+                    "--stages-dir",
+                    str(stages),
+                    "--diff",
+                    str(diff),
+                    "--outcome",
+                    str(receipt),
+                    "--format",
+                    "json",
+                ]
+            )
+            == 0
+        ), capsys.readouterr().err
+        value = json.loads(receipt.read_text())
+        validator.validate(value)
+        assert value["provider_calls"] == 2
+        receipt_data.append((receipt, value))
+    assert model_log.read_text().splitlines() == [
+        "synthetic-fixed",
+        "synthetic-first",
+        "synthetic-fixed",
+        "synthetic-next",
+    ]
+    assert launch_log.with_suffix(".probes").read_text().splitlines() == ["probe"] * 4
+    for receipt, value in receipt_data:
+        assert json.loads(receipt.read_text()) == value
+
+
+def test_native_checkpoint_identity_includes_installation_path(tmp_path):
+    home = tmp_path / "native-account"
+    binding = NativeCLIBinding(tmp_path / "first" / "launcher", "a" * 64, "1.2.3", home)
+    relocated = replace(binding, executable=tmp_path / "second" / "launcher")
+    first = binding.route_identity("codex", "medium")
+    second = relocated.route_identity("codex", "medium")
+    assert first != second
+    assert str(tmp_path) not in first and str(tmp_path) not in second
+
+
+@pytest.mark.parametrize("model", ["", "--help", "model\x00bad", "x" * 257])
+def test_native_requires_model_identifier_before_dispatch(model):
+    with pytest.raises(ProviderError, match="explicit model identifier"):
+        native_cli.native_cli_effort("codex", model, "medium", {})
+
+
+@pytest.mark.parametrize("attribution", ["match", "mismatch", "aggregate-only"])
+def test_gemini_primary_attribution_keeps_aggregate_usage(attribution):
+    from review_sensei.provider_usage import (
+        admit_provider_usage,
+        capture_provider_usage,
+        new_usage_route,
+        observe_usage_route,
+    )
+
+    model = "synthetic-primary"
+    events = _terminal_events("gemini-cli", model)
+    result = events[-1]
+    result["stats"].update({"cached": 4, "models": {model: {}, "utility": {}}})
+    if attribution == "aggregate-only":
+        result.pop("model")
+    elif attribution == "mismatch":
+        result["model"] = "synthetic-other"
+    with capture_provider_usage() as capture:
+        route = new_usage_route(None, model)
+        admit_provider_usage(route)
+        with observe_usage_route(route):
+            if attribution == "match":
+                completion = native_cli._gemini_completion(events, model)
+                assert completion.observed_model == model
+                assert completion.usage.cached_prompt_tokens == 4
+            else:
+                with pytest.raises(
+                    ProviderError, match="attest the primary|different model"
+                ):
+                    native_cli._gemini_completion(events, model)
+                (observed,) = capture.snapshot()
+                assert observed.observed_model is None
+                assert observed.tokens.prompt_tokens == 22
+                assert observed.tokens.cached_prompt_tokens == 4
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
@@ -411,6 +571,34 @@ def test_native_cli_child_without_pipes_is_stopped_after_valid_terminal_output(
                 os.kill(int(pidfile.read_text()), signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_deadline_terminates_a_stalled_model_process(tmp_path, monkeypatch):
+    from time import monotonic
+
+    pid_file = tmp_path / "stalled-pid"
+    binding, log, model, effort = _binding(
+        tmp_path,
+        monkeypatch,
+        "codex",
+        extra=f"import time\nPath({str(pid_file)!r}).write_text(str(os.getpid()))\ntime.sleep(30)\n",
+    )
+    provider = NativeCLIProvider(
+        name="codex",
+        model=model,
+        reasoning_effort=effort,
+        timeout_seconds=2,
+        binding=binding,
+    )
+    started = monotonic()
+    with pytest.raises(ProviderError, match="time allowance was exhausted"):
+        provider.complete(ProviderRequest("Synthetic review", model=model))
+    assert monotonic() - started < 10
+    assert log.with_suffix(".probes").read_text() == "probe\n"
+    assert log.read_text() == "launch\n"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")

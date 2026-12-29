@@ -16,18 +16,21 @@ from time import monotonic
 from typing import Any, cast
 
 from ..errors import ProviderError, ReviewInputError
-from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
-from ..provider_usage import normalize_usage
+from ..models import (
+    ProviderRequest,
+    ProviderResponse,
+    ProviderTokenUsage,
+    _validate_observed_identifier,
+)
+from ..provider_usage import normalize_usage, report_provider_usage
 from ..request_packing import EncodedRequest, consume_transport, primary_adapter
 from ..review_decision_contract import strict_json
 from ..stage_limits import StageLimits
+from ..validation import DEFAULT_REVIEW_LIMITS
 from .transport import bounded_transport_timeout
 
 NATIVE_CLI_BACKENDS = frozenset({"codex", "gemini-cli", "muse-cli"})
 _VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){1,3}(?:[-+][A-Za-z0-9.]+)?")
-_GEMINI_MODEL = re.compile(r"gemini-[0-9][A-Za-z0-9.-]{1,88}")
-_CODEX_MODELS = frozenset({"gpt-6.2-sol", "gpt-6.3-astra"})
-_MUSE_MODEL = "muse-wonder-full-1.0"
 _EFFORTS = frozenset({"low", "medium", "high"})
 _MAX_EVENT_FRAMING = 65_536
 _MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024
@@ -47,12 +50,14 @@ def native_cli_effort(
 ) -> str | None:
     if options:
         raise ProviderError("native CLI does not accept HTTP provider options")
-    if (
-        (backend == "codex" and model not in _CODEX_MODELS)
-        or (backend == "muse-cli" and model != _MUSE_MODEL)
-        or (backend == "gemini-cli" and not _GEMINI_MODEL.fullmatch(model))
-    ):
-        raise ProviderError("native CLI model is not admitted")
+    if backend not in NATIVE_CLI_BACKENDS:
+        raise ProviderError("native CLI transport is not supported")
+    try:
+        _validate_observed_identifier(
+            model, DEFAULT_REVIEW_LIMITS.max_model_bytes, label="native CLI model"
+        )
+    except ReviewInputError as exc:
+        raise ProviderError("native CLI requires an explicit model identifier") from exc
     if backend == "gemini-cli":
         if reasoning is not None:
             raise ProviderError("Gemini CLI has no qualified portable effort setting")
@@ -127,12 +132,15 @@ class NativeCLIBinding:
             "executable_sha256": self.sha256,
             "version": self.version,
             "home_binding_sha256": sha256(os.fsencode(self.home)).hexdigest(),
+            "executable_path_sha256": sha256(os.fsencode(self.executable)).hexdigest(),
         }
 
     def route_identity(self, backend: str, effort: str | None) -> str:
+        identity = self.identity()
         return (
             f"{native_cli_endpoint(backend)}/{self.version}/{self.sha256}/"
-            f"{self.identity()['home_binding_sha256']}/{effort or 'unreported'}"
+            f"{identity['home_binding_sha256']}/{effort or 'unreported'}/"
+            f"{identity['executable_path_sha256']}"
         )
 
     def environment(self, directory: Path, backend: str) -> dict[str, str]:
@@ -370,23 +378,31 @@ def _gemini_completion(events: list[dict[str, Any]], model: str) -> _Completion:
             and event.get("status") == "success"
             and index == len(events) - 1
             and "".join(chunks).strip()
-            and event.get("model") in (None, model)
         ):
             stats = event.get("stats")
             if isinstance(stats, dict) and (
                 stats.get("tool_calls", 0) != 0
-                or stats.get("models") not in (None, {})
-                and not (
-                    isinstance(stats["models"], dict)
-                    and set(stats["models"]) == {model}
-                )
+                or stats.get("models") is not None
+                and not isinstance(stats["models"], dict)
             ):
                 break
-            return _Completion(
-                "".join(chunks),
-                event.get("model"),
-                _usage(stats),
-            )
+            # Init reports the planned route. Aggregate stats can include
+            # utility models, so only terminal attribution binds the result.
+            usage = None
+            if isinstance(stats, dict):
+                usage = normalize_usage(
+                    prompt=stats.get("input_tokens"),
+                    output=stats.get("output_tokens"),
+                    total=stats.get("total_tokens"),
+                    cached=stats.get("cached", stats.get("cached_input_tokens")),
+                )
+            if event.get("model") != model:
+                if usage is not None:
+                    report_provider_usage(tokens=usage)
+                if event.get("model") is None:
+                    raise ProviderError("Gemini CLI did not attest the primary model")
+                raise ProviderError("Gemini CLI completed with a different model")
+            return _Completion("".join(chunks), model, usage)
         break
     raise ProviderError("Gemini CLI did not return a single completed text-only turn")
 

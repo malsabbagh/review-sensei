@@ -1935,6 +1935,7 @@ class ReviewService:
                         provider_request = self._provider_request(
                             current_prompt,
                             request=request,
+                            provider=stage_provider,
                             max_prompt_bytes=prompt_limit,
                             max_response_bytes=available_output,
                         )
@@ -2587,7 +2588,7 @@ class ReviewService:
                 if raw > window or not has_primary_wire_encoder(provider):
                     return raw
                 rendered = self._provider_request(
-                    prompt, request=selected, max_prompt_bytes=window
+                    prompt, request=selected, provider=provider, max_prompt_bytes=window
                 )
                 fits, encoded = probe_primary_wire(provider, rendered, window=window)
                 return len(encoded.body) if fits and encoded is not None else window + 1
@@ -2688,6 +2689,7 @@ class ReviewService:
         prompt: str,
         *,
         request: ReviewRequest,
+        provider: ReviewProvider,
         max_prompt_bytes: int | None = None,
         max_response_bytes: int | None = None,
     ) -> ProviderRequest:
@@ -2704,7 +2706,9 @@ class ReviewService:
         try:
             return ProviderRequest(
                 prompt=prompt,
-                model=request.model,
+                model=request.model
+                if getattr(provider, "allow_model_override", True)
+                else provider.model,
                 json_mode=True,
                 max_prompt_bytes=prompt_limit,
                 max_response_bytes=response_limit,
