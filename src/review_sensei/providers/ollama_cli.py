@@ -198,6 +198,7 @@ class _OllamaCLI:
         self._identity = _file_identity(self.executable)
         self._daemon = _daemon()
         self._model = model
+        self._cli_model = model
 
     @property
     def endpoint(self) -> str:
@@ -310,9 +311,9 @@ class _OllamaCLI:
             inventory.get("models"), list
         ):
             raise ProviderError("Ollama CLI daemon inventory is invalid")
-        aliases: tuple[str, ...] = (self._model,)
-        if ":" not in self._model.rsplit("/", 1)[-1]:
-            aliases = (*aliases, f"{self._model}:latest")
+        aliases: tuple[str, ...] = (self._cli_model,)
+        if ":" not in self._cli_model.rsplit("/", 1)[-1]:
+            aliases = (*aliases, f"{self._cli_model}:latest")
         matches = [
             row
             for row in inventory["models"]
@@ -346,7 +347,9 @@ class _OllamaCLI:
             raise ProviderError(
                 "llm_route_incompatible: Ollama CLI local selection resolves to a cloud model"
             )
-        return self._model
+        installed_model = matches[0]["model"]
+        assert isinstance(installed_model, str)
+        return installed_model
 
     def _preflight(self, deadline: float, *, decision: bool, effort: str | None) -> str:
         version = self._command(["--version"], deadline=deadline, maximum=4096)
@@ -359,7 +362,7 @@ class _OllamaCLI:
 
         observed = self._installed_model(self._inventory(deadline))
         info = self._command(
-            ["show", self._model], deadline=deadline, maximum=64 * 1024
+            ["show", self._cli_model], deadline=deadline, maximum=64 * 1024
         )
 
         after_header = info.partition(b"  Capabilities")[2].lstrip(b" \r\n")
@@ -488,6 +491,10 @@ class OllamaCLIDecisionProvider(_OllamaCLI):
             )
         super().__init__(settings.model or "")
         self.model = self._model
+        if ":" not in self._model.rsplit("/", 1)[-1]:
+            # System One echoes the submitted name. Send the default tag that
+            # Ollama lists in its inventory, while retaining the configured alias.
+            self._cli_model = f"{self._model}:latest"
         if is_ollama_cloud_tag(self.model) and not settings.allow_remote:
             raise ReviewInputError(
                 "Ollama CLI cloud Decision requires explicit remote permission"
@@ -499,7 +506,7 @@ class OllamaCLIDecisionProvider(_OllamaCLI):
             self._model,
         ):
             raise ReviewInputError("Ollama CLI Decision adapter identity conflicts")
-        args = ["run", self.model, "--format", "json"]
+        args = ["run", self._cli_model, "--format", "json"]
         for question in request.questions:
             args.extend(
                 (

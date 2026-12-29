@@ -550,9 +550,12 @@ The CLI asks native questions about the supplied state, with one ordered
 `--ask` and its `--choice` flags per question. ReviewSensei checks the typed
 answer inventory, probabilities, confidence, reported token usage, and the
 model identifier registered in the daemon. The reply must report that exact
-identifier. Ollama's documented `clef:cloud` response reports `clef`. When the
-daemon registers `clef:27b`, that alias reply leaves the Decision incomplete
-with `invalid_response`. Attempt telemetry can record the observed alias and
+identifier. For an untagged local selection, the CLI uses the `:latest` tag.
+The receipt keeps the configured alias as the requested model and records the
+daemon's registered identifier as the observed model.
+Ollama's documented `clef:cloud` response reports `clef`. When the daemon
+registers `clef:27b`, that alias reply leaves the Decision incomplete with
+`invalid_response`. Attempt telemetry can record the observed alias and
 validated usage from a held reply. The Decision receipt requires a successfully
 matched wire identifier. Proof of an immutable serving revision requires
 separate provider evidence. Ollama documents a native alias smoke on synthetic

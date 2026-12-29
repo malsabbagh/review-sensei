@@ -56,6 +56,7 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         response=None,
         run="print(response)",
         patch_inventory=True,
+        show_alias=None,
     ):
         model_row = {"name": model, "model": model}
         if remote_model is not None:
@@ -87,7 +88,7 @@ class OllamaCLIAdapterTests(unittest.TestCase):
             "    print(json.dumps({'argv': args, 'stdin': stdin, 'pid': os.getpid(), 'host': os.environ['OLLAMA_HOST']}), file=out, flush=True)\n"
             "if args == ['--version']:\n"
             f"    print('ollama version is {version}')\n"
-            f"elif args == ['show', {model!r}]:\n"
+            f"elif args in (['show', {model!r}], ['show', {show_alias!r}]):\n"
             f"    print({info!r})\n"
             "elif args[0] == 'run':\n"
             f"    {run}\n"
@@ -393,6 +394,51 @@ class OllamaCLIAdapterTests(unittest.TestCase):
                 (attempt,) = captured.snapshot()
                 self.assertEqual(attempt.observed_model, returned_model)
                 self.assertEqual(work.calls, 1)
+
+    def test_untagged_local_decision_binds_verified_default_tag(self):
+        configured = "decision-example"
+        registered = f"{configured}:latest"
+        for response_model in (registered, configured):
+            with self.subTest(response_model=response_model):
+                self.fake_cli(
+                    model=registered,
+                    show_alias=configured,
+                    capability="decision",
+                    thinking=False,
+                    response=json.dumps(
+                        {
+                            "model": response_model,
+                            "answers": {
+                                "q1": {
+                                    "type": "choice",
+                                    "choice": "supported",
+                                    "probabilities": {
+                                        "supported": 0.8,
+                                        "unsupported": 0.2,
+                                    },
+                                    "confidence": 0.6,
+                                }
+                            },
+                            "usage": {"input_tokens": 23, "output_tokens": 0},
+                        }
+                    ),
+                )
+                provider, request, work = self.decision(configured)
+                request = replace(request, questions=request.questions[:1])
+                encoded = provider.encode_request(request)
+                if response_model == registered:
+                    result = provider.evaluate(request, work)
+                    self.assertEqual(result.requested_model, configured)
+                    self.assertEqual(result.actual_model, registered)
+                else:
+                    with self.assertRaises(DecisionAnswerError):
+                        provider.evaluate(request, work)
+                self.assertEqual(work.calls, 1)
+                capability, run = self.observed()[-2:]
+                self.assertEqual(capability["argv"], ["show", registered])
+                self.assertEqual(run["argv"][:2], ["run", registered])
+                self.assertEqual(run["argv"], json.loads(encoded.body)["argv"])
+                self.assertEqual(encoded.model, configured)
 
     def test_revision_qualified_decision_requires_exact_inventory_model(self):
         selected_model = "decision-example:27b-cloud"
