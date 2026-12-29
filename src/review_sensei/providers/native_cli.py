@@ -7,11 +7,14 @@ import re
 import selectors
 import signal
 import subprocess
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 from time import monotonic
 from typing import Any, cast
 
@@ -35,6 +38,55 @@ _EFFORTS = frozenset({"low", "medium", "high"})
 _MAX_EVENT_FRAMING = 65_536
 _MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024
 _DIGEST_CHUNK_BYTES = 1024 * 1024
+_DIGEST_WORKER_SWITCH = "--_review_sensei_digest_worker"
+_DIGEST_PYTHON_BOOT = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from review_sensei.providers.native_cli import _digest_verifier_main; "
+    "raise SystemExit(_digest_verifier_main(sys.argv[2:]))"
+)
+
+
+def _digest_verifier_main(argv: list[str]) -> int:
+    """Read only the bound executable; never receive a review prompt."""
+    if len(argv) != 5:
+        return 3
+    path, expected, maximum_text, chunk_text, deadline_text = argv
+    try:
+        maximum = int(maximum_text)
+        chunk_size = int(chunk_text)
+        deadline = float(deadline_text)
+    except ValueError:
+        return 3
+    if (
+        re.fullmatch(r"[0-9a-f]{64}", expected) is None
+        or not 0 < maximum <= _MAX_EXECUTABLE_BYTES
+        or not 0 < chunk_size <= _DIGEST_CHUNK_BYTES
+        or not isfinite(deadline)
+    ):
+        return 3
+    if deadline <= monotonic():
+        return 4
+    digest = sha256()
+    count = 0
+    try:
+        with open(path, "rb") as stream:
+            if os.fstat(stream.fileno()).st_size > maximum:
+                return 2
+            while True:
+                if deadline <= monotonic():
+                    return 4
+                chunk = stream.read(chunk_size)
+                if not chunk:
+                    break
+                count += len(chunk)
+                if count > maximum:
+                    return 2
+                digest.update(chunk)
+    except OSError:
+        return 3
+    if deadline <= monotonic():
+        return 4
+    return 0 if digest.hexdigest() == expected else 1
 
 
 def native_cli_endpoint(backend: str) -> str:
@@ -166,32 +218,64 @@ class NativeCLIBinding:
         return values
 
     def check_digest(self, deadline: float) -> None:
-        digest = sha256()
-        count = 0
-        try:
-            with self.executable.open("rb") as stream:
-                if os.fstat(stream.fileno()).st_size > _MAX_EXECUTABLE_BYTES:
-                    raise ProviderError("native CLI executable exceeded its size limit")
-                while True:
-                    if deadline <= monotonic():
-                        raise ProviderError("native CLI time allowance was exhausted")
-                    chunk = stream.read(_DIGEST_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    count += len(chunk)
-                    if count > _MAX_EXECUTABLE_BYTES:
-                        raise ProviderError(
-                            "native CLI executable exceeded its size limit"
-                        )
-                    digest.update(chunk)
-        except OSError as exc:
-            raise ProviderError("native CLI executable is unavailable") from exc
         if deadline <= monotonic():
             raise ProviderError("native CLI time allowance was exhausted")
-        if digest.hexdigest() != self.sha256:
+        operands = (
+            os.fspath(self.executable),
+            self.sha256,
+            str(_MAX_EXECUTABLE_BYTES),
+            str(_DIGEST_CHUNK_BYTES),
+            repr(deadline),
+        )
+        command: tuple[str, ...]
+        if getattr(sys, "frozen", False):
+            command = (sys.executable, _DIGEST_WORKER_SWITCH, *operands)
+        else:
+            command = (
+                sys.executable,
+                "-I",
+                "-c",
+                _DIGEST_PYTHON_BOOT,
+                os.fspath(Path(__file__).parents[2]),
+                *operands,
+            )
+        try:
+            verifier = subprocess.Popen(
+                command,
+                env={"PATH": os.defpath},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            raise ProviderError("native CLI executable is unavailable") from exc
+        try:
+            code = verifier.wait(timeout=max(0.0, deadline - monotonic()))
+        except subprocess.TimeoutExpired:
+            raise ProviderError("native CLI time allowance was exhausted")
+        finally:
+            if verifier.returncode is None:
+                verifier.kill()
+                # A kernel-stalled read may defer SIGKILL. Keep an owned
+                # waiter until it exits without holding the review caller.
+                reaper = Thread(
+                    target=verifier.wait,
+                    name="review-sensei-native-digest-reaper",
+                    daemon=True,
+                )
+                reaper.start()
+                reaper.join(timeout=0.2)
+        if code == 0:
+            return
+        if code == 1:
             raise ProviderError(
                 "native CLI executable does not match the pinned digest"
             )
+        if code == 2:
+            raise ProviderError("native CLI executable exceeded its size limit")
+        if code == 4:
+            raise ProviderError("native CLI time allowance was exhausted")
+        raise ProviderError("native CLI executable is unavailable")
 
 
 def _execute(

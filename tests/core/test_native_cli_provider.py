@@ -589,6 +589,83 @@ def test_native_executable_admission_limits_do_not_launch_even_version_probe(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_executable_stalled_open_respects_deadline(tmp_path, monkeypatch):
+    from time import monotonic
+
+    binding, log, model, effort = _binding(tmp_path, monkeypatch, "codex")
+    stalled = tmp_path / "stalled-executable"
+    os.mkfifo(stalled)
+    binding = replace(binding, executable=stalled)
+    provider = NativeCLIProvider(
+        name="codex",
+        model=model,
+        reasoning_effort=effort,
+        timeout_seconds=1,
+        binding=binding,
+    )
+    started = []
+    original_popen = subprocess.Popen
+
+    def record_verifier(*args, **kwargs):
+        process = original_popen(*args, **kwargs)
+        started.append(process)
+        return process
+
+    monkeypatch.setattr(native_cli.subprocess, "Popen", record_verifier)
+    before = monotonic()
+    with pytest.raises(ProviderError, match="time allowance was exhausted"):
+        provider.complete(ProviderRequest("Synthetic review", model=model))
+    assert monotonic() - before < 4
+    assert len(started) == 1
+    assert started[0].returncode is not None
+    assert not log.exists()
+    assert not log.with_suffix(".probes").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_executable_deferred_kill_keeps_a_background_reaper(
+    tmp_path, monkeypatch
+):
+    from threading import Event
+    from time import monotonic
+
+    binding, _, _, _ = _binding(tmp_path, monkeypatch, "codex")
+    released = Event()
+    reaped = Event()
+
+    class DeferredVerifier:
+        returncode = None
+        killed = False
+        waits = 0
+
+        def wait(self, timeout=None):
+            self.waits += 1
+            if self.waits == 1:
+                raise subprocess.TimeoutExpired("digest verifier", timeout)
+            released.wait()
+            self.returncode = -signal.SIGKILL
+            reaped.set()
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+
+    verifier = DeferredVerifier()
+    monkeypatch.setattr(native_cli.subprocess, "Popen", lambda *a, **kw: verifier)
+    try:
+        started = monotonic()
+        with pytest.raises(ProviderError, match="time allowance was exhausted"):
+            binding.check_digest(monotonic() + 1)
+        assert monotonic() - started < 2
+        assert verifier.killed
+        assert verifier.waits == 2
+        assert not reaped.is_set()
+    finally:
+        released.set()
+        assert reaped.wait(2), "digest verifier reaper did not finish"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
 def test_oversized_native_answer_preserves_reported_usage(tmp_path, monkeypatch):
     from review_sensei.provider_usage import (
         admit_provider_usage,
