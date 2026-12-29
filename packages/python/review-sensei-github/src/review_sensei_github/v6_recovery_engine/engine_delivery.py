@@ -854,7 +854,9 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             request.operation_id,
             inline_allowed=lambda: (
                 bool(snapshots)
-                and self._usage_scan_can_fit(snapshots[0].issue_comment_count, 1)
+                and self._usage_scan_can_fit(
+                    snapshots[0].issue_comment_count + self.mutation_bound.max_writes
+                )
             ),
         )
         token = usage_journal.set(journal)
@@ -910,16 +912,12 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             request.defer_usage_overflow(outcome.operation_id, flush)
         return replace(outcome, provider_usage=summary())
 
-    def _usage_scan_can_fit(self, scanned_comments: int, added_comments: int) -> bool:
-        # Attempted writes conservatively bound new comments since the scan.
-        comments = (
-            scanned_comments + self.mutation_bound.writes_attempted + added_comments
-        )
+    def _usage_scan_can_fit(self, comment_count: int) -> bool:
         quota = self.client.workflow_quota
         remaining = quota.remaining
         if remaining is None:
             remaining = quota.limit - quota.observed_requests
-        return rest_scan_request_bound(comments) <= min(quota.limit, remaining)
+        return rest_scan_request_bound(comment_count) <= min(quota.limit, remaining)
 
     def _flush_usage_overflow(
         self,
@@ -1003,7 +1001,9 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 continue
             if retained + 2 > REST_PAGE_SIZE:
                 return
-            if not self._usage_scan_can_fit(scanned_comments, 2):
+            # After publication the attempted writes bound new comments.
+            comment_count = scanned_comments + self.mutation_bound.writes_attempted + 2
+            if not self._usage_scan_can_fit(comment_count):
                 return
             intent = journal.subject.append_intent(line)
             if intent is None:

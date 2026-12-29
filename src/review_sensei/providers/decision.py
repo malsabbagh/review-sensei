@@ -174,7 +174,7 @@ class _DecisionHTTP:
             value = strict_json(raw)
         except ReviewInputError as exc:
             raise DecisionAnswerError(DecisionReason.INVALID_RESPONSE) from exc
-        if isinstance(value, dict) and "error" not in value:
+        if isinstance(value, dict):
             usage = value.get("usage")
             fields = usage if isinstance(usage, dict) else {}
             input_details = fields.get("input_tokens_details")

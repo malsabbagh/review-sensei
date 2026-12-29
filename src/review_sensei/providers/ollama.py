@@ -365,7 +365,7 @@ class OllamaProvider:
             raise ProviderError("Ollama returned invalid JSON") from exc
 
         tokens = ollama_token_usage(data)
-        if isinstance(data, dict) and "error" not in data:
+        if isinstance(data, dict):
             try:
                 host = urlsplit(encoded.endpoint).hostname
             except ValueError:
@@ -383,6 +383,8 @@ class OllamaProvider:
                 provider=observed_provider,
                 tokens=tokens,
             )
+            if data.get("error") is not None:
+                raise ProviderError("Ollama response reported an error")
 
         _validate_completion(
             data,

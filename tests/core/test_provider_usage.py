@@ -322,9 +322,39 @@ def test_native_decision_distinguishes_http_rejection_from_timeout(
     assert row.tokens is None and row.charge is None
 
 
-def test_native_decision_retains_receipt_when_outer_json_is_invalid():
+def test_ollama_error_envelope_keeps_reported_usage():
+    wire = Wire(
+        {
+            "model": "fixture:1",
+            "error": "fixture details",
+            "prompt_eval_count": 11,
+            "eval_count": 3,
+        }
+    )
+    with (
+        capture_provider_usage() as scope,
+        pytest.raises(ProviderError, match="Ollama response reported an error"),
+    ):
+        dispatch_primary(
+            ollama("fixture:1", wire), ProviderRequest("synthetic"), tracker()
+        )
+    (row,) = scope.snapshot()
+    assert row.state == "response_received"
+    assert row.token_counts()["prompt_tokens"] == 11
+    assert row.token_counts()["completion_tokens"] == 3
+    assert row.charge is None
+
+
+@pytest.mark.parametrize(
+    ("raw", "prompt_tokens"),
+    [
+        (b"{malformed", None),
+        (b'{"error":"fixture","prompt_eval_count":12,"eval_count":4}', 12),
+    ],
+)
+def test_native_decision_retains_receipt_when_outer_json_is_invalid(raw, prompt_tokens):
     config = settings()
-    wire = Wire(raw=b"{malformed")
+    wire = Wire(raw=raw)
     provider = OllamaDecisionProvider(config, opener=wire)
     work = DecisionExecution(tracker(), config, 8)
     with (
@@ -335,7 +365,8 @@ def test_native_decision_retains_receipt_when_outer_json_is_invalid():
     assert len(wire.requests) == work.calls == 1
     (row,) = scope.snapshot()
     assert (row.state, row.dispatched_at_ms) == ("response_received", 123_000)
-    assert row.tokens is None and row.charge is None
+    assert row.token_counts()["prompt_tokens"] == prompt_tokens
+    assert row.charge is None
 
 
 @pytest.mark.parametrize(

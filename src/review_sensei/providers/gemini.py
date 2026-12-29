@@ -250,7 +250,7 @@ class GeminiProvider:
         )
         try:
             value = strict_json(raw)
-            if not isinstance(value, dict) or "error" in value:
+            if not isinstance(value, dict):
                 raise ProviderError("Gemini review response is invalid")
             observed = value.get("modelVersion")
             usage = value.get("usageMetadata")
@@ -271,6 +271,8 @@ class GeminiProvider:
                 provider=self.name,
                 tokens=tokens,
             )
+            if "error" in value:
+                raise ProviderError("Gemini review response is invalid")
             text = _review_text(value)
             if observed is not None and (
                 not valid_gemini_model(observed)

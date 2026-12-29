@@ -85,7 +85,7 @@ class GeminiDecisionProvider:
 
         raw = execution.execute(encoded.body.decode("utf-8"), send)
         value = strict_json(raw)
-        if isinstance(value, dict) and "error" not in value:
+        if isinstance(value, dict):
             reported = value.get("usage")
             fields = reported if isinstance(reported, dict) else {}
             report_provider_usage(

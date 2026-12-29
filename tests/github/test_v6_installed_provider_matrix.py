@@ -1349,6 +1349,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             "unbound_part",
             "capacity_exhausted",
             "adaptive_read_budget_exhausted",
+            "inline_growth_reserved",
         ):
             with (
                 self.subTest(mode=mode),
@@ -1385,6 +1386,10 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 unavailable_reads = []
                 replay_small_pages = False
                 replay_page_sizes = set()
+                read_limit = {
+                    "adaptive_read_budget_exhausted": "4",
+                    "inline_growth_reserved": "100",
+                }.get(mode)
 
                 def handle_read(call):
                     issue_comments = (
@@ -1412,14 +1417,11 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                             intent_readbacks.append(intent_attempts[-1] in owned)
                         if usage_attempts:
                             usage_readbacks.append(usage_attempts[-1] in owned)
-                        if (
-                            mode == "adaptive_read_budget_exhausted"
-                            and not replay_small_pages
-                        ):
+                        if read_limit is not None and not replay_small_pages:
                             headers = {
                                 **headers,
-                                "X-RateLimit-Limit": "4",
-                                "X-RateLimit-Remaining": "4",
+                                "X-RateLimit-Limit": read_limit,
+                                "X-RateLimit-Remaining": read_limit,
                             }
                     return status, headers, payload
 
@@ -1478,9 +1480,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 with (
                     patch(
                         "review_sensei_github.v6_provider_usage.MAX_MARKER_ENCODED_BYTES",
-                        MAX_MARKER_ENCODED_BYTES
-                        if mode == "adaptive_read_budget_exhausted"
-                        else 900,
+                        MAX_MARKER_ENCODED_BYTES if read_limit is not None else 900,
                     ),
                     patch(
                         "review_sensei_github.v6_recovery_engine.engine_delivery.REST_PAGE_SIZE",
@@ -1516,6 +1516,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     "lost_response",
                     "lost_intent_response",
                     "unbound_part",
+                    "inline_growth_reserved",
                 )
                 first_usage = first["provider_usage"]
                 self.assertIs(first_usage["dispatch_inventory_complete"], retained)
@@ -1547,7 +1548,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                         [c["body"] for c in h.pr.comments if line in c["body"]], [line]
                     )
                     readback_unavailable = False
-                replay_small_pages = mode == "adaptive_read_budget_exhausted"
+                replay_small_pages = read_limit is not None
                 rc, replay = self.invoke_v6(
                     h, "pull_request", run_id=5003, plan_sha=plan["plan_sha"]
                 )

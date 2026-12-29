@@ -43,8 +43,9 @@ must follow the source and then the intent in the App-authored comment history.
 Standalone reporting comments across all heads are limited to one existing
 REST comment page per PR. Before attaching or appending usage, the writer
 checks that the workflow read quota can cover the comment scan through every
-adaptive page size. The reader verifies cross-operation adoption against the
-retained coverage available when the destination plan was posted. The source,
+adaptive page size. Inline admission includes the existing maximum mutation
+allowance for the operation. The reader verifies cross-operation adoption
+against the retained coverage available when the destination plan was posted. The source,
 window, intent and outcome must appear in order. Any source partitions must
 already exist when the destination plan is posted. For same-operation packets,
 the source and its partitions must predate the intent, which precedes the outcome.
