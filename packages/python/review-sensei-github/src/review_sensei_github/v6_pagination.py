@@ -31,7 +31,8 @@ from .v6_recovery_ledger import (
 from .v6_transport import DualCredentialGitHubClient, DualCredentialResponse
 
 _SORTABLE_ASC_ENDPOINTS = frozenset({"pr_issue_comments", "pr_review_comments"})
-_ADAPTIVE_PAGE_SIZES: tuple[int, ...] = (100, 12, 5, 1)
+REST_PAGE_SIZE = 100
+_ADAPTIVE_PAGE_SIZES: tuple[int, ...] = (REST_PAGE_SIZE, 12, 5, 1)
 
 
 class RecoveryStalledError(ReviewInputError):
@@ -389,7 +390,7 @@ def _normalize_and_validate_rest_path(raw_path_or_url: str, *, endpoint_id: str)
     return urlunsplit(("", "", path, rebuilt_query, ""))
 
 
-def _extract_per_page(path_or_url: str, *, default: int = 100) -> int:
+def _extract_per_page(path_or_url: str, *, default: int = REST_PAGE_SIZE) -> int:
     """Return parsed positive integer ``per_page`` query parameter or ``default``."""
 
     parts = urlsplit(path_or_url)
@@ -666,7 +667,7 @@ class StabilityVerifiedPaginator:
                     now_epoch=now_epoch,
                 )
             except (GitHubResponseTooLargeError, GitHubHTTPResponseTooLargeError):
-                current_per_page = _extract_per_page(next_path, default=100)
+                current_per_page = _extract_per_page(next_path)
                 smaller_per_page = _next_smaller_per_page(current_per_page)
                 if smaller_per_page is None:
                     raise

@@ -96,6 +96,16 @@ def source_digest(record: V6LedgerRecord) -> str:
     return canonical_sha256(record_to_dict(record))
 
 
+def adoption_digest(outcome: V6LedgerRecord, origin: V6LedgerRecord) -> str:
+    return canonical_sha256(
+        {
+            "kind": "deferred-provider-usage-adoption-v1",
+            "outcome": source_digest(outcome),
+            "origin": source_digest(origin),
+        }
+    )
+
+
 def _identifier(raw: object, maximum: int) -> str | None:
     ident = usage_identifier(raw, maximum)
     return ident if ident is not None and redact_secrets(ident) == ident else None
@@ -243,7 +253,11 @@ class UsageSubject:
     head: str
 
     def parts(
-        self, source: str, rows: Sequence[ProviderUsageObservation]
+        self,
+        source: str,
+        rows: Sequence[ProviderUsageObservation],
+        *,
+        adoption: str | None = None,
     ) -> tuple[str, ...]:
         payload = [_row_doc(row) for row in rows]
         total_parts = (len(payload) + ROWS_PER_PART - 1) // ROWS_PER_PART
@@ -256,6 +270,8 @@ class UsageSubject:
             "parts": total_parts,
             "digest": canonical_sha256(payload),
         }
+        if adoption is not None:
+            doc["adoption"] = adoption
         markers = []
         for index in range(total_parts):
             start = index * ROWS_PER_PART
@@ -281,7 +297,15 @@ class UsageSubject:
             return None
         try:
             doc = strict_json(matched[2])
-            if not isinstance(doc, dict) or set(doc) != _PART_FIELDS:
+            if not isinstance(doc, dict) or set(doc) not in (
+                _PART_FIELDS,
+                _PART_FIELDS | {"adoption"},
+            ):
+                return None
+            adoption = doc.get("adoption")
+            if "adoption" in doc and (
+                not isinstance(adoption, str) or not _SHA.fullmatch(adoption)
+            ):
                 return None
             if (
                 type(doc["repository_id"]) is not int
@@ -320,6 +344,7 @@ class UsageSubject:
             doc["part"],
             doc["parts"],
             tuple(valid),
+            adoption,
         )
 
     def append_intent(self, line: str) -> str | None:
@@ -354,6 +379,7 @@ class _Part:
     index: int
     parts: int
     rows: tuple[ProviderUsageObservation, ...]
+    adoption: str | None
 
 
 @dataclass
@@ -395,8 +421,9 @@ class UsageJournal:
         rows: Sequence[ProviderUsageObservation],
         *,
         keep_body: bool = False,
+        adoption: str | None = None,
     ) -> tuple[str, tuple[str, ...]]:
-        parts = self.subject.parts(source_digest(record), rows)
+        parts = self.subject.parts(source_digest(record), rows, adoption=adoption)
         if keep_body:
             return body, parts
         overflow = []
@@ -431,6 +458,10 @@ class UsageJournal:
         for line in self.lines:
             part = self.subject.parse(line)
             if part is not None:
+                source = sources.get(part.source)
+                if source is not None and part.adoption != source.adoption:
+                    unbound.add(part.source)
+                    continue
                 identity = (part.source, part.index, part.parts, canonical_sha256(line))
                 if part.source in self.inline_sources.get(line, ()) or (
                     line in self.standalone and identity in intended
@@ -498,6 +529,7 @@ class UsageSource:
     operation: str
     identity: tuple[str | int, ...]
     expected: int | None = field(compare=False)
+    adoption: str | None = field(default=None, compare=False)
 
 
 @dataclass

@@ -438,7 +438,7 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "wrong-receipt",
         "wrong-batch",
         "different-packet",
-        "adopted-origin",
+        "unproven-adoption-window",
         "unrelated-operation",
     ],
 )
@@ -453,7 +453,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
     packed, parts = _partition_batch_output(s, output)
     op = output.operation_id
     plans = (s.plan,)
-    if case in ("adopted-origin", "unrelated-operation"):
+    if case in ("unproven-adoption-window", "unrelated-operation"):
         op = op.removesuffix(":7001") + ":7002"
         plans = (*plans, replace(s.plan, operation_id=op, record_id=f"batch-plan:{op}"))
     prefix = deferred_decision_prefix(op)
@@ -475,7 +475,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         ),
     }
     windows = ()
-    if case == "adopted-origin":
+    if case == "unproven-adoption-window":
         windows = (
             ReassessmentPartRecord(
                 record_id=f"{prefix}window:{batch}",
@@ -547,7 +547,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         repository=f"{s.request.owner}/{s.request.repo}",
         expected_app_id=s.request.expected_app_id,
     )
-    complete = case in ("complete", "same-run", "adopted-origin")
+    complete = case in ("complete", "same-run")
     assert result["dispatch_inventory_complete"] is complete
     assert result["dispatched_attempts"] == (2 if complete else 1)
     assert result["tokens"]["prompt_tokens"]["known_subtotal"] == (

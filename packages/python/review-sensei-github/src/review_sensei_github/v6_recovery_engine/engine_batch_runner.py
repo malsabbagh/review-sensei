@@ -70,6 +70,7 @@ from ..v6_pagination import (
     NoProgressGuard,
     PaginatedRecord,
 )
+from ..v6_provider_usage import adoption_digest
 from ..v6_recovery_ledger import (
     INVENTORY_FAILURE,
     MAX_MARKER_ENCODED_BYTES,
@@ -3117,15 +3118,38 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         diagnostic="v6_mutation_sanity_bound_exceeded",
                     )
                 try:
+                    usage_rows = (
+                        take_provider_usage()
+                        if part_rec.part_payload.get("kind") == "outcome"
+                        else ()
+                    )
+                    adoption = None
+                    if (
+                        usage_rows
+                        and scoped_request.review_remaining
+                        and part_rec.operation_id == scoped_request.operation_id
+                    ):
+                        batch_id = part_rec.part_payload.get("originating_batch_id")
+                        origin = (
+                            outputs_by_id.get(batch_id)
+                            if isinstance(batch_id, str)
+                            else None
+                        )
+                        if (
+                            origin is not None
+                            and origin.operation_id != part_rec.operation_id
+                            and verified_output_plans.get(origin.operation_id)
+                            == origin.plan_sha256
+                        ):
+                            adoption = adoption_digest(part_rec, origin)
                     pcid = self._post_ledger_marker_with_rescan(
                         request=scoped_request,
                         guard=guard,
                         prior_hint=prior_hint,
                         record=part_rec,
                         effect_kind_label="deferred_decision_part",
-                        usage_rows=take_provider_usage()
-                        if part_rec.part_payload.get("kind") == "outcome"
-                        else (),
+                        usage_rows=usage_rows,
+                        usage_adoption=adoption,
                         find_existing_cid=lambda snap: (
                             snap.comment_ids_by_record_id.get(part_rec.record_id)
                         ),

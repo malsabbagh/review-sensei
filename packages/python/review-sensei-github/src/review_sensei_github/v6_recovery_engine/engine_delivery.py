@@ -24,10 +24,13 @@ from ..v6_fresh_analysis import (
     V6FreshAnalysisError,
 )
 from ..v6_pagination import (
+    REST_PAGE_SIZE,
     NoProgressGuard,
     PaginatedRecord,
 )
 from ..v6_provider_usage import (
+    USAGE_APPEND_PREFIX,
+    USAGE_PREFIX,
     UsageJournal,
     UsageSubject,
     usage_journal,
@@ -875,10 +878,19 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             )
 
         def flush() -> Mapping[str, Any]:
-            if snapshots:
-                for body in snapshots[0].usage_comment_bodies:
-                    journal.read_body(body)
-            self._flush_usage_overflow(request, guard, journal)
+            if not snapshots:
+                return summary()
+            bodies = snapshots[0].usage_comment_bodies
+            for body in bodies:
+                journal.read_body(body)
+            # The initial owned scan includes all heads on this PR. Bound its
+            # retained supplemental inventory to one ordinary REST page.
+            retained = sum(
+                "\n" not in body
+                and body.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX))
+                for body in bodies
+            )
+            self._flush_usage_overflow(request, guard, journal, retained=retained)
             return summary()
 
         if journal.overflow and request.has_active_write_lease:
@@ -892,6 +904,8 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         request: RecoveryRequest,
         guard: NoProgressGuard,
         journal: UsageJournal,
+        *,
+        retained: int,
     ) -> None:
         """Settle optional usage appends without changing publication recovery."""
         path = f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
@@ -957,6 +971,8 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         for line in dict.fromkeys(journal.overflow):
             if line in journal.lines:
                 continue
+            if retained + 2 > REST_PAGE_SIZE:
+                return
             intent = journal.subject.append_intent(line)
             if intent is None:
                 continue
@@ -970,6 +986,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 # An unsettled reporting append leaves its source incomplete.
                 return
             journal.read_body(line)
+            retained += 2
 
     def _recover_and_publish(
         self,

@@ -16,6 +16,7 @@ from ..v6_provider_pricing import ProviderRateTable
 from ..v6_provider_usage import (
     UsageJournal,
     UsageSource,
+    adoption_digest,
     source_digest,
     summarize_usage,
 )
@@ -36,7 +37,6 @@ from ..v6_recovery_ledger import (
 from .batch_planning import _read_partitioned_batch_output_for_plan
 from .ledger_window import (
     _CollectedLedger,
-    _plan_content_sha256,
     _summarize_operation_provider_calls,
 )
 from .models import _MENTION_EFFECT
@@ -294,35 +294,6 @@ def _read_usage_summary(
         return partitioned_origins[output.record_id]
 
     parts = unique_records("assessment_parts")
-    output_batches = {
-        (out.operation_id, out.batch_id) for out in canonical_outputs.values()
-    }
-
-    def eligible_origin(
-        operation_id: str, output: BatchOutputRecord, commitment: str
-    ) -> bool:
-        if operation_id == output.operation_id:
-            return True
-        # Adoption requires a separate durable window for this same output and
-        # an identical plan. A different operation's batch is not a fallback.
-        window = parts.get(
-            f"{deferred_decision_prefix(operation_id)}window:{output.batch_id}"
-        )
-        operation_plan = verified_plans.get(operation_id)
-        return bool(
-            window is not None
-            and window.operation_id == operation_id
-            and window.part_payload.get("kind") == "window"
-            and window.part_payload.get("originating_batch_id") == output.batch_id
-            and window.part_payload.get("originating_output_record_id")
-            == output.record_id
-            and window.part_payload.get("originating_output_sha256") == commitment
-            and (operation_id, output.batch_id) not in output_batches
-            and operation_plan is not None
-            and _plan_content_sha256(operation_plan[0])
-            == _plan_content_sha256(verified_plans[output.operation_id][0])
-        )
-
     for record in parts.values():
         payload = record.part_payload
         op = record.operation_id
@@ -361,11 +332,17 @@ def _read_usage_summary(
                 or type(calls) is not int
                 or calls < 0
                 or origin_sha != verify_origin(origin)
-                or not eligible_origin(op, origin, origin_sha)
             ):
                 conflicted.add(op)
                 continue
-            sources[digest] = UsageSource(op, ("packet", intent.record_id), calls)
+            sources[digest] = UsageSource(
+                op,
+                ("packet", intent.record_id),
+                calls,
+                adoption=adoption_digest(record, origin)
+                if origin.operation_id != op
+                else None,
+            )
         elif (
             record.record_id.startswith(PartJournal.prefix(op))
             and "response_bytes" in payload

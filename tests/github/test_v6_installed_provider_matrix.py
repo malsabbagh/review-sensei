@@ -21,7 +21,11 @@ from urllib.error import HTTPError
 from urllib.response import addinfourl
 
 from review_sensei_github import v6_pilot_runner
-from review_sensei_github.v6_provider_usage import USAGE_APPEND_PREFIX, USAGE_PREFIX
+from review_sensei_github.v6_provider_usage import (
+    USAGE_APPEND_PREFIX,
+    USAGE_PREFIX,
+    UsageSubject,
+)
 from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
     BatchOutputRecord,
@@ -38,6 +42,7 @@ from review_sensei_github.v6_workflow_event import plan_workflow
 from review_sensei.configuration import ConfigurationError, parse_configuration_text
 from review_sensei.errors import ReviewInputError
 from review_sensei.hosted import plan_hosted_execution
+from review_sensei.provider_usage import ProviderUsageObservation
 from review_sensei.providers.gemini import GEMINI_BASE_URL
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
@@ -1316,6 +1321,20 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             )
 
     def test_usage_overflow_follows_publication_and_replays_without_new_spend(self):
+        def with_usage(_request, body, _prompt):
+            return framed_response(
+                json.dumps(
+                    {
+                        "model": body["model"],
+                        "response": '{"summary":"Fixture","comments":[]}',
+                        "done": True,
+                        "done_reason": "stop",
+                        "prompt_eval_count": 23,
+                        "eval_count": 7,
+                    }
+                ).encode()
+            )
+
         for mode in (
             "retained",
             "refused",
@@ -1323,11 +1342,32 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             "usage_not_committed",
             "lost_intent_response",
             "intent_not_committed",
+            "capacity_exhausted",
         ):
             with (
                 self.subTest(mode=mode),
-                self.matrix_fixture() as (h, requests),
+                self.matrix_fixture(on_provider_prompt=with_usage) as (h, requests),
             ):
+                if mode == "capacity_exhausted":
+                    prior = UsageSubject(REPO_ID, PR_NUMBER, HEAD_B)
+                    (part,) = prior.parts(
+                        "f" * 64,
+                        (
+                            ProviderUsageObservation(
+                                1,
+                                "primary",
+                                "initial",
+                                "response_received",
+                                "fixture",
+                                "m1",
+                                100,
+                            ),
+                        ),
+                    )
+                    previous_intent = prior.append_intent(part)
+                    self.assertIsNotNone(previous_intent)
+                    h.pr.add_comment(previous_intent, is_app=True)
+                    h.pr.add_comment(part, is_app=True)
                 original = h.pr.handle_app
                 original_read = h.pr.handle_wf
                 state_on_usage_write = []
@@ -1401,19 +1441,31 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 plan = self.plan_event(h, "pull_request")
                 # Exercise ancillary storage while keeping the canonical GitHub
                 # comment bound and ordinary publication flow intact.
-                with patch(
-                    "review_sensei_github.v6_provider_usage.MAX_MARKER_ENCODED_BYTES",
-                    900,
+                with (
+                    patch(
+                        "review_sensei_github.v6_provider_usage.MAX_MARKER_ENCODED_BYTES",
+                        900,
+                    ),
+                    patch(
+                        "review_sensei_github.v6_recovery_engine.engine_delivery.REST_PAGE_SIZE",
+                        2,
+                    ),
                 ):
                     rc, first = self.invoke_v6(
                         h, "pull_request", run_id=5002, plan_sha=plan["plan_sha"]
                     )
                 self.assertEqual(rc, 0, first)
-                expected_posts = int(mode != "intent_not_committed")
+                expected_posts = int(
+                    mode not in ("intent_not_committed", "capacity_exhausted")
+                )
+                expected_intents = int(mode != "capacity_exhausted")
+                self.assertEqual(
+                    [r["state"] for r in h.pr.reviews], ["COMMENTED", "APPROVED"]
+                )
                 self.assertEqual(
                     state_on_usage_write, [["COMMENTED", "APPROVED"]] * expected_posts
                 )
-                self.assertEqual(len(intent_attempts), 1)
+                self.assertEqual(len(intent_attempts), expected_intents)
                 if mode == "intent_not_committed":
                     self.assertTrue(intent_readbacks)
                     self.assertFalse(any(intent_readbacks))
@@ -1421,14 +1473,19 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     self.assertTrue(usage_readbacks)
                     self.assertIs(any(usage_readbacks), mode == "lost_response")
                 self.assertEqual(len(requests), 1)
-                retained = mode not in (
-                    "refused",
-                    "intent_not_committed",
-                    "usage_not_committed",
-                )
+                retained = mode in ("retained", "lost_response", "lost_intent_response")
                 first_usage = first["provider_usage"]
                 self.assertIs(first_usage["dispatch_inventory_complete"], retained)
                 self.assertEqual(first_usage["dispatched_attempts"], int(retained))
+                for field, count in (("prompt_tokens", 23), ("completion_tokens", 7)):
+                    self.assertEqual(
+                        first_usage["tokens"][field]["complete_total"],
+                        count if retained else None,
+                    )
+                    self.assertEqual(
+                        first_usage["tokens"][field]["known_subtotal"],
+                        count if retained else None,
+                    )
 
                 rc, replay = self.invoke_v6(
                     h, "pull_request", run_id=5003, plan_sha=plan["plan_sha"]
@@ -1437,7 +1494,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(replay["provider_usage"], first_usage)
                 self.assertEqual(len(state_on_usage_write), expected_posts)
-                self.assertEqual(len(intent_attempts), 1)
+                self.assertEqual(len(intent_attempts), expected_intents)
 
     def test_usage_keeps_the_unknown_first_transport_attempt(self):
         attempts = 0
