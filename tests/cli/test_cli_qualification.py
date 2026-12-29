@@ -57,11 +57,13 @@ class CanonicalDiagnosticsTests(unittest.TestCase):
         models = {
             "local-ollama": "qwen3.5:4b",
             "cloud-ollama": "deepseek-v4.1-flash:cloud",
+            "ollama-cli": "synthetic-review:latest",
             "openrouter": "deepseek/deepseek-v4.1-flash",
             "openai": "gpt-4o-mini",
             "openai-compatible": "gpt-4o-mini",
             "gemini": "gemini-3.8-flash",
         }
+        self.assertCountEqual(backends, models)
         for command in ("doctor", "plan"):
             for file_backend in backends:
                 for override in backends:

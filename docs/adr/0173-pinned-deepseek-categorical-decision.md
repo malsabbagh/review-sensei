@@ -1,6 +1,7 @@
 # ADR 0173 — Pinned DeepSeek categorical Decision
 
-- Status: Proposed
+- Status: Superseded
+- Superseded by [ADR 0174](0174-configurable-ollama-cli-routing.md).
 - Date: 2026-12-29
 - Reviewers: ReviewSensei maintainers
 - Related issue: [#931](https://github.com/malsabbagh/review-sensei/issues/931)

@@ -370,10 +370,15 @@ def provider_work_identity(provider: ReviewProvider) -> str:
         identity["stage_limits"] = operational.identity()
     if (effort := getattr(provider, "reasoning_effort", None)) is not None:
         identity["reasoning_effort"] = effort
+    if (transport := getattr(provider, "transport_identity", None)) is not None:
+        identity["transport"] = transport
     contract = getattr(provider, "completion_contract", None)
     if contract is not None:
         identity["completion_contract"] = contract
         identity["endpoint"] = getattr(provider, "endpoint", None)
+    completion = getattr(provider, "provider_completion", None)
+    if completion == "unqualified":
+        identity["provider_completion"] = completion
     return evidence_digest(identity)
 
 

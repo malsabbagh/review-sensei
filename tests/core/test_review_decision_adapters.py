@@ -11,11 +11,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler
 
-from review_sensei.decision_configuration import (
-    DEEPSEEK_CLOUD_CHOICE,
-    DEEPSEEK_CLOUD_PIN,
-    DecisionConfiguration,
-)
+from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.decision_diagnostics import DecisionAnswerError, DecisionReason
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError, ReviewInputError
@@ -38,6 +34,13 @@ from review_sensei.request_packing import _attempt
 from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
+)
+
+HTTP_DECISION_ADAPTERS = (
+    ("ollama", "local-small:1", decision.OllamaDecisionProvider),
+    ("cloud-ollama", "clef", decision.OllamaCloudDecisionProvider),
+    ("openrouter", "typesafe/jev-1.13", decision.OpenRouterDecisionProvider),
+    ("openai", "gpt-6-luna", decision.OpenAIDecisionProvider),
 )
 
 
@@ -159,12 +162,7 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
     def test_preflight_serializer_matches_metered_wire_on_every_builtin_http_route(
         self,
     ):
-        for name, model, cls in (
-            ("ollama", "local-small:1", decision.OllamaDecisionProvider),
-            ("cloud-ollama", "clef", decision.OllamaCloudDecisionProvider),
-            ("openrouter", "typesafe/jev-1.13", decision.OpenRouterDecisionProvider),
-            ("openai", "gpt-6-luna", decision.OpenAIDecisionProvider),
-        ):
+        for name, model, cls in HTTP_DECISION_ADAPTERS:
             with self.subTest(provider=name):
                 remote = (
                     {"allow_remote": True, "api_key_env": "DECISION_TEST_KEY"}
@@ -395,18 +393,63 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                     self.assertEqual(execution.tracker.provider_calls, 1)
 
     def test_request_binding_refuses_before_dispatch(self):
-        for provider in ("ollama", "openrouter"):
-            configuration = settings(provider)
-            for changes in ({"provider": "other"}, {"model": "other-model"}):
-                with self.subTest(provider=provider, changes=changes):
-                    wire = Wire(response_for(configuration))
+        for name, model, cls in HTTP_DECISION_ADAPTERS:
+            remote = name != "ollama"
+            configuration = settings(
+                name,
+                model=model,
+                allow_remote=remote,
+                api_key_env="DECISION_TEST_KEY" if remote else None,
+            )
+            wire = Wire(raw=b"{}")
+            adapter = cls(
+                configuration, opener=wire, key="synthetic-key" if remote else None
+            )
+            for changes in (
+                {"provider": "other"},
+                {"model": "other-model"},
+                {"provider": "other", "model": "other-model"},
+            ):
+                with self.subTest(provider=name, changes=changes):
+                    invalid_request = replace(request_for(configuration), **changes)
                     execution = self.execution(configuration)
-                    with self.assertRaises(ReviewInputError):
-                        self.adapter(configuration, wire).evaluate(
-                            replace(request_for(configuration), **changes), execution
-                        )
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "adapter identity conflicts"
+                    ):
+                        adapter.encode_request(invalid_request)
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "adapter identity conflicts"
+                    ):
+                        adapter.evaluate(invalid_request, execution)
                     self.assertEqual(wire.requests, [])
+                    self.assertEqual(execution.calls, 0)
                     self.assertEqual(execution.tracker.provider_calls, 0)
+
+    def test_systemone_decoder_rejects_identity_mismatch_without_request_admission(
+        self,
+    ):
+        for cls in (
+            decision.OpenRouterDecisionProvider,
+            decision.OllamaCloudDecisionProvider,
+        ):
+            configuration = settings(
+                cls.name, allow_remote=True, api_key_env="DECISION_TEST_KEY"
+            )
+            request = request_for(configuration)
+            document = response_for(configuration)
+            if cls.name == "cloud-ollama":
+                document["model"] = configuration.model
+            wire = Wire(document)
+            adapter = cls(configuration, key="synthetic-key", opener=wire)
+            result = adapter._decode(request, document)
+            self.assertEqual(
+                (result.provider, result.requested_model), (adapter.name, adapter.model)
+            )
+            for changes in ({"provider": "other"}, {"model": "other-model"}):
+                with self.subTest(provider=adapter.name, changes=changes):
+                    with self.assertRaisesRegex(ReviewInputError, "identity conflicts"):
+                        adapter._decode(replace(request, **changes), document)
+            self.assertEqual(wire.requests, [])
 
     def test_systemone_only_a_declared_refusal_is_bound_to_a_subject(self):
         configuration = settings("openrouter")
@@ -953,104 +996,3 @@ decision:
     assert set(payload) == {"model", "input", "questions"}
     assert payload["model"] == selected.model
     assert payload["input"][0]["content"][0]["type"] == "input_json"
-
-
-def deepseek_settings(**overrides):
-    return settings(
-        DEEPSEEK_CLOUD_CHOICE,
-        model=DEEPSEEK_CLOUD_PIN,
-        allow_remote=True,
-        api_key_env="OLLAMA_API_KEY",
-        **overrides,
-    )
-
-
-def deepseek_envelope(**overrides):
-    return {
-        "model": DEEPSEEK_CLOUD_PIN,
-        "done": True,
-        "done_reason": "stop",
-        "response": '{"concern":"uncertain"}',
-        "prompt_eval_count": 23,
-        "eval_count": 7,
-        **overrides,
-    }
-
-
-def test_pinned_deepseek_decision_uses_generate_and_categorical_answers():
-    cfg = deepseek_settings()
-    wire = Wire(deepseek_envelope())
-    adapter = decision.DeepSeekCloudChoiceProvider(cfg, key="fixture", opener=wire)
-    request = request_for(cfg)
-    execution = DecisionExecution(
-        ResourceBudgetTracker(ResourceBudget.create()), cfg, 8
-    )
-    with capture_provider_usage() as scope:
-        result = adapter.evaluate(request, execution)
-        (attempt,) = scope.snapshot()
-    [(sent, _)] = wire.requests
-    assert sent.full_url == "https://ollama.com/api/generate"
-    payload = json.loads(sent.data)
-    assert payload["model"] == DEEPSEEK_CLOUD_PIN
-    assert payload["think"] is False
-    assert set(payload) == {"model", "stream", "think", "prompt", "options"}
-    assert payload["options"]["num_predict"] == 1024
-    assert json.loads(payload["prompt"])["untrusted_state"] == request.state
-    assert result.request_sha256 == request.digest()
-    assert result.answers[0].choice == "uncertain"
-    assert result.answers[0].probabilities is None
-    assert result.answers[0].confidence is None
-    assert (result.input_tokens, result.output_tokens) == (23, 7)
-    assert attempt.tokens.prompt_tokens == 23
-    assert inclusive_completion_tokens(attempt.tokens) == 7
-    assert execution.calls == 1
-
-
-class PinnedDeepSeekDecisionFailureTest(unittest.TestCase):
-    def test_invalid_envelope_is_rejected_without_retry(self):
-        for replacement in (
-            {"model": "deepseek-v4.1-flash:cloud"},
-            {"done": False},
-            {"done_reason": "length"},
-            {"error": "fixture"},
-            {"eval_count": 1025},
-            {"eval_count": True},
-            {"prompt_eval_count": None},
-            {"response": "{}"},
-            {"response": '{"concern":"made_up"}'},
-            {"response": '{"concern":"uncertain","confidence":1}'},
-            {"response": '{"concern":"uncertain","concern":"uncertain"}'},
-        ):
-            with self.subTest(replacement=replacement):
-                cfg = deepseek_settings()
-                wire = Wire(deepseek_envelope(**replacement))
-                adapter = decision.DeepSeekCloudChoiceProvider(
-                    cfg, key="fixture", opener=wire
-                )
-                execution = DecisionExecution(
-                    ResourceBudgetTracker(ResourceBudget.create()), cfg, 8
-                )
-                with self.assertRaises((DecisionAnswerError, ReviewInputError)):
-                    adapter.evaluate(request_for(cfg), execution)
-                self.assertEqual(len(wire.requests), 1)
-                self.assertEqual(execution.calls, 1)
-
-    def test_cannot_substitute_system_one_or_hosted_execution(self):
-        from review_sensei.hosted import validate_hosted_decision_credential
-
-        cfg = deepseek_settings()
-        with self.assertRaisesRegex(ReviewInputError, "exact Cloud model"):
-            replace(cfg, model="deepseek-v4.1-flash:cloud")
-        with self.assertRaisesRegex(ReviewInputError, "exact Cloud model"):
-            replace(cfg, verdict_mode="shadow")
-        with self.assertRaisesRegex(ReviewInputError, "fixed HTTPS endpoint"):
-            replace(cfg, base_url="https://ollama.com/v1")
-        with self.assertRaisesRegex(ReviewInputError, "standalone"):
-            validate_hosted_decision_credential(
-                cfg,
-                backend="cloud-ollama",
-                base_url="https://ollama.com/api",
-                credential_env="OLLAMA_API_KEY",
-            )
-        with self.assertRaisesRegex(ReviewInputError, "credential"):
-            default_decision_registry().create(cfg, {})

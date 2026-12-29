@@ -153,6 +153,12 @@ _DECISION = """decision:
   api_key_env: OPENAI_API_KEY
 """
 
+_OLLAMA_CLI_DECISION = """decision:
+  enabled: true
+  provider: ollama-cli
+  model: synthetic-classifier
+"""
+
 
 class ObservedEnvironment(dict):
     """Record attempted credential probes without providing any ambient values."""
@@ -926,40 +932,45 @@ class HostedRoleAdmissionTest(unittest.TestCase):
         self.assertEqual(snapshot().named_stages, ())
 
 
-class HostedStandaloneDecisionAdmissionTest(unittest.TestCase):
-    def test_bound_v6_route_refuses_the_pinned_standalone_only_decision(self):
-        from review_sensei.decision_configuration import (
-            DEEPSEEK_CLOUD_CHOICE,
-            DEEPSEEK_CLOUD_PIN,
-        )
+class HostedStandaloneOllamaCLIAdmissionTest(unittest.TestCase):
+    def test_bound_v6_holds_ollama_cli_review_and_decision_before_key_lookup(self):
+        for role, raw in (
+            ("review", _NATIVE.replace("local-ollama", "ollama-cli")),
+            ("decision", _NATIVE + _OLLAMA_CLI_DECISION),
+        ):
+            config = parse_configuration_text(raw)
+            environ = ObservedEnvironment(OLLAMA_API_KEY="synthetic-only")
+            with (
+                self.subTest(role=role),
+                self.assertRaises(ReviewInputError) as held,
+            ):
+                bind_routes(config, stages=(), environ=environ)
+            self.assertEqual(held.exception.diagnostic, "llm_route_incompatible")
+            self.assertEqual(environ.lookups, [])
 
-        configuration = parse_configuration_text(
-            f"""schema: 1
+    def test_native_cli_decision_holds_before_selected_cloud_review_key(self):
+        cloud_review = """schema: 1
 inference:
   backend: cloud-ollama
-  model: {DEEPSEEK_CLOUD_PIN}
-decision:
-  enabled: true
-  provider: {DEEPSEEK_CLOUD_CHOICE}
-  model: {DEEPSEEK_CLOUD_PIN}
-  allow_remote: true
-  api_key_env: OLLAMA_API_KEY
+  model: synthetic-review:cloud
 """
-        )
-        environment = ObservedEnvironment(OLLAMA_API_KEY="synthetic-only")
-        with self.assertRaises(ReviewInputError) as initial:
-            bind_routes(configuration, stages=(), environ=environment)
-        self.assertEqual(initial.exception.diagnostic, "llm_route_incompatible")
-        # Isolate the second admission boundary by substituting the earlier
-        # core credential validator; no transport or real credentials are used.
-        with (
-            patch("review_sensei.hosted.validate_hosted_decision_credential") as core,
-            self.assertRaises(ReviewInputError) as held,
-        ):
-            bind_routes(configuration, stages=(), environ=environment)
-        core.assert_called_once()
-        self.assertEqual(held.exception.diagnostic, "v6_invalid_hosted_route")
-        self.assertEqual(environment.lookups, [])
+        environ = ObservedEnvironment(OLLAMA_API_KEY="synthetic-only")
+        with patch.object(os, "environ", environ):
+            with self.assertRaises(ReviewInputError) as held:
+                v6_provider_settings(
+                    parse_configuration_text(cloud_review + _OLLAMA_CLI_DECISION),
+                    stages=(),
+                )
+            self.assertEqual(held.exception.diagnostic, "llm_route_incompatible")
+            self.assertEqual(environ.lookups, [])
+
+            plan, settings = v6_provider_settings(
+                parse_configuration_text(cloud_review), stages=()
+            )
+        self.assertEqual(plan.backend, "cloud-ollama")
+        self.assertEqual(plan.credential_env, "OLLAMA_API_KEY")
+        self.assertEqual(settings.api_key, "synthetic-only")
+        self.assertEqual(environ.lookups, ["OLLAMA_API_KEY"])
 
 
 class HostedRoutingWireTest(unittest.TestCase):

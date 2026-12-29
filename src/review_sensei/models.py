@@ -150,6 +150,7 @@ _CONTENT_DIGEST_FIELDS = (
     "finding_lifecycles",
     "coverage",
     "persistence_status",
+    "provider_completion",
 )
 _CONTENT_DIGEST_REQUIRED_FIELDS = (
     "summary",
@@ -1529,8 +1530,16 @@ class ReviewResult:
     decision_origin_provenance: Mapping[str, object] | None = field(
         default=None, repr=False, compare=False
     )
+    provider_completion: str | None = None
 
     def __post_init__(self) -> None:
+        if self.provider_completion is not None and (
+            self.provider_completion != "unqualified"
+            or self.review_status == "complete"
+            or self.coverage_only_partial
+            or self.publication_selection is not None
+        ):
+            raise ReviewInputError("review result provider completion is invalid")
         if self.decision_pass is not None:
             from .review_decision_receipt import canonical_decision_receipt
 
@@ -1826,6 +1835,8 @@ class ReviewResult:
         # can distinguish an omitted legacy status (parsed as incomplete) from
         # a trusted service aggregate (explicitly complete).
         value["review_status"] = self.review_status
+        if self.provider_completion is not None:
+            value["provider_completion"] = self.provider_completion
         if self.decision_pass is not None:
             value["decision_pass"] = deepcopy(dict(self.decision_pass))
         if self.persistence_status is not None:
@@ -2096,6 +2107,7 @@ class ReviewResult:
             review_verdict=verdict,
             publication_selection=selection,
             decision_pass=cast(Mapping[str, object] | None, value.get("decision_pass")),
+            provider_completion=cast(str | None, value.get("provider_completion")),
         )
 
 

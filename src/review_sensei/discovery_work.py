@@ -606,6 +606,7 @@ def discover(
     compact_summary: bool = False,
     prior_partial: ReviewResult | None = None,
 ) -> ReviewRun:
+    unqualified_before = tracker.unqualified_review_outputs
     configured = {category.id for category in service.review_categories}
     if request.active_category_ids is not None and not set(
         request.active_category_ids
@@ -1242,6 +1243,7 @@ def discover(
                 summaries.append(batch_summary)
             comments.extend(output.comments)
             proposals.extend(output.proposals)
+            tracker.record_review_output(stage_provider)
             if context_enabled:
                 # Optional file-budget, prompt-budget, and summary trims stay
                 # on this record. Mandatory context that cannot fit never
@@ -1929,6 +1931,13 @@ def discover(
             review_status=status,
             coverage=coverage_decision,
             source_context_coverage=service._source_context_coverage(request),
+            completion_unqualified=(
+                tracker.unqualified_review_outputs > unqualified_before
+                or (
+                    prior_partial is not None
+                    and prior_partial.provider_completion == "unqualified"
+                )
+            ),
         )
         result = service._attach_coverage(result, coverage)
         # Complete reviewable text (including an empty text set) may coexist
@@ -1970,6 +1979,7 @@ def discover(
         diagnostic=run_diagnostic,
         context_admission=context_admission,
         pending_reasons=tuple(sorted(refusal_reasons)),
+        reconciliation_coverage=coverage_decision,
         analysis_accounted=analysis_accounted and coverage.enumeration_complete,
         bounded_stop=(
             status == "partial"
