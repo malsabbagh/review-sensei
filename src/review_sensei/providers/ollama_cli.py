@@ -536,6 +536,15 @@ class OllamaCLIDecisionProvider(_OllamaCLI):
         raw = execution.execute(encoded.body.decode("utf-8"), send)
         try:
             value = strict_json(raw)
+            # Ollama's explicit Cloud proxy can echo the submitted base alias
+            # while the local inventory records its upstream revision.
+            proxy_model = self._model.removesuffix(":cloud")
+            if (
+                proxy_model != self._model
+                and isinstance(value, dict)
+                and value.get("model") == proxy_model
+            ):
+                wire_model = proxy_model
             answer_names = {
                 f"q{index}": question.name
                 for index, question in enumerate(request.questions, 1)

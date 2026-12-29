@@ -345,7 +345,7 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         self.fake_cli(
             model=model,
             capability="decision",
-            remote_model="decision-example",
+            remote_model="decision-example:27b",
             response=json.dumps(reply),
             thinking=False,
         )
