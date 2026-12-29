@@ -286,7 +286,7 @@ and [work planning](shared-review-work.md#planning-and-response-space).
 
 ## Provider wire encoding
 
-[ADR 0174](adr/0174-standalone-native-cli-review.md) adds standalone native
+[ADR 0175](adr/0175-standalone-native-cli-review.md) adds standalone native
 CLI process bindings to the ReviewProvider seam. Existing review result
 validators, local replay and work limits apply. Native launches are not
 evidence of a measured upstream request or charge. Hosted/Decision parity

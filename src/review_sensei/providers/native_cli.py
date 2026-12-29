@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from threading import Thread
 from time import monotonic
 from typing import Any, cast
@@ -179,33 +179,10 @@ class NativeCLIBinding:
             return "not-configured-or-unavailable"
         return "configured-not-probed"
 
-    def _operator_context_digest(self) -> str:
+    def _policy_env_digest(self) -> str:
+        # Pure in-memory identity: never touch profile files during identity
+        # construction, and stay stable across routine credential refreshes.
         digest = sha256()
-        if not self.home.is_dir():
-            digest.update(b"missing-home")
-        else:
-            # Fixed O(1) descriptor list — avoids recursive crawl or stalling on large profiles.
-            for rel in (
-                ".codex/auth.json",
-                ".codex/config.toml",
-                ".gemini/settings.json",
-                "auth.json",
-                "config.toml",
-            ):
-                candidate = self.home / rel
-                digest.update(f"|{rel}=".encode("ascii"))
-                try:
-                    resolved = candidate.resolve(strict=True)
-                    if resolved.is_file() and resolved.stat().st_size <= 65_536:
-                        digest.update(sha256(resolved.read_bytes()).digest())
-                    elif resolved.is_file():
-                        digest.update(b"oversized-file")
-                    else:
-                        digest.update(b"not-a-file")
-                except FileNotFoundError:
-                    digest.update(b"absent")
-                except OSError:
-                    digest.update(b"unreadable-file")
         for key in (
             "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
             "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
@@ -214,12 +191,6 @@ class NativeCLIBinding:
             digest.update(f"|{key}=".encode("ascii"))
             if configured:
                 digest.update(sha256(os.fsencode(configured)).digest())
-                try:
-                    policy_path = Path(configured).resolve(strict=True)
-                    if policy_path.is_file() and policy_path.stat().st_size <= 65_536:
-                        digest.update(sha256(policy_path.read_bytes()).digest())
-                except OSError:
-                    digest.update(b"unreadable-policy")
         return digest.hexdigest()
 
     def identity(self) -> dict[str, str]:
@@ -228,7 +199,7 @@ class NativeCLIBinding:
             "version": self.version,
             "home_binding_sha256": sha256(os.fsencode(self.home)).hexdigest(),
             "executable_path_sha256": sha256(os.fsencode(self.executable)).hexdigest(),
-            "operator_context_sha256": self._operator_context_digest(),
+            "operator_context_sha256": self._policy_env_digest(),
         }
 
     def route_identity(self, backend: str, effort: str | None) -> str:
@@ -309,7 +280,9 @@ class NativeCLIBinding:
                     daemon=True,
                 )
                 reaper.start()
-                reaper.join(timeout=0.2)
+                remaining = deadline - monotonic()
+                if remaining > 0:
+                    reaper.join(timeout=min(0.2, remaining))
         if code == 0:
             return
         if code == 1:
@@ -448,21 +421,59 @@ def _wait_leader_unreaped(
         sleep(min(0.02, max(0.0, deadline - monotonic())))
 
 
-def _bounded_reap(process: subprocess.Popen[bytes]) -> int | None:
-    """Reap a stopped process without holding the caller past a short grace window."""
+def _bounded_reap(
+    process: subprocess.Popen[bytes], *, deadline: float | None = None
+) -> int | None:
+    """Reap a stopped process without holding the caller past the remaining deadline."""
     if process.returncode is not None:
         return process.returncode
-    try:
-        return process.wait(timeout=0.2)
-    except (OSError, subprocess.TimeoutExpired):
-        reaper = Thread(
-            target=process.wait,
-            name="review-sensei-native-cli-reaper",
-            daemon=True,
+    wait_timeout = (
+        0.2 if deadline is None else max(0.0, min(0.2, deadline - monotonic()))
+    )
+    if wait_timeout > 0:
+        try:
+            return process.wait(timeout=wait_timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    reaper = Thread(
+        target=process.wait,
+        name="review-sensei-native-cli-reaper",
+        daemon=True,
+    )
+    reaper.start()
+    join_timeout = (
+        0.2 if deadline is None else max(0.0, min(0.2, deadline - monotonic()))
+    )
+    if join_timeout > 0:
+        reaper.join(timeout=join_timeout)
+    return process.returncode
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def _isolated_temp_root() -> tuple[Path, Path, Path]:
+    """Return (temp_root, cwd_resolved, repo_root) with temp_root outside the repo."""
+    cwd_resolved = Path.cwd().resolve()
+    repo_root = cwd_resolved
+    for candidate_root in (cwd_resolved, *cwd_resolved.parents):
+        if (candidate_root / ".git").exists():
+            repo_root = candidate_root
+            break
+    candidate = Path(gettempdir()).resolve()
+    if _is_within(candidate, repo_root) or _is_within(candidate, cwd_resolved):
+        fallback = Path("/tmp").resolve()
+        if (
+            fallback.is_dir()
+            and not _is_within(fallback, repo_root)
+            and not _is_within(fallback, cwd_resolved)
+        ):
+            return fallback, cwd_resolved, repo_root
+        raise ProviderError(
+            "native CLI temporary workspace must lie outside the reviewed repository"
         )
-        reaper.start()
-        reaper.join(timeout=0.2)
-        return process.returncode
+    return candidate, cwd_resolved, repo_root
 
 
 def _execute(
@@ -543,7 +554,7 @@ def _execute(
                     pass
                 group_cleaned = True
                 if code is None:
-                    code = _bounded_reap(process)
+                    code = _bounded_reap(process, deadline=deadline)
                 if code != 0 or offset != len(body):
                     raise ProviderError(
                         "native CLI did not complete the admitted invocation"
@@ -553,7 +564,7 @@ def _execute(
                 )
             group_cleaned = True
             if code is None:
-                code = _bounded_reap(process)
+                code = _bounded_reap(process, deadline=deadline)
             if code != 0 or offset != len(body):
                 raise ProviderError(
                     "native CLI did not complete the admitted invocation"
@@ -570,7 +581,7 @@ def _execute(
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        _bounded_reap(process)
+        _bounded_reap(process, deadline=deadline)
         process.stdin.close()
         process.stdout.close()
 
@@ -881,8 +892,24 @@ class NativeCLIProvider:
         )
         deadline = monotonic() + timeout
         self.binding.check_digest(deadline)
-        with TemporaryDirectory(prefix="review-sensei-cli-") as directory:
-            cwd = Path(directory)
+        temp_root, cwd_resolved, repo_root = _isolated_temp_root()
+        with TemporaryDirectory(
+            prefix="review-sensei-cli-", dir=str(temp_root)
+        ) as directory:
+            cwd = Path(directory).resolve(strict=True)
+            if _is_within(cwd, repo_root) or _is_within(cwd, cwd_resolved):
+                raise ProviderError(
+                    "native CLI temporary workspace must lie outside the reviewed repository"
+                )
+            ancestor = cwd
+            while True:
+                if (ancestor / ".git").exists():
+                    raise ProviderError(
+                        "native CLI temporary workspace must lie outside any git checkout"
+                    )
+                if ancestor == temp_root or ancestor.parent == ancestor:
+                    break
+                ancestor = ancestor.parent
             env = self.binding.environment(cwd, self.name)
             version = (
                 _execute(

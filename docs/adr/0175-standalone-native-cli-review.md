@@ -1,4 +1,4 @@
-# ADR 0174 — Standalone native CLI review transport
+# ADR 0175 — Standalone native CLI review transport
 
 - Status: Proposed
 - Date: 2026-12-29

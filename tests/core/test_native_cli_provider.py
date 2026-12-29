@@ -617,6 +617,11 @@ def test_native_executable_stalled_open_respects_deadline(tmp_path, monkeypatch)
         provider.complete(ProviderRequest("Synthetic review", model=model))
     assert monotonic() - before < 4
     assert len(started) == 1
+    reap_deadline = monotonic() + 2.0
+    while started[0].returncode is None and monotonic() < reap_deadline:
+        import time
+
+        time.sleep(0.02)
     assert started[0].returncode is not None
     assert not log.exists()
     assert not log.with_suffix(".probes").exists()
@@ -795,8 +800,18 @@ def test_native_deadline_terminates_a_stalled_model_process(tmp_path, monkeypatc
     assert monotonic() - started < 10
     assert log.with_suffix(".probes").read_text() == "probe\n"
     assert log.read_text() == "launch\n"
+    stalled_pid = int(pid_file.read_text())
+    reap_deadline = monotonic() + 2.0
+    while monotonic() < reap_deadline:
+        try:
+            os.kill(stalled_pid, 0)
+        except ProcessLookupError:
+            break
+        import time
+
+        time.sleep(0.02)
     with pytest.raises(ProcessLookupError):
-        os.kill(int(pid_file.read_text()), 0)
+        os.kill(stalled_pid, 0)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
@@ -900,17 +915,223 @@ def test_native_blocker_and_two_cold_replays_keep_one_process_launch(
     assert log.read_text() == "launch\n"
 
 
-def test_native_operator_context_change_changes_checkpoint_identity(tmp_path):
+def test_native_cli_refuses_to_resume_unfinished_transaction(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for key in tuple(os.environ):
+        if key.startswith(("SENSEI_", "REVIEWSENSEI_")):
+            monkeypatch.delenv(key)
+    route = "codex"
+    raw_result = json.dumps(
+        {
+            "summary": "Synthetic counterexample.",
+            "comments": [
+                {
+                    "path": "app.py",
+                    "line": 1,
+                    "body": "The synthetic counter changed from 1 to 2.",
+                    "severity": "high",
+                    "category": "correctness",
+                }
+            ],
+        }
+    )
+    _, log, model, effort = _binding(
+        tmp_path,
+        monkeypatch,
+        route,
+        events=_terminal_events(route, ROUTES[route][0], text=raw_result),
+    )
+    config = _active_config(tmp_path, route, model, effort)
+    diff = tmp_path / "diff.patch"
+    diff.write_text(PATCH)
+    sensei_dir = tmp_path / "checkpoint-workspace"
+    common = [
+        "--config",
+        str(config),
+        "--diff",
+        str(diff),
+        "--format",
+        "json",
+        "--local-session",
+        "--sensei-dir",
+        str(sensei_dir),
+    ]
+    first = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "review_sensei",
+            *common,
+            "--outcome",
+            str(tmp_path / "o1.json"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert first.returncode == 1, first.stderr
+    assert log.read_text() == "launch\n"
+
+    from review_sensei.session.record import SessionRecord, _digest_payload
+
+    mutated = 0
+    for path in sensei_dir.rglob("*.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(payload, dict)
+            and "record_sha256" in payload
+            and isinstance(payload.get("transaction"), dict)
+        ):
+            record = SessionRecord.from_dict(payload)
+            assert record.transaction is not None
+            raw_payload = record._payload()
+            tx_dict = dict(record.transaction.to_dict())
+            tx_dict["phase"] = "publication_failed"
+            raw_payload["transaction"] = tx_dict
+            raw_payload["failed_attempts"] = 1
+            raw_payload["failed_attempts_head_sha"] = record.transaction.head_sha
+            raw_payload["record_sha256"] = _digest_payload(raw_payload)
+            SessionRecord.from_dict(raw_payload)
+            path.write_text(json.dumps(raw_payload), encoding="utf-8")
+            mutated += 1
+    assert mutated == 1
+
+    resumed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "review_sensei",
+            *common,
+            "--outcome",
+            str(tmp_path / "o2.json"),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert resumed.returncode != 0
+    assert (
+        "unfinished native CLI review transactions cannot be resumed" in resumed.stderr
+    )
+    assert log.read_text() == "launch\n"
+
+
+def test_native_checkpoint_identity_is_zero_io_and_stable_across_auth_refresh(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
     home = tmp_path / "native-account"
     home.mkdir()
-    (home / "auth.json").write_text('{"account":"first"}', encoding="utf-8")
+    auth = home / "auth.json"
+    auth.write_text('{"account":"first"}', encoding="utf-8")
+    monkeypatch.delenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", raising=False)
+    monkeypatch.delenv("GEMINI_CLI_SYSTEM_DEFAULTS_PATH", raising=False)
     binding = NativeCLIBinding(tmp_path / "launcher", "a" * 64, "1.2.3", home)
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda _self: (_ for _ in ()).throw(AssertionError("unexpected file read")),
+    )
     first = binding.route_identity("codex", "medium")
-    (home / "auth.json").write_text('{"account":"second"}', encoding="utf-8")
+    auth.write_text('{"account":"second"}', encoding="utf-8")
     second = binding.route_identity("codex", "medium")
-    assert first != second
-    assert "first" not in first and "second" not in second
-    assert str(tmp_path) not in first and str(tmp_path) not in second
+    assert first == second
+    assert str(tmp_path) not in first
+    monkeypatch.setenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", "/etc/gemini/policy-a.json")
+    third = binding.route_identity("gemini-cli", "medium")
+    monkeypatch.setenv("GEMINI_CLI_SYSTEM_SETTINGS_PATH", "/etc/gemini/policy-b.json")
+    fourth = binding.route_identity("gemini-cli", "medium")
+    assert third != fourth
+    assert "policy-a" not in third and "policy-b" not in fourth
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_cli_isolates_temp_workspace_outside_repo_when_tmpdir_is_in_repo(
+    tmp_path, monkeypatch
+):
+    import tempfile
+
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    in_repo_tmp = repo / "tmp"
+    in_repo_tmp.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("TMPDIR", str(in_repo_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    temp_root, cwd_resolved, repo_root = native_cli._isolated_temp_root()
+    assert repo_root == repo.resolve()
+    assert cwd_resolved == repo.resolve()
+    assert temp_root != repo_root and repo_root not in temp_root.parents
+    captured_cwds = []
+
+    def _fake_exec(args, **kwargs):
+        captured_cwds.append(kwargs["directory"].resolve())
+        if "--version" in args:
+            return b"codex-cli 1.2.3\n"
+        return b""
+
+    monkeypatch.setattr(native_cli, "_execute", _fake_exec)
+    home = tmp_path / "native-home"
+    home.mkdir()
+    exe = tmp_path / "codex"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+    binding = NativeCLIBinding(exe, "a" * 64, "1.2.3", home)
+    monkeypatch.setattr(NativeCLIBinding, "check_digest", lambda _self, _deadline: None)
+    provider = NativeCLIProvider(
+        name="codex",
+        model="gpt-5",
+        reasoning_effort="medium",
+        timeout_seconds=10.0,
+        binding=binding,
+    )
+    from review_sensei.models import ProviderRequest
+
+    with pytest.raises(ProviderError):
+        provider.complete(ProviderRequest(prompt="test", model="gpt-5"))
+    assert captured_cwds
+    for child_cwd in captured_cwds:
+        assert child_cwd != repo_root and repo_root not in child_cwd.parents
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_bounded_reap_returns_immediately_when_deadline_exhausted():
+    from threading import Event
+    from time import monotonic
+
+    released = Event()
+    reaped = Event()
+
+    class _Stuck:
+        returncode = None
+
+        def wait(self, timeout=None):
+            if timeout is not None:
+                raise AssertionError("wait must not be called after deadline")
+            released.wait()
+            self.returncode = -signal.SIGKILL
+            reaped.set()
+            return self.returncode
+
+    fake = _Stuck()
+    try:
+        started = monotonic()
+        result = native_cli._bounded_reap(fake, deadline=monotonic() - 1.0)
+        elapsed = monotonic() - started
+        assert result is None
+        assert elapsed < 0.05
+        assert not reaped.is_set()
+    finally:
+        released.set()
+        assert reaped.wait(2), "native CLI reaper thread did not finish"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
