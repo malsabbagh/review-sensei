@@ -10,7 +10,7 @@ from .base import ReviewProvider, validate_provider_contract
 from .fixture import FixtureProvider
 from .gemini import GEMINI_BASE_URL, GeminiProvider
 from .ollama import OllamaProvider
-from .ollama_cli import OllamaCLIProvider
+from .ollama_cli import OLLAMA_CLI, OllamaCLIProvider
 from .openai_compatible import (
     DEFAULT_OPENAI_BASE_URL,
     OPENAI_CHAT_BACKENDS,
@@ -163,7 +163,11 @@ class ProviderRegistry:
         self, settings: ProviderSettings, *, stage_routed: bool
     ) -> ReviewProvider:
         name = settings.name.strip().lower()
-        if settings.reasoning_effort is not None and name not in OPENAI_CHAT_BACKENDS:
+        if (
+            settings.reasoning_effort is not None
+            and name not in OPENAI_CHAT_BACKENDS
+            and name != OLLAMA_CLI
+        ):
             raise ProviderError(
                 "llm_route_incompatible: adapter does not declare reasoning support"
             )

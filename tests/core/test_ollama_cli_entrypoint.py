@@ -45,7 +45,9 @@ command, model, *flags = args
 assert model in options["models"], model
 capability = options["models"][model]
 if command == "show":
-    print(f"  Capabilities\n    {capability}\n")
+    print(f"  Capabilities\n    {capability}")
+    if capability == "completion" and options["mode"] == "think-off":
+        print("    thinking\n      levels    false, low, high")
     raise SystemExit
 assert command == "run"
 assert "--format=json" in flags or flags[flags.index("--format") + 1] == "json"
@@ -109,9 +111,11 @@ else:
     else:
         role = "primary"
         response = {"summary": "Reviewed the supplied fixture.", "comments": []}
+        if options["mode"] == "think-off":
+            assert "--think=false" in flags
         if options["mode"] == "media":
             assert "a/docs/logo.png" in prompt and "b/docs/logo.png" in prompt
-        if options["mode"] != "clean":
+        if options["mode"] not in {"clean", "think-off"}:
             assert "start + page_size - 2" in prompt
             response["comments"].append({
                 "path": "src/pagination.py",
@@ -287,6 +291,27 @@ def test_registered_discovery_stage_uses_its_configured_ollama_model(
     )
     assert json.loads(capsys.readouterr().out)["comments"] == []
     assert calls() == [("primary", stage_model)]
+
+
+def test_standalone_ollama_admits_native_think_option(ollama_fixture, capsys):
+    configure, calls = ollama_fixture
+    config = configure("think-off")
+    code = cli.main(
+        [
+            "--config",
+            str(config),
+            "--diff",
+            str(CLEAN),
+            "--format",
+            "json",
+            "--provider-options",
+            '{"ollama-cli":{"think":false}}',
+        ]
+    )
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    assert json.loads(output.out)["comments"] == []
+    assert calls() == [("primary", REVIEW_MODEL)]
 
 
 def test_standalone_ollama_reviews_source_alongside_a_media_path(
