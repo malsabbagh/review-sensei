@@ -262,11 +262,9 @@ def _read_usage_summary(
             records[record.record_id] = record
         return {key: record for key, record in records.items() if key not in conflicts}
 
-    partitioned_origins: dict[tuple[str, int | None], str | None] = {}
+    partitioned_origins: dict[tuple[str, int], str | None] = {}
 
-    def verify_origin(
-        output: BatchOutputRecord, *, before: int | None = None
-    ) -> str | None:
+    def verify_origin(output: BatchOutputRecord, *, before: int) -> str | None:
         if not output.summary.startswith("__partitioned__:"):
             return originating_output_digest(output, output.decision_pass)
         if output.findings or output.decision_pass is not None:
@@ -281,10 +279,7 @@ def _read_usage_summary(
                         for part in collected.result_parts
                         if part.operation_id == output.operation_id
                         and part.pr_head_sha == head
-                        and (
-                            before is None
-                            or 0 < positions.get(part.record_id, 0) < before
-                        )
+                        and 0 < positions.get(part.record_id, 0) < before
                     }.values()
                 )
                 restored = _read_partitioned_batch_output_for_plan(
@@ -415,6 +410,9 @@ def _read_usage_summary(
             calls = charge.get("calls") if isinstance(charge, Mapping) else None
             origin_sha = intent.part_payload.get("originating_output_sha256")
             packet = _packet_key(intent)
+            origin_position = positions.get(origin.record_id, 0) if origin else 0
+            intent_position = positions.get(intent.record_id, 0)
+            outcome_position = positions.get(record.record_id, 0)
             if (
                 intent.part_payload.get("kind") != "intent"
                 or packet is None
@@ -427,12 +425,13 @@ def _read_usage_summary(
                 or not isinstance(origin_sha, str)
                 or type(calls) is not int
                 or calls < 0
+                or not (0 < origin_position < intent_position < outcome_position)
                 or origin_sha
                 != verify_origin(
                     origin,
                     before=plan_positions.get(op, 0)
                     if origin.operation_id != op
-                    else None,
+                    else intent_position,
                 )
                 or (
                     origin.operation_id != op

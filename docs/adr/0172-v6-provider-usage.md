@@ -44,7 +44,8 @@ checks that the workflow read quota can cover the comment scan through every
 adaptive page size. The reader verifies cross-operation adoption against the
 retained coverage available when the destination plan was posted. The source,
 window, intent and outcome must appear in order. Any source partitions must
-already exist when the destination plan is posted.
+already exist when the destination plan is posted. For same-operation packets,
+the source and its partitions must predate the intent, which precedes the outcome.
 The summary can retain verified portions of a missing manifest. Its complete
 totals require the whole inventory. Canonical V6 records and resource
 accounting still govern recovery, allowance and approval.

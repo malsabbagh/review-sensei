@@ -13,6 +13,7 @@ import certifi
 from review_sensei.errors import ProviderError, ProviderHTTPRejected
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers.openai_compatible import (
     OpenAICompatibleProvider,
     is_allowlisted_openai_compatible_endpoint,
@@ -501,14 +502,43 @@ class ChatCompletionEvidenceTest(unittest.TestCase):
         )
         body.read.assert_not_called()
         body.close.assert_called_once()
+        with capture_provider_usage() as scope:
+            self.assertEqual(
+                self.failure(
+                    {
+                        "error": {
+                            "code": "model_not_found",
+                            "message": "private-details",
+                        },
+                        "usage": {
+                            "prompt_tokens": 10,
+                            "prompt_tokens_details": {"cached_tokens": 4},
+                            "completion_tokens": 6,
+                            "completion_tokens_details": {"reasoning_tokens": 2},
+                            "total_tokens": 16,
+                        },
+                    }
+                ),
+                {
+                    "category": "provider_error",
+                    "completion_tokens": 6,
+                    "error_code": "model_not_found",
+                    "http_status": 200,
+                    "prompt_tokens": 10,
+                    "reasoning_tokens": 2,
+                    "total_tokens": 16,
+                },
+            )
+        (attempt,) = scope.snapshot()
+        self.assertEqual(attempt.state, "response_received")
         self.assertEqual(
-            self.failure(
-                {"error": {"code": "model_not_found", "message": "private-details"}}
-            ),
+            attempt.token_counts(),
             {
-                "category": "provider_error",
-                "error_code": "model_not_found",
-                "http_status": 200,
+                "prompt_tokens": 10,
+                "completion_tokens": 6,
+                "total_tokens": 16,
+                "cached_prompt_tokens": 4,
+                "reasoning_tokens": 2,
             },
         )
         self.assertEqual(

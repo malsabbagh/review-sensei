@@ -321,6 +321,11 @@ class ChatEvidence:
                 "OpenAI-compatible response did not contain review text"
             )
         observed_usage = self._usage(data.get("usage"))
+        report_provider_usage(
+            model=data.get("model"),
+            provider=self.observed_provider,
+            tokens=observed_usage,
+        )
         error = data.get("error")
         if error is not None:
             self.category = "provider_error"
@@ -328,11 +333,6 @@ class ChatEvidence:
             if isinstance(code, str) and code in _ERROR_CODES:
                 self.error_code = code
             raise ProviderError("OpenAI-compatible response reported an error")
-        report_provider_usage(
-            model=data.get("model"),
-            provider=self.observed_provider,
-            tokens=observed_usage,
-        )
         incomplete = _incomplete(data)
         choices = data.get("choices")
         if (

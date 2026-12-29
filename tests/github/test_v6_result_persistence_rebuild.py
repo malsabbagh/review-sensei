@@ -439,6 +439,8 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "wrong-receipt",
         "wrong-batch",
         "different-packet",
+        "outcome-precedes-intent",
+        "same-operation-late-parts",
         "unproven-adoption-window",
         "matching-annotation-for-later-output",
         "valid-partitioned-adoption",
@@ -527,9 +529,17 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         primary = (plans[0], dispatch, *parts, packed, plans[1])
     elif case == "late-origin-parts":
         primary = (plans[0], dispatch, packed, plans[1], *parts)
+    elif case == "same-operation-late-parts":
+        primary = (*plans, dispatch, packed)
     else:
         primary = (*plans, dispatch, *parts, packed)
-    for record in (*primary, *windows, intent, outcome):
+    packet = (intent, outcome)
+    if case == "outcome-precedes-intent":
+        packet = (outcome, intent)
+    elif case == "same-operation-late-parts":
+        packet = (intent, *parts, outcome)
+    after_scan = set()
+    for record in (*primary, *windows, *packet):
         body = format_v6_record_marker(record)
         if record in (packed, outcome):
             row = ProviderUsageObservation(
@@ -550,13 +560,19 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
             body += "\n" + "\n".join(
                 subject.parts(source_digest(record), (row,), adoption=adoption)
             )
+        if record in parts and case == "missing-part":
+            continue
+        comment = pr.add_comment(body, is_app=True)
         if record in parts and case == "same-run":
-            journal.confirm(record, body)
-        elif record not in parts or case != "missing-part":
-            pr.add_comment(body, is_app=True)
+            journal.confirm(record, body, comment_id=comment["id"])
+            after_scan.add(comment["id"])
     collected = V6RecoveryEngine._collect_full_ledger(
         SimpleNamespace(throttle_ledger=None),
-        [PaginatedRecord(c["id"], canonical_sha256(c), c) for c in pr.comments],
+        [
+            PaginatedRecord(c["id"], canonical_sha256(c), c)
+            for c in pr.comments
+            if c["id"] not in after_scan
+        ],
         expected_app_id=s.request.expected_app_id,
         expected_bot_login=s.request.expected_bot_login,
         expected_bot_user_id=s.request.expected_bot_user_id,
