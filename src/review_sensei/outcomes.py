@@ -425,6 +425,7 @@ class RunOutcome:
     response_bytes: int = 0
     elapsed_ms: int = 0
     diagnostic: str | None = None
+    provider_completion: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in RUN_STATUSES:
@@ -464,6 +465,8 @@ class RunOutcome:
             not isinstance(self.diagnostic, str) or len(self.diagnostic) > 512
         ):
             raise ReviewInputError("run outcome diagnostic is too long")
+        if self.provider_completion not in (None, "unqualified"):
+            raise ReviewInputError("run outcome provider completion is unsupported")
         _validate_stage_summary(self.stage_summary)
 
     def to_dict(self) -> dict[str, object]:
@@ -483,6 +486,8 @@ class RunOutcome:
             "elapsed_ms": self.elapsed_ms,
             "diagnostic": self.diagnostic,
         }
+        if self.provider_completion is not None:
+            value["provider_completion"] = self.provider_completion
         validate_public_document(value, "run-outcome")
         return value
 

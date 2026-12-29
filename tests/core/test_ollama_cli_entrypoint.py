@@ -217,12 +217,28 @@ def test_standalone_ollama_runs_only_the_configured_stages(
         decision_capability=decision_capability,
     )
     diff = CLEAN if mode == "clean" else BLOCKING
-    rc = cli.main(["--config", str(config), "--diff", str(diff), "--format", "json"])
+    outcome_path = config.with_name("outcome.json")
+    rc = cli.main(
+        [
+            "--config",
+            str(config),
+            "--diff",
+            str(diff),
+            "--format",
+            "json",
+            "--outcome",
+            str(outcome_path),
+        ]
+    )
     output = capsys.readouterr()
     report = json.loads(output.out)
+    outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+    assert outcome["provider_completion"] == "unqualified"
+    assert "Provider completion is unqualified." in output.err
     expected = [("primary", review_model)]
     if mode == "clean":
         assert rc == 0, output.err
+        assert report["review_status"] == "complete"
         assert report["comments"] == []
     else:
         assert (report["comments"][0]["path"], report["comments"][0]["line"]) == (
@@ -314,8 +330,9 @@ def test_standalone_ollama_admits_native_think_option(ollama_fixture, capsys):
     assert calls() == [("primary", REVIEW_MODEL)]
 
 
-def test_standalone_ollama_reviews_source_alongside_a_media_path(
-    ollama_fixture, tmp_path, capsys
+@pytest.mark.parametrize("includes_source", [True, False])
+def test_standalone_ollama_media_coverage(
+    ollama_fixture, tmp_path, capsys, includes_source
 ):
     configure, calls = ollama_fixture
     config = configure("media")
@@ -324,17 +341,38 @@ def test_standalone_ollama_reviews_source_alongside_a_media_path(
         "diff --git a/docs/logo.png b/docs/logo.png\n"
         "index 3e7aba0..a68261a 100644\n"
         "Binary files a/docs/logo.png and b/docs/logo.png differ\n"
-        + BLOCKING.read_text(encoding="utf-8"),
+        + (BLOCKING.read_text(encoding="utf-8") if includes_source else ""),
         encoding="utf-8",
     )
-    code = cli.main(["--config", str(config), "--diff", str(diff), "--format", "json"])
+    outcome_path = tmp_path / "outcome.json"
+    args = [
+        "--config",
+        str(config),
+        "--diff",
+        str(diff),
+        "--format",
+        "json",
+        "--outcome",
+        str(outcome_path),
+    ]
+    if not includes_source:
+        args.append("--orchestrate-large-changes")
+    code = cli.main(args)
     output = capsys.readouterr()
-    assert code == 2 and "partial_coverage" in output.err
-    assert any(
-        item["path"] == "src/pagination.py" and item["line"] == 3
-        for item in json.loads(output.out)["comments"]
-    )
-    assert calls()[0] == ("primary", REVIEW_MODEL)
+    assert code == 2
+    outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+    if includes_source:
+        assert "partial_coverage" in output.err
+        assert any(
+            item["path"] == "src/pagination.py" and item["line"] == 3
+            for item in json.loads(output.out)["comments"]
+        )
+        assert calls()[0] == ("primary", REVIEW_MODEL)
+        assert outcome["provider_completion"] == "unqualified"
+    else:
+        assert "provider_completion" not in outcome
+        assert "Provider completion is unqualified." not in output.err
+        assert calls() == []
 
 
 def test_standalone_ollama_restart_after_checkpoint_spends_no_more_calls(
@@ -376,6 +414,7 @@ def test_standalone_ollama_restart_after_checkpoint_spends_no_more_calls(
 
     initial = json.loads(outcome(0).read_text())
     assert initial["provider_calls"] == 3
+    assert initial["provider_completion"] == "unqualified"
     ledger = LocalSessionLedger(ledger_path)
     identity = SessionIdentity(initial["repository"], initial["pull_request_number"])
     settled = ledger.load(identity)
@@ -418,6 +457,7 @@ def test_standalone_ollama_restart_after_checkpoint_spends_no_more_calls(
         assert outcome(attempt).is_file(), restarted.stderr
         replay = json.loads(outcome(attempt).read_text())
         assert replay["provider_calls"] == 0
+        assert "provider_completion" not in replay
         assert replay["head_sha"] == initial["head_sha"]
         assert replay["base_sha"] == initial["base_sha"]
         projected = inspect_workspace_run(workspace, namespace)

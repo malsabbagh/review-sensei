@@ -546,6 +546,13 @@ inference. Local Decision uses the same CLI provider with a locally provisioned
 Decision model and the default `allow_remote: false`. CLI configuration has no
 HTTP endpoint or API-key fields.
 
+Generative Ollama CLI output omits the daemon's stop reason. A standalone
+report's `review_status: complete` describes validated review coverage.
+After a CLI review call, ReviewSensei reports provider completion as
+unqualified on stderr and records `provider_completion: unqualified` in
+the structured `--outcome` file. Routes requiring authoritative completion
+metadata reject the native CLI before dispatch.
+
 The CLI asks native questions about the supplied state, with one ordered
 `--ask` and its `--choice` flags per question. ReviewSensei checks the typed
 answer inventory, probabilities, confidence, reported token usage, and the

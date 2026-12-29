@@ -1848,6 +1848,8 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 _print_cli_error("review-sensei:", run.error)
             return _review_exit_status(args, outcome)
         result = run.result
+        if result.provider == "ollama-cli" and outcome.provider_calls > 0:
+            outcome = replace(outcome, provider_completion="unqualified")
         if (
             prepared_transaction is not None
             and ledger is not None
@@ -2208,6 +2210,12 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             args.output.write_text(rendered, encoding="utf-8")
         else:
             sys.stdout.write(rendered)
+        if outcome.provider_completion == "unqualified":
+            print(
+                "review-sensei: Ollama CLI omits the stop reason. "
+                "Provider completion is unqualified.",
+                file=sys.stderr,
+            )
         if args.recovery_artifact:
             if not args.repository or args.pull_request is None:
                 raise ReviewInputError(
