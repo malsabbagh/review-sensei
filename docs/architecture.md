@@ -959,9 +959,17 @@ Routing success is not a review or approval eligibility result.
 
 The v6 review job reports successful execution after it verifies the exact-head
 finding review, the App's check and any policy-selected approval. Its recorded
-`published_review_verdict` is 0 for clean and 1 for required fixes. The latter
-accompanies a submitted change request and a failing `ReviewSensei` check.
-The local CLI also returns 2 for holds or errors.
+`published_review_verdict` is 0 for clean, 1 for `auto-approve` required fixes
+with a submitted change request and failing `ReviewSensei` check, and 2 for
+either a verified reportable comment-bearing outcome (such as a
+partial/incomplete review, human decision gate, withheld approval, or
+`blocking`/`advisory` required fixes) paired with the policy-appropriate
+`ReviewSensei` check, or a partial review with accepted coverage uncertainty /
+mixed coverage paired with a verified native `APPROVED` verdict, a live
+`COMMENTED` finding review, and a `success` check. Operational or integrity
+failures (provider crash, stale head, missing/denied review or check write, or
+unverified readback) leave `published_review_verdict` unset and fail the
+Actions job. The local CLI keeps its 0/1/2 exit-code contract.
 
 The automatic-review and GitHub-writes caller path defaults to automatic
 approval. Review publication is one exact-head review, and

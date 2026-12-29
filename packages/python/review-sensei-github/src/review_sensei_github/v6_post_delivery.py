@@ -1539,6 +1539,41 @@ def _scan_existing_reviews(
     return None
 
 
+def _confirm_published_review_comment(
+    reviews: Sequence[Mapping[str, Any]] | None,
+    review_id: object,
+    head_sha: str,
+    app_id: int | None,
+    bot_login: str | None,
+    bot_id: int | None,
+) -> bool:
+    if type(review_id) is not int or review_id <= 0:
+        return False
+    return any(
+        review.get("id") == review_id
+        and review.get("state") == "COMMENTED"
+        and review.get("commit_id") == head_sha
+        and _owned_native_review(review, app_id, bot_login, bot_id)
+        for review in reviews or ()
+    )
+
+
+_REPORTABLE_WITHHOLDING_DIAGNOSTICS = frozenset(
+    {
+        "required_fixes_open",
+        "approval_blocking_thread_open",
+        "human_adjudication_open",
+        "review_incomplete",
+        "review_threads_incomplete",
+        "baseline_capacity_exceeded",
+        "app_authored",
+        "qualification_unverified",
+        "approval_withheld",
+        "auto_approval_disabled",
+    }
+)
+
+
 def _current_native_verdict(
     reviews: Sequence[Mapping[str, Any]] | None,
     review_id: int | None,
@@ -5472,15 +5507,42 @@ def run_v6_post_delivery(
         and effective_review_outcome is not None
         and effective_review_outcome.receipt.github_effect_id
         == effective_review_outcome.github_effect_id
+        and approval_evidence_diagnostic is None
     ):
         verdict = prepared.review_exit_code()
         policy = _review_policy(effective_config)
+        diag_set = set(diagnostics)
+        withholding_diags = diag_set.intersection(_REPORTABLE_WITHHOLDING_DIAGNOSTICS)
+        comment_only_withholding = withholding_diags.difference(
+            {"required_fixes_open", "approval_blocking_thread_open"}
+        )
+        has_human_decision = (
+            has_human_adjudication_findings(prepared.result) or prepared.cf_needs_human
+        )
+        allowed_reportable_diags = _REPORTABLE_WITHHOLDING_DIAGNOSTICS | {
+            "approval_already_submitted"
+        }
+        non_advisory_reportable_check = check_conclusion in {
+            "action_required",
+            "failure",
+        } or (
+            check_conclusion == "success"
+            and bool(
+                withholding_diags.intersection(
+                    {
+                        "app_authored",
+                        "qualification_unverified",
+                        "auto_approval_disabled",
+                    }
+                )
+            )
+        )
         if (
             verdict == 1
             and verified_finding_state == "CHANGES_REQUESTED"
             and check_conclusion == "failure"
             and evaluate_native_approval
-            and not set(diagnostics).difference(
+            and not diag_set.difference(
                 {"required_fixes_open", "approval_blocking_thread_open"}
             )
         ) or (
@@ -5488,7 +5550,7 @@ def run_v6_post_delivery(
             and verified_finding_state == "COMMENTED"
             and check_conclusion == ("neutral" if policy == "advisory" else "success")
             and (not evaluate_native_approval or approval_review_id is not None)
-            and not set(diagnostics).difference({"approval_already_submitted"})
+            and not diag_set.difference({"approval_already_submitted"})
         ):
             if verdict == 0 and not evaluate_native_approval:
                 # Policies that do not issue APPROVE still require the verified
@@ -5518,6 +5580,78 @@ def run_v6_post_delivery(
                     published_verdict = verdict
                 else:
                     diagnostics.append("v6_native_verdict_unconfirmed")
+        elif (
+            verified_finding_state == "COMMENTED"
+            and diag_set <= allowed_reportable_diags
+            and (
+                (
+                    verdict == 2
+                    and check_conclusion == "success"
+                    and evaluate_native_approval
+                    and approval_review_id is not None
+                    and not diag_set.difference({"approval_already_submitted"})
+                )
+                or (
+                    (
+                        check_conclusion == "neutral"
+                        if policy == "advisory"
+                        else non_advisory_reportable_check
+                    )
+                    and (
+                        verdict == 2
+                        or (verdict == 1 and not evaluate_native_approval)
+                        or (verdict == 1 and has_human_decision)
+                        or bool(comment_only_withholding)
+                    )
+                )
+            )
+        ):
+            try:
+                current_reviews = read_reviews()
+                current_bot_id = evidence.bot_user_id
+            except (ReviewSenseiError, OSError):
+                current_reviews = None
+                current_bot_id = None
+            if (
+                verdict == 2
+                and check_conclusion == "success"
+                and evaluate_native_approval
+                and approval_review_id is not None
+                and not diag_set.difference({"approval_already_submitted"})
+            ):
+                if _current_native_verdict(
+                    current_reviews,
+                    approval_review_id,
+                    "APPROVED",
+                    head_sha,
+                    expected_app_id,
+                    expected_bot_login,
+                    current_bot_id,
+                ) and _confirm_published_review_comment(
+                    current_reviews,
+                    effective_review_outcome.github_effect_id,
+                    head_sha,
+                    expected_app_id,
+                    expected_bot_login,
+                    current_bot_id,
+                ):
+                    published_verdict = 2
+                else:
+                    diagnostics.append("v6_native_verdict_unconfirmed")
+            elif _confirm_published_review_comment(
+                current_reviews,
+                effective_review_outcome.github_effect_id,
+                head_sha,
+                expected_app_id,
+                expected_bot_login,
+                current_bot_id,
+            ):
+                # Reportable comment-only outcome (partial/incomplete, human
+                # decision, blocking/advisory comment, or withheld approval).
+                # Uses verdict 2 so settled_publication() stays scoped to 0/1.
+                published_verdict = 2
+            else:
+                diagnostics.append("v6_native_verdict_unconfirmed")
     return V6PostDeliveryOutcome(
         check_run_id=check_run_id,
         check_conclusion=check_conclusion,

@@ -723,6 +723,9 @@ class BootstrapContracts(unittest.TestCase):
                             "test_an_approval_on_the_origin_does_not_retire_a_different_open_thread",
                             "test_workspace_rebuild_reports_native_approval_and_preserves_batches",
                             "test_workspace_rebuild_uses_the_two_native_instances_without_copying_prose",
+                            "test_reportable_comment_outcomes_exit_zero_across_policies",
+                            "test_tampered_comment_review_state_still_fails_closed",
+                            "test_mixed_coverage_approval_requires_finding_review_in_final_readback",
                             "test_workspace_rebuild_needs_both_native_surfaces_and_a_stable_writer",
                         )
                     }
