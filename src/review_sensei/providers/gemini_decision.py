@@ -88,7 +88,9 @@ class GeminiDecisionProvider:
                     prompt=fields.get("total_input_tokens"),
                     output=fields.get("total_output_tokens"),
                     total=fields.get("total_tokens"),
-                    reasoning_in_completion=True,
+                    cached=fields.get("total_cached_tokens"),
+                    reasoning=fields.get("total_thought_tokens"),
+                    reasoning_in_completion=False,
                 ),
             )
         if (

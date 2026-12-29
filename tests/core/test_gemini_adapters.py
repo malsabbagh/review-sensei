@@ -95,6 +95,31 @@ class GeminiAdapterTests(unittest.TestCase):
                 (row,) = scope.snapshot()
                 self.assertEqual(row.token_counts()["total_tokens"], total)
 
+    def test_decision_usage_reports_cache_and_separate_thoughts(self):
+        raw = json.dumps(
+            {
+                "answers": {"prior_1": self.choice},
+                "usage": {
+                    "total_input_tokens": 10,
+                    "total_cached_tokens": 3,
+                    "total_output_tokens": 0,
+                    "total_thought_tokens": 4,
+                    "total_tokens": 14,
+                },
+            }
+        )
+        with (
+            capture_provider_usage() as scope,
+            patch("review_sensei.providers.gemini.GeminiAPI.post", return_value=raw),
+        ):
+            dispatch_decision(self.adapter, self.request, self.work())
+        (row,) = scope.snapshot()
+        self.assertEqual(row.tokens.cached_prompt_tokens, 3)
+        self.assertEqual(row.tokens.reasoning_tokens, 4)
+        self.assertEqual(row.tokens.completion_tokens, 0)
+        self.assertIs(row.tokens.reasoning_in_completion, False)
+        self.assertEqual(row.tokens.total_tokens, 14)
+
     def test_primary_and_decision_post_the_admitted_wire_on_their_bound_routes(self):
         posts = []
 

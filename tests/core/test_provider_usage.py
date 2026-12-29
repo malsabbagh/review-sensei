@@ -224,6 +224,22 @@ def test_openrouter_reported_charge_survives_rejected_output():
     assert row.charge.currency == "USD"
 
 
+def test_native_decision_retains_receipt_when_outer_json_is_invalid():
+    config = settings()
+    wire = Wire(raw=b"{malformed")
+    provider = OllamaDecisionProvider(config, opener=wire)
+    work = DecisionExecution(tracker(), config, 8)
+    with (
+        capture_provider_usage(clock=lambda: 123) as scope,
+        pytest.raises((ReviewInputError, ProviderError)),
+    ):
+        dispatch_decision(provider, request_for(config), work)
+    assert len(wire.requests) == work.calls == 1
+    (row,) = scope.snapshot()
+    assert (row.state, row.dispatched_at_ms) == ("response_received", 123_000)
+    assert row.tokens is None and row.charge is None
+
+
 @pytest.mark.parametrize(
     ("cost", "charge"),
     [

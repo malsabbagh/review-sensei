@@ -1316,22 +1316,59 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             )
 
     def test_usage_overflow_follows_publication_and_replays_without_new_spend(self):
-        for mode in ("retained", "refused", "lost_response", "lost_intent_response"):
+        for mode in (
+            "retained",
+            "refused",
+            "lost_response",
+            "lost_intent_response",
+            "intent_not_committed",
+        ):
             with (
                 self.subTest(mode=mode),
                 self.matrix_fixture() as (h, requests),
             ):
                 original = h.pr.handle_app
+                original_read = h.pr.handle_wf
                 state_on_usage_write = []
+                intent_attempts = []
+                intent_readbacks = []
+
+                def handle_read(call):
+                    status, headers, payload = original_read(call)
+                    if (
+                        intent_attempts
+                        and not state_on_usage_write
+                        and call["method"] == "GET"
+                        and f"/issues/{PR_NUMBER}/comments" in call["path"]
+                        and status == 200
+                        and isinstance(payload, list)
+                    ):
+                        intent_readbacks.append(
+                            [
+                                c
+                                for c in payload
+                                if c.get("body") == intent_attempts[-1]
+                                and (c.get("performed_via_github_app") or {}).get(
+                                    "slug"
+                                )
+                                == "reviewsensei"
+                            ]
+                        )
+                    return status, headers, payload
 
                 def handle_app(call):
                     body = str((call.get("body") or {}).get("body", ""))
                     if call["method"] == "POST" and body.startswith(
                         USAGE_APPEND_PREFIX
                     ):
+                        intent_attempts.append(body)
                         if mode == "lost_intent_response":
                             original(call)
                             raise TimeoutError("fixture lost intent response")
+                        if mode == "intent_not_committed":
+                            raise TimeoutError(
+                                "fixture failed before storing the intent"
+                            )
                     if call["method"] == "POST" and body.startswith(USAGE_PREFIX):
                         state_on_usage_write.append([r["state"] for r in h.pr.reviews])
                         self.assertEqual(
@@ -1341,6 +1378,8 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                             ),
                             1,
                         )
+                        if mode == "lost_intent_response":
+                            self.assertTrue(any(intent_readbacks))
                         if mode == "lost_response":
                             original(call)
                             raise TimeoutError("fixture lost usage response")
@@ -1353,6 +1392,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     return original(call)
 
                 h.pr.handle_app = handle_app
+                h.pr.handle_wf = handle_read
                 plan = self.plan_event(h, "pull_request")
                 # Exercise ancillary storage while keeping the canonical GitHub
                 # comment bound and ordinary publication flow intact.
@@ -1364,9 +1404,16 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                         h, "pull_request", run_id=5002, plan_sha=plan["plan_sha"]
                     )
                 self.assertEqual(rc, 0, first)
-                self.assertEqual(state_on_usage_write, [["COMMENTED", "APPROVED"]])
+                expected_posts = int(mode != "intent_not_committed")
+                self.assertEqual(
+                    state_on_usage_write, [["COMMENTED", "APPROVED"]] * expected_posts
+                )
+                self.assertEqual(len(intent_attempts), 1)
+                if mode == "intent_not_committed":
+                    self.assertTrue(intent_readbacks)
+                    self.assertFalse(any(intent_readbacks))
                 self.assertEqual(len(requests), 1)
-                retained = mode != "refused"
+                retained = mode not in ("refused", "intent_not_committed")
                 first_usage = first["provider_usage"]
                 self.assertIs(first_usage["dispatch_inventory_complete"], retained)
                 self.assertEqual(first_usage["dispatched_attempts"], int(retained))
@@ -1377,7 +1424,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 self.assertEqual(rc, 0, replay)
                 self.assertEqual(len(requests), 1)
                 self.assertEqual(replay["provider_usage"], first_usage)
-                self.assertEqual(len(state_on_usage_write), 1)
+                self.assertEqual(len(state_on_usage_write), expected_posts)
 
     def test_usage_keeps_the_unknown_first_transport_attempt(self):
         attempts = 0

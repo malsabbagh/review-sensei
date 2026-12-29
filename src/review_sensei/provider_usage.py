@@ -315,9 +315,9 @@ def mark_opaque_dispatch(*, preflight_refused: bool = False) -> None:
                 route.attempt.state = after
 
 
-def mark_opaque_response_received() -> None:
+def mark_provider_response_received() -> None:
     route = _route.get()
-    if route is not None and route.attempt is not None and not route.observes_transport:
+    if route is not None and route.attempt is not None:
         with route.capture._lock:
             route.attempt.state = "response_received"
 
