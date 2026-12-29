@@ -1171,7 +1171,7 @@ def test_pinned_deep_verification_requires_exact_categorical_grant(
     monkeypatch.chdir(tmp_path)
     config = tmp_path / "review.yml"
     diff = tmp_path / "input.patch"
-    diff.write_text("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n")
+    diff.write_bytes(b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n")
     args = [
         "--config",
         str(config),
@@ -1248,7 +1248,7 @@ def test_pinned_deep_review_holds_missing_or_system_one_grant_before_provider_se
 """
     config.write_text(policy)
     diff = tmp_path / "input.patch"
-    diff.write_text("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n")
+    diff.write_bytes(b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n")
     review_registry = Mock(side_effect=AssertionError("review setup forbidden"))
     decision_registry = Mock(side_effect=AssertionError("Decision setup forbidden"))
     monkeypatch.setattr(cli, "default_registry", review_registry)
