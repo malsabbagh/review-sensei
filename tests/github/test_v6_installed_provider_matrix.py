@@ -1348,6 +1348,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
         for mode in (
             "retained",
             "refused",
+            "flush_failure",
             "lost_response",
             "lost_response_readback_unavailable",
             "usage_not_committed",
@@ -1425,6 +1426,8 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
 
                 def flush_usage(engine, request, guard, journal, **kwargs):
                     flushed_guards.append(guard)
+                    if mode == "flush_failure":
+                        raise RuntimeError("fixture ancillary flush failure")
                     return original_flush(engine, request, guard, journal, **kwargs)
 
                 def handle_read(call):
@@ -1557,6 +1560,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 admitted = mode not in (
                     "capacity_exhausted",
                     "adaptive_read_budget_exhausted",
+                    "flush_failure",
                 )
                 expected_posts = int(
                     admitted
@@ -1587,6 +1591,10 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     self.assertTrue(
                         any(guard is effective_guard for guard in restored_guards)
                     )
+                if mode == "flush_failure":
+                    self.assertEqual(len(flushed_guards), 1)
+                    self.assertTrue(first["lease_released"])
+                    self.assertEqual(first["coordinator_state"], "IDLE")
                 self.assertEqual(len(requests), 1)
                 retained = mode in (
                     "retained",

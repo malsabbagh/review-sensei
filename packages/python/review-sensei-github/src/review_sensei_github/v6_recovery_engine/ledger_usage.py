@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import replace
@@ -160,6 +161,36 @@ def _read_usage_summary(
         return positions.get(source_digest(record), 0)
 
     head = journal.subject.head
+    plan_revisions: dict[str, set[int]] = defaultdict(set)
+    plan_records: tuple[
+        BatchPlanRecord | BatchPlanManifestRecord | BatchPlanPartRecord, ...
+    ] = (
+        *collected.batch_plans,
+        *collected.batch_plan_manifests,
+        *collected.batch_plan_parts,
+    )
+    for plan_record in plan_records:
+        if position := position_of(plan_record):
+            plan_revisions[plan_record.operation_id].add(position)
+    plan_timeline = {op: sorted(ids) for op, ids in plan_revisions.items()}
+    historical_plans: dict[
+        tuple[str, int], tuple[BatchPlanRecord, str, dict[str, str]] | None
+    ] = {}
+
+    def plan_at(
+        op: str, cutoff: int
+    ) -> tuple[BatchPlanRecord, str, dict[str, str]] | None:
+        # Cutoffs in the same interval see the same exact plan records.
+        key = (op, bisect_left(plan_timeline.get(op, ()), cutoff))
+        if key not in historical_plans:
+            historical_plans[key] = collected.verified_plan_and_prompts(
+                operation_id=op,
+                pr_head_sha=head,
+                before_comment_id=cutoff,
+                comment_position=position_of,
+            )
+        return historical_plans[key]
+
     explicit_fields = (
         "owners",
         "holds",
@@ -216,12 +247,7 @@ def _read_usage_summary(
             continue
         if dispatch.plan_sha256 != plan[1]:
             continue
-        historical_plan = collected.verified_plan_and_prompts(
-            operation_id=dispatch.operation_id,
-            pr_head_sha=head,
-            before_comment_id=position_of(dispatch),
-            comment_position=position_of,
-        )
+        historical_plan = plan_at(dispatch.operation_id, position_of(dispatch))
         if historical_plan is None or historical_plan[1] != dispatch.plan_sha256:
             conflicted.add(dispatch.operation_id)
             continue
@@ -413,16 +439,7 @@ def _read_usage_summary(
                 for source, position in sorted(
                     plan_positions.items(), key=lambda item: item[1]
                 )
-                if position < start
-                and (
-                    earlier := collected.verified_plan_and_prompts(
-                        operation_id=source,
-                        pr_head_sha=head,
-                        before_comment_id=start,
-                        comment_position=position_of,
-                    )
-                )
-                is not None
+                if position < start and (earlier := plan_at(source, start)) is not None
             ]
             coverage = inspect_retained_batch_coverage(
                 pr_head_sha=head,
@@ -543,12 +560,7 @@ def _read_usage_summary(
                 # Remaining-work recovery records this immutable origin only
                 # after adopting the earlier batch into the destination plan.
                 plan_cutoff = position_of(adoption_checkpoint)
-            destination = collected.verified_plan_and_prompts(
-                operation_id=op,
-                pr_head_sha=head,
-                before_comment_id=plan_cutoff,
-                comment_position=position_of,
-            )
+            destination = plan_at(op, plan_cutoff)
             if (
                 destination is None
                 or destination != verified_plans.get(op)

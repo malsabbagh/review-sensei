@@ -181,6 +181,7 @@ def assert_packed_head(
         )
         case.assertEqual(len(dispatched), calls)
         case.assertEqual(usage["dispatched_attempts"], calls)
+        case.assertTrue(usage["dispatch_inventory_complete"])
         for token in (
             "prompt_tokens",
             "completion_tokens",
@@ -196,6 +197,10 @@ def assert_packed_head(
             case.assertEqual(
                 usage["tokens"][token]["known_subtotal"],
                 sum(counts) if counts else None,
+            )
+            case.assertEqual(
+                usage["tokens"][token]["complete_total"],
+                sum(counts) if len(counts) == calls else None,
             )
             case.assertEqual(usage["tokens"][token]["measured_attempts"], len(counts))
     else:

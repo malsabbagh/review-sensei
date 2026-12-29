@@ -4947,21 +4947,27 @@ class V6PilotRunner:
                     diag_code = "v6_ledger_write_unconfirmed"
                 elif outcome_status == "completed":
                     diag_code = diag_code or "v6_ledger_write_unconfirmed"
-            # Ancillary usage parts are attempted after every normal GitHub write.
-            # The lease still fences the optional append.
-            if recovery_outcome is not None:
-                flush_usage = pending_usage_overflow.get(recovery_outcome.operation_id)
-                if flush_usage is not None:
-                    recovery_outcome = replace(
-                        recovery_outcome, provider_usage=flush_usage()
-                    )
             try:
-                rel = self.coordinator.release(
-                    slot_key=grant.slot_key,
-                    generation=grant.generation,
-                    lease_epoch=grant.lease_epoch,
-                    reservation_id=grant.reservation_id,
-                )
+                try:
+                    # The lease still fences optional reporting after normal
+                    # publication. The initial summary survives an append failure.
+                    if recovery_outcome is not None:
+                        flush_usage = pending_usage_overflow.get(
+                            recovery_outcome.operation_id
+                        )
+                        if flush_usage is not None:
+                            recovery_outcome = replace(
+                                recovery_outcome, provider_usage=flush_usage()
+                            )
+                except Exception:
+                    pass
+                finally:
+                    rel = self.coordinator.release(
+                        slot_key=grant.slot_key,
+                        generation=grant.generation,
+                        lease_epoch=grant.lease_epoch,
+                        reservation_id=grant.reservation_id,
+                    )
                 final_state = rel.state
                 if (
                     isinstance(recovery_outcome, RecoveryPaused)

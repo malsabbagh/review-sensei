@@ -916,7 +916,11 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
 
         if journal.overflow and request.has_active_write_lease:
             if request.defer_usage_overflow is None:
-                return replace(outcome, provider_usage=flush())
+                try:
+                    usage = flush()
+                except Exception:
+                    usage = summary()
+                return replace(outcome, provider_usage=usage)
             request.defer_usage_overflow(outcome.operation_id, flush)
         return replace(outcome, provider_usage=summary())
 
