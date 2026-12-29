@@ -246,6 +246,21 @@ def test_standalone_native_provider_routes_dispatch_bound_process_once(
     config = _active_config(tmp_path, native_route, model, effort)
     diff = tmp_path / "diff.patch"
     diff.write_text(PATCH)
+    if native_route == "gemini-cli":
+        for args in (
+            ["config", "show", "--explain"],
+            ["plan", "--diff", str(diff), "--json"],
+            ["--diff", str(diff), "--format", "json"],
+        ):
+            assert cli.main([*args, "--config", str(config)]) == 2
+            output = capsys.readouterr()
+            assert (
+                "Gemini CLI primary model attribution is unqualified"
+                in output.err + output.out
+            )
+        assert not log.exists()
+        assert not log.with_suffix(".probes").exists()
+        return
     assert cli.main(["config", "show", "--explain", "--config", str(config)]) == 0
     assert "native CLI host binding: configured-not-probed" in capsys.readouterr().out
     assert not log.exists()
@@ -255,7 +270,8 @@ def test_standalone_native_provider_routes_dispatch_bound_process_once(
     ), capsys.readouterr().err
     assert not log.exists()
     assert not log.with_suffix(".probes").exists()
-    capsys.readouterr()
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["provider_configuration"]["host_binding"] == "configured-not-probed"
     result = tmp_path / "result.json"
     outcome = tmp_path / "outcome.json"
     assert (
@@ -360,6 +376,41 @@ def test_cli_reconfigures_one_native_stage_without_changing_its_sibling(
     assert launch_log.with_suffix(".probes").read_text().splitlines() == ["probe"] * 4
     for receipt, value in receipt_data:
         assert json.loads(receipt.read_text()) == value
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_plan_binding_uses_supplied_environment(tmp_path, monkeypatch):
+    from review_sensei.diagnostics import _diagnostic_provider_configuration
+
+    monkeypatch.chdir(tmp_path)
+    _, log, model, effort = _binding(tmp_path, monkeypatch, "codex")
+    config = _active_config(tmp_path, "codex", model, effort)
+    binding = {
+        key: value
+        for key, value in os.environ.items()
+        if key.startswith("REVIEWSENSEI_CODEX_CLI_")
+    }
+
+    def preview(environ):
+        _, route = _diagnostic_provider_configuration(
+            config=config,
+            profile=None,
+            provider=None,
+            base_url=None,
+            allow_custom_endpoint=False,
+            model=None,
+            api_key_env=None,
+            provider_mode=None,
+            environ=environ,
+        )
+        return route["host_binding"]
+
+    assert preview({}) == "not-configured-or-unavailable"
+    for key in binding:
+        monkeypatch.delenv(key)
+    assert preview(binding) == "configured-not-probed"
+    assert not log.exists()
+    assert not log.with_suffix(".probes").exists()
 
 
 def test_native_checkpoint_identity_includes_installation_path(tmp_path):
@@ -636,7 +687,10 @@ def test_hosted_and_generic_endpoints_never_activate_native_cli(
     configuration = load_configuration(
         _active_config(tmp_path, route, model, effort), include_shared_routing=True
     )
-    with pytest.raises(ReviewInputError, match="standalone only"):
+    message = (
+        "attribution is unqualified" if route == "gemini-cli" else "standalone only"
+    )
+    with pytest.raises(ReviewInputError, match=message):
         resolve_hosted_execution(configuration, environ={})
 
 

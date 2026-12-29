@@ -12,7 +12,7 @@ import importlib.metadata
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -97,6 +97,7 @@ def _diagnostic_provider_configuration(
     model: str | None,
     api_key_env: str | None,
     provider_mode: str | None,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     for name, value in (
         ("provider", provider),
@@ -107,19 +108,20 @@ def _diagnostic_provider_configuration(
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ReviewInputError(f"--{name} requires a non-empty value")
     configuration_file = load_configuration(config, include_shared_routing=True)
-    decision = resolve_local_decision_model(configuration_file, environ=os.environ)
+    source = os.environ if environ is None else environ
+    decision = resolve_local_decision_model(configuration_file, environ=source)
     routed = configuration_file.is_declared("routing")
 
     def credential_present(endpoint: str, key: str | None, required: bool) -> bool:
         if not required and api_key_env is None:
             key = None
         configuration_file.validate_role_credentials(endpoint, key)
-        return bool(key and os.environ.get(key, "").strip())
+        return bool(key and source.get(key, "").strip())
 
     # Only provider and model overrides participate in selecting the route.
     # Read the selected key after validating the final CLI endpoint and name.
     environment = ProviderEnvironment(
-        os.environ,
+        source,
         frozenset(
             review_route_environment_names()
             | (
@@ -268,7 +270,7 @@ def _diagnostic_provider_configuration(
         "timeout_seconds": resolved.timeout_seconds,
         "qualification_status": "unknown",
         **(
-            {"host_binding": NativeCLIBinding.preview(resolved.backend, os.environ)}
+            {"host_binding": NativeCLIBinding.preview(resolved.backend, source)}
             if resolved.backend in NATIVE_CLI_BACKENDS
             else {}
         ),

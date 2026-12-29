@@ -26,7 +26,8 @@ upstream requests or charges. Do not retry opaque failed launches.
 
 POSIX standalone primary/discovery and primary-provider verification only,
 with no cross-adapter role escalation or native Decision transport. Hosted
-V6 and unsupported stages remain explicitly refused. Keep native
+V6 and unsupported stages remain explicitly refused. Gemini CLI remains held
+until its executed stream can attest the completed primary model. Keep native
 credential scope distinct from HTTP endpoints; do not invent a protocol
 or bypass the operator's login and organizational boundary.
 
@@ -45,8 +46,9 @@ duplicate validation. Existing HTTP APIs are unchanged and remain selectable.
 
 ## Validation
 
-Use installed counted fixtures for each native stream, exact argument
-construction and a valid review. Reject missing versions/models, wrong hashes,
+Use installed counted fixtures for enabled native streams, exact argument
+construction and a valid review. Test held routes with no-launch and parser
+fixtures. Reject missing versions/models, wrong hashes,
 unexpected tool activity, invalid results, process exit, timeout, output
 overflow, cross-role egress and unsupported hosted use. Prove two cold
 replays add no new launches, and absence of observed identity stays unknown.

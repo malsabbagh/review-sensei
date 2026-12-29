@@ -1,7 +1,8 @@
 # Standalone native CLI review (candidate)
 
-A standalone operator may explicitly select `codex`, `gemini-cli` or
-`muse-cli`. These are separate from the OpenAI or Gemini APIs. Hosted
+A standalone operator may explicitly select `codex` or `muse-cli`.
+The `gemini-cli` selector reports an unqualified route before launch. These
+selectors are separate from the OpenAI or Gemini APIs. Hosted
 GitHub V6, independent native Decision protocols, live evaluation, cross-adapter
 discovery overrides and non-POSIX use are not admitted by this change.
 Selecting one of these routes does not enable Decision, authenticate a
@@ -11,7 +12,7 @@ credential bindings are unchanged.
 | Selector | Explicit model | Effort | Result contract |
 | --- | --- | --- | --- |
 | `codex` | Configured model ID | explicit `low`, `medium` or `high` | one native completed text turn; no daemon, persisted session, tools or gateway fallback |
-| `gemini-cli` | Configured model ID | no portable effort control | one native successful text result from the selected model route; tool results and route conflicts refused |
+| `gemini-cli` | Configured model ID | no portable effort control | unavailable pending qualification of explicit primary-model attribution |
 | `muse-cli` | Configured model ID | explicit `low`, `medium` or `high` | one text-only model task and completed native run; no active workspace tools or persisted session log |
 
 The native child runs with a temporary working directory, not the repository,
@@ -74,14 +75,17 @@ subscription charges occurred. Keep model identity and usage unknown when not
 reported, and keep provider counters distinct from the original engine limits.
 The terminal output must unambiguously complete one text-only result; model
 conflicts, unsuccessful or ambiguous output, timeouts, and tool evidence hold
-without automatic correction or retry. Gemini holds a result if the terminal
-output does not explicitly attribute it to the requested model. Aggregate usage
-can include utility models and is recorded without a primary model attribution.
-Completed local-session replay cannot
-relaunch the same attempt. The native version, executable digest, isolated
-operator binding, canonical executable path and effort participate in the
-existing transaction identity. The identity stores path hashes. Supplying a different login
-home or executable is not a recovery route for an old review.
+without automatic correction or retry. The
+[Gemini CLI headless protocol](https://geminicli.com/docs/cli/headless/)
+does not guarantee explicit primary-model attribution for the completed result.
+The route stops before any executable probe or prompt dispatch pending a
+qualified contract. Offline parser fixtures distinguish matching, mismatched and
+aggregate-only evidence. Aggregate usage can include utility models.
+Completed local-session replay cannot relaunch the same attempt. The native
+version, executable digest, isolated operator binding, canonical executable
+path and effort participate in the existing transaction identity. The identity
+stores path hashes. An old review can only resume with its original login home
+and executable binding.
 
 Run `tests/core/test_native_cli_provider.py` with the exact installed candidate
 for counted synthetic processes, output and deadline caps, wrong/truncated

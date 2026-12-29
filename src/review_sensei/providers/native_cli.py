@@ -61,7 +61,7 @@ def native_cli_effort(
     if backend == "gemini-cli":
         if reasoning is not None:
             raise ProviderError("Gemini CLI has no qualified portable effort setting")
-        return None
+        raise ProviderError("Gemini CLI primary model attribution is unqualified")
     if reasoning not in _EFFORTS:
         raise ProviderError(
             "native CLI requires an explicit low, medium or high effort"
