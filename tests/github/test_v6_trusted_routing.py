@@ -153,6 +153,12 @@ _DECISION = """decision:
   api_key_env: OPENAI_API_KEY
 """
 
+_OLLAMA_CLI_DECISION = """decision:
+  enabled: true
+  provider: ollama-cli
+  model: synthetic-classifier
+"""
+
 
 class ObservedEnvironment(dict):
     """Record attempted credential probes without providing any ambient values."""
@@ -930,15 +936,7 @@ class HostedStandaloneOllamaCLIAdmissionTest(unittest.TestCase):
     def test_bound_v6_holds_ollama_cli_review_and_decision_before_key_lookup(self):
         for role, raw in (
             ("review", _NATIVE.replace("local-ollama", "ollama-cli")),
-            (
-                "decision",
-                _NATIVE
-                + """decision:
-  enabled: true
-  provider: ollama-cli
-  model: synthetic-classifier
-""",
-            ),
+            ("decision", _NATIVE + _OLLAMA_CLI_DECISION),
         ):
             config = parse_configuration_text(raw)
             environ = ObservedEnvironment(OLLAMA_API_KEY="synthetic-only")
@@ -949,6 +947,30 @@ class HostedStandaloneOllamaCLIAdmissionTest(unittest.TestCase):
                 bind_routes(config, stages=(), environ=environ)
             self.assertEqual(held.exception.diagnostic, "llm_route_incompatible")
             self.assertEqual(environ.lookups, [])
+
+    def test_native_cli_decision_holds_before_selected_cloud_review_key(self):
+        cloud_review = """schema: 1
+inference:
+  backend: cloud-ollama
+  model: synthetic-review:cloud
+"""
+        environ = ObservedEnvironment(OLLAMA_API_KEY="synthetic-only")
+        with patch.object(os, "environ", environ):
+            with self.assertRaises(ReviewInputError) as held:
+                v6_provider_settings(
+                    parse_configuration_text(cloud_review + _OLLAMA_CLI_DECISION),
+                    stages=(),
+                )
+            self.assertEqual(held.exception.diagnostic, "llm_route_incompatible")
+            self.assertEqual(environ.lookups, [])
+
+            plan, settings = v6_provider_settings(
+                parse_configuration_text(cloud_review), stages=()
+            )
+        self.assertEqual(plan.backend, "cloud-ollama")
+        self.assertEqual(plan.credential_env, "OLLAMA_API_KEY")
+        self.assertEqual(settings.api_key, "synthetic-only")
+        self.assertEqual(environ.lookups, ["OLLAMA_API_KEY"])
 
 
 class HostedRoutingWireTest(unittest.TestCase):

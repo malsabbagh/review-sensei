@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -498,6 +498,32 @@ class ReviewRun:
     # Ephemeral primary snapshot only for an explicit post-finalization shadow
     # replay. It is not serialized into real output, checkpoints or publication.
     shadow_primary: ReviewResult | None = None
+    _reconciliation_coverage: _CoverageDecision | None = field(
+        default=None, repr=False, compare=False
+    )
+
+
+def _reconcile_lifecycles(
+    comments: tuple[ReviewComment, ...],
+    coverage: _CoverageDecision,
+    *,
+    review_complete: bool,
+) -> tuple[FindingLifecycleRecord, ...]:
+    current = tuple(
+        finding_lifecycle_for_comment(comment, generation=coverage.generation)
+        for comment in comments
+    )
+    lifecycles = reconcile_finding_set(
+        coverage.previous_findings,
+        current,
+        review_complete=review_complete,
+        reviewed_paths=coverage.reviewed_paths_bound,
+        evidence_confirmed_concerns=coverage.evidence_confirmed,
+        generation=coverage.generation,
+    )
+    return tuple(
+        FindingLifecycleRecord(item.fingerprint, item.state) for item in lifecycles
+    )
 
 
 def _withhold_provider_completion(result: ReviewResult) -> ReviewResult:
@@ -1456,7 +1482,9 @@ class ReviewService:
 
             def finish(run: ReviewRun) -> ReviewRun:
                 run = replace(
-                    run, sanitization_provenance=session.snapshot_provenance()
+                    run,
+                    sanitization_provenance=session.snapshot_provenance(),
+                    _reconciliation_coverage=None,
                 )
                 review = run.result
                 if review is None or not unqualified_completion():
@@ -1517,6 +1545,7 @@ class ReviewService:
                         )
                     else:
                         decision_kwargs.pop("finding_classification", None)
+            unqualified_before_verification = tracker.unqualified_review_outputs
             result = run_decisions(
                 snapshot_request,
                 primary,
@@ -1533,6 +1562,19 @@ class ReviewService:
                 outer_deadline_ms=outer_deadline_ms,
                 **decision_kwargs,
             )
+            coverage = run._reconciliation_coverage
+            if (
+                tracker.unqualified_review_outputs > unqualified_before_verification
+                and coverage is not None
+                and coverage.previous_findings
+            ):
+                result = replace(
+                    result,
+                    finding_lifecycles=_reconcile_lifecycles(
+                        run.result.comments, coverage, review_complete=False
+                    ),
+                    publication_selection=None,
+                )
             status, diagnostic = self._run_outcome_for_result(result)
             decision_status = (
                 result.decision_pass["status"]
@@ -1893,6 +1935,7 @@ class ReviewService:
                 status=self._run_outcome_for_result(result)[0],
                 stage_summary=stage_summary,
                 result=result,
+                reconciliation_coverage=coverage,
                 repository=request.repository,
                 pull_request_number=request.pull_request_number,
             )
@@ -2412,6 +2455,7 @@ class ReviewService:
             stage_summary=stage_summary,
             diagnostic=diagnostic,
             result=result,
+            reconciliation_coverage=coverage,
             repository=request.repository,
             pull_request_number=request.pull_request_number,
         )
@@ -2432,6 +2476,7 @@ class ReviewService:
         bounded_stop: bool = False,
         pending_reasons: tuple[str, ...] = (),
         analysis_accounted: bool = False,
+        reconciliation_coverage: _CoverageDecision | None = None,
     ) -> ReviewRun:
         return ReviewRun(
             RunOutcome(
@@ -2453,6 +2498,7 @@ class ReviewService:
             bounded_stop_execution=tracker.execution_identity if bounded_stop else None,
             pending_reasons=pending_reasons,
             analysis_accounted=analysis_accounted,
+            _reconciliation_coverage=reconciliation_coverage,
         )
 
     def _coverage_decision(
@@ -2569,19 +2615,7 @@ class ReviewService:
         source_context_coverage: object | None = None,
         completion_unqualified: bool = False,
     ) -> ReviewResult:
-        current = tuple(
-            finding_lifecycle_for_comment(comment, generation=coverage.generation)
-            for comment in comments
-        )
         review_complete = review_status == "complete" and not completion_unqualified
-        lifecycles = reconcile_finding_set(
-            coverage.previous_findings,
-            current,
-            review_complete=review_complete,
-            reviewed_paths=coverage.reviewed_paths_bound,
-            evidence_confirmed_concerns=coverage.evidence_confirmed,
-            generation=coverage.generation,
-        )
         result = ReviewResult(
             summary=summary,
             comments=comments,
@@ -2592,9 +2626,8 @@ class ReviewService:
             review_status=review_status,
             source_context_coverage=source_context_coverage,
             coverage_mode=coverage.mode,
-            finding_lifecycles=tuple(
-                FindingLifecycleRecord(item.fingerprint, item.state)
-                for item in lifecycles
+            finding_lifecycles=_reconcile_lifecycles(
+                comments, coverage, review_complete=review_complete
             ),
         )
         # Only a validated complete pass may become the authoritative cache
@@ -2611,7 +2644,7 @@ class ReviewService:
             self.cache.invalidate_incompatible(coverage.current_key)
             self.cache.put_if_newer(
                 coverage.current_key,
-                (coverage.generation, coverage.mode, len(lifecycles)),
+                (coverage.generation, coverage.mode, len(result.finding_lifecycles)),
                 generation=coverage.generation,
             )
         return _remember_result_work_policy(

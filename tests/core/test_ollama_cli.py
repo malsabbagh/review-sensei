@@ -52,6 +52,8 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         remote_model=None,
         installed=True,
         version="0.40.26",
+        client_version=None,
+        client_version_stream="stderr",
         thinking=True,
         response=None,
         run="print(response)",
@@ -88,6 +90,8 @@ class OllamaCLIAdapterTests(unittest.TestCase):
             "    print(json.dumps({'argv': args, 'stdin': stdin, 'pid': os.getpid(), 'host': os.environ['OLLAMA_HOST']}), file=out, flush=True)\n"
             "if args == ['--version']:\n"
             f"    print('ollama version is {version}')\n"
+            f"    if {client_version is not None!r}:\n"
+            f"        print('Warning: client version is', {client_version!r}, file=sys.{client_version_stream})\n"
             f"elif args in (['show', {model!r}], ['show', {show_alias!r}]):\n"
             f"    print({info!r})\n"
             "elif args[0] == 'run':\n"
@@ -243,6 +247,48 @@ class OllamaCLIAdapterTests(unittest.TestCase):
                 with self.assertRaisesRegex(ProviderError, message):
                     provider.complete(ProviderRequest(prompt="synthetic prompt"))
         self.assertFalse(any(call["argv"][0] == "run" for call in self.observed()))
+
+    def test_preflight_checks_client_mismatch_on_both_streams(self):
+        request = ProviderRequest(prompt="synthetic prompt")
+        for stream in ("stdout", "stderr"):
+            for client_version, supported in (
+                ("0.40.5", False),
+                ("0.40.6-rc.1", False),
+                ("0.40.6", True),
+            ):
+                with self.subTest(stream=stream, client_version=client_version):
+                    self.fake_cli(
+                        client_version=client_version, client_version_stream=stream
+                    )
+                    provider = OllamaCLIProvider(model="review-example:latest")
+                    before = len(self.observed())
+                    if not supported:
+                        with self.assertRaisesRegex(ProviderError, "0.40.6 or later"):
+                            provider.complete(request)
+                        self.assertEqual(
+                            [call["argv"] for call in self.observed()[before:]],
+                            [["--version"]],
+                        )
+                    else:
+                        response = provider.complete(request)
+                        self.assertEqual(response.text.strip(), '{"findings": []}')
+                        self.assertEqual(self.observed()[-1]["argv"][0], "run")
+
+    def test_preflight_holds_invalid_or_oversized_version_diagnostics(self):
+        for client_version, message in (
+            ("invalid-client", "version metadata is invalid"),
+            ("a" * 4096, "response exceeded its byte limit"),
+        ):
+            with self.subTest(message=message):
+                self.fake_cli(client_version=client_version)
+                provider = OllamaCLIProvider(model="review-example:latest")
+                before = len(self.observed())
+                with self.assertRaisesRegex(ProviderError, message):
+                    provider.complete(ProviderRequest(prompt="synthetic prompt"))
+                self.assertEqual(
+                    [call["argv"] for call in self.observed()[before:]],
+                    [["--version"]],
+                )
 
     def test_incompatible_route_fails_before_any_process_starts(self):
         with self.assertRaisesRegex(ProviderError, "executable is unavailable"):

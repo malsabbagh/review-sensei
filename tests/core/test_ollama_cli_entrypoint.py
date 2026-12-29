@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -14,8 +15,9 @@ import pytest
 from review_sensei import cli
 from review_sensei.budgets import ReviewWorkBudgets
 from review_sensei.cli import review_command
+from review_sensei.context import IncrementalReviewPlan, finding_lifecycle_for_comment
 from review_sensei.decision_configuration import DecisionConfiguration
-from review_sensei.models import ReviewRequest, ReviewResult
+from review_sensei.models import ReviewComment, ReviewRequest, ReviewResult
 from review_sensei.providers.fixture import FixtureProvider
 from review_sensei.providers.ollama_cli import OllamaCLIDecisionProvider, _OllamaCLI
 from review_sensei.providers.registry import ProviderSettings, default_registry
@@ -259,14 +261,44 @@ def test_review_service_holds_unqualified_verification_only(ollama_fixture):
         decision_provider=OllamaCLIDecisionProvider(decision),
         verification_provider=verification,
     )
-    run = service.run(ReviewRequest(BLOCKING.read_text(encoding="utf-8")))
+    request = ReviewRequest(
+        BLOCKING.read_text(encoding="utf-8"),
+        repository="fixtures/review",
+        pull_request_number=1,
+        base_sha="a" * 40,
+        head_sha="b" * 40,
+    )
+    previous_key = service.context_cache_key(replace(request, head_sha="c" * 40))
+    assert previous_key is not None
+    previous = finding_lifecycle_for_comment(
+        ReviewComment(
+            path="src/pagination.py",
+            line=3,
+            body="Negative page indexes can bypass validation.",
+            symbol="page_bounds",
+            defect_kind="invalid-boundary",
+        )
+    )
+    assert previous.concern is not None
+    incremental = IncrementalReviewPlan(
+        previous_key=previous_key,
+        previous_findings=(previous,),
+        reviewed_paths=("src/pagination.py",),
+        evidence_confirmed_concerns=(previous.concern,),
+    )
+    run = service.run(request, incremental=incremental)
     assert run.result is not None and run.result.decision_pass is not None
     assert run.result.provider == "fixture"
+    assert run.result.coverage_mode == "incremental"
     assert run.result.review_status == "partial"
     assert run.result.provider_completion == "unqualified"
     assert run.result.decision_pass["status"] == "complete"
     assert run.result.decision_pass["verification_called"] is True
     assert run.outcome.status == "action_required"
+    states = {
+        finding.fingerprint: finding.state for finding in run.result.finding_lifecycles
+    }
+    assert states[previous.fingerprint] == "uncertain"
     assert calls() == [("decision", DECISION_MODEL), ("verification", REVIEW_MODEL)]
 
 

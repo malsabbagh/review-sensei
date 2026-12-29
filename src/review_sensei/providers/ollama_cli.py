@@ -57,8 +57,11 @@ from .transport import (
 OLLAMA_CLI = "ollama-cli"
 OLLAMA_CLI_EFFORTS = frozenset({"true", "false", "low", "medium", "high"})
 _MODEL = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,255}")
-_MIN_VERSION = (0, 40, 6)
-_VERSION = r"(\d{1,5})\.(\d{1,5})\.(\d{1,5})"
+# The last element sorts a stable release after prereleases at the same version.
+_MIN_VERSION = (0, 40, 6, True)
+_VERSION = re.compile(
+    r"(\d{1,5})\.(\d{1,5})\.(\d{1,5})(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+)
 # Ollama recognizes these literal extensions before decoding structured stdin.
 _MEDIA_DOT = re.compile(r"\.(?=(?:jpe?g|png|webp|wav)\b)", re.IGNORECASE | re.ASCII)
 _LITERAL_REVIEW = (
@@ -117,13 +120,20 @@ def _file_identity(path: str) -> str:
     ).hexdigest()
 
 
-def _version(output: bytes, prefix: str) -> tuple[int, ...] | None:
-    found = re.search(
-        rf"^{prefix}{_VERSION}(?:[-+][0-9A-Za-z.-]+)?\r?$",
-        output.decode("utf-8", errors="replace"),
-        re.MULTILINE,
-    )
-    return tuple(map(int, found.groups())) if found else None
+def _version(output: bytes, prefix: str) -> tuple[int, int, int, bool] | None:
+    versions = {
+        line.removeprefix(prefix)
+        for line in output.decode("utf-8", errors="replace").splitlines()
+        if line.startswith(prefix)
+    }
+    if not versions:
+        return None
+    if len(versions) == 1:
+        found = _VERSION.fullmatch(versions.pop())
+        if found:
+            major, minor, patch, prerelease = found.groups()
+            return int(major), int(minor), int(patch), prerelease is None
+    raise ProviderError("Ollama CLI version metadata is invalid")
 
 
 def _remaining(deadline: float) -> float:
@@ -223,6 +233,7 @@ class _OllamaCLI:
         deadline: float,
         maximum: int,
         stdin: bytes | None = None,
+        merge_stderr: bool = False,
     ) -> bytes:
         if _file_identity(self.executable) != self._identity:
             raise ProviderError("Ollama CLI executable changed after route selection")
@@ -245,7 +256,7 @@ class _OllamaCLI:
                     [self.executable, *arguments],
                     stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
                     env=env,
                     bufsize=0,
                     start_new_session=True,
@@ -352,7 +363,9 @@ class _OllamaCLI:
         return installed_model
 
     def _preflight(self, deadline: float, *, decision: bool, effort: str | None) -> str:
-        version = self._command(["--version"], deadline=deadline, maximum=4096)
+        version = self._command(
+            ["--version"], deadline=deadline, maximum=4096, merge_stderr=True
+        )
         daemon = _version(version, "ollama version is ")
         client = _version(version, "Warning: client version is ") or daemon
         if daemon is None or client is None or min(daemon, client) < _MIN_VERSION:

@@ -1979,6 +1979,7 @@ def discover(
         diagnostic=run_diagnostic,
         context_admission=context_admission,
         pending_reasons=tuple(sorted(refusal_reasons)),
+        reconciliation_coverage=coverage_decision,
         analysis_accounted=analysis_accounted and coverage.enumeration_complete,
         bounded_stop=(
             status == "partial"
