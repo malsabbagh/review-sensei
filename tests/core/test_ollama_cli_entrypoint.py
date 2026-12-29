@@ -468,7 +468,14 @@ def test_standalone_ollama_restart_after_checkpoint_spends_no_more_calls(
     settled = ledger.load(identity)
     assert settled.status == "ok"
     assert settled.record is not None and settled.record.transaction is not None
-    assert settled.record.transaction.head_sha == initial["head_sha"]
+    transaction = settled.record.transaction
+    assert transaction.head_sha == initial["head_sha"]
+    retained = ledger.load_retained_checkpoint_result(identity, transaction=transaction)
+    assert retained is not None
+    assert retained.provider_completion == "unqualified"
+    assert retained.review_status == "partial"
+    assert retained.content_digest() == transaction.result_sha256
+    assert settled.record.completed_initial_reviews == 0
     status = rebuild_derived_status(workspace, verify_artifacts=True)
     assert status["issues"] == []
     runs = status["products"][PRODUCT_NAME]["runs"]
@@ -505,7 +512,16 @@ def test_standalone_ollama_restart_after_checkpoint_spends_no_more_calls(
         assert outcome(attempt).is_file(), restarted.stderr
         replay = json.loads(outcome(attempt).read_text())
         assert replay["provider_calls"] == 0
-        assert "provider_completion" not in replay
+        assert replay["provider_completion"] == "unqualified"
+        assert replay["status"] == "action_required"
+        assert replay["diagnostic"] == "qualification_unverified"
+        assert "Provider completion is unqualified." in restarted.stderr
+        report = json.loads(restarted.stdout)
+        assert report["provider_completion"] == "unqualified"
+        assert report["review_status"] == "partial"
+        assert "transaction" not in report
+        assert report["comments"] == retained.to_dict()["comments"]
+        assert report["decision_pass"] == retained.to_dict()["decision_pass"]
         assert replay["head_sha"] == initial["head_sha"]
         assert replay["base_sha"] == initial["base_sha"]
         projected = inspect_workspace_run(workspace, namespace)

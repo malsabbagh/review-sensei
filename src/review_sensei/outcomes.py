@@ -774,6 +774,12 @@ def emit_host_outcome(outcome: RunOutcome, *, output_path: Path | None = None) -
             + (f": {reason}" if reason is not None else ""),
             file=sys.stderr,
         )
+    if outcome.provider_completion == "unqualified":
+        print(
+            "review-sensei: Ollama CLI omits the stop reason. "
+            "Provider completion is unqualified.",
+            file=sys.stderr,
+        )
     document = json.dumps(outcome.to_dict(), indent=2) + "\n"
     if output_path is not None:
         output_path.write_text(document, encoding="utf-8")

@@ -551,8 +551,10 @@ reports an otherwise complete standalone result as partial. The default JSON
 result and the structured `--outcome` record `provider_completion: unqualified`.
 Findings and native Decision receipts remain available. The review exits with
 code 2, or code 1 with operational exit semantics. Local analysis checkpoints
-retain validated work for restart. Routes and publication artifacts requiring
-authoritative completion metadata reject the native CLI before dispatch.
+retain the findings, Decision receipt and completion limitation together.
+A restart can report the retained result with zero inference calls. Routes and
+publication artifacts requiring authoritative completion metadata reject the
+native CLI before dispatch.
 
 The CLI asks native questions about the supplied state, with one ordered
 `--ask` and its `--choice` flags per question. ReviewSensei checks the typed

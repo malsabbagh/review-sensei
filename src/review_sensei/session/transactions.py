@@ -925,6 +925,8 @@ def load_review_transaction_for_publication(
         raise ReviewInputError(
             "publication requires an identity-bound review transaction"
         )
+    if result.provider_completion == "unqualified":
+        raise ReviewInputError("publication requires qualified provider completion")
     if not review_analysis_checkpoint_eligible(result):
         raise ReviewInputError("publication requires checkpointable validated coverage")
     transaction = result.transaction

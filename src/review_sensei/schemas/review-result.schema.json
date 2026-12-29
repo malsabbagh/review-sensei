@@ -293,8 +293,7 @@
         "properties": {
           "review_status": {"enum": ["partial", "incomplete", "summary-only"]},
           "coverage_only_partial": {"const": false},
-          "publication_selection": false,
-          "transaction": false
+          "publication_selection": false
         }
       }
     }

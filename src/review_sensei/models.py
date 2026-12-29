@@ -1538,7 +1538,6 @@ class ReviewResult:
             or self.review_status == "complete"
             or self.coverage_only_partial
             or self.publication_selection is not None
-            or self.transaction is not None
         ):
             raise ReviewInputError("review result provider completion is invalid")
         if self.decision_pass is not None:
