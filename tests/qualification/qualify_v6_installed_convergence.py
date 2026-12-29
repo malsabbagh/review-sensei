@@ -23,7 +23,11 @@ from review_sensei_github.v6_recovery_ledger import (
     verify_app_authored_record,
 )
 
-from tests.qualification.v6_qualification_transport import run_installed
+from tests.qualification.v6_qualification_transport import (
+    _SOURCE_ROOT,
+    _git,
+    run_installed,
+)
 from tests.support.v6_fixture_identity import (
     APP_ID,
     OWNER,
@@ -109,6 +113,17 @@ class InstalledPRCase(unittest.TestCase):
     expect_provider_usage = False
 
     def setUp(self):
+        if self.expect_packed_changed_head and self.candidate_archives is not None:
+            # Decide the fixture contract from the pinned source before any run.
+            self.expect_provider_usage = bool(
+                _git(
+                    _SOURCE_ROOT,
+                    "ls-tree",
+                    self.workflow_sha,
+                    "--",
+                    "packages/python/review-sensei-github/src/review_sensei_github/v6_provider_usage.py",
+                )
+            )
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.repo = root / "consumer"
         self.repo.mkdir()
