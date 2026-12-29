@@ -898,3 +898,86 @@ def test_native_blocker_and_two_cold_replays_keep_one_process_launch(
         result = json.loads(outcome.read_text())
         assert result["provider_calls"] == (1 if index == 0 else 0)
     assert log.read_text() == "launch\n"
+
+
+def test_native_operator_context_change_changes_checkpoint_identity(tmp_path):
+    home = tmp_path / "native-account"
+    home.mkdir()
+    (home / "auth.json").write_text('{"account":"first"}', encoding="utf-8")
+    binding = NativeCLIBinding(tmp_path / "launcher", "a" * 64, "1.2.3", home)
+    first = binding.route_identity("codex", "medium")
+    (home / "auth.json").write_text('{"account":"second"}', encoding="utf-8")
+    second = binding.route_identity("codex", "medium")
+    assert first != second
+    assert "first" not in first and "second" not in second
+    assert str(tmp_path) not in first and str(tmp_path) not in second
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_native_execute_bounded_reap_does_not_block_on_stuck_wait(
+    tmp_path, monkeypatch
+):
+    from threading import Event
+    from time import monotonic
+
+    released = Event()
+    reaped = Event()
+    signals = []
+    read_fd, write_fd = os.pipe()
+    os.close(write_fd)
+
+    class _FakePipe:
+        def __init__(self, fd):
+            self._fd = fd
+
+        def fileno(self):
+            return self._fd
+
+        def close(self):
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+
+    class _StuckProcess:
+        args = ("fake",)
+        pid = 999999
+        returncode = None
+
+        def __init__(self):
+            self.stdin = _FakePipe(os.dup(read_fd))
+            self.stdout = _FakePipe(read_fd)
+
+        def wait(self, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("fake", timeout)
+            released.wait()
+            self.returncode = -signal.SIGKILL
+            reaped.set()
+            return self.returncode
+
+    fake = _StuckProcess()
+    monkeypatch.setattr(native_cli.subprocess, "Popen", lambda *a, **kw: fake)
+    monkeypatch.setattr(
+        native_cli, "_group_snapshot", lambda _pid: (False, False)
+    )
+    monkeypatch.setattr(
+        native_cli.os, "killpg", lambda pid, sig: signals.append((pid, sig))
+    )
+    try:
+        started = monotonic()
+        with pytest.raises(ProviderError, match="time allowance was exhausted"):
+            native_cli._execute(
+                ("fake",),
+                body=b"",
+                deadline=monotonic() + 0.05,
+                maximum=1024,
+                directory=tmp_path,
+                environment={"PATH": os.defpath},
+            )
+        assert monotonic() - started < 2
+        assert signals == [(999999, signal.SIGKILL)]
+        assert not reaped.is_set()
+    finally:
+        released.set()
+        assert reaped.wait(2), "native CLI reaper thread did not finish"

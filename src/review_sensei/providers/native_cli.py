@@ -179,12 +179,79 @@ class NativeCLIBinding:
             return "not-configured-or-unavailable"
         return "configured-not-probed"
 
+    def _operator_context_digest(self) -> str:
+        digest = sha256()
+        if not self.home.is_dir():
+            digest.update(b"missing-home")
+        else:
+            files_hashed = 0
+            bytes_hashed = 0
+            max_files = 128
+            max_bytes = 16 * 1024 * 1024
+            try:
+                entries = sorted(
+                    path
+                    for path in self.home.rglob("*")
+                    if path.is_file() or path.is_symlink()
+                )
+            except OSError:
+                digest.update(b"unreadable-home")
+                entries = []
+            for path in entries:
+                if files_hashed >= max_files:
+                    digest.update(b"file-limit")
+                    break
+                rel = os.fsencode(path.relative_to(self.home))
+                digest.update(b"F")
+                digest.update(len(rel).to_bytes(4, "big"))
+                digest.update(rel)
+                if path.is_symlink():
+                    try:
+                        target = os.fsencode(os.readlink(path))
+                    except OSError:
+                        target = b"<unreadable>"
+                    digest.update(b"L")
+                    digest.update(len(target).to_bytes(4, "big"))
+                    digest.update(target)
+                    files_hashed += 1
+                    continue
+                try:
+                    st = path.stat()
+                    digest.update(f":{st.st_size}:{st.st_mtime_ns}:".encode("ascii"))
+                    if bytes_hashed + st.st_size <= max_bytes and st.st_size <= 1024 * 1024:
+                        with path.open("rb") as handle:
+                            data = handle.read(1024 * 1024 + 1)
+                        digest.update(sha256(data).digest())
+                        bytes_hashed += len(data)
+                except OSError:
+                    digest.update(b"unreadable-file")
+                files_hashed += 1
+        for key in (
+            "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+            "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+        ):
+            configured = os.environ.get(key)
+            digest.update(f"|{key}=".encode("ascii"))
+            if configured:
+                digest.update(sha256(os.fsencode(configured)).digest())
+                try:
+                    policy_path = Path(configured)
+                    if (
+                        policy_path.is_file()
+                        and policy_path.stat().st_size <= 1024 * 1024
+                    ):
+                        digest.update(sha256(policy_path.read_bytes()).digest())
+                except OSError:
+                    digest.update(b"unreadable-policy")
+        return digest.hexdigest()
+
     def identity(self) -> dict[str, str]:
         return {
             "executable_sha256": self.sha256,
             "version": self.version,
             "home_binding_sha256": sha256(os.fsencode(self.home)).hexdigest(),
             "executable_path_sha256": sha256(os.fsencode(self.executable)).hexdigest(),
+            "operator_context_sha256": self._operator_context_digest(),
         }
 
     def route_identity(self, backend: str, effort: str | None) -> str:
@@ -192,7 +259,8 @@ class NativeCLIBinding:
         return (
             f"{native_cli_endpoint(backend)}/{self.version}/{self.sha256}/"
             f"{identity['home_binding_sha256']}/{effort or 'unreported'}/"
-            f"{identity['executable_path_sha256']}"
+            f"{identity['executable_path_sha256']}/"
+            f"{identity['operator_context_sha256']}"
         )
 
     def environment(self, directory: Path, backend: str) -> dict[str, str]:
@@ -278,6 +346,128 @@ class NativeCLIBinding:
         raise ProviderError("native CLI executable is unavailable")
 
 
+def _has_live_group_children(leader_pid: int) -> bool:
+    """Check whether another process shares leader_pid's PGID while unreaped."""
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == leader_pid:
+                continue
+            try:
+                stat_text = (entry / "stat").read_text(encoding="ascii", errors="ignore")
+                after_comm = stat_text.rsplit(")", 1)[1].split()
+                if len(after_comm) > 2 and int(after_comm[2]) == leader_pid:
+                    return True
+            except (OSError, ValueError, IndexError):
+                continue
+        return False
+    ps_bin = "/bin/ps" if os.path.exists("/bin/ps") else "ps"
+    try:
+        result = subprocess.run(
+            (ps_bin, "-o", "pid=", "-g", str(leader_pid)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    for token in result.stdout.split():
+        try:
+            if int(token) != leader_pid:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _group_snapshot(leader_pid: int) -> tuple[bool, bool]:
+    """Return (leader_exited, has_other_live_members) without reaping leader_pid."""
+    ps_bin = "/bin/ps" if os.path.exists("/bin/ps") else "ps"
+    try:
+        result = subprocess.run(
+            (ps_bin, "-o", "pid=,stat=", "-g", str(leader_pid)),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return (False, True)
+    leader_exited = False
+    other_live = False
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        stat_flag = parts[1]
+        if pid == leader_pid:
+            if stat_flag.startswith("Z"):
+                leader_exited = True
+        elif not stat_flag.startswith("Z"):
+            other_live = True
+    return (leader_exited, other_live)
+
+
+def _wait_leader_unreaped(
+    process: subprocess.Popen[bytes], deadline: float
+) -> tuple[int | None, bool]:
+    """Wait for leader exit without reaping so its PGID stays reserved.
+
+    Returns (exit_code_or_none_if_not_yet_reaped, has_other_live_members).
+    """
+    from time import sleep
+
+    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        while True:
+            if deadline <= monotonic():
+                raise subprocess.TimeoutExpired(process.args, 0)
+            info = os.waitid(
+                os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG
+            )
+            if info is not None:
+                code = (
+                    info.si_status
+                    if info.si_code == os.CLD_EXITED
+                    else (-info.si_status if info.si_status > 0 else -1)
+                )
+                return (code, _has_live_group_children(process.pid))
+            sleep(min(0.01, max(0.0, deadline - monotonic())))
+    while True:
+        if deadline <= monotonic():
+            raise subprocess.TimeoutExpired(process.args, 0)
+        leader_exited, other_live = _group_snapshot(process.pid)
+        if leader_exited:
+            return (None, other_live)
+        sleep(min(0.02, max(0.0, deadline - monotonic())))
+
+
+def _bounded_reap(process: subprocess.Popen[bytes]) -> int | None:
+    """Reap a stopped process without holding the caller past a short grace window."""
+    if process.returncode is not None:
+        return process.returncode
+    try:
+        return process.wait(timeout=0.2)
+    except (OSError, subprocess.TimeoutExpired):
+        reaper = Thread(
+            target=process.wait,
+            name="review-sensei-native-cli-reaper",
+            daemon=True,
+        )
+        reaper.start()
+        reaper.join(timeout=0.2)
+        return process.returncode
+
+
 def _execute(
     args: tuple[str, ...],
     *,
@@ -287,7 +477,7 @@ def _execute(
     directory: Path,
     environment: dict[str, str],
 ) -> bytes:
-    """Drain and cap the process streams concurrently, then reap the group."""
+    """Drain and cap the process streams concurrently, then stop group before reap."""
     if deadline <= monotonic():
         raise ProviderError("native CLI time allowance was exhausted")
     try:
@@ -347,27 +537,41 @@ def _execute(
                             )
                         else:
                             buffer.extend(chunk)
-            code = process.wait(timeout=max(0.0, deadline - monotonic()))
+            code, has_children = _wait_leader_unreaped(process, deadline)
+            if has_children:
+                # Signal descendants while the unreaped leader still reserves PGID.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                group_cleaned = True
+                if code is None:
+                    code = _bounded_reap(process)
+                if code != 0 or offset != len(body):
+                    raise ProviderError(
+                        "native CLI did not complete the admitted invocation"
+                    )
+                raise ProviderError(
+                    "native CLI exited before its child processes stopped"
+                )
+            group_cleaned = True
+            if code is None:
+                code = _bounded_reap(process)
             if code != 0 or offset != len(body):
                 raise ProviderError(
                     "native CLI did not complete the admitted invocation"
                 )
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                group_cleaned = True
-                return bytes(buffer)
-            group_cleaned = True
-            raise ProviderError("native CLI exited before its child processes stopped")
+            return bytes(buffer)
     except subprocess.TimeoutExpired as exc:
         raise ProviderError("native CLI time allowance was exhausted") from exc
     finally:
-        if not group_cleaned:
+        if not group_cleaned and process.returncode is None:
+            # Leader has not been reaped yet, so its numeric PGID cannot be reused.
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        process.wait()
+        _bounded_reap(process)
         process.stdin.close()
         process.stdout.close()
 
