@@ -257,12 +257,13 @@ class GeminiProvider:
             prompt_count = reported.get("promptTokenCount")
             output_count = reported.get("candidatesTokenCount")
             total_count = reported.get("totalTokenCount")
+            thought_count = reported.get("thoughtsTokenCount")
             tokens = normalize_usage(
                 prompt=prompt_count,
                 output=output_count,
                 total=total_count,
                 cached=reported.get("cachedContentTokenCount"),
-                reasoning=reported.get("thoughtsTokenCount"),
+                reasoning=thought_count,
                 reasoning_in_completion=False,
             )
             report_provider_usage(
@@ -285,6 +286,9 @@ class GeminiProvider:
             if any(
                 count is not None and usage_counter(count) is None
                 for count in (prompt_count, output_count, total_count)
+            ) or (
+                "thoughtsTokenCount" in reported
+                and usage_counter(thought_count) is None
             ):
                 raise ReviewInputError("provider-reported token count is invalid")
             if (

@@ -235,7 +235,6 @@ def _read_usage_summary(
         dispatches.pop(key)
     exact["batch_dispatches"] = tuple(dispatches.values())
     sources: dict[str, UsageSource] = {}
-    canonical_outputs: dict[str, BatchOutputRecord] = {}
     for field in ("batch_attempts", "batch_outputs"):
         records = []
         for record in getattr(collected, field):
@@ -259,8 +258,6 @@ def _read_usage_summary(
                 record.provider_calls,
                 comment_id=source_comment_id,
             )
-            if isinstance(record, BatchOutputRecord):
-                canonical_outputs[record.record_id] = record
         exact[field] = tuple(records)
 
     # Conflicting canonical identities cannot establish which physical attempt
@@ -278,12 +275,14 @@ def _read_usage_summary(
         records: dict[str, Any] = {}
         conflicts = set()
         for record in exact[field]:
-            if record.record_id in records and records[record.record_id] != record:
+            previous = records.get(record.record_id)
+            if previous is not None and previous != record:
                 conflicts.add(record.record_id)
-                conflicted.add(record.operation_id)
+                conflicted.update((previous.operation_id, record.operation_id))
             records[record.record_id] = record
         return {key: record for key, record in records.items() if key not in conflicts}
 
+    canonical_outputs: dict[str, BatchOutputRecord] = unique_records("batch_outputs")
     partitioned_origins: dict[
         tuple[str, int], tuple[str, Mapping[str, Any] | None] | None
     ] = {}

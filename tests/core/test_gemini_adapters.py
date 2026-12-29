@@ -407,12 +407,18 @@ class GeminiAdapterTests(unittest.TestCase):
                 "totalTokenCount": 19,
             },
         }
-        for limit in (6, 9):
+        for limit, reported_thoughts, error in (
+            (6, 4, "output token bound"),
+            (9, 4, None),
+            (6, "4", "response is invalid"),
+            (6, None, "response is invalid"),
+        ):
+            value["usageMetadata"]["thoughtsTokenCount"] = reported_thoughts
             provider = GeminiProvider(
                 model="gemini-3.8-flash", api_key="synthetic", max_output_tokens=limit
             )
             with (
-                self.subTest(limit=limit),
+                self.subTest(limit=limit, thoughts=reported_thoughts),
                 capture_provider_usage() as scope,
                 patch(
                     "review_sensei.providers.gemini.GeminiAPI.post",
@@ -421,8 +427,8 @@ class GeminiAdapterTests(unittest.TestCase):
             ):
                 request = ProviderRequest("input")
                 tracker = ResourceBudgetTracker(ResourceBudget.create())
-                if limit == 6:
-                    with self.assertRaisesRegex(ProviderError, "output token bound"):
+                if error is not None:
+                    with self.assertRaisesRegex(ProviderError, error):
                         dispatch_primary(provider, request, tracker)
                 else:
                     self.assertEqual(
@@ -430,7 +436,10 @@ class GeminiAdapterTests(unittest.TestCase):
                     )
                 (attempt,) = scope.snapshot()
                 self.assertEqual(attempt.tokens.completion_tokens, 5)
-                self.assertEqual(attempt.tokens.reasoning_tokens, 4)
+                self.assertEqual(
+                    attempt.tokens.reasoning_tokens,
+                    4 if reported_thoughts == 4 else None,
+                )
 
     def test_review_total_must_include_separately_reported_thoughts(self):
         provider = GeminiProvider(model="gemini-3.8-flash", api_key="synthetic")

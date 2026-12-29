@@ -448,6 +448,9 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "outcome-precedes-intent",
         "same-operation-late-parts",
         "displaced-origin-parts",
+        "conflicting-origin-id",
+        "conflicting-adoption-origin-id",
+        "exact-origin-copy",
         "same-operation-missing-window",
         "same-operation-conflicting-window",
         "wrong-window-binding",
@@ -482,6 +485,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
     plans = (s.plan,)
     adoption_cases = (
         "matching-annotation-for-later-output",
+        "conflicting-adoption-origin-id",
         "valid-partitioned-adoption",
         "missing-adoption-checkpoint",
         "late-adoption-checkpoint",
@@ -628,6 +632,20 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "wrong-adoption-binding",
     ):
         primary = (plans[0], dispatch, *parts, packed, plans[1])
+    elif case in ("conflicting-origin-id", "conflicting-adoption-origin-id"):
+        other_dispatch, other_output = s.records[2:4]
+        conflicting_output = replace(other_output, record_id=packed.record_id)
+        primary = (
+            plans[0],
+            dispatch,
+            *parts,
+            other_dispatch,
+            conflicting_output,
+            packed,
+            *plans[1:],
+        )
+    elif case == "exact-origin-copy":
+        primary = (*plans, dispatch, *parts, packed, packed)
     elif case == "late-origin-parts":
         primary = (plans[0], dispatch, packed, plans[1], *parts)
     elif case in ("valid-split-destination", "late-destination-plan-part"):
@@ -755,6 +773,7 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
     complete = case in (
         "complete",
         "same-run",
+        "exact-origin-copy",
         "valid-partitioned-adoption",
         "valid-split-plan-adoption",
         "valid-split-destination",
