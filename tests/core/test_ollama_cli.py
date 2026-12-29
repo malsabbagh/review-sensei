@@ -18,6 +18,7 @@ from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers.ollama_cli import (
     OllamaCLIDecisionProvider,
     OllamaCLIProvider,
@@ -335,7 +336,7 @@ class OllamaCLIAdapterTests(unittest.TestCase):
             }
 
         reply = {
-            "model": "decision-example",
+            "model": "decision-example:27b",
             "answers": {
                 "q2": answer("in_scope", "out_of_scope"),
                 "q1": answer("supported", "unsupported"),
@@ -356,7 +357,8 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         self.assertFalse(self.observed())
         result = provider.evaluate(request, work)
         self.assertEqual(
-            (result.requested_model, result.actual_model), (model, "decision-example")
+            (result.requested_model, result.actual_model),
+            (model, "decision-example:27b"),
         )
         self.assertEqual(result.request_sha256, request.digest())
         self.assertEqual(
@@ -372,7 +374,7 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         self.assertNotIn("logo.PNG", run["stdin"])
         self.assertEqual(json.loads(run["stdin"]), state)
 
-        for returned_model in ("unbound-model", "decision-example:27b"):
+        for returned_model in ("decision-example", "unbound-model", None):
             with self.subTest(returned_model=returned_model):
                 reply["model"] = returned_model
                 self.fake_cli(
@@ -383,8 +385,13 @@ class OllamaCLIAdapterTests(unittest.TestCase):
                     thinking=False,
                 )
                 provider, request, work = self.decision(model)
-                with self.assertRaises(DecisionAnswerError):
+                with (
+                    capture_provider_usage() as captured,
+                    self.assertRaisesRegex(DecisionAnswerError, "invalid_response"),
+                ):
                     provider.evaluate(request, work)
+                (attempt,) = captured.snapshot()
+                self.assertEqual(attempt.observed_model, returned_model)
                 self.assertEqual(work.calls, 1)
 
     def test_revision_qualified_decision_requires_exact_inventory_model(self):
@@ -438,3 +445,38 @@ class OllamaCLIAdapterTests(unittest.TestCase):
             provider.evaluate(request, work)
         self.assertEqual(work.calls, 1)
         self.assertEqual(sum(call["argv"][0] == "run" for call in self.observed()), 1)
+
+    def test_rejected_native_decision_retains_only_bounded_reported_usage(self):
+        model = "decision-example:latest"
+        for observed, usage, expected in (
+            (model, {"input_tokens": 23, "output_tokens": 0}, (23, 0)),
+            (
+                "other-observed:latest",
+                {"input_tokens": True, "output_tokens": 0},
+                (None, 0),
+            ),
+            (None, {"input_tokens": 2**53, "output_tokens": -1}, (None, None)),
+        ):
+            with self.subTest(usage=usage):
+                self.fake_cli(
+                    model=model,
+                    capability="decision",
+                    response=json.dumps(
+                        {"model": observed, "answers": {}, "usage": usage}
+                    ),
+                )
+                provider, request, work = self.decision(model)
+                with (
+                    capture_provider_usage() as captured,
+                    self.assertRaises(DecisionAnswerError),
+                ):
+                    provider.evaluate(request, work)
+                (attempt,) = captured.snapshot()
+                counts = attempt.token_counts()
+                self.assertEqual(
+                    (counts["prompt_tokens"], counts["completion_tokens"]), expected
+                )
+                self.assertEqual((attempt.state, work.calls), ("response_received", 1))
+                self.assertEqual(attempt.requested_model, model)
+                self.assertEqual(attempt.observed_model, observed)
+                self.assertIsNone(attempt.charge)

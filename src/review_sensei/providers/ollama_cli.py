@@ -45,7 +45,7 @@ from ..review_decision_contract import (
     ReviewDecisionResponse,
     strict_json,
 )
-from ..stage_limits import StageLimits
+from ..stage_limits import MAX_EXACT_INTEGER, StageLimits
 from .systemone import decode_ollama_system_one_response
 from .transport import (
     _CancellationSafeHTTPConnection,
@@ -131,6 +131,11 @@ def _remaining(deadline: float) -> float:
     if remaining <= 0:
         raise _CLITimeout("Ollama CLI timed out")
     return remaining
+
+
+def _decision_usage_counter(value: object) -> int | None:
+    # Retain only exact integer counters representable in Decision receipts.
+    return value if type(value) is int and 0 <= value <= MAX_EXACT_INTEGER else None
 
 
 def _exchange_pipes(
@@ -399,10 +404,6 @@ class _OllamaCLI:
             )
         stdin = payload["stdin"].encode("utf-8")
         expected_model = self._preflight(deadline, decision=decision, effort=effort)
-        if decision and self._model.rsplit("/", 1)[-1].partition(":")[2] == "cloud":
-            # The explicit unversioned Cloud route submits its base name.
-            # Its response binds that alias, even when the inventory lists a revision.
-            expected_model = self._model.removesuffix(":cloud")
         raw = self._command(
             payload["argv"], deadline=deadline, maximum=maximum, stdin=stdin
         )
@@ -540,11 +541,22 @@ class OllamaCLIDecisionProvider(_OllamaCLI):
         raw = execution.execute(encoded.body.decode("utf-8"), send)
         try:
             value = strict_json(raw)
+            if isinstance(value, dict):
+                usage = value.get("usage")
+                fields = usage if isinstance(usage, dict) else {}
+                report_provider_usage(
+                    model=value.get("model"),
+                    provider=self.name,
+                    tokens=normalize_usage(
+                        prompt=_decision_usage_counter(fields.get("input_tokens")),
+                        output=_decision_usage_counter(fields.get("output_tokens")),
+                    ),
+                )
             answer_names = {
                 f"q{index}": question.name
                 for index, question in enumerate(request.questions, 1)
             }
-            result = decode_ollama_system_one_response(
+            return decode_ollama_system_one_response(
                 request,
                 value,
                 provider=self.name,
@@ -556,11 +568,3 @@ class OllamaCLIDecisionProvider(_OllamaCLI):
             raise
         except (ReviewInputError, ValueError, TypeError):
             raise DecisionAnswerError(DecisionReason.INVALID_RESPONSE) from None
-        report_provider_usage(
-            model=result.actual_model,
-            provider=self.name,
-            tokens=normalize_usage(
-                prompt=result.input_tokens, output=result.output_tokens
-            ),
-        )
-        return result

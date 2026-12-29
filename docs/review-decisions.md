@@ -190,7 +190,7 @@ makes better verdicts.
 
 | `decision.provider` | Operation | Model example | Wire contract |
 | --- | --- | --- | --- |
-| `ollama-cli` | `ollama run` with `--ask`, `--choice` and `--format json` | `clef:cloud` | Standalone on POSIX. Native System One choice answers through the existing Ollama daemon. |
+| `ollama-cli` | `ollama run` with `--ask`, `--choice` and `--format json` | `clef:cloud` | Standalone on POSIX. Native System One choices must report the exact registered model to complete a Decision. |
 | `cloud-ollama` | `POST https://ollama.com/v1/systemone` | `clef` | Structured `state` and keyed `questions`; returns keyed choice answers. No upstream router. |
 | `openrouter` | `POST https://openrouter.ai/api/v1/systemone` | `typesafe/jev-1.13` | System One plus explicit upstream and privacy policy. |
 | `openai` | `POST https://api.openai.com/v1/decisions` | `gpt-6-luna` | User `input_json` plus a list of named choice questions; answers and probabilities are lists. No chat, Responses API, or generated-JSON fallback. |
@@ -516,8 +516,10 @@ See [ADR 0156](adr/0156-code-role-routing.md).
 
 ### Standalone Ollama CLI review and Decision
 
-Select the review and Decision transports independently. For example, with
-both Cloud model entries already available to the signed-in Ollama daemon:
+Select the review and Decision transports independently. This example shows the
+inputs used to inspect the DeepSeek and Clef Cloud routes. The Clef CLI route
+holds its Decision when the daemon registers a revision and the reply names
+only the base alias.
 
 ```yaml
 schema: 1
@@ -546,13 +548,15 @@ HTTP endpoint or API-key fields.
 
 The CLI asks native questions about the supplied state, with one ordered
 `--ask` and its `--choice` flags per question. ReviewSensei checks the typed
-answer inventory, expected wire model, probabilities, confidence and reported
-token usage. Ollama forwards an explicit `:cloud` selection using its base
-alias. Its receipt records that alias as the observed model. A revision-qualified
-selection requires the registered revision in the reply. Chat JSON with the
-right label cannot satisfy the native Decision contract. For
-an independent vendor smoke on synthetic state, Ollama documents Clef Cloud at
-0.40.6 or newer:
+answer inventory, probabilities, confidence, reported token usage, and the
+model identifier registered in the daemon. The reply must report that exact
+identifier. Ollama's documented `clef:cloud` response reports `clef`. When the
+daemon registers `clef:27b`, that alias reply leaves the Decision incomplete
+with `invalid_response`. Attempt telemetry can record the observed alias and
+validated usage from a held reply. The Decision receipt requires a successfully
+matched wire identifier. Proof of an immutable serving revision requires
+separate provider evidence. Ollama documents a native alias smoke on synthetic
+state at 0.40.6 or newer:
 
 ```sh
 ollama run clef:cloud --ask 'Does the evidence support the finding?' \
@@ -561,8 +565,8 @@ ollama run clef:cloud --ask 'Does the evidence support the finding?' \
 
 To use the direct System One API, explicitly configure the `cloud-ollama`
 Decision block above with its own model and credential reference. The primary
-review configuration can still use `ollama-cli`. Native CLI Decision is a
-standalone route. Hosted and shadow qualification are separate.
+review configuration can use `ollama-cli`. Native CLI Decision is a standalone
+route. Hosted and shadow qualification are separate.
 
 [Ollama CLI reference](https://docs.ollama.com/cli) ·
 [Clef Cloud model card](https://ollama.com/library/clef:cloud)
