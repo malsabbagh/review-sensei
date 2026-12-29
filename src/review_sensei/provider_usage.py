@@ -356,8 +356,6 @@ def report_provider_usage(
         return
     attempt = route.attempt
     with route.capture._lock:
-        if attempt.state == "not_dispatched":
-            attempt.dispatched_at_ms = int(route.capture.clock() * 1000)
         attempt.state = "response_received"
         attempt.observed_model = attempt.observed_model or usage_identifier(model)
         attempt.observed_provider = attempt.observed_provider or usage_identifier(

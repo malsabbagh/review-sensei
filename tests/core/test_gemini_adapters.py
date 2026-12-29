@@ -431,6 +431,7 @@ class GeminiAdapterTests(unittest.TestCase):
                 )
                 post.assert_called_once()
                 (attempt,) = scope.snapshot()
+                self.assertIsNone(attempt.dispatched_at_ms)
                 usage = attempt.tokens
                 self.assertEqual(response.token_usage, usage)
                 self.assertEqual(cached.token_usage, usage)

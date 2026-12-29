@@ -222,7 +222,11 @@ def _read_usage_summary(
         records = []
         for record in getattr(collected, field):
             key = batch_key(record)
-            if key not in dispatches:
+            paired_dispatch = dispatches.get(key)
+            source_comment_id = positions.get(record.record_id, 0)
+            if paired_dispatch is None or not (
+                0 < positions.get(paired_dispatch.record_id, 0) < source_comment_id
+            ):
                 if (
                     record.operation_id in verified_plans
                     and record.plan_sha256 == verified_plans[record.operation_id][1]
@@ -235,7 +239,7 @@ def _read_usage_summary(
                 record.operation_id,
                 ("batch", *key[1:]),
                 record.provider_calls,
-                comment_id=positions.get(record.record_id),
+                comment_id=source_comment_id,
             )
             if isinstance(record, BatchOutputRecord):
                 canonical_outputs[record.record_id] = record

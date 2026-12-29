@@ -439,6 +439,7 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "wrong-receipt",
         "wrong-batch",
         "different-packet",
+        "dispatch-after-source",
         "outcome-precedes-intent",
         "same-operation-late-parts",
         "unproven-adoption-window",
@@ -531,6 +532,8 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         primary = (plans[0], dispatch, packed, plans[1], *parts)
     elif case == "same-operation-late-parts":
         primary = (*plans, dispatch, packed)
+    elif case == "dispatch-after-source":
+        primary = (*plans, *parts, packed, dispatch)
     else:
         primary = (*plans, dispatch, *parts, packed)
     packet = (intent, outcome)
@@ -587,10 +590,14 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
     )
     complete = case in ("complete", "same-run", "valid-partitioned-adoption")
     assert result["dispatch_inventory_complete"] is complete
-    assert result["dispatched_attempts"] == (2 if complete else 1)
-    assert result["tokens"]["prompt_tokens"]["known_subtotal"] == (
-        18 if complete else 7
-    )
+    if case == "dispatch-after-source":
+        assert result["dispatched_attempts"] == 0
+        assert result["tokens"]["prompt_tokens"]["known_subtotal"] is None
+    else:
+        assert result["dispatched_attempts"] == (2 if complete else 1)
+        assert result["tokens"]["prompt_tokens"]["known_subtotal"] == (
+            18 if complete else 7
+        )
 
 
 def test_legacy_multipart_with_prior_findings_rebuilds_only_on_exact_match(scenario):  # noqa: F811

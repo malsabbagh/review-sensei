@@ -29,8 +29,9 @@ later rejected. A cache hit uses an existing result and creates no observation.
 The optional `reviewsensei:usage:v1` comment marker binds each part to the
 digest of its canonical V6 source record and to the repository ID, PR number
 and full head SHA. The source record supplies the operation and batch attempt,
-deferred packet, or mention identity. Part indexes, row counts and digests
-support lossless partitioning and exact duplicate readback. Oversized
+deferred packet, or mention identity. A batch attempt or output needs a prior
+matching dispatch in the App-authored comment history. Part indexes, row counts
+and digests support lossless partitioning and exact duplicate readback. Oversized
 annotations and annotations for whole-body-verified result roots use
 ancillary App comments after normal delivery writes. A reporting-only intent
 commits to the exact source and part. An authenticated readback can settle an
