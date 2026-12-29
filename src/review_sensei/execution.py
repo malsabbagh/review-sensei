@@ -573,6 +573,9 @@ def execute_call(
         if primary_output_retries
         else tracker.budget.max_retry_attempts
     )
+    allow_retry = getattr(provider, "allow_automatic_retry", True)
+    if not allow_retry:
+        retry_limit = 0
     validation_reasons: list[str] = []
     scope_denials: list[ScopeDenialDetail | None] = []
 
@@ -758,7 +761,7 @@ def execute_call(
                 after_accounting()
             if tracker.remaining_seconds() <= 0:
                 return stopped("deadline_exceeded")
-            if not exc.transient:
+            if not exc.transient or not allow_retry:
                 return stopped("provider_failed")
             is_retry = True
             reason = tracker.admit_transport_retry(exc.retry_after_seconds)

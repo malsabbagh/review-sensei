@@ -46,6 +46,7 @@ from .provider_config import (
     resolve_effective_provider_configuration,
 )
 from .providers.gemini import require_gemini_endpoint
+from .providers.native_cli import NATIVE_CLI_BACKENDS, NativeCLIBinding
 from .providers.openai_compatible import (
     OPENAI_CHAT_BACKENDS,
     require_openai_chat_endpoint,
@@ -193,6 +194,13 @@ def _diagnostic_provider_configuration(
         environ=environment,
         defer_credentials=True,
     )
+    if resolved.backend in NATIVE_CLI_BACKENDS and (
+        base_url is not None or api_key_env is not None or allow_custom_endpoint
+    ):
+        raise ReviewInputError(
+            "native CLI review cannot use HTTP endpoint or credential overrides",
+            diagnostic="llm_route_incompatible",
+        )
     endpoint = base_url.strip() if base_url is not None else resolved.base_url
     if resolved.backend == "openrouter" and not is_allowlisted_openrouter_endpoint(
         endpoint
@@ -252,6 +260,11 @@ def _diagnostic_provider_configuration(
         ),
         "timeout_seconds": resolved.timeout_seconds,
         "qualification_status": "unknown",
+        **(
+            {"host_binding": NativeCLIBinding.preview(resolved.backend, os.environ)}
+            if resolved.backend in NATIVE_CLI_BACKENDS
+            else {}
+        ),
         "provenance": provenance,
         "decision": decision.to_dict(),
         **(

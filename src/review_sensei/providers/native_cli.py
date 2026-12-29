@@ -1,0 +1,611 @@
+"""Standalone, bounded native CLI completion transports (no shell wrapper)."""
+
+from __future__ import annotations
+
+import os
+import re
+import selectors
+import signal
+import subprocess
+from collections.abc import Mapping
+from dataclasses import dataclass
+from hashlib import file_digest, sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic
+from typing import Any, cast
+
+from ..errors import ProviderError, ReviewInputError
+from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
+from ..provider_usage import normalize_usage
+from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..review_decision_contract import strict_json
+from ..stage_limits import StageLimits
+from .transport import bounded_transport_timeout
+
+NATIVE_CLI_BACKENDS = frozenset({"codex", "gemini-cli", "muse-cli"})
+_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){1,3}(?:[-+][A-Za-z0-9.]+)?")
+_GEMINI_MODEL = re.compile(r"gemini-[0-9][A-Za-z0-9.-]{1,88}")
+_CODEX_MODELS = frozenset({"gpt-6.2-sol", "gpt-6.3-astra"})
+_MUSE_MODEL = "muse-wonder-full-1.0"
+_EFFORTS = frozenset({"low", "medium", "high"})
+_MAX_EVENT_FRAMING = 65_536
+
+
+def native_cli_endpoint(backend: str) -> str:
+    # A route identity, not a URL accepting a user-supplied upstream.
+    return f"native-cli://{backend}"
+
+
+def native_cli_effort(
+    backend: str,
+    model: str,
+    reasoning: str | None,
+    options: Mapping[str, object],
+) -> str | None:
+    if options:
+        raise ProviderError("native CLI does not accept HTTP provider options")
+    if (
+        (backend == "codex" and model not in _CODEX_MODELS)
+        or (backend == "muse-cli" and model != _MUSE_MODEL)
+        or (backend == "gemini-cli" and not _GEMINI_MODEL.fullmatch(model))
+    ):
+        raise ProviderError("native CLI model is not admitted")
+    if backend == "gemini-cli":
+        if reasoning is not None:
+            raise ProviderError("Gemini CLI has no qualified portable effort setting")
+        return None
+    if reasoning not in _EFFORTS:
+        raise ProviderError(
+            "native CLI requires an explicit low, medium or high effort"
+        )
+    return reasoning
+
+
+@dataclass(frozen=True)
+class NativeCLIBinding:
+    executable: Path
+    sha256: str
+    version: str
+    home: Path
+
+    @classmethod
+    def from_environment(
+        cls, backend: str, environ: Mapping[str, str]
+    ) -> NativeCLIBinding:
+        root = "REVIEWSENSEI_" + backend.removesuffix("-cli").upper() + "_CLI_"
+        keys = {"EXECUTABLE", "SHA256", "VERSION", "HOME"}
+        if os.name != "posix":
+            raise ProviderError("native CLI review is qualified for POSIX launch only")
+        values = {key: environ.get(root + key, "") for key in keys}
+        if not all(values.values()):
+            raise ProviderError(
+                f"{backend} needs an explicit operator binding: "
+                f"{root}EXECUTABLE, SHA256, VERSION and HOME"
+            )
+        if not re.fullmatch(
+            r"[0-9a-f]{64}", values["SHA256"]
+        ) or not _VERSION.fullmatch(values["VERSION"]):
+            raise ProviderError(
+                "native CLI requires a pinned executable digest and version"
+            )
+        executable, home = Path(values["EXECUTABLE"]), Path(values["HOME"])
+        if not executable.is_absolute() or not home.is_absolute():
+            raise ProviderError("native CLI binding paths must be absolute")
+        try:
+            executable, home = (
+                executable.resolve(strict=True),
+                home.resolve(strict=True),
+            )
+            if (
+                not executable.is_file()
+                or not os.access(executable, os.X_OK)
+                or not home.is_dir()
+                or home == Path.home().resolve()
+                or home.parent == home
+            ):
+                raise ValueError
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ProviderError(
+                "native CLI requires an isolated operator login home"
+            ) from exc
+        return cls(executable, values["SHA256"], values["VERSION"], home)
+
+    @classmethod
+    def preview(cls, backend: str, environ: Mapping[str, str]) -> str:
+        """Describe a host binding without invoking a command or a model."""
+        try:
+            cls.from_environment(backend, environ)
+        except ProviderError:
+            return "not-configured-or-unavailable"
+        return "configured-not-probed"
+
+    def identity(self) -> dict[str, str]:
+        return {
+            "executable_sha256": self.sha256,
+            "version": self.version,
+            "home_binding_sha256": sha256(os.fsencode(self.home)).hexdigest(),
+        }
+
+    def route_identity(self, backend: str, effort: str | None) -> str:
+        return (
+            f"{native_cli_endpoint(backend)}/{self.version}/{self.sha256}/"
+            f"{self.identity()['home_binding_sha256']}/{effort or 'unreported'}"
+        )
+
+    def environment(self, directory: Path, backend: str) -> dict[str, str]:
+        values = {
+            "HOME": str(self.home),
+            "PATH": os.pathsep.join((str(self.executable.parent), os.defpath)),
+            "CI": "1",
+            "TMPDIR": str(directory),
+            "XDG_CACHE_HOME": str(directory / "cache"),
+        }
+        if backend == "codex":
+            values["CODEX_HOME"] = str(self.home / ".codex")
+        elif backend == "gemini-cli":
+            values["GEMINI_CLI_HOME"] = str(self.home)
+            # Inherit an existing administrator policy reference, never
+            # replace it with a generated settings file.
+            for key in (
+                "GEMINI_CLI_SYSTEM_SETTINGS_PATH",
+                "GEMINI_CLI_SYSTEM_DEFAULTS_PATH",
+            ):
+                if configured := os.environ.get(key):
+                    values[key] = configured
+        return values
+
+    def check_digest(self) -> None:
+        try:
+            with self.executable.open("rb") as stream:
+                actual = file_digest(stream, "sha256").hexdigest()
+        except OSError as exc:
+            raise ProviderError("native CLI executable is unavailable") from exc
+        if actual != self.sha256:
+            raise ProviderError(
+                "native CLI executable does not match the pinned digest"
+            )
+
+
+def _execute(
+    args: tuple[str, ...],
+    *,
+    body: bytes,
+    deadline: float,
+    maximum: int,
+    directory: Path,
+    environment: dict[str, str],
+) -> bytes:
+    """Drain and cap the process streams concurrently, then reap the group."""
+    if deadline <= monotonic():
+        raise ProviderError("native CLI time allowance was exhausted")
+    try:
+        process = subprocess.Popen(
+            args,
+            cwd=directory,
+            env=environment,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise ProviderError("native CLI could not start") from exc
+    assert process.stdin is not None and process.stdout is not None
+    buffer = bytearray()
+    offset = 0
+    completed = False
+    try:
+        with selectors.DefaultSelector() as selector:
+            os.set_blocking(process.stdout.fileno(), False)
+            selector.register(process.stdout, selectors.EVENT_READ)
+            if body:
+                os.set_blocking(process.stdin.fileno(), False)
+                selector.register(process.stdin, selectors.EVENT_WRITE)
+            else:
+                process.stdin.close()
+            while selector.get_map():
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise ProviderError("native CLI time allowance was exhausted")
+                for selected, events in selector.select(remaining):
+                    if events & selectors.EVENT_WRITE:
+                        try:
+                            offset += os.write(
+                                selected.fd, memoryview(body)[offset : offset + 65536]
+                            )
+                        except BlockingIOError:
+                            continue
+                        except BrokenPipeError:
+                            offset = -1
+                        if offset == len(body) or offset < 0:
+                            selector.unregister(process.stdin)
+                            process.stdin.close()
+                    else:
+                        try:
+                            chunk = os.read(
+                                selected.fd, min(maximum - len(buffer) + 1, 65536)
+                            )
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            selector.unregister(process.stdout)
+                        elif len(buffer) + len(chunk) > maximum:
+                            raise ProviderError(
+                                "native CLI exceeded the response envelope"
+                            )
+                        else:
+                            buffer.extend(chunk)
+            code = process.wait(timeout=max(0.0, deadline - monotonic()))
+            if code != 0 or offset != len(body):
+                raise ProviderError(
+                    "native CLI did not complete the admitted invocation"
+                )
+            completed = True
+            return bytes(buffer)
+    except subprocess.TimeoutExpired as exc:
+        raise ProviderError("native CLI time allowance was exhausted") from exc
+    finally:
+        if not completed:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        process.wait()
+        process.stdin.close()
+        process.stdout.close()
+
+
+def _events(raw: bytes) -> list[dict[str, Any]]:
+    try:
+        result = [
+            strict_json(line) for line in raw.decode("utf-8").splitlines() if line
+        ]
+    except (UnicodeError, ReviewInputError) as exc:
+        raise ProviderError("invalid native CLI event stream") from exc
+    if not result or not all(isinstance(item, dict) for item in result):
+        raise ProviderError("invalid native CLI event stream")
+    return cast(list[dict[str, Any]], result)
+
+
+@dataclass(frozen=True)
+class _Completion:
+    text: str
+    observed_model: str | None = None
+    usage: ProviderTokenUsage | None = None
+
+
+def _usage(value: object) -> ProviderTokenUsage | None:
+    if not isinstance(value, dict):
+        return None
+    return normalize_usage(
+        prompt=value.get("input_tokens"),
+        output=value.get("output_tokens"),
+        total=value.get("total_tokens"),
+        cached=value.get("cached_input_tokens"),
+        reasoning=value.get("reasoning_output_tokens"),
+        reasoning_in_completion=True,
+    )
+
+
+def _codex_completion(events: list[dict[str, Any]], model: str) -> _Completion:
+    started = False
+    message: str | None = None
+    for index, event in enumerate(events):
+        kind = event.get("type")
+        if not isinstance(kind, str):
+            break
+        if kind == "thread.started" and index == 0:
+            continue
+        if kind == "turn.started" and not started and message is None:
+            if event.get("model") not in (None, model):
+                break
+            started = True
+            continue
+        if started and kind in {"item.started", "item.updated", "item.completed"}:
+            item = event.get("item")
+            if not isinstance(item, dict):
+                break
+            if item.get("type") == "reasoning":
+                continue
+            if item.get("type") != "agent_message" or message is not None:
+                break
+            if kind == "item.completed":
+                text = item.get("text")
+                if not isinstance(text, str) or not text.strip():
+                    break
+                message = text
+            continue
+        if (
+            kind == "turn.completed"
+            and started
+            and message is not None
+            and index == len(events) - 1
+            and event.get("model") in (None, model)
+        ):
+            reported = event.get("model")
+            return _Completion(message, reported, _usage(event.get("usage")))
+        break
+    raise ProviderError("Codex did not return a single completed text-only turn")
+
+
+def _gemini_completion(events: list[dict[str, Any]], model: str) -> _Completion:
+    if events[0].get("type") != "init" or events[0].get("model") != model:
+        raise ProviderError("Gemini CLI selected a different or unknown model")
+    chunks: list[str] = []
+    for index, event in enumerate(events[1:], start=1):
+        kind = event.get("type")
+        if kind == "message" and event.get("role") == "user" and not chunks:
+            continue
+        if kind == "message" and event.get("role") == "assistant":
+            text = event.get("content")
+            if not isinstance(text, str):
+                break
+            chunks.append(text)
+            continue
+        if (
+            kind == "result"
+            and event.get("status") == "success"
+            and index == len(events) - 1
+            and "".join(chunks).strip()
+            and event.get("model") in (None, model)
+        ):
+            stats = event.get("stats")
+            if isinstance(stats, dict) and (
+                stats.get("tool_calls", 0) != 0
+                or stats.get("models") not in (None, {})
+                and not (
+                    isinstance(stats["models"], dict)
+                    and set(stats["models"]) == {model}
+                )
+            ):
+                break
+            return _Completion(
+                "".join(chunks),
+                event.get("model"),
+                _usage(stats),
+            )
+        break
+    raise ProviderError("Gemini CLI did not return a single completed text-only turn")
+
+
+_MUSE_BOOKKEEPING = frozenset(
+    {
+        "runtime.command.accepted",
+        "session.run.linked",
+        "turn.input.user",
+        "run.lifecycle.started",
+        "task.stream.linked",
+        "run.output.delta",
+    }
+)
+
+
+def _muse_completion(events: list[dict[str, Any]], model: str) -> _Completion:
+    model_tasks: set[str] = set()
+    completed_tasks: set[str] = set()
+    for index, event in enumerate(events):
+        kind, payload = event.get("payload_type"), event.get("payload")
+        if not isinstance(kind, str) or not isinstance(payload, dict):
+            break
+        if kind in _MUSE_BOOKKEEPING:
+            continue
+        if kind.startswith("task.lifecycle."):
+            task, record = payload.get("task_id"), payload.get("event")
+            if not isinstance(task, str) or not isinstance(record, dict):
+                break
+            if kind == "task.lifecycle.proposed":
+                task_kind = record.get("task_kind")
+                if (
+                    model_tasks
+                    or not isinstance(task_kind, str)
+                    or not task_kind.startswith("model.")
+                ):
+                    break
+                model_tasks.add(task)
+            elif task not in model_tasks or task in completed_tasks:
+                break
+            elif kind == "task.lifecycle.side_effect_intent":
+                operation = record.get("operation")
+                if not isinstance(operation, str) or not operation.startswith("model."):
+                    break
+            elif kind == "task.lifecycle.completed":
+                completed_tasks.add(task)
+            elif kind not in {
+                "task.lifecycle.accepted",
+                "task.lifecycle.scheduled",
+                "task.lifecycle.started",
+            }:
+                break
+            continue
+        if (
+            kind == "run.terminal.completed"
+            and payload.get("terminal") == "completed"
+            and len(model_tasks) == 1
+            and completed_tasks == model_tasks
+            and index == len(events) - 1
+        ):
+            body, observed = payload.get("text"), payload.get("model")
+            if isinstance(body, str) and body.strip() and observed in (None, model):
+                return _Completion(body, observed, _usage(payload.get("usage")))
+        break
+    raise ProviderError("Muse did not return a single completed text-only turn")
+
+
+class NativeCLIProvider:
+    """Own the process transport; the engine still validates all review JSON."""
+
+    model: str | None
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        model: str,
+        reasoning_effort: str | None,
+        timeout_seconds: float,
+        binding: NativeCLIBinding,
+        stage_limits: StageLimits = StageLimits(),
+    ) -> None:
+        self.name = name
+        self.model = model
+        self._bound_model = model
+        self.reasoning_effort = native_cli_effort(name, model, reasoning_effort, {})
+        self.binding = binding
+        self.timeout_seconds = timeout_seconds
+        self.stage_limits = stage_limits
+        self.allow_model_override = False
+        self.allow_automatic_retry = False
+        self.completion_contract = "standalone-native-cli-text/1"
+        self.endpoint = binding.route_identity(name, self.reasoning_effort)
+
+    def _arguments(self) -> tuple[str, ...]:
+        cmd = str(self.binding.executable)
+        if self.name == "codex":
+            return (
+                cmd,
+                "--no-daemon",
+                "--ask-for-approval",
+                "never",
+                "exec",
+                "--json",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--sandbox",
+                "read-only",
+                "--skip-git-repo-check",
+                "--disable",
+                "shell_tool",
+                "--disable",
+                "plugins",
+                "-c",
+                'web_search="disabled"',
+                "-c",
+                'model_provider="openai"',
+                "-c",
+                f'model_reasoning_effort="{self.reasoning_effort}"',
+                "--model",
+                self._bound_model,
+                "-",
+            )
+        if self.name == "gemini-cli":
+            return (
+                cmd,
+                "--output-format",
+                "stream-json",
+                "--approval-mode",
+                "default",
+                "--sandbox",
+                "--model",
+                self._bound_model,
+                "--prompt",
+                "Return the review JSON requested in stdin. Do not use tools.",
+            )
+        assert self.name == "muse-cli"
+        assert self.reasoning_effort is not None
+        return (
+            cmd,
+            "exec",
+            "--provider",
+            "meta",
+            "--preset",
+            "empty",
+            "--json",
+            "--disable-shell",
+            "--disable-write",
+            "--disable-web-tools",
+            "--disable-reminders",
+            "--disable-request-user-input",
+            "--no-foreign-personal-context",
+            "--no-session-log",
+            "--approval-mode",
+            "never",
+            "--approval-judge",
+            "off",
+            "--max-model-steps",
+            "1",
+            "--model",
+            self._bound_model,
+            "--reasoning-effort",
+            self.reasoning_effort,
+            "--prompt-file",
+            "/dev/stdin",
+        )
+
+    def encode_request(self, request: ProviderRequest) -> EncodedRequest:
+        if (
+            self.model != self._bound_model
+            or request.model not in (None, self._bound_model)
+            or request.max_output_tokens is not None
+        ):
+            raise ProviderError(
+                "native CLI cannot override model or enforce an HTTP token cap"
+            )
+        return EncodedRequest(
+            self.name, self.model, self.endpoint, request.prompt.encode("utf-8")
+        )
+
+    @primary_adapter
+    def complete(self, request: ProviderRequest) -> ProviderResponse:
+        body, timeout = consume_transport(
+            self.encode_request(request),
+            bounded_transport_timeout(
+                self.timeout_seconds, request.timeout_seconds, label=self.name
+            ),
+        )
+        deadline = monotonic() + timeout
+        self.binding.check_digest()
+        with TemporaryDirectory(prefix="review-sensei-cli-") as directory:
+            cwd = Path(directory)
+            env = self.binding.environment(cwd, self.name)
+            version = (
+                _execute(
+                    (str(self.binding.executable), "--version"),
+                    body=b"",
+                    deadline=deadline,
+                    maximum=1024,
+                    directory=cwd,
+                    environment=env,
+                )
+                .decode("ascii", errors="replace")
+                .strip()
+            )
+            versions = {
+                "codex": f"codex-cli {self.binding.version}",
+                "gemini-cli": self.binding.version,
+                "muse-cli": f"Muse Code {self.binding.version}",
+            }
+            expected = versions[self.name]
+            if version != expected and not (
+                self.name == "muse-cli"
+                and re.fullmatch(re.escape(expected) + r" \([A-Za-z0-9.-]+\)", version)
+            ):
+                raise ProviderError(
+                    "native CLI version does not match its operator binding"
+                )
+            raw = _execute(
+                self._arguments(),
+                body=body,
+                deadline=deadline,
+                maximum=request.max_response_bytes + len(body) + _MAX_EVENT_FRAMING,
+                directory=cwd,
+                environment=env,
+            )
+        decode = {
+            "codex": _codex_completion,
+            "gemini-cli": _gemini_completion,
+            "muse-cli": _muse_completion,
+        }[self.name]
+        completion = decode(_events(raw), self._bound_model)
+        if len(completion.text.encode("utf-8")) > request.max_response_bytes:
+            raise ProviderError("native CLI review answer exceeded its response limit")
+        return ProviderResponse(
+            text=completion.text,
+            provider=self.name,
+            model=completion.observed_model,
+            observed_model=completion.observed_model,
+            token_usage=completion.usage,
+            limits=request.limits,
+            finish_reason="stop",
+        )

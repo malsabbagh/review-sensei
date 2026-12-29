@@ -38,6 +38,7 @@ from .configuration import (
     resolve_inference,
 )
 from .decision_configuration import REMOTE_DECISION_ROUTES, DecisionConfiguration
+from .providers.native_cli import NATIVE_CLI_BACKENDS
 from .providers.openai_compatible import (
     ALLOWLISTED_OPENAI_HOSTNAME,
     supports_first_party_chat_endpoint,
@@ -181,6 +182,11 @@ def resolve_hosted_execution(
         raise ConfigurationError(
             "Gemini is available in the core CLI; the hosted workflow has no Gemini credential route",
             source=configuration.source,
+        )
+    if resolved.backend in NATIVE_CLI_BACKENDS:
+        raise ConfigurationError(
+            "native external CLI review transports are standalone only",
+            diagnostic="llm_route_incompatible",
         )
     if resolved.backend == "fixture":
         raise ConfigurationError(

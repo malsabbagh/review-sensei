@@ -720,6 +720,13 @@ def _run_config_command(arguments: list[str]) -> int:
                 customization=customization,
             )
         )
+        if args.explain:
+            from ..providers.native_cli import NATIVE_CLI_BACKENDS, NativeCLIBinding
+
+            if resolved.backend in NATIVE_CLI_BACKENDS:
+                print(
+                    f"native CLI host binding: {NativeCLIBinding.preview(resolved.backend, os.environ)}"
+                )
         if args.explain and decision_model is not None:
             print(f"decision model: {decision_model.value} [{decision_model.detail}]")
         for name, route in routes.items():

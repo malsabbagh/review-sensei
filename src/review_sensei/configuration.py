@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from .api_work import DEFAULT_API_REQUEST_LIMIT, MAX_API_REQUEST_LIMIT
 from .budgets import MAX_TOTAL_OUTPUT_BYTES, ReviewWorkBudgets
 from .decision_configuration import DecisionConfiguration
-from .errors import ReviewInputError
+from .errors import ProviderError, ReviewInputError
 from .llm_capability_data import CHAT_PROFILE, capability_catalog_sha256
 from .llm_routing import (
     OPTION_ID,
@@ -54,6 +54,11 @@ from .providers.gemini import (
     GEMINI_BASE_URL,
     require_gemini_endpoint,
     valid_gemini_model,
+)
+from .providers.native_cli import (
+    NATIVE_CLI_BACKENDS,
+    native_cli_effort,
+    native_cli_endpoint,
 )
 from .providers.openai_compatible import (
     OPENAI_CHAT_BACKENDS,
@@ -400,6 +405,17 @@ BACKEND_DEFAULTS: Mapping[str, BackendDefaults] = {
         runner_kind="hosted",
         timeout_seconds=120.0,
     ),
+    **{
+        name: BackendDefaults(
+            backend=name,
+            base_url=native_cli_endpoint(name),
+            credential_env=None,
+            credential_required=False,
+            runner_kind="local",
+            timeout_seconds=120.0,
+        )
+        for name in sorted(NATIVE_CLI_BACKENDS)
+    },
     "fixture": BackendDefaults(
         backend="fixture",
         base_url="",
@@ -2484,15 +2500,25 @@ def resolve_inference(
     if option_source is not None:
         provenance["provider_options"] = Provenance(*option_source)
     try:
-        effective_reasoning = openai_chat_reasoning_effort(
-            model=model,
-            first_party=(
-                backend in OPENAI_CHAT_BACKENDS
-                and supports_first_party_chat_endpoint(base_url)
-            ),
-            reasoning=reasoning_value.value if reasoning_value else None,
-            provider_options=option_values,
-        )
+        reasoning = reasoning_value.value if reasoning_value else None
+        if backend in NATIVE_CLI_BACKENDS:
+            effective_reasoning = native_cli_effort(
+                backend, model, reasoning, option_values
+            )
+        else:
+            effective_reasoning = openai_chat_reasoning_effort(
+                model=model,
+                first_party=(
+                    backend in OPENAI_CHAT_BACKENDS
+                    and supports_first_party_chat_endpoint(base_url)
+                ),
+                reasoning=reasoning,
+                provider_options=option_values,
+            )
+    except ProviderError as exc:
+        raise ConfigurationError(
+            str(exc), field=f"llm.{stage}", diagnostic="llm_route_incompatible"
+        ) from exc
     except LLMRouteError as exc:
         raise ConfigurationError(
             str(exc), field=f"llm.{stage}", diagnostic=exc.diagnostic
@@ -2543,6 +2569,15 @@ def resolve_inference(
         raise ConfigurationError(
             str(exc), field=f"llm.{stage}", diagnostic=exc.diagnostic
         ) from exc
+    if (
+        backend in NATIVE_CLI_BACKENDS
+        and operational_limits.wire_output_tokens is not None
+    ):
+        raise ConfigurationError(
+            "native CLI does not support an explicit wire output token cap",
+            field=f"llm.{stage}",
+            diagnostic="llm_route_incompatible",
+        )
     timeout_seconds = operational_limits.timeout_seconds
     inference_location = (
         "local" if backend == "fixture" or _is_loopback_url(base_url) else "remote"
@@ -2801,6 +2836,13 @@ def _resolve_endpoint(
     defaults: BackendDefaults,
 ) -> tuple[str, Provenance]:
     endpoint = configuration.advanced.endpoint
+    if backend in NATIVE_CLI_BACKENDS and (
+        endpoint.base_url is not None or endpoint.allow_custom_endpoint
+    ):
+        raise ConfigurationError(
+            "native CLI cannot inherit HTTP endpoint options",
+            diagnostic="llm_route_incompatible",
+        )
     if backend == "openai":
         try:
             require_openai_chat_endpoint(

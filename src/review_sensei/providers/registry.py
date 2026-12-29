@@ -9,6 +9,12 @@ from ..stage_limits import GENERATION_POLICY, StageLimits
 from .base import ReviewProvider, validate_provider_contract
 from .fixture import FixtureProvider
 from .gemini import GEMINI_BASE_URL, GeminiProvider
+from .native_cli import (
+    NATIVE_CLI_BACKENDS,
+    NativeCLIBinding,
+    NativeCLIProvider,
+    native_cli_endpoint,
+)
 from .ollama import OllamaProvider
 from .openai_compatible import (
     DEFAULT_OPENAI_BASE_URL,
@@ -65,6 +71,7 @@ class ProviderSettings:
     openrouter_policy: OpenRouterRoutingPolicy | None = None
     stage_limits: StageLimits = StageLimits()
     require_chat_metadata: bool = False
+    native_cli_binding: NativeCLIBinding | None = None
 
     def with_limits(self, limits: StageLimits) -> ProviderSettings:
         """Apply route limits without displacing an immutable profile's policy."""
@@ -162,7 +169,11 @@ class ProviderRegistry:
         self, settings: ProviderSettings, *, stage_routed: bool
     ) -> ReviewProvider:
         name = settings.name.strip().lower()
-        if settings.reasoning_effort is not None and name not in OPENAI_CHAT_BACKENDS:
+        if (
+            settings.reasoning_effort is not None
+            and name not in OPENAI_CHAT_BACKENDS
+            and name not in NATIVE_CLI_BACKENDS
+        ):
             raise ProviderError(
                 "llm_route_incompatible: adapter does not declare reasoning support"
             )
@@ -365,6 +376,31 @@ def default_registry() -> ProviderRegistry:
         )
 
     registry.register("fixture", fixture_factory)
+
+    def native_cli_factory(settings: ProviderSettings) -> ReviewProvider:
+        name = settings.name.strip().lower()
+        if (
+            settings.native_cli_binding is None
+            or settings.api_key is not None
+            or settings.base_url not in (None, native_cli_endpoint(name))
+            or settings.allow_custom_endpoint
+            or settings.profile is not None
+            or settings.wire_output_tokens is not None
+        ):
+            raise ProviderError(
+                "native CLI requires an operator binding and no HTTP options"
+            )
+        return NativeCLIProvider(
+            name=name,
+            model=_required_live_model(settings),
+            reasoning_effort=settings.reasoning_effort,
+            timeout_seconds=settings.timeout_seconds or 120,
+            binding=settings.native_cli_binding,
+            stage_limits=settings.stage_limits,
+        )
+
+    for name in NATIVE_CLI_BACKENDS:
+        registry.register(name, native_cli_factory)
     return registry
 
 

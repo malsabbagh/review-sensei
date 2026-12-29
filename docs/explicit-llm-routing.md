@@ -432,3 +432,6 @@ consume the full response-byte reservation until its outcome is known.
 ReviewSensei never increases the wire allowance and replays a paid call
 automatically. See [work planning](shared-review-work.md#planning-and-response-space)
 and [ADR 0171](adr/0171-explicit-stage-budgets.md).
+
+See [standalone native CLI review](native-cli-review.md) for the operator-only
+binding and unavailable hosted or protocol combinations.

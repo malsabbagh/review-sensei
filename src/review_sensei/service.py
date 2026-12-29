@@ -1895,7 +1895,10 @@ class ReviewService:
             stage_provider = self._provider_for_stage(stage, default=active_provider)
             stage_completed = False
             operational = provider_stage_limits(stage_provider)
-            correction_limit = tracker.budget.primary_output_retry_limit
+            allow_retry = getattr(stage_provider, "allow_automatic_retry", True)
+            correction_limit = (
+                tracker.budget.primary_output_retry_limit if allow_retry else 0
+            )
             if operational.max_retries is not None:
                 correction_limit = min(correction_limit, operational.max_retries)
             for attempt in range(correction_limit + 1):
@@ -2051,7 +2054,7 @@ class ReviewService:
                                 repository=request.repository,
                                 pull_request_number=request.pull_request_number,
                             )
-                        if exc.transient:
+                        if exc.transient and allow_retry:
                             retry_diagnostic = tracker.admit_stage(
                                 operational, retry=True
                             ) or tracker.admit_transport_retry(exc.retry_after_seconds)

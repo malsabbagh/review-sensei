@@ -286,6 +286,12 @@ and [work planning](shared-review-work.md#planning-and-response-space).
 
 ## Provider wire encoding
 
+[ADR 0174](adr/0174-standalone-native-cli-review.md) adds standalone native
+CLI process bindings to the ReviewProvider seam. They retain the existing
+review result validators, local replay and work limits. Native launches are
+not evidence of a measured upstream request or charge. Hosted/Decision
+parity and live account isolation are separate qualifications.
+
 Built-in LLM and Decision adapters expose a pure encoded request with the
 effective route, model and exact UTF-8 POST body. The transport uses those bytes;
 headers and credentials remain at the I/O boundary. This can be used to measure
