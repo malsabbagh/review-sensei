@@ -546,8 +546,11 @@ HTTP endpoint or API-key fields.
 
 The CLI asks native questions about the supplied state, with one ordered
 `--ask` and its `--choice` flags per question. ReviewSensei checks the typed
-answer inventory, exact model identity, probabilities, confidence and reported
-token usage. Chat JSON with the right label cannot satisfy that contract. For
+answer inventory, expected wire model, probabilities, confidence and reported
+token usage. Ollama forwards an explicit `:cloud` selection using its base
+alias. Its receipt records that alias as the observed model. A revision-qualified
+selection requires the registered revision in the reply. Chat JSON with the
+right label cannot satisfy the native Decision contract. For
 an independent vendor smoke on synthetic state, Ollama documents Clef Cloud at
 0.40.6 or newer:
 

@@ -398,11 +398,15 @@ class _OllamaCLI:
                 "llm_route_incompatible: Ollama CLI input contains an unescaped media extension"
             )
         stdin = payload["stdin"].encode("utf-8")
-        observed = self._preflight(deadline, decision=decision, effort=effort)
+        expected_model = self._preflight(deadline, decision=decision, effort=effort)
+        if decision and self._model.rsplit("/", 1)[-1].partition(":")[2] == "cloud":
+            # The explicit unversioned Cloud route submits its base name.
+            # Its response binds that alias, even when the inventory lists a revision.
+            expected_model = self._model.removesuffix(":cloud")
         raw = self._command(
             payload["argv"], deadline=deadline, maximum=maximum, stdin=stdin
         )
-        return raw.decode("utf-8", errors="strict"), observed
+        return raw.decode("utf-8", errors="strict"), expected_model
 
 
 class OllamaCLIProvider(_OllamaCLI):
@@ -536,15 +540,6 @@ class OllamaCLIDecisionProvider(_OllamaCLI):
         raw = execution.execute(encoded.body.decode("utf-8"), send)
         try:
             value = strict_json(raw)
-            # Ollama's explicit Cloud proxy can echo the submitted base alias
-            # while the local inventory records its upstream revision.
-            proxy_model = self._model.removesuffix(":cloud")
-            if (
-                proxy_model != self._model
-                and isinstance(value, dict)
-                and value.get("model") == proxy_model
-            ):
-                wire_model = proxy_model
             answer_names = {
                 f"q{index}": question.name
                 for index, question in enumerate(request.questions, 1)

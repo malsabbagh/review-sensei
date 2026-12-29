@@ -106,7 +106,7 @@ class OllamaCLIAdapterTests(unittest.TestCase):
             enabled=True,
             provider="ollama-cli",
             model=model,
-            allow_remote=model.endswith(":cloud"),
+            allow_remote=model.endswith((":cloud", "-cloud")),
         )
         request = ReviewDecisionRequest(
             '{"subject":"synthetic evidence"}',
@@ -372,17 +372,59 @@ class OllamaCLIAdapterTests(unittest.TestCase):
         self.assertNotIn("logo.PNG", run["stdin"])
         self.assertEqual(json.loads(run["stdin"]), state)
 
-        reply["model"] = "unbound-model"
-        self.fake_cli(
-            model=model,
-            capability="decision",
-            remote_model="decision-example",
-            response=json.dumps(reply),
-            thinking=False,
-        )
-        provider, request, work = self.decision(model)
-        with self.assertRaises(DecisionAnswerError):
-            provider.evaluate(request, work)
+        for returned_model in ("unbound-model", "decision-example:27b"):
+            with self.subTest(returned_model=returned_model):
+                reply["model"] = returned_model
+                self.fake_cli(
+                    model=model,
+                    capability="decision",
+                    remote_model="decision-example:27b",
+                    response=json.dumps(reply),
+                    thinking=False,
+                )
+                provider, request, work = self.decision(model)
+                with self.assertRaises(DecisionAnswerError):
+                    provider.evaluate(request, work)
+                self.assertEqual(work.calls, 1)
+
+    def test_revision_qualified_decision_requires_exact_inventory_model(self):
+        selected_model = "decision-example:27b-cloud"
+        inventory_model = "decision-example:27b"
+        reply = {
+            "answers": {
+                "q1": {
+                    "type": "choice",
+                    "choice": "supported",
+                    "probabilities": {"supported": 0.8, "unsupported": 0.2},
+                    "confidence": 0.6,
+                }
+            },
+            "usage": {"input_tokens": 23, "output_tokens": 0},
+        }
+        for returned_model in (
+            "decision-example",
+            "decision-example:47b",
+            inventory_model,
+        ):
+            with self.subTest(returned_model=returned_model):
+                reply["model"] = returned_model
+                self.fake_cli(
+                    model=selected_model,
+                    capability="decision",
+                    remote_model=inventory_model,
+                    response=json.dumps(reply),
+                    thinking=False,
+                )
+                provider, request, work = self.decision(selected_model)
+                request = replace(request, questions=request.questions[:1])
+                if returned_model == inventory_model:
+                    result = provider.evaluate(request, work)
+                    self.assertEqual(result.requested_model, selected_model)
+                    self.assertEqual(result.actual_model, inventory_model)
+                else:
+                    with self.assertRaises(DecisionAnswerError):
+                        provider.evaluate(request, work)
+                self.assertEqual(work.calls, 1)
 
     def test_generative_choice_lookalike_is_not_a_native_decision(self):
         model = "decision-example:latest"
