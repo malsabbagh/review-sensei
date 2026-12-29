@@ -915,6 +915,7 @@ def test_native_blocker_and_two_cold_replays_keep_one_process_launch(
     assert log.read_text() == "launch\n"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
 def test_native_cli_refuses_to_resume_unfinished_transaction(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     for key in tuple(os.environ):
