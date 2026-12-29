@@ -305,21 +305,23 @@ def test_usage_requires_exact_standalone_intent_or_inline_source():
     foreign = (
         format_v6_record_marker(replace(origin, record_id="other")) + "\n" + correct
     )
-    for bodies, expected in (
-        (((5, correct),), None),
-        (((4, intent), (5, substitute)), None),
-        (((4, foreign),), None),
-        (((4, correct), (5, intent)), None),
-        (((2, intent), (5, correct)), None),
-        (((4, intent), (5, correct)), 7),
-        (((5, correct), (4, intent)), 7),
-        (((3, inline),), 7),
+    for bodies, expected, complete in (
+        (((5, correct),), None, False),
+        (((4, intent), (5, substitute)), None, False),
+        (((4, foreign),), None, False),
+        (((4, correct), (5, intent)), None, False),
+        (((2, intent), (5, correct)), None, False),
+        (((4, intent), (5, correct)), 7, True),
+        (((5, correct), (4, intent)), 7, True),
+        (((3, inline),), 7, True),
+        (((3, inline), (4, intent)), 7, False),
+        (((4, intent), (5, correct), (6, intent)), 7, False),
     ):
         journal = UsageJournal(subject, OP, scanned=True)
         for comment_id, body in bodies:
             journal.read_body(body, comment_id=comment_id)
         result = summarize_usage(journal, sources, {OP: (1, False)})
-        assert result["dispatch_inventory_complete"] is (expected is not None)
+        assert result["dispatch_inventory_complete"] is complete
         assert result["tokens"]["prompt_tokens"]["known_subtotal"] == expected
 
 

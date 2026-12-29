@@ -464,7 +464,7 @@ class UsageJournal:
         for line, positions in self.standalone.items():
             if (append := self.subject.parse_append_intent(line)) is not None:
                 intended[append].update(positions)
-        observed: set[tuple[str, int, int, str]] = set()
+        settled: dict[tuple[str, int, int, str], set[int]] = {}
         unbound: set[str] = set()
         for line in self.lines:
             part = self.subject.parse(line)
@@ -475,23 +475,25 @@ class UsageJournal:
                     continue
                 identity = (part.source, part.index, part.parts, canonical_sha256(line))
                 last_part = max(self.standalone.get(line, ()), default=0)
-                if part.source in self.inline_sources.get(line, ()) or (
-                    source is not None
-                    and source.comment_id is not None
-                    and any(
-                        source.comment_id < intent < last_part
-                        for intent in intended.get(identity, ())
-                    )
-                ):
+                source_id = source.comment_id if source is not None else None
+                matched_intents = {
+                    intent
+                    for intent in intended.get(identity, ())
+                    if source_id is not None and source_id < intent < last_part
+                }
+                if matched_intents:
+                    settled[identity] = matched_intents
+                if part.source in self.inline_sources.get(line, ()) or matched_intents:
                     by_source[part.source].add(part)
-                    observed.add(identity)
                 else:
                     unbound.add(part.source)
         grouped: dict[UsageSource, tuple[ProviderUsageObservation, ...]] = {}
         incomplete: set[str] = set()
         conflicted: set[UsageSource] = set()
         pending_sources = unbound | {
-            source for source, *_ in intended.keys() - observed
+            identity[0]
+            for identity, intents in intended.items()
+            if not intents or intents != settled.get(identity)
         }
         orphan = any(
             source not in sources for source in set(by_source) | pending_sources

@@ -23,6 +23,7 @@ own operation identity. The dispatch state distinguishes a local preflight
 refusal, an unobserved dispatch, a witnessed send with an unknown outcome, and
 a received response. An unobserved dispatch leaves the physical inventory
 incomplete. A received response can still carry usage when its send time is unknown.
+A confirmed HTTP rejection records response receipt without inferring counters or cost.
 An adapter can report bounded usage from a response whose review output is
 later rejected. A cache hit uses an existing result and creates no observation.
 
@@ -47,6 +48,7 @@ retained coverage available when the destination plan was posted. The source,
 window, intent and outcome must appear in order. Any source partitions must
 already exist when the destination plan is posted. For same-operation packets,
 the source and its partitions must predate the intent, which precedes the outcome.
+Plan partitions must also precede a destination that adopts the plan.
 The summary can retain verified portions of a missing manifest. Its complete
 totals require the whole inventory. Canonical V6 records and resource
 accounting still govern recovery, allowance and approval.

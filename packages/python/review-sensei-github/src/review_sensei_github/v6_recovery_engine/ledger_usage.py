@@ -363,12 +363,36 @@ def _read_usage_summary(
             return False
         if op not in adopted_by_operation:
             plan = destination[0]
+            prior_ledger = replace(
+                collected,
+                batch_plans=tuple(
+                    item
+                    for item in collected.batch_plans
+                    if 0 < positions.get(item.record_id, 0) < start
+                ),
+                batch_plan_manifests=tuple(
+                    item
+                    for item in collected.batch_plan_manifests
+                    if 0 < positions.get(item.record_id, 0) < start
+                ),
+                batch_plan_parts=tuple(
+                    item
+                    for item in collected.batch_plan_parts
+                    if 0 < positions.get(item.record_id, 0) < start
+                ),
+            )
             earlier_plans = [
-                verified_plans[source][0]
+                earlier[0]
                 for source, position in sorted(
                     plan_positions.items(), key=lambda item: item[1]
                 )
-                if position < start and source in verified_plans
+                if position < start
+                and (
+                    earlier := prior_ledger.verified_plan_and_prompts(
+                        operation_id=source, pr_head_sha=head
+                    )
+                )
+                is not None
             ]
             coverage = inspect_retained_batch_coverage(
                 pr_head_sha=head,

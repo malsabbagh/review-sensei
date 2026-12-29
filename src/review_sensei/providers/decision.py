@@ -137,6 +137,7 @@ class _DecisionHTTP:
                 mark_provider_sent()
                 with opener(request, timeout=timeout) as response:
                     if getattr(response, "status", 200) != 200:
+                        mark_provider_response_received()
                         raise DecisionUnavailable(
                             DecisionReason.HTTP_ERROR,
                             "decision HTTP response was unsuccessful",
@@ -150,6 +151,7 @@ class _DecisionHTTP:
                     mark_provider_response_received()
                     return raw.decode("utf-8", errors="strict")
             except HTTPError as exc:
+                mark_provider_response_received()
                 exc.close()
                 raise DecisionUnavailable(
                     DecisionReason.HTTP_ERROR, "decision HTTP response was unsuccessful"

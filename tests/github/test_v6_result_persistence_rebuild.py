@@ -26,6 +26,7 @@ from review_sensei_github.v6_recovery_engine.batch_planning import (
     _input_binding_tags,
     _partition_storage_id,
     _request_input_digest,
+    _split_batch_plan_into_parts,
 )
 from review_sensei_github.v6_recovery_engine.ledger_usage import recovery_usage_summary
 from review_sensei_github.v6_recovery_engine.ledger_window import (
@@ -446,6 +447,8 @@ def test_partitioned_batch_output_must_be_complete_and_authenticated(scenario): 
         "matching-annotation-for-later-output",
         "valid-partitioned-adoption",
         "late-origin-parts",
+        "valid-split-plan-adoption",
+        "late-plan-parts",
         "unrelated-operation",
     ],
 )
@@ -464,6 +467,8 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         "matching-annotation-for-later-output",
         "valid-partitioned-adoption",
         "late-origin-parts",
+        "valid-split-plan-adoption",
+        "late-plan-parts",
     )
     if case in (*adoption_cases, "unproven-adoption-window", "unrelated-operation"):
         op = op.removesuffix(":7001") + ":7002"
@@ -530,6 +535,17 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         primary = (plans[0], dispatch, *parts, packed, plans[1])
     elif case == "late-origin-parts":
         primary = (plans[0], dispatch, packed, plans[1], *parts)
+    elif case in ("valid-split-plan-adoption", "late-plan-parts"):
+        plan_sha, plan_parts, manifest = _split_batch_plan_into_parts(
+            plans[0], input_digest="a" * 64
+        )
+        assert plan_sha == dispatch.plan_sha256
+        primary = (manifest, dispatch, *parts, packed, plans[1])
+        primary = (
+            (*plan_parts, *primary)
+            if case == "valid-split-plan-adoption"
+            else (*primary, *plan_parts)
+        )
     elif case == "same-operation-late-parts":
         primary = (*plans, dispatch, packed)
     elif case == "dispatch-after-source":
@@ -588,7 +604,12 @@ def test_deferred_usage_requires_the_partitioned_origin_proof(scenario, case):  
         repository=f"{s.request.owner}/{s.request.repo}",
         expected_app_id=s.request.expected_app_id,
     )
-    complete = case in ("complete", "same-run", "valid-partitioned-adoption")
+    complete = case in (
+        "complete",
+        "same-run",
+        "valid-partitioned-adoption",
+        "valid-split-plan-adoption",
+    )
     assert result["dispatch_inventory_complete"] is complete
     if case == "dispatch-after-source":
         assert result["dispatched_attempts"] == 0

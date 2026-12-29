@@ -2,10 +2,12 @@
 
 from contextlib import nullcontext
 from decimal import Decimal
+from urllib.error import HTTPError
 
 import pytest
 
 from review_sensei.budgets import ReviewWorkBudgets
+from review_sensei.decision_diagnostics import DecisionReason, DecisionUnavailable
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.execution import execute_call
@@ -284,6 +286,40 @@ def test_openrouter_reported_charge_survives_rejected_output(outcome, diagnostic
     assert row.tokens.reasoning_in_completion is True
     assert row.charge.amount == Decimal("0.000012345678901234567890")
     assert row.charge.currency == "USD"
+
+
+@pytest.mark.parametrize(
+    ("error", "reason", "state"),
+    [
+        (
+            HTTPError("https://example.invalid", 429, "fixture", {}, None),
+            DecisionReason.HTTP_ERROR,
+            "response_received",
+        ),
+        (
+            TimeoutError("fixture"),
+            DecisionReason.TRANSPORT_TIMEOUT,
+            "outcome_unknown",
+        ),
+    ],
+)
+def test_native_decision_distinguishes_http_rejection_from_timeout(
+    error, reason, state
+):
+    config = settings()
+    wire = Wire(error=error)
+    provider = OllamaDecisionProvider(config, opener=wire)
+    work = DecisionExecution(tracker(), config, 8)
+    with (
+        capture_provider_usage(clock=lambda: 123) as scope,
+        pytest.raises(DecisionUnavailable) as rejected,
+    ):
+        dispatch_decision(provider, request_for(config), work)
+    assert rejected.value.reason == reason
+    assert len(wire.requests) == work.calls == 1
+    (row,) = scope.snapshot()
+    assert (row.state, row.dispatched_at_ms) == (state, 123_000)
+    assert row.tokens is None and row.charge is None
 
 
 def test_native_decision_retains_receipt_when_outer_json_is_invalid():

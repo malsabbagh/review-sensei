@@ -1342,6 +1342,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             "retained",
             "refused",
             "lost_response",
+            "lost_response_readback_unavailable",
             "usage_not_committed",
             "lost_intent_response",
             "intent_not_committed",
@@ -1380,6 +1381,8 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 intent_readbacks = []
                 usage_attempts = []
                 usage_readbacks = []
+                readback_unavailable = False
+                unavailable_reads = []
                 replay_small_pages = False
                 replay_page_sizes = set()
 
@@ -1388,6 +1391,9 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                         call["method"] == "GET"
                         and f"/issues/{PR_NUMBER}/comments" in call["path"]
                     )
+                    if issue_comments and readback_unavailable:
+                        unavailable_reads.append(call["path"])
+                        raise TimeoutError("fixture cannot read back the usage part")
                     if issue_comments and replay_small_pages:
                         query = parse_qs(urlsplit(call["path"]).query)
                         size = int(query.get("per_page", ["100"])[0])
@@ -1418,6 +1424,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     return status, headers, payload
 
                 def handle_app(call):
+                    nonlocal readback_unavailable
                     body = str((call.get("body") or {}).get("body", ""))
                     if call["method"] == "POST" and body.startswith(
                         USAGE_APPEND_PREFIX
@@ -1442,8 +1449,14 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                         )
                         if mode == "lost_intent_response":
                             self.assertTrue(any(intent_readbacks))
-                        if mode == "lost_response":
+                        if mode in (
+                            "lost_response",
+                            "lost_response_readback_unavailable",
+                        ):
                             original(call)
+                            readback_unavailable = (
+                                mode == "lost_response_readback_unavailable"
+                            )
                             raise TimeoutError("fixture lost usage response")
                         if mode == "usage_not_committed":
                             raise TimeoutError(
@@ -1526,6 +1539,14 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     h.pr.comments[:] = [
                         c for c in h.pr.comments if c["body"] not in intent_attempts
                     ]
+                if mode == "lost_response_readback_unavailable":
+                    self.assertTrue(unavailable_reads)
+                    self.assertFalse(usage_readbacks)
+                    (line,) = usage_attempts
+                    self.assertEqual(
+                        [c["body"] for c in h.pr.comments if line in c["body"]], [line]
+                    )
+                    readback_unavailable = False
                 replay_small_pages = mode == "adaptive_read_budget_exhausted"
                 rc, replay = self.invoke_v6(
                     h, "pull_request", run_id=5003, plan_sha=plan["plan_sha"]
@@ -1539,6 +1560,16 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     for field in ("prompt_tokens", "completion_tokens"):
                         self.assertIsNone(usage["tokens"][field]["known_subtotal"])
                         self.assertIsNone(usage["tokens"][field]["complete_total"])
+                elif mode == "lost_response_readback_unavailable":
+                    usage = replay["provider_usage"]
+                    self.assertTrue(usage["dispatch_inventory_complete"])
+                    self.assertEqual(usage["dispatched_attempts"], 1)
+                    self.assertEqual(
+                        usage["tokens"]["prompt_tokens"]["complete_total"], 23
+                    )
+                    self.assertEqual(
+                        usage["tokens"]["completion_tokens"]["complete_total"], 7
+                    )
                 else:
                     self.assertEqual(replay["provider_usage"], first_usage)
                 self.assertEqual(len(state_on_usage_write), expected_posts)
@@ -1546,49 +1577,62 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 if replay_small_pages:
                     self.assertEqual(replay_page_sizes, {100, 12, 5, 1})
 
-    def test_usage_keeps_the_unknown_first_transport_attempt(self):
-        attempts = 0
+    def test_usage_distinguishes_rejection_from_unknown_transport_retry(self):
+        for rejected in (True, False):
+            attempts = 0
 
-        def retry_once(request, body, _prompt):
-            nonlocal attempts
-            attempts += 1
-            if attempts == 1:
-                raise HTTPError(request.full_url, 503, "fixture", {}, None)
-            return framed_response(
-                json.dumps(
-                    {
-                        "model": body["model"],
-                        "response": '{"summary":"Retried the fixture.","comments":[]}',
-                        "done": True,
-                        "done_reason": "stop",
-                        "prompt_eval_count": 17,
-                        "eval_count": 4,
-                    }
-                ).encode()
-            )
+            def retry_once(request, body, _prompt):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    if rejected:
+                        raise HTTPError(request.full_url, 503, "fixture", {}, None)
+                    raise TimeoutError("fixture")
+                return framed_response(
+                    json.dumps(
+                        {
+                            "model": body["model"],
+                            "response": '{"summary":"Retried the fixture.","comments":[]}',
+                            "done": True,
+                            "done_reason": "stop",
+                            "prompt_eval_count": 17,
+                            "eval_count": 4,
+                        }
+                    ).encode()
+                )
 
-        with self.matrix_fixture(ROUTES[0], on_provider_prompt=retry_once) as (
-            h,
-            requests,
-        ):
-            plan = self.plan_event(h, "pull_request")
-            rc, outcome = self.invoke_v6(
-                h, "pull_request", run_id=5002, plan_sha=plan["plan_sha"]
-            )
-            self.assertEqual(rc, 0, outcome)
-            self.assertEqual(len(requests), 2)
-            usage = outcome["provider_usage"]
-            self.assertTrue(usage["dispatch_inventory_complete"], usage)
-            self.assertEqual(usage["dispatched_attempts"], 2)
-            self.assertEqual(usage["unknown_response_attempts"], 1)
-            self.assertEqual(
-                usage["by_retry"]["transport"]["tokens"]["prompt_tokens"][
-                    "complete_total"
-                ],
-                17,
-            )
-            self.assertEqual(usage["tokens"]["prompt_tokens"]["known_subtotal"], 17)
-            self.assertIsNone(usage["tokens"]["prompt_tokens"]["complete_total"])
+            with (
+                self.subTest(rejected=rejected),
+                self.matrix_fixture(ROUTES[0], on_provider_prompt=retry_once) as (
+                    h,
+                    requests,
+                ),
+            ):
+                plan = self.plan_event(h, "pull_request")
+                rc, outcome = self.invoke_v6(
+                    h, "pull_request", run_id=5002, plan_sha=plan["plan_sha"]
+                )
+                usage = outcome["provider_usage"]
+                self.assertTrue(usage["dispatch_inventory_complete"], usage)
+                self.assertEqual(usage["unknown_response_attempts"], int(not rejected))
+                self.assertEqual(len(requests), 2 if rejected else 1)
+                self.assertEqual(usage["dispatched_attempts"], len(requests))
+                if not rejected:
+                    self.assertEqual(rc, 1, outcome)
+                    self.assertEqual(outcome["blocker"], "output_budget")
+                    self.assertIsNone(
+                        usage["tokens"]["prompt_tokens"]["known_subtotal"]
+                    )
+                    continue
+                self.assertEqual(rc, 0, outcome)
+                self.assertEqual(
+                    usage["by_retry"]["transport"]["tokens"]["prompt_tokens"][
+                        "complete_total"
+                    ],
+                    17,
+                )
+                self.assertEqual(usage["tokens"]["prompt_tokens"]["known_subtotal"], 17)
+                self.assertIsNone(usage["tokens"]["prompt_tokens"]["complete_total"])
 
     def test_usage_survives_replay_and_distinct_same_head_rescan(self):
         def response(request, body, _prompt):

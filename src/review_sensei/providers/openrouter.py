@@ -495,6 +495,7 @@ class OpenRouterProvider:
         except ProviderError:
             raise
         except HTTPError as exc:
+            mark_provider_response_received()
             failure = ProviderError if opened else ProviderHTTPRejected
             raise failure(
                 f"OpenRouter request failed with HTTP {exc.code}",

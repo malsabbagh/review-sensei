@@ -695,6 +695,8 @@ class OpenAICompatibleProvider:
                     if evidence.status != 200 and (
                         self._require_completion_metadata or status is not None
                     ):
+                        if evidence.status is not None:
+                            mark_provider_response_received()
                         raise ProviderError(
                             "OpenAI-compatible response has an unexpected HTTP status"
                         )
@@ -716,6 +718,8 @@ class OpenAICompatibleProvider:
             # Keep a pre-body rejection distinct from uncertain output. Do
             # not open the error body or log HTTP reason text or headers.
             evidence.status = http_status(exc.code)
+            if verified_head and evidence.status is not None:
+                mark_provider_response_received()
             status = evidence.status or 0
             gateway = not supports_first_party_chat_endpoint(self.base_url)
             if gateway:

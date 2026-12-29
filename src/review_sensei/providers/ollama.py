@@ -321,6 +321,7 @@ class OllamaProvider:
                 )
                 mark_provider_response_received()
         except HTTPError as exc:
+            mark_provider_response_received()
             transient = exc.code == 429 or 500 <= exc.code < 600
             failure = ProviderError if opened else ProviderHTTPRejected
             raise failure(
