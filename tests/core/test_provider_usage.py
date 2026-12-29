@@ -109,6 +109,24 @@ def test_verification_that_refuses_after_reservation_is_not_a_send(monkeypatch):
     )
 
 
+def test_opaque_primary_local_refusal_does_not_establish_dispatch():
+    calls = []
+
+    class OpaquePrimary:
+        name = model = "fixture"
+
+        def complete(self, request):
+            calls.append(request)
+            raise RequestHeld("request_encoding_unavailable")
+
+    work = tracker()
+    with capture_provider_usage() as scope, pytest.raises(RequestHeld):
+        dispatch_primary(OpaquePrimary(), ProviderRequest("synthetic"), work)
+    assert work.provider_calls == len(calls) == 1
+    (row,) = scope.snapshot()
+    assert (row.state, row.dispatched_at_ms) == ("not_dispatched", None)
+
+
 @pytest.mark.parametrize(
     ("failure", "state"),
     [

@@ -66,9 +66,7 @@ class InstalledPriorFindingNegatives(InstalledPRCase):
                 self, result, head=head, run_id=run_id, status=status
             )
             # The oracle binds the reporting append and intent to the result.
-            expected["issue_comment"] += 2 * int(
-                result["outcome"].get("provider_usage") is not None
-            )
+            expected["issue_comment"] += 2 * int(self.expect_provider_usage)
             assert_controls(
                 self,
                 result,

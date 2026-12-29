@@ -610,7 +610,9 @@ def execute_call(
             ) or provider.model
             budgets.capabilities.require_provider(provider, model=selected_model)
 
-    def admit_attempt(plan: PlannedRequest, window: int) -> tuple[str | None, int]:
+    def check_attempt_budget(
+        plan: PlannedRequest, window: int
+    ) -> tuple[str | None, int]:
         """Probe under the dispatch lock, before backoff and again before charging."""
         if reason := tracker.admit_call(request.prompt) or tracker.admit_stage(
             stage_limits, retry=is_retry
@@ -645,7 +647,7 @@ def execute_call(
             return stopped(exc.diagnostic or "request_encoding_unavailable")
         planned_request = None
         with tracker.dispatch_lock:
-            diagnostic, output_limit = admit_attempt(plan, window)
+            diagnostic, output_limit = check_attempt_budget(plan, window)
             if diagnostic:
                 return stopped(diagnostic)
             timeout = tracker.remaining_seconds()
@@ -765,7 +767,7 @@ def execute_call(
             # A failed attempt may have spent the last call or byte allowance.
             retry_stop = None
             with tracker.dispatch_lock:
-                reason, _ = admit_attempt(plan, window)
+                reason, _ = check_attempt_budget(plan, window)
                 terminal_diagnostic = reason
                 if reason == "output_budget":
                     # This is a local retry decision. Do not infer a provider

@@ -303,13 +303,7 @@ def admit_provider_usage(route: _Route | None = None) -> None:
         route.admit()
 
 
-def mark_opaque_provider_call() -> None:
-    route = _route.get()
-    if route is not None and not route.observes_transport:
-        mark_provider_sent()
-
-
-def mark_opaque_decision_dispatch(*, preflight_refused: bool = False) -> None:
+def mark_opaque_dispatch(*, preflight_refused: bool = False) -> None:
     route = _route.get()
     if route is not None and route.attempt is not None and not route.observes_transport:
         with route.capture._lock:

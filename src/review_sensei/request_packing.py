@@ -20,7 +20,7 @@ from .errors import (
 )
 from .provider_usage import (
     admit_provider_usage,
-    mark_opaque_provider_call,
+    mark_opaque_dispatch,
     new_usage_route,
     normalize_usage,
     observe_usage_route,
@@ -403,8 +403,12 @@ def _complete_primary_sanitized(
             request,
             timeout_seconds=min(remaining, request.timeout_seconds or remaining),
         )
-        mark_opaque_provider_call()
-        response = provider.complete(bounded)
+        mark_opaque_dispatch()
+        try:
+            response = provider.complete(bounded)
+        except RequestHeld:
+            mark_opaque_dispatch(preflight_refused=True)
+            raise
         report_primary_response(response)
         return response
 

@@ -135,7 +135,11 @@ def assert_packed_head(
     owner, plan, dispatch, output = records[:4]
     saved_at = 4 + int(bool(dispositions))
     saved, intent, receipt, check, checked = records[saved_at : saved_at + 5]
-    if result["outcome"].get("provider_usage") is not None:
+    usage = result["outcome"].get("provider_usage")
+    if case.expect_provider_usage:
+        case.assertIsInstance(usage, dict)
+        case.assertEqual(usage["head_sha"], head)
+        case.assertGreater(usage["dispatched_attempts"], 0)
         case.assertEqual(len(detached_usage), int(bool(dispositions)))
         case.assertEqual(len(usage_intents), len(detached_usage))
         if dispositions:
@@ -155,6 +159,7 @@ def assert_packed_head(
                 f"source={doc['source']} part=0/1 sha256={canonical_sha256(fresh[-1]['body'])} -->",
             )
     else:
+        case.assertIsNone(usage)
         case.assertEqual(detached_usage, [])
         case.assertEqual(usage_intents, [])
     operation = f"v6:{REPO_ID}:{PR_NUMBER}:{head[:12]}:pr_review_publish"

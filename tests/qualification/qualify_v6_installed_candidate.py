@@ -224,9 +224,21 @@ def main(argv=None):
         checks = [InstalledPriorFindingNegatives, InstalledConvergence]
         if args.check_contract == "ledger":
             checks.append(InstalledColdRecovery)
+    # The selected source declares the reporting feature independently of the
+    # outcome. Historical candidates still exercise their original contract.
+    expects_usage = packed and bool(
+        _git(
+            _SOURCE_ROOT,
+            "ls-tree",
+            args.source,
+            "--",
+            "packages/python/review-sensei-github/src/review_sensei_github/v6_provider_usage.py",
+        )
+    )
     for check in checks:
         for case in unittest.defaultTestLoader.loadTestsFromTestCase(check):
             case.expect_packed_changed_head = packed
+            case.expect_provider_usage = expects_usage
             if args.check_workspace:
                 case.check_workspace = True
             case.workflow_sha = args.source

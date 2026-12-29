@@ -106,6 +106,7 @@ class InstalledPRCase(unittest.TestCase):
     candidate_archives = None
     expect_check_ledger = False
     expect_packed_changed_head = False
+    expect_provider_usage = False
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -402,9 +403,7 @@ class InstalledConvergence(InstalledPRCase):
                 approval=bool(approves),
             )
             if marker is not None:
-                expected["issue_comment"] += 2 * int(
-                    result["outcome"].get("provider_usage") is not None
-                )
+                expected["issue_comment"] += 2 * int(self.expect_provider_usage)
                 counts = Counter(
                     e["kind"]
                     for e in result["events"]

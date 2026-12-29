@@ -10,7 +10,7 @@ from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .errors import ReviewInputError
 from .outcomes import ResourceBudgetTracker
-from .provider_usage import admit_provider_usage, mark_opaque_decision_dispatch
+from .provider_usage import admit_provider_usage, mark_opaque_dispatch
 from .request_packing import RequestHeld, check_decision_body
 from .stage_limits import StageLimits
 
@@ -115,12 +115,12 @@ class DecisionExecution:
             admit_provider_usage()
         if decision_api:
             # Extensions without a transport witness may refuse in the callback.
-            mark_opaque_decision_dispatch()
+            mark_opaque_dispatch()
         try:
             raw = send(self.remaining_seconds(), response_limit)
         except RequestHeld:
             if decision_api:
-                mark_opaque_decision_dispatch(preflight_refused=True)
+                mark_opaque_dispatch(preflight_refused=True)
             raise
         with self.tracker.dispatch_lock:
             return self._settle(raw, response_limit)
