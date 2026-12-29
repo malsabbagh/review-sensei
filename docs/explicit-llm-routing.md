@@ -432,3 +432,9 @@ consume the full response-byte reservation until its outcome is known.
 ReviewSensei never increases the wire allowance and replays a paid call
 automatically. See [work planning](shared-review-work.md#planning-and-response-space)
 and [ADR 0171](adr/0171-explicit-stage-budgets.md).
+
+For an already enabled standalone native OpenAI Decision role, the role route
+selector accepts either `openai` or the legacy `openai-compatible` spelling.
+Both still select the admitted first-party native Decision protocol, model and
+credential, never Chat, a compatible gateway, or Codex. An override cannot
+enable the role, change its remote model, or attach Chat provider options.

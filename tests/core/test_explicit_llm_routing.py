@@ -1126,3 +1126,92 @@ def test_named_stage_keeps_the_explicit_primary_adapter_scope(
         == 0
     )
     assert 'discovery "Discovery": local-ollama / qwen3.5:4b' in capsys.readouterr().out
+
+
+def test_first_party_decision_selector_keeps_legacy_protocol_and_exact_grant(tmp_path):
+    from review_sensei.local_decision_route import resolve_local_decision_model
+
+    config = configuration(
+        tmp_path,
+        NATIVE
+        + """decision:
+  enabled: true
+  provider: openai
+  model: gpt-6-luna
+  api_key_env: OPENAI_API_KEY
+  allow_remote: true
+""",
+        None,
+    )
+    env = {"SENSEI_REVIEW_DECISION_MODEL": "gpt-6-luna"}
+    for name in ("openai", "openai-compatible"):
+        assert (
+            resolve_local_decision_model(
+                config, environ=env | {"SENSEI_REVIEW_DECISION_PROVIDER": name}
+            )
+            is config.decision
+        )
+    assert config.decision.endpoint == "https://api.openai.com/v1"
+    with pytest.raises(LLMRouteError, match="cannot switch"):
+        resolve_local_decision_model(
+            config, environ=env | {"SENSEI_REVIEW_DECISION_PROVIDER": "codex"}
+        )
+    with pytest.raises(LLMRouteError, match="model overrides"):
+        resolve_local_decision_model(
+            config, environ={"SENSEI_REVIEW_DECISION_MODEL": "another"}
+        )
+
+
+def test_pinned_deep_verification_requires_exact_categorical_grant(
+    tmp_path, monkeypatch, capsys
+):
+    from review_sensei.decision_configuration import DEEPSEEK_CLOUD_PIN
+
+    _clear_route_env(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "review.yml"
+    diff = tmp_path / "input.patch"
+    diff.write_text("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n")
+    args = [
+        "--config",
+        str(config),
+        "--provider",
+        "cloud-ollama",
+        "--profile",
+        "deep-verification",
+        "--model",
+        DEEPSEEK_CLOUD_PIN,
+    ]
+    plan = ["plan", *args, "--diff", str(diff), "--json"]
+    explain = ["config", "show", "--explain", *args]
+    policy = """schema: 1
+decision:
+  enabled: true
+  provider: cloud-ollama-deepseek-choice
+  model: deepseek-v4.1-flash:1214
+  allow_remote: true
+  api_key_env: OLLAMA_API_KEY
+"""
+    config.write_text("schema: 1\n")
+    for command in (plan, explain):
+        assert cli.main(command) == 2
+        assert (
+            "explicitly enabled cloud-ollama-deepseek-choice" in capsys.readouterr().err
+        )
+    config.write_text(policy)
+    assert cli.main(plan) == 0
+    planned = json.loads(capsys.readouterr().out)["provider_configuration"]
+    assert planned["model"] == DEEPSEEK_CLOUD_PIN
+    assert planned["qualification_status"] == "unqualified"
+    assert planned["decision"]["provider"] == "cloud-ollama-deepseek-choice"
+    assert planned["decision"]["model"] == DEEPSEEK_CLOUD_PIN
+    assert cli.main(explain) == 0
+    assert DEEPSEEK_CLOUD_PIN in capsys.readouterr().out
+    assert cli.main([*explain, "--reasoning", "high"]) == 2
+    assert "reasoning" in capsys.readouterr().err
+    bad = [*plan]
+    bad[bad.index(DEEPSEEK_CLOUD_PIN)] = "deepseek-v4.1-flash:9999"
+    assert cli.main(bad) == 2
+    assert "not qualified" in capsys.readouterr().err
+    assert cli.main([*args, "--diff", str(diff)]) != 0
+    assert "--allow-unqualified-profile" in capsys.readouterr().err

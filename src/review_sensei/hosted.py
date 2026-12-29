@@ -245,6 +245,11 @@ def validate_hosted_decision_credential(
     route = REMOTE_DECISION_ROUTES.get(decision.provider or "")
     if not decision.enabled or route is None:
         return
+    if not route.hosted_supported:
+        raise ConfigurationError(
+            "the selected Decision protocol is limited to standalone ReviewSensei",
+            diagnostic="llm_route_incompatible",
+        )
     try:
         origin = urlsplit(base_url)
         valid = (

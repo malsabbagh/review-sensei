@@ -42,6 +42,7 @@ class ProviderProfile:
     stage_models: tuple[tuple[str, str], ...] = ()
     openrouter_policy: OpenRouterRoutingPolicy | None = None
     qualification_status: QualificationStatus = "qualified"
+    review_model_revisions: tuple[str, ...] = ()
     _stage_models_map: dict[str, str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -84,6 +85,18 @@ class ProviderProfile:
         elif self.openrouter_policy is not None:
             raise ValueError(
                 "openrouter_policy is only valid for openrouter provider profiles"
+            )
+        if (
+            not isinstance(self.review_model_revisions, tuple)
+            or any(
+                not isinstance(model, str) or not model or model.strip() != model
+                for model in self.review_model_revisions
+            )
+            or len(set(self.review_model_revisions)) != len(self.review_model_revisions)
+            or self.model in self.review_model_revisions
+        ):
+            raise ValueError(
+                "provider profile review revisions must be distinct model IDs"
             )
         self._validate_stage_models()
 
@@ -133,10 +146,26 @@ class ProviderProfile:
         mapping: Mapping[str, str] = self._stage_models_map
         return mapping.get(stage_name.strip())
 
+    def accepts_review_model(self, model: str | None) -> bool:
+        """Admit only the profile's explicitly listed run-level revisions."""
+        return model == self.model or model in self.review_model_revisions
+
+    def qualification_for_model(self, model: str | None) -> QualificationStatus:
+        # Adding an explicitly selectable revision is not release qualification.
+        if model in self.review_model_revisions:
+            return "unqualified"
+        return self.qualification_status
+
     def allowed_models(self) -> frozenset[str]:
         """Return the closed set of models this profile may select."""
 
-        return frozenset((self.model, *(model for _, model in self.stage_models)))
+        return frozenset(
+            (
+                self.model,
+                *self.review_model_revisions,
+                *(model for _, model in self.stage_models),
+            )
+        )
 
     def policy_identity_fields(self) -> Mapping[str, object] | None:
         """Return non-secret routing policy fields for configuration digests."""
@@ -150,6 +179,10 @@ def _load_profiles() -> dict[str, ProviderProfile]:
     profiles: dict[str, ProviderProfile] = {}
     for name, row in packaged_profile_rows().items():
         fields = dict(row)
+        revisions = fields.pop("review_model_revisions", [])
+        if not isinstance(revisions, list):
+            raise ValueError("provider profile review revisions must be a list")
+        fields["review_model_revisions"] = tuple(revisions)
         upstream = fields.pop("openrouter_upstream", None)
         if upstream is not None:
             fields["openrouter_policy"] = OpenRouterRoutingPolicy(

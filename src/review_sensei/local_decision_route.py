@@ -6,7 +6,11 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from .decision_configuration import DecisionConfiguration
+from .decision_configuration import (
+    DEEPSEEK_CLOUD_CHOICE,
+    DEEPSEEK_CLOUD_PIN,
+    DecisionConfiguration,
+)
 from .errors import ReviewInputError
 from .llm_routing import (
     LLMRouteError,
@@ -19,6 +23,26 @@ from .llm_routing import (
 
 if TYPE_CHECKING:
     from .configuration import ProductConfiguration
+
+
+def require_pinned_deep_verification(
+    profile: str | None, model: str | None, admitted: DecisionConfiguration
+) -> None:
+    """The pinned full-review recipe never silently uses a different Decision."""
+    if (
+        profile == "deep-verification"
+        and model == DEEPSEEK_CLOUD_PIN
+        and (
+            not admitted.enabled
+            or admitted.provider != DEEPSEEK_CLOUD_CHOICE
+            or admitted.model != model
+        )
+    ):
+        raise LLMRouteError(
+            "llm_route_incompatible",
+            "pinned deep-verification requires the explicitly enabled "
+            "cloud-ollama-deepseek-choice Decision on the same exact model",
+        )
 
 
 def resolve_local_decision_model(
@@ -78,7 +102,11 @@ def resolve_local_decision_route(
     selected, model = resolve_route(layers, stage="decision")
     selected_backend = selected.value.casefold()
     if any(
-        (layer.reasoning is not None or selected_backend in layer.provider_options)
+        (
+            layer.reasoning is not None
+            or backend in layer.provider_options
+            or admitted.provider in layer.provider_options
+        )
         and options_apply_to_route(
             layers, index, backend=selected_backend, model=model.value
         )
@@ -88,7 +116,7 @@ def resolve_local_decision_route(
             "llm_route_incompatible",
             "explicit reasoning is not qualified for the admitted native Decision protocol",
         )
-    if selected.value.casefold() != backend:
+    if selected_backend not in {backend, admitted.provider}:
         raise LLMRouteError(
             "llm_route_incompatible",
             "Decision cannot switch the admitted provider or endpoint",

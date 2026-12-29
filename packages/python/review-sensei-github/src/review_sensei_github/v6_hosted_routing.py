@@ -319,9 +319,9 @@ def _decision_route(
     """An existing Decision grant fixes the protocol, origin, key and remote policy."""
     if not admitted.provider or not admitted.model:
         raise _reject()
-    if (
-        admitted.provider not in REMOTE_DECISION_ROUTES
-        and admitted.provider != "ollama"
+    remote = REMOTE_DECISION_ROUTES.get(admitted.provider)
+    if admitted.provider != "ollama" and (
+        remote is None or not remote.hosted_supported
     ):
         raise _reject()
     backend = {"openai": "openai-compatible", "ollama": "local-ollama"}.get(

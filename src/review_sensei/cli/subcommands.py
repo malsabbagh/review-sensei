@@ -623,7 +623,10 @@ def _run_config_command(arguments: list[str]) -> int:
             resolve_inference,
             retired_environment_remedies,
         )
-        from ..local_decision_route import resolve_local_decision_route
+        from ..local_decision_route import (
+            require_pinned_deep_verification,
+            resolve_local_decision_route,
+        )
         from ..providers.profiles import get_provider_profile
         from ..stages import load_stages_with_overlays
 
@@ -663,7 +666,9 @@ def _run_config_command(arguments: list[str]) -> int:
                 "llm_route_incompatible",
                 "a local-only review profile cannot enable remote decisions",
             )
-        if profile and resolved.model != profile.model:
+        if profile is not None:
+            require_pinned_deep_verification(profile.name, resolved.model, decision)
+        if profile and not profile.accepts_review_model(resolved.model):
             raise LLMRouteError(
                 "llm_route_incompatible",
                 "selected model is not qualified for the profile",
