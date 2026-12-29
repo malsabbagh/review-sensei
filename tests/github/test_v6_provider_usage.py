@@ -18,8 +18,12 @@ from review_sensei_github.v6_provider_usage import (
     UsageSubject,
     source_digest,
     summarize_usage,
+    usage_journal,
 )
 from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
+from review_sensei_github.v6_recovery_engine.engine_delivery import (
+    USAGE_FLUSH_RELEASE_MARGIN_MS,
+)
 from review_sensei_github.v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
     BatchAttemptRecord,
@@ -441,3 +445,184 @@ def test_unreported_reasoning_basis_leaves_inclusive_output_and_estimate_unknown
     assert result["tokens"]["inclusive_output_tokens"]["complete_total"] is None
     assert result["cost"]["estimated_known_subtotals"] == {}
     assert not result["cost"]["all_attempts_priced"]
+
+
+def test_usage_caller_budget_reserves_app_and_coordinator_requests():
+    comment_count = 12
+    scan_bound = rest_scan_request_bound(comment_count)
+    wf_budget = scan_bound
+    caller_budget = scan_bound
+
+    def ok_request(*_args, **_kwargs):
+        return (
+            200,
+            {"X-RateLimit-Limit": "100", "X-RateLimit-Remaining": str(wf_budget)},
+            {},
+        )
+
+    wire = SimpleNamespace(request=ok_request)
+    client = DualCredentialGitHubClient(
+        workflow_token_transport=wire, broker_app_transport=wire
+    )
+    coordinator_requests = 4
+    engine = SimpleNamespace(
+        client=client,
+        usage_caller_allowance=lambda: caller_budget,
+        usage_coordinator_requests=lambda: coordinator_requests,
+    )
+    auth = {
+        "event": GitHubEventKind.PULL_REQUEST,
+        "visibility": RepositoryVisibility.PUBLIC,
+        "granted_scopes": ("pull-requests: read", "contents: read", "issues: read"),
+    }
+    client.execute(
+        "pr_issue_comments",
+        method="GET",
+        path="/repos/o/r/issues/1/comments",
+        **auth,
+    )
+    assert client.workflow_core_non_comment_reads == 0
+    assert client.non_comment_requests == 0
+    # Workflow quota allows scan_bound, but caller allowance must cover coordinator requests.
+    assert not V6RecoveryEngine._usage_scan_can_fit(engine, comment_count)
+    caller_budget = scan_bound + coordinator_requests
+    assert V6RecoveryEngine._usage_scan_can_fit(engine, comment_count)
+    # An App-broker non-comment request draws from the caller budget without moving workflow reads.
+    client.execute(
+        "write_intent_comment",
+        method="POST",
+        path="/repos/o/r/issues/1/comments",
+        body={"body": "x"},
+        **auth,
+    )
+    assert client.workflow_core_non_comment_reads == 0
+    assert client.non_comment_requests == 1
+    assert not V6RecoveryEngine._usage_scan_can_fit(engine, comment_count)
+    caller_budget += 1
+    assert V6RecoveryEngine._usage_scan_can_fit(engine, comment_count)
+
+
+def test_canonical_ledger_write_survives_annotation_failure():
+    subject = UsageSubject(101, 12, HEAD)
+    record = BatchAttemptRecord("a", OP, "b", 1, "b" * 64, "failed", 1, "stop")
+
+    def failing_inline_allowed() -> bool:
+        raise RuntimeError("allowance callback failed")
+
+    journal = UsageJournal(
+        subject, OP, scanned=True, inline_allowed=failing_inline_allowed
+    )
+    posted_bodies: list[str] = []
+
+    def execute(_endpoint, **kwargs):
+        posted_bodies.append(kwargs["body"]["body"])
+        return SimpleNamespace(
+            status=201,
+            body={
+                "id": 77,
+                "body": kwargs["body"]["body"],
+                "performed_via_github_app": {"id": 42},
+                "user": {"id": 7, "login": "bot[bot]", "type": "Bot"},
+            },
+        )
+
+    engine = SimpleNamespace(
+        client=SimpleNamespace(execute=execute),
+        mutation_bound=SimpleNamespace(consume=lambda *_args, **_kwargs: None),
+        _execute_with_throttle=lambda **kwargs: kwargs["call_fn"](1000.0),
+        _make_write_pre_attempt_hook=lambda **_kwargs: (lambda: None),
+    )
+    request = SimpleNamespace(
+        owner="o",
+        repo="r",
+        pull_request=12,
+        event=GitHubEventKind.PULL_REQUEST,
+        visibility=RepositoryVisibility.PUBLIC,
+        granted_scopes=("pull-requests: read", "contents: read", "issues: read"),
+        effect_kind="pr_review_publish",
+        expected_app_id=42,
+        expected_bot_login="bot[bot]",
+        expected_bot_user_id=7,
+    )
+    token = usage_journal.set(journal)
+    try:
+        cid = V6RecoveryEngine._post_ledger_marker_with_rescan(
+            engine,
+            request=request,
+            guard=SimpleNamespace(),
+            prior_hint=None,
+            record=record,
+            effect_kind_label="batch_attempt",
+            find_existing_cid=lambda _collected: None,
+            usage_rows=(row(1, "primary", tokens=normalize_usage(prompt=7)),),
+        )
+    finally:
+        usage_journal.reset(token)
+
+    assert cid == 77
+    assert len(posted_bodies) == 1
+    assert posted_bodies[0] == format_v6_record_marker(record) or posted_bodies[
+        0
+    ].startswith(format_v6_record_marker(record))
+    result = summarize_usage(
+        journal,
+        {source_digest(record): UsageSource(OP, ("batch", 1), 1, comment_id=77)},
+        {OP: (1, False)},
+    )
+    assert not result["dispatch_inventory_complete"]
+
+
+def test_flush_usage_overflow_stops_at_release_deadline_margin():
+    subject = UsageSubject(101, 12, HEAD)
+    digest = "1" * 64
+    (line,) = subject.parts(digest, (row(1, "primary", tokens=normalize_usage(prompt=3)),))
+    journal = UsageJournal(subject, OP, overflow=[line], scanned=True)
+
+    calls: list[str] = []
+    current_time = [1000.0]
+
+    def execute(*_args, **_kwargs):
+        calls.append("post")
+        current_time[0] = 2000.0
+        raise TimeoutError("lost response")
+
+    def scan_rest(**_kwargs):
+        calls.append("scan")
+        return SimpleNamespace(records=())
+
+    engine = SimpleNamespace(
+        now_fn=lambda: current_time[0],
+        client=SimpleNamespace(execute=execute),
+        paginator=SimpleNamespace(scan_rest=scan_rest),
+        mutation_bound=SimpleNamespace(
+            writes_attempted=0, consume=lambda *_args, **_kwargs: None
+        ),
+        _make_write_pre_attempt_hook=lambda **_kwargs: (lambda: None),
+        _usage_scan_can_fit=lambda *_args, **_kwargs: True,
+    )
+    request = SimpleNamespace(
+        owner="o",
+        repo="r",
+        pull_request=12,
+        event=GitHubEventKind.PULL_REQUEST,
+        visibility=RepositoryVisibility.PUBLIC,
+        granted_scopes=("pull-requests: read", "contents: read", "issues: read"),
+        expected_app_id=42,
+        expected_bot_login="bot[bot]",
+        expected_bot_user_id=7,
+        clock_margin_ms=5_000,
+        # Already inside clock_margin_ms + USAGE_FLUSH_RELEASE_MARGIN_MS.
+        token_expires_at_ms=int(current_time[0] * 1000)
+        + USAGE_FLUSH_RELEASE_MARGIN_MS,
+    )
+    V6RecoveryEngine._flush_usage_overflow(
+        engine, request, SimpleNamespace(), journal, retained=0, scanned_comments=1
+    )
+    assert calls == []
+
+    # Now allow the initial POST, then cross the release margin before readback.
+    request.token_expires_at_ms = int(current_time[0] * 1000) + 120_000
+    V6RecoveryEngine._flush_usage_overflow(
+        engine, request, SimpleNamespace(), journal, retained=0, scanned_comments=1
+    )
+    assert calls == ["post"]

@@ -868,6 +868,7 @@ class DualCredentialGitHubClient:
 
         self.throttle_ledger: ThrottleLedger | None = None
         self._workflow_core_non_comment_reads = 0
+        self._non_comment_requests = 0
         self.workflow_token_transport = workflow_token_transport
         self.broker_app_transport = broker_app_transport
         self._is_ghec = bool(is_ghec)
@@ -912,6 +913,11 @@ class DualCredentialGitHubClient:
     def workflow_core_non_comment_reads(self) -> int:
         """Count workflow core attempts outside issue-comment pagination."""
         return self._workflow_core_non_comment_reads
+
+    @property
+    def non_comment_requests(self) -> int:
+        """Count GitHub attempts across credentials outside issue-comment pagination."""
+        return self._non_comment_requests
 
     @property
     def app_quota(self) -> CredentialQuotaTracker:
@@ -1088,6 +1094,8 @@ class DualCredentialGitHubClient:
                 cid = int(path.rsplit("/", 1)[-1]) if method == "PATCH" else None
                 submitted = ledger.begin_write(comment_body, comment_id=cid)
         try:
+            if endpoint_id != "pr_issue_comments":
+                self._non_comment_requests += 1
             if (
                 selected_credential == CredentialKind.WORKFLOW_GITHUB_TOKEN
                 and request_bucket == "core"

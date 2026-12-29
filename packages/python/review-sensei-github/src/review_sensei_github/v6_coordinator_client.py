@@ -612,6 +612,7 @@ class V6CoordinatorClient:
         self.timeout_seconds = float(timeout_seconds)
         self.audience = audience.strip()
         self.reserve_exchange = reserve_exchange
+        self.observed_exchange_requests: int = 0
 
     def _obtain_oidc_token(self) -> str:
         if self.oidc_token_provider is not None:
@@ -659,6 +660,7 @@ class V6CoordinatorClient:
     def _post(self, route: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         if self.reserve_exchange is not None:
             self.reserve_exchange(route)
+        self.observed_exchange_requests += 2
         oidc_token = self._obtain_oidc_token()
         body_dict = {"oidc_token": oidc_token, **payload}
         encoded = json.dumps(body_dict, separators=(",", ":")).encode("utf-8")

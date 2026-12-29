@@ -3925,6 +3925,9 @@ class V6PilotRunner:
                 now_fn=self.clock,
                 broker_fence_verifier=fence_verifier,
                 usage_caller_allowance=config.usage_caller_allowance,
+                usage_coordinator_requests=lambda: max(
+                    4, int(getattr(self.coordinator, "observed_exchange_requests", 0))
+                ),
                 mutation_bound=MutationSanityBound(
                     # Accommodate up to ~250 batches (2 ledger writes each) plus
                     # owner, plan, result, intent, and receipt writes.

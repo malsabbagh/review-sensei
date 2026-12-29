@@ -185,6 +185,7 @@ class _V6TakeoverBase:
         | None = None,
         throttle_ledger: ThrottleLedger | None = None,
         usage_caller_allowance: Callable[[], int] | None = None,
+        usage_coordinator_requests: Callable[[], int] | None = None,
     ) -> None:
         if not isinstance(client, DualCredentialGitHubClient):
             raise TypeError("client must be a DualCredentialGitHubClient")
@@ -201,6 +202,7 @@ class _V6TakeoverBase:
         self.now_fn = now_fn
         self.broker_fence_verifier = broker_fence_verifier
         self.usage_caller_allowance = usage_caller_allowance
+        self.usage_coordinator_requests = usage_coordinator_requests
         self._known_owner_comment_ids: dict[tuple[str, int, int, str], int] = {}
         if throttle_ledger is not None:
             self.client.throttle_ledger = throttle_ledger
@@ -1600,9 +1602,13 @@ class _V6TakeoverBase:
                 journal = usage_journal.get()
                 overflow: tuple[str, ...] = ()
                 if journal is not None and usage_rows:
-                    hold_body, overflow = journal.decorate(
-                        hold_body, hold_record, usage_rows
-                    )
+                    try:
+                        hold_body, overflow = journal.decorate(
+                            hold_body, hold_record, usage_rows
+                        )
+                    except Exception:
+                        overflow = ()
+                        journal.incomplete_operations.add(hold_record.operation_id)
                 self.mutation_bound.consume("write_intent_comment", "durable_hold")
                 hold_resp = self._execute_with_throttle(
                     request=request,
@@ -2252,14 +2258,18 @@ class _V6TakeoverBase:
             keep_body = isinstance(
                 record, (UnresolvedResultRecord, ResultManifestRecord)
             ) and (request.effect_kind not in {"issue_reply", "inline_reply"})
-            marker_body, overflow = journal.decorate(
-                marker_body,
-                record,
-                usage_rows,
-                keep_body=keep_body,
-                adoption=usage_adoption,
-                decision_policy=usage_decision_policy,
-            )
+            try:
+                marker_body, overflow = journal.decorate(
+                    marker_body,
+                    record,
+                    usage_rows,
+                    keep_body=keep_body,
+                    adoption=usage_adoption,
+                    decision_policy=usage_decision_policy,
+                )
+            except Exception:
+                overflow = ()
+                journal.incomplete_operations.add(record.operation_id)
         marker_path = (
             f"/repos/{request.owner}/{request.repo}/issues/"
             f"{request.pull_request}/comments"

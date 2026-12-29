@@ -112,6 +112,9 @@ from .models import (
     write_v6_step_summary,
 )
 
+USAGE_FLUSH_MAX_SECONDS = 30.0
+USAGE_FLUSH_RELEASE_MARGIN_MS = 30_000
+
 
 class V6RecoveryEngine(_V6BatchRunnerMixin):
     def _hold_on_pre_dispatch_abort(
@@ -933,17 +936,24 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         # during recovery, including the companion review scan and PR binding.
         # The append fence uses the App credential and coordinator.
         # Only its adaptive readback spends workflow-token quota.
-        required = (
-            rest_scan_request_bound(comment_count)
-            + self.client.workflow_core_non_comment_reads
-        )
-        if required > min(quota.limit, remaining):
+        scan_bound = rest_scan_request_bound(comment_count)
+        workflow_required = scan_bound + self.client.workflow_core_non_comment_reads
+        if workflow_required > min(quota.limit, remaining):
             return False
         if self.usage_caller_allowance is None:
             return True
+        coordinator_cb = getattr(self, "usage_coordinator_requests", None)
+        coordinator_reserve = coordinator_cb() if coordinator_cb is not None else 0
+        caller_non_scan = (
+            max(
+                self.client.workflow_core_non_comment_reads,
+                getattr(self.client, "non_comment_requests", 0),
+            )
+            + coordinator_reserve
+        )
         # The hosted write fence needs a GitHub read and a two-request
         # coordinator exchange. Each append adds the comment POST itself.
-        return required + appends * 4 <= self.usage_caller_allowance()
+        return scan_bound + caller_non_scan + appends * 4 <= self.usage_caller_allowance()
 
     def _flush_usage_overflow(
         self,
@@ -955,6 +965,25 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         scanned_comments: int,
     ) -> None:
         """Settle optional usage appends without changing publication recovery."""
+        started_at = float(self.now_fn())
+        flush_deadline = started_at + USAGE_FLUSH_MAX_SECONDS
+        if type(request.token_expires_at_ms) is int and request.token_expires_at_ms > 0:
+            margin_ms = (
+                max(
+                    request.clock_margin_ms
+                    if type(request.clock_margin_ms) is int
+                    else 0,
+                    0,
+                )
+                + USAGE_FLUSH_RELEASE_MARGIN_MS
+            )
+            flush_deadline = min(
+                flush_deadline, (request.token_expires_at_ms - margin_ms) / 1000.0
+            )
+
+        def has_flush_time() -> bool:
+            return float(self.now_fn()) < flush_deadline
+
         path = f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
         endpoint = "write_intent_comment"
         fence = self._make_write_pre_attempt_hook(
@@ -980,7 +1009,11 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             )
 
         def append(body: str) -> int | None:
+            if not has_flush_time():
+                return None
             fence()
+            if not has_flush_time():
+                return None
             self.mutation_bound.consume(endpoint, "provider_usage")
             try:
                 response = self.client.execute(
@@ -992,6 +1025,9 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     granted_scopes=request.granted_scopes,
                     credential_kind=CredentialKind.APP_BROKER,
                     body={"body": body},
+                    timeout_seconds=max(
+                        1.0, min(30.0, flush_deadline - float(self.now_fn()))
+                    ),
                     now_epoch=self.now_fn(),
                 )
             except (
@@ -1009,6 +1045,8 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     return None
             # A lost response may follow a successful append. Only a matching
             # App-authored comment settles it. Never POST again on this path.
+            if not has_flush_time():
+                return None
             scan = self.paginator.scan_rest(
                 endpoint_id="pr_issue_comments",
                 path=f"{path}?per_page=100",
@@ -1031,7 +1069,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         for line in dict.fromkeys(journal.overflow):
             if line in journal.lines:
                 continue
-            if retained + 2 > REST_PAGE_SIZE:
+            if retained + 2 > REST_PAGE_SIZE or not has_flush_time():
                 return
             # After publication the attempted writes bound new comments.
             comment_count = scanned_comments + self.mutation_bound.writes_attempted + 2
@@ -1050,7 +1088,9 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 comment_count = (
                     scanned_comments + self.mutation_bound.writes_attempted + 1
                 )
-                if not self._usage_scan_can_fit(comment_count, appends=1):
+                if not has_flush_time() or not self._usage_scan_can_fit(
+                    comment_count, appends=1
+                ):
                     return
                 part_id = append(line)
                 if part_id is None:

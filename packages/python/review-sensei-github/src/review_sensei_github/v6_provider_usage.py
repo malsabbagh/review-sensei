@@ -422,6 +422,7 @@ class UsageJournal:
     standalone: dict[str, set[int]] = field(default_factory=dict)
     inline_sources: dict[str, set[str]] = field(default_factory=dict)
     overflow: list[str] = field(default_factory=list)
+    incomplete_operations: set[str] = field(default_factory=set)
     scanned: bool = False
     inline_allowed: Callable[[], bool] | None = field(default=None, repr=False)
 
@@ -531,7 +532,7 @@ class UsageJournal:
                 else:
                     unbound.add(part.source)
         grouped: dict[UsageSource, tuple[ProviderUsageObservation, ...]] = {}
-        incomplete: set[str] = set()
+        incomplete: set[str] = set(self.incomplete_operations)
         conflicted: set[UsageSource] = set()
         pending_sources = unbound | {
             identity[0]
