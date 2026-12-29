@@ -548,7 +548,8 @@ class OllamaCLIDecisionProvider(_OllamaCLI):
                 request,
                 value,
                 provider=self.name,
-                model=wire_model,
+                requested_model=self.model,
+                expected_model=wire_model,
                 answer_names=answer_names,
             )
         except DecisionAnswerError:

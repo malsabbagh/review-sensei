@@ -348,11 +348,20 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
     ) -> ReviewDecisionResponse:
         if self.name == "cloud-ollama":
             return decode_ollama_system_one_response(
-                request, value, provider=self.name, model=self.model
+                request,
+                value,
+                provider=self.name,
+                requested_model=self.model,
+                expected_model=self.model,
             )
         envelope, answers = system_one_answers(request, value)
         return native_decision_response(
-            request, envelope, answers, actual_provider=envelope.get("provider")
+            request,
+            envelope,
+            answers,
+            provider=self.name,
+            requested_model=self.model,
+            actual_provider=envelope.get("provider"),
         )
 
 
@@ -445,7 +454,9 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
                     answer["confidence"],
                 )
             )
-        return native_decision_response(request, value, answers)
+        return native_decision_response(
+            request, value, answers, provider=self.name, requested_model=self.model
+        )
 
 
 DecisionFactory = Callable[

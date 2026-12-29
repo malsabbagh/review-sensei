@@ -36,6 +36,13 @@ from review_sensei.review_decision_contract import (
     ReviewDecisionRequest,
 )
 
+HTTP_DECISION_ADAPTERS = (
+    ("ollama", "local-small:1", decision.OllamaDecisionProvider),
+    ("cloud-ollama", "clef", decision.OllamaCloudDecisionProvider),
+    ("openrouter", "typesafe/jev-1.13", decision.OpenRouterDecisionProvider),
+    ("openai", "gpt-6-luna", decision.OpenAIDecisionProvider),
+)
+
 
 def settings(provider="ollama", **overrides):
     values = {"enabled": True, "provider": provider, "model": "local-small:1"}
@@ -155,12 +162,7 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
     def test_preflight_serializer_matches_metered_wire_on_every_builtin_http_route(
         self,
     ):
-        for name, model, cls in (
-            ("ollama", "local-small:1", decision.OllamaDecisionProvider),
-            ("cloud-ollama", "clef", decision.OllamaCloudDecisionProvider),
-            ("openrouter", "typesafe/jev-1.13", decision.OpenRouterDecisionProvider),
-            ("openai", "gpt-6-luna", decision.OpenAIDecisionProvider),
-        ):
+        for name, model, cls in HTTP_DECISION_ADAPTERS:
             with self.subTest(provider=name):
                 remote = (
                     {"allow_remote": True, "api_key_env": "DECISION_TEST_KEY"}
@@ -391,18 +393,63 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                     self.assertEqual(execution.tracker.provider_calls, 1)
 
     def test_request_binding_refuses_before_dispatch(self):
-        for provider in ("ollama", "openrouter"):
-            configuration = settings(provider)
-            for changes in ({"provider": "other"}, {"model": "other-model"}):
-                with self.subTest(provider=provider, changes=changes):
-                    wire = Wire(response_for(configuration))
+        for name, model, cls in HTTP_DECISION_ADAPTERS:
+            remote = name != "ollama"
+            configuration = settings(
+                name,
+                model=model,
+                allow_remote=remote,
+                api_key_env="DECISION_TEST_KEY" if remote else None,
+            )
+            wire = Wire(raw=b"{}")
+            adapter = cls(
+                configuration, opener=wire, key="synthetic-key" if remote else None
+            )
+            for changes in (
+                {"provider": "other"},
+                {"model": "other-model"},
+                {"provider": "other", "model": "other-model"},
+            ):
+                with self.subTest(provider=name, changes=changes):
+                    invalid_request = replace(request_for(configuration), **changes)
                     execution = self.execution(configuration)
-                    with self.assertRaises(ReviewInputError):
-                        self.adapter(configuration, wire).evaluate(
-                            replace(request_for(configuration), **changes), execution
-                        )
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "adapter identity conflicts"
+                    ):
+                        adapter.encode_request(invalid_request)
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "adapter identity conflicts"
+                    ):
+                        adapter.evaluate(invalid_request, execution)
                     self.assertEqual(wire.requests, [])
+                    self.assertEqual(execution.calls, 0)
                     self.assertEqual(execution.tracker.provider_calls, 0)
+
+    def test_systemone_decoder_rejects_identity_mismatch_without_request_admission(
+        self,
+    ):
+        for cls in (
+            decision.OpenRouterDecisionProvider,
+            decision.OllamaCloudDecisionProvider,
+        ):
+            configuration = settings(
+                cls.name, allow_remote=True, api_key_env="DECISION_TEST_KEY"
+            )
+            request = request_for(configuration)
+            document = response_for(configuration)
+            if cls.name == "cloud-ollama":
+                document["model"] = configuration.model
+            wire = Wire(document)
+            adapter = cls(configuration, key="synthetic-key", opener=wire)
+            result = adapter._decode(request, document)
+            self.assertEqual(
+                (result.provider, result.requested_model), (adapter.name, adapter.model)
+            )
+            for changes in ({"provider": "other"}, {"model": "other-model"}):
+                with self.subTest(provider=adapter.name, changes=changes):
+                    with self.assertRaisesRegex(ReviewInputError, "identity conflicts"):
+                        adapter._decode(replace(request, **changes), document)
+            self.assertEqual(wire.requests, [])
 
     def test_systemone_only_a_declared_refusal_is_bound_to_a_subject(self):
         configuration = settings("openrouter")

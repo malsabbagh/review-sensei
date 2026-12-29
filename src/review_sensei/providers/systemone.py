@@ -20,6 +20,8 @@ def native_decision_response(
     value: dict,
     answers: list[ReviewDecisionAnswer],
     *,
+    provider: str,
+    requested_model: str,
     actual_provider: str | None = None,
 ) -> ReviewDecisionResponse:
     usage = value.get("usage")
@@ -29,8 +31,8 @@ def native_decision_response(
         raise ReviewInputError("decision usage is missing or invalid")
     result = ReviewDecisionResponse(
         request.digest(),
-        request.provider,
-        request.model,
+        provider,
+        requested_model,
         value.get("model", ""),
         tuple(answers),
         actual_provider=actual_provider,
@@ -111,12 +113,15 @@ def decode_ollama_system_one_response(
     value: object,
     *,
     provider: str,
-    model: str,
+    requested_model: str,
+    expected_model: str,
     answer_names: Mapping[str, str] | None = None,
 ) -> ReviewDecisionResponse:
-    if request.provider != provider:
+    if (request.provider, request.model) != (provider, requested_model):
         raise ReviewInputError("decision adapter identity conflicts")
     envelope, answers = system_one_answers(
-        request, value, ollama_model=model, answer_names=answer_names
+        request, value, ollama_model=expected_model, answer_names=answer_names
     )
-    return native_decision_response(request, envelope, answers)
+    return native_decision_response(
+        request, envelope, answers, provider=provider, requested_model=requested_model
+    )
