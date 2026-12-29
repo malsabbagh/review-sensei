@@ -5627,6 +5627,13 @@ def run_v6_post_delivery(
                     expected_app_id,
                     expected_bot_login,
                     current_bot_id,
+                ) and _confirm_published_review_comment(
+                    current_reviews,
+                    effective_review_outcome.github_effect_id,
+                    head_sha,
+                    expected_app_id,
+                    expected_bot_login,
+                    current_bot_id,
                 ):
                     published_verdict = 2
                 else:

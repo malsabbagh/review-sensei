@@ -6236,6 +6236,70 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             out_bad,
         )
 
+    def test_mixed_coverage_approval_requires_finding_review_in_final_readback(
+        self,
+    ) -> None:
+        from review_sensei_github import v6_post_delivery
+
+        from tests.github.test_v6_decision_partial_and_rescan import (
+            _sample_decision_pass,
+        )
+
+        context = self._fresh_context()
+        base_result = context.service.review.return_value
+        context.service.review.return_value = replace(
+            base_result,
+            review_status="partial",
+            comments=(),
+            decision_pass=_sample_decision_pass(
+                comments=(), summary=base_result.summary
+            ),
+        )
+        # First verify the happy path: accepted coverage uncertainty approves a
+        # partial review and emits verdict 2 when both APPROVED and COMMENTED
+        # are present in the final readback.
+        with patch.object(
+            v6_post_delivery,
+            "_effective_coverage_flags",
+            return_value=(True, False),
+        ):
+            rc_ok, out_ok = self._run_workflow_verdict(context)
+        self.assertEqual(rc_ok, 0, out_ok)
+        self.assertEqual(out_ok["published_review_verdict"], 2, out_ok)
+        self.assertEqual(out_ok["check_conclusion"], "success", out_ok)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"], out_ok
+        )
+
+        # Now hide the COMMENTED finding review ONLY on the final verdict
+        # readback while leaving APPROVED visible -> must fail closed!
+        real_confirm = v6_post_delivery._confirm_published_review_comment
+        with (
+            patch.object(
+                v6_post_delivery,
+                "_effective_coverage_flags",
+                return_value=(True, False),
+            ),
+            patch.object(
+                v6_post_delivery,
+                "_confirm_published_review_comment",
+                lambda reviews, *args, **kwargs: real_confirm(
+                    [r for r in (reviews or ()) if r.get("state") != "COMMENTED"],
+                    *args,
+                    **kwargs,
+                ),
+            ),
+        ):
+            rc_bad, out_bad = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc_bad, 0, out_bad)
+        self.assertEqual(out_bad["status"], "hold", out_bad)
+        self.assertNotIn("published_review_verdict", out_bad)
+        self.assertIn(
+            "v6_native_verdict_unconfirmed",
+            out_bad["post_delivery_diagnostics"],
+            out_bad,
+        )
+
     def _run_blocking_verdict(self) -> tuple[int, dict[str, Any]]:
         context = self._fresh_context()
         context.service.review.return_value = replace(
