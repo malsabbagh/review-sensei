@@ -1216,6 +1216,16 @@ decision:
     assert cli.main([*args, "--diff", str(diff)]) != 0
     assert "--allow-unqualified-profile" in capsys.readouterr().err
 
+    # The earlier raw CLI gate does not see a model selected from the file.
+    config.write_text(
+        policy + f"inference:\n  backend: cloud-ollama\n  model: {DEEPSEEK_CLOUD_PIN}\n"
+    )
+    never_dispatch = Mock(side_effect=AssertionError("no provider can be constructed"))
+    monkeypatch.setattr(cli, "default_registry", never_dispatch)
+    assert cli.main([*args[:-2], "--diff", str(diff)]) == 2
+    assert "--allow-unqualified-profile" in capsys.readouterr().err
+    never_dispatch.assert_not_called()
+
 
 def test_pinned_deep_review_cli_dispatches_both_model_roles(
     tmp_path, monkeypatch, capsys

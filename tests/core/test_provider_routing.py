@@ -15,6 +15,7 @@ from review_sensei.providers.routing import (
     bind_stage_providers,
     resolve_stage_profile_name,
 )
+from review_sensei.stage_limits import StageLimits
 from review_sensei.stages import Stage
 
 
@@ -390,8 +391,8 @@ def test_run_revision_is_not_an_independent_named_stage_grant():
             stages=[stage],
             stage_models={stage.name: DEEPSEEK_CLOUD_PIN},
         )
-    # The already-admitted pin can be inherited, including by a stage whose
-    # independent timeout tightens that run's existing allowance.
+    # The already-admitted pin can be inherited. A separate per-stage call
+    # allowance creates an adapter without changing the immutable profile cap.
     settings = ProviderSettings.for_profile(
         "deep-verification", model=DEEPSEEK_CLOUD_PIN, api_key="fixture"
     )
@@ -403,3 +404,13 @@ def test_run_revision_is_not_an_independent_named_stage_grant():
     )
     assert provider.model == DEEPSEEK_CLOUD_PIN
     assert not mapping
+    _, scoped = bind_stage_providers(
+        registry=default_registry(),
+        settings=settings,
+        stages=[stage],
+        stage_models={stage.name: DEEPSEEK_CLOUD_PIN},
+        stage_limits={stage.name: StageLimits(max_calls=1, scope="synthetic")},
+    )
+    assert scoped[stage.name].model == DEEPSEEK_CLOUD_PIN
+    assert scoped[stage.name].stage_limits.max_calls == 1
+    assert scoped[stage.name].timeout_seconds == 900
