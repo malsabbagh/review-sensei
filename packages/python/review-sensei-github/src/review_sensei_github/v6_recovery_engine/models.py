@@ -26,6 +26,7 @@ from ..v6_fresh_analysis import (
 from ..v6_pagination import (
     PaginatedRecord,
 )
+from ..v6_provider_pricing import ProviderRateTable
 from ..v6_reassessment_parts import (
     PartJournal,
 )
@@ -142,6 +143,7 @@ class RecoveryCompleted:
     detail_resolutions: tuple[Mapping[str, Any], ...] = ()
     operation_model_calls_total: int | None = None
     published_payloads: tuple[Mapping[str, Any], ...] = ()
+    provider_usage: Mapping[str, Any] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.model_calls_started) is not int or self.model_calls_started < 0:
@@ -191,6 +193,7 @@ class RecoveryPaused:
     throttled_credential: str | None = None
     can_checkpoint_with_app: bool = False
     workflow_checkpoint: GitHubThrottleCheckpoint | None = None
+    provider_usage: Mapping[str, Any] | None = field(default=None, compare=False)
 
     @property
     def github_throttled(self) -> bool:
@@ -233,6 +236,7 @@ class RecoveryHold:
     operation_model_calls_total: int | None = None
     operation_model_calls_unknown: bool = False
     non_submission_proof_comment_id: int | None = None
+    provider_usage: Mapping[str, Any] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.model_calls_started is not None and (
@@ -289,6 +293,7 @@ class TakeoverReconciliationResult:
     reconciled_zero_call_mention_hold: bool = False
     recovered_publication_hold: str | None = None
     recovered_inventory_hold: str | None = None
+    provider_usage: Mapping[str, Any] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.reconciliation_outcome not in {
@@ -377,6 +382,10 @@ class RecoveryRequest:
     review_plan: BatchPlanRecord | None = None
     post_analysis_transform: Callable[[ReviewResult], ReviewResult] | None = None
     delivery_integrity_digest: Callable[[], str] | None = None
+    provider_rates: ProviderRateTable | None = None
+    defer_usage_overflow: (
+        Callable[[str, Callable[[], Mapping[str, Any]]], None] | None
+    ) = None
 
 
 @dataclass(frozen=True)

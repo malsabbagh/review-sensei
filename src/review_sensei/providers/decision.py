@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import ssl
 from collections.abc import Callable, Mapping
+from decimal import Decimal, InvalidOperation, localcontext
 from http.client import HTTPException, HTTPResponse
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -22,7 +24,20 @@ from ..decision_diagnostics import (
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
-from ..request_packing import EncodedRequest, consume_transport, decision_adapter
+from ..provider_usage import (
+    ProviderCharge,
+    mark_provider_response_received,
+    mark_provider_sent,
+    normalize_usage,
+    ollama_token_usage,
+    report_provider_usage,
+)
+from ..request_packing import (
+    EncodedRequest,
+    consume_transport,
+    decision_adapter,
+    observes_provider_transport,
+)
 from ..review_decision_contract import (
     PROBABILITY_TOLERANCE,
     ReviewDecisionAnswer,
@@ -118,16 +133,13 @@ class _DecisionHTTP:
                         ),
                     ).open
             data, timeout = consume_transport(encoded, timeout)
+            request = Request(
+                encoded.endpoint, data=data, headers=headers, method="POST"
+            )
             try:
-                with opener(
-                    Request(
-                        encoded.endpoint,
-                        data=data,
-                        headers=headers,
-                        method="POST",
-                    ),
-                    timeout=timeout,
-                ) as response:
+                mark_provider_sent()
+                with opener(request, timeout=timeout) as response:
+                    mark_provider_response_received()
                     if getattr(response, "status", 200) != 200:
                         raise DecisionUnavailable(
                             DecisionReason.HTTP_ERROR,
@@ -141,6 +153,7 @@ class _DecisionHTTP:
                         raise ProviderError("decision HTTP response was truncated")
                     return raw.decode("utf-8", errors="strict")
             except HTTPError as exc:
+                mark_provider_response_received()
                 exc.close()
                 raise DecisionUnavailable(
                     DecisionReason.HTTP_ERROR, "decision HTTP response was unsuccessful"
@@ -160,9 +173,47 @@ class _DecisionHTTP:
 
         raw = execution.execute(encoded.body.decode("utf-8"), send)
         try:
-            return strict_json(raw)
+            value = strict_json(raw)
         except ReviewInputError as exc:
             raise DecisionAnswerError(DecisionReason.INVALID_RESPONSE) from exc
+        if isinstance(value, dict):
+            usage = value.get("usage")
+            fields = usage if isinstance(usage, dict) else {}
+            input_details = fields.get("input_tokens_details")
+            output_details = fields.get("output_tokens_details")
+            charge = None
+            if self.name == "openrouter":
+                cost = fields.get("cost")
+                if type(cost) is float:
+                    # Read the numeric charge exactly without changing Decision
+                    # answer validation's handling of JSON probabilities.
+                    with localcontext() as context:
+                        context.traps[InvalidOperation] = False
+                        cost = json.loads(raw, parse_float=Decimal)["usage"]["cost"]
+                if isinstance(cost, (int, Decimal)):
+                    charge = ProviderCharge.from_report(cost, "USD")
+            report_provider_usage(
+                model=value.get("model"),
+                provider=value.get("provider")
+                if self.name == "openrouter"
+                else self.name,
+                tokens=ollama_token_usage(value)
+                if self.name == "ollama"
+                else normalize_usage(
+                    prompt=fields.get("input_tokens"),
+                    output=fields.get("output_tokens"),
+                    total=fields.get("total_tokens"),
+                    cached=input_details.get("cached_tokens")
+                    if isinstance(input_details, dict)
+                    else None,
+                    reasoning=output_details.get("reasoning_tokens")
+                    if isinstance(output_details, dict)
+                    else None,
+                    reasoning_in_completion=True,
+                ),
+                charge=charge,
+            )
+        return value
 
     def _bind(self, request: ReviewDecisionRequest) -> None:
         if request.provider != self.name or request.model != self.model:
@@ -197,6 +248,7 @@ class OllamaDecisionProvider(_DecisionHTTP):
             "options": {"temperature": 0, "num_predict": 1024},
         }
 
+    @observes_provider_transport
     @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
@@ -319,6 +371,7 @@ class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
             **self._routing(),
         }
 
+    @observes_provider_transport
     @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution
@@ -425,6 +478,7 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
             ],
         }
 
+    @observes_provider_transport
     @decision_adapter
     def evaluate(
         self, request: ReviewDecisionRequest, execution: DecisionExecution

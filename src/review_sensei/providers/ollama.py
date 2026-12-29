@@ -8,6 +8,7 @@ import unicodedata
 from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import (
     HTTPRedirectHandler,
     Request,
@@ -19,7 +20,18 @@ import certifi
 
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
-from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..provider_usage import (
+    mark_provider_response_received,
+    mark_provider_sent,
+    ollama_token_usage,
+    report_provider_usage,
+)
+from ..request_packing import (
+    EncodedRequest,
+    consume_transport,
+    observes_provider_transport,
+    primary_adapter,
+)
 from ..stage_limits import StageLimits, valid_tokens
 from ..validation import validate_bounded_text
 from .transport import (
@@ -261,6 +273,16 @@ class OllamaProvider:
             output_tokens,
         )
 
+    @property
+    def usage_provider(self) -> str:
+        if self.base_url in {
+            "https://ollama.com/api",
+            "https://ollama.com/api/generate",
+        }:
+            return "cloud-ollama"
+        return self.name
+
+    @observes_provider_transport
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         self._require_completion_binding()
@@ -284,6 +306,7 @@ class OllamaProvider:
 
         opened = False
         try:
+            mark_provider_sent()
             if self._opener is urlopen:
                 assert self._safe_opener is not None
                 response_ctx = self._safe_opener.open(http_request, timeout=timeout)
@@ -291,12 +314,14 @@ class OllamaProvider:
                 response_ctx = self._call_custom_opener(http_request, timeout=timeout)
             opened = True
             with response_ctx as response:
+                mark_provider_response_received()
                 body = read_bounded_body(
                     response,
                     request.max_response_bytes,
                     label="Ollama response",
                 )
         except HTTPError as exc:
+            mark_provider_response_received()
             transient = exc.code == 429 or 500 <= exc.code < 600
             failure = ProviderError if opened else ProviderHTTPRejected
             raise failure(
@@ -338,6 +363,28 @@ class OllamaProvider:
             data = json.loads(body_text)
         except (TypeError, json.JSONDecodeError) as exc:
             raise ProviderError("Ollama returned invalid JSON") from exc
+
+        tokens = ollama_token_usage(data)
+        if isinstance(data, dict):
+            try:
+                host = urlsplit(encoded.endpoint).hostname
+            except ValueError:
+                host = None
+            observed_provider = (
+                self.usage_provider
+                if (
+                    self.usage_provider == "cloud-ollama"
+                    or host in {"localhost", "127.0.0.1", "::1"}
+                )
+                else None
+            )
+            report_provider_usage(
+                model=data.get("model"),
+                provider=observed_provider,
+                tokens=tokens,
+            )
+            if data.get("error") is not None:
+                raise ProviderError("Ollama response reported an error")
 
         _validate_completion(
             data,
@@ -385,5 +432,6 @@ class OllamaProvider:
             model=model,
             limits=request.limits,
             revision=revision,
+            token_usage=tokens,
             finish_reason="stop" if data.get("done_reason") == "stop" else None,
         )

@@ -65,6 +65,8 @@ class InstalledPriorFindingNegatives(InstalledPRCase):
             marker_id = assert_packed_publication(
                 self, result, head=head, run_id=run_id, status=status
             )
+            # The oracle binds the reporting append and intent to the result.
+            expected["issue_comment"] += 2 * int(self.expect_provider_usage)
             assert_controls(
                 self,
                 result,

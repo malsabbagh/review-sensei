@@ -1907,6 +1907,13 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
                 body="Split FILE blocker.",
                 blocking=True,
             ),
+            ReviewComment(
+                path=coord_path,
+                line=None,
+                side="FILE",
+                body="Independent issue in the split file.",
+                blocking=True,
+            ),
         )
         b0_res = ReviewResult(
             "B0",
@@ -1935,7 +1942,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
                 output_bytes=64,
                 output_reserved=512,
                 elapsed_ms=500,
-                unprocessed_indices=(0,),
+                unprocessed_indices=(0, 1),
                 unprocessed_reason="analysis_incomplete",
             ),
         )
@@ -1963,7 +1970,10 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
             decision_origin_provenance=_make_origin_provenance(
                 b1_comments,
                 deadline_ms=1796509458_000,  # 2026-12-05T22:24:18Z (+30s from 22:23:48Z)
-                unprocessed_reasons={0: (False, "analysis_incomplete")},
+                unprocessed_reasons={
+                    0: (False, "analysis_incomplete"),
+                    1: (False, "analysis_incomplete"),
+                },
             ),
         )
         owner = replace(
@@ -2104,6 +2114,21 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         outcome = engine.recover_and_publish(req)
         self.assertIsInstance(outcome, RecoveryCompleted)
         self.assertEqual(len(clef.requests), 1)
+        self.assertEqual(len({q.subject for q in clef.requests[0].questions}), 2)
+        usage = outcome.provider_usage
+        assert usage is not None
+        self.assertFalse(usage["dispatch_inventory_complete"])
+        self.assertEqual(usage["dispatched_attempts"], 1)
+        self.assertEqual(
+            usage["by_stage"]["decision"]["tokens"]["prompt_tokens"]["known_subtotal"],
+            80,
+        )
+        self.assertEqual(
+            usage["by_stage"]["decision"]["tokens"]["completion_tokens"][
+                "known_subtotal"
+            ],
+            12,
+        )
         # The decision receipt includes the prior call plus the deferred call.
         unresolved = [
             rec
@@ -2121,6 +2146,7 @@ class V6DecisionEvidenceAndDeferredPassTests(unittest.TestCase):
         outcome2 = engine.recover_and_publish(req)
         self.assertIsInstance(outcome2, RecoveryCompleted)
         self.assertEqual(clef.requests, [])
+        self.assertEqual(outcome2.provider_usage, usage)
         self.assertEqual(len(pr.reviews), 1)
 
     def test_engine_preserves_unprocessed_reasons_and_deferred_call_accounting(

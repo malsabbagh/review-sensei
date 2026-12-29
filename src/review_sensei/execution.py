@@ -23,6 +23,7 @@ from .evidence import evidence_digest
 from .models import ProviderRequest, ProviderResponse
 from .outcomes import ResourceBudgetTracker
 from .planning import ReviewWorkPlan, WorkBatch
+from .provider_usage import admit_provider_usage, new_usage_route, observe_usage_route
 from .providers.base import ReviewProvider
 from .request_packing import (
     PACKING_POLICY,
@@ -609,7 +610,9 @@ def execute_call(
             ) or provider.model
             budgets.capabilities.require_provider(provider, model=selected_model)
 
-    def admit_attempt(plan: PlannedRequest, window: int) -> tuple[str | None, int]:
+    def check_attempt_budget(
+        plan: PlannedRequest, window: int
+    ) -> tuple[str | None, int]:
         """Probe under the dispatch lock, before backoff and again before charging."""
         if reason := tracker.admit_call(request.prompt) or tracker.admit_stage(
             stage_limits, retry=is_retry
@@ -644,7 +647,7 @@ def execute_call(
             return stopped(exc.diagnostic or "request_encoding_unavailable")
         planned_request = None
         with tracker.dispatch_lock:
-            diagnostic, output_limit = admit_attempt(plan, window)
+            diagnostic, output_limit = check_attempt_budget(plan, window)
             if diagnostic:
                 return stopped(diagnostic)
             timeout = tracker.remaining_seconds()
@@ -659,6 +662,24 @@ def execute_call(
                 plan.source_bytes, plan.input_bytes if plan.wire is not None else None
             )
             tracker.charge_stage(stage_limits, retry=is_retry)
+            usage_route = new_usage_route(
+                provider,
+                plan.wire.model
+                if plan.wire is not None
+                else (
+                    request.model
+                    if getattr(provider, "allow_model_override", True)
+                    else None
+                )
+                or getattr(provider, "model", None),
+                retry="structural"
+                if correction_pending
+                else "transport"
+                if is_retry
+                else "initial",
+            )
+            if usage_route is not None:
+                admit_provider_usage(usage_route)
             if correction_pending:
                 tracker.structural_retries += 1
                 correction_pending = False
@@ -715,9 +736,10 @@ def execute_call(
             return stopped("deadline_exceeded")
         bounded = replace(bounded, timeout_seconds=min(timeout, remaining))
         try:
-            response = complete_primary(
-                provider, bounded, plan, tracker.remaining_seconds
-            )
+            with observe_usage_route(usage_route):
+                response = complete_primary(
+                    provider, bounded, plan, tracker.remaining_seconds
+                )
         except RequestHeld as exc:
             output_accounting.uncertain()
             if after_accounting is not None:
@@ -745,7 +767,7 @@ def execute_call(
             # A failed attempt may have spent the last call or byte allowance.
             retry_stop = None
             with tracker.dispatch_lock:
-                reason, _ = admit_attempt(plan, window)
+                reason, _ = check_attempt_budget(plan, window)
                 terminal_diagnostic = reason
                 if reason == "output_budget":
                     # This is a local retry decision. Do not infer a provider

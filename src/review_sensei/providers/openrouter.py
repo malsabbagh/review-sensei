@@ -18,6 +18,7 @@ import stat
 import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -32,13 +33,23 @@ import certifi
 
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import (
-    MAX_PROVIDER_TOKEN_COUNT,
     ProviderRequest,
     ProviderResponse,
-    ProviderTokenUsage,
-    _validate_observed_identifier,
 )
-from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..provider_usage import (
+    ProviderCharge,
+    chat_token_usage,
+    mark_provider_response_received,
+    mark_provider_sent,
+    report_provider_usage,
+    usage_identifier,
+)
+from ..request_packing import (
+    EncodedRequest,
+    consume_transport,
+    observes_provider_transport,
+    primary_adapter,
+)
 from ..stage_limits import (
     GENERATION_POLICY,
     StageLimits,
@@ -444,6 +455,7 @@ class OpenRouterProvider:
             output_tokens,
         )
 
+    @observes_provider_transport
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         timeout = bounded_transport_timeout(
@@ -467,12 +479,14 @@ class OpenRouterProvider:
 
         opened = False
         try:
+            mark_provider_sent()
             if self._test_opener is None:
                 response_ctx = self._safe_opener.open(http_request, timeout=timeout)
             else:
                 response_ctx = self._call_test_opener(http_request, timeout=timeout)
             opened = True
             with response_ctx as response:
+                mark_provider_response_received()
                 body = read_bounded_body(
                     response,
                     request.max_response_bytes,
@@ -481,6 +495,7 @@ class OpenRouterProvider:
         except ProviderError:
             raise
         except HTTPError as exc:
+            mark_provider_response_received()
             failure = ProviderError if opened else ProviderHTTPRejected
             raise failure(
                 f"OpenRouter request failed with HTTP {exc.code}",
@@ -511,14 +526,44 @@ class OpenRouterProvider:
 
         try:
             body_text = body.decode("utf-8", errors="strict")
-            data = json.loads(body_text)
+            with localcontext() as context:
+                # Unrepresentable JSON numbers become non-finite, so an optional
+                # cost can stay unknown while the rest of the response is usable.
+                context.traps[InvalidOperation] = False
+                data = json.loads(body_text, parse_float=Decimal)
         except UnicodeDecodeError as exc:
             raise ProviderError("OpenRouter response was not valid UTF-8") from exc
         except (TypeError, ValueError) as exc:
             raise ProviderError("OpenRouter response was not valid JSON") from exc
 
-        if isinstance(data, dict) and data.get("error") is not None:
-            raise ProviderError("OpenRouter response reported an error")
+        # Capture allowlisted fields before validating the actual review output.
+        # Chat Completions reports the OpenRouter account charge in USD.
+        metadata = data if isinstance(data, dict) else {}
+        observed_model = usage_identifier(
+            metadata.get("model"), request.limits.max_model_bytes
+        )
+        observed_upstream = usage_identifier(
+            metadata.get("provider"), MAX_UPSTREAM_PROVIDER_BYTES
+        )
+        revision = usage_identifier(
+            metadata.get("system_fingerprint"), request.limits.max_revision_bytes
+        )
+        usage = metadata.get("usage")
+        token_usage = chat_token_usage(usage)
+        charge = (
+            ProviderCharge.from_report(usage.get("cost"), "USD")
+            if isinstance(usage, dict)
+            else None
+        )
+        if isinstance(data, dict):
+            report_provider_usage(
+                model=observed_model,
+                provider=observed_upstream,
+                tokens=token_usage,
+                charge=charge,
+            )
+            if data.get("error") is not None:
+                raise ProviderError("OpenRouter response reported an error")
 
         text: object = None
         finish_reason: object = None
@@ -553,44 +598,6 @@ class OpenRouterProvider:
                 "OpenRouter review response exceeded the configured size limit"
             ) from exc
 
-        # Metadata is optional and untrusted. Invalid fields become unknown;
-        # retain only bounded protocol identifiers and allowlisted counters.
-        # Never use a model alias as a revision or infer an observed endpoint
-        # from our requested routing policy. No enrichment request is made.
-        def observed_identifier(key: str, maximum: int) -> str | None:
-            candidate = data.get(key) if isinstance(data, dict) else None
-            if not isinstance(candidate, str):
-                return None
-            try:
-                _validate_observed_identifier(
-                    candidate, maximum, label="OpenRouter metadata"
-                )
-            except ReviewInputError:
-                return None
-            return candidate
-
-        observed_model = observed_identifier("model", request.limits.max_model_bytes)
-        observed_upstream = observed_identifier("provider", MAX_UPSTREAM_PROVIDER_BYTES)
-        revision = observed_identifier(
-            "system_fingerprint", request.limits.max_revision_bytes
-        )
-        usage = data.get("usage") if isinstance(data, dict) else None
-        token_usage = None
-        if isinstance(usage, dict):
-            counters = {}
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                value = usage.get(key)
-                counters[key] = (
-                    value
-                    if (
-                        isinstance(value, int)
-                        and not isinstance(value, bool)
-                        and 0 <= value <= MAX_PROVIDER_TOKEN_COUNT
-                    )
-                    else None
-                )
-            if any(value is not None for value in counters.values()):
-                token_usage = ProviderTokenUsage(**counters)
         return ProviderResponse(
             text=text,
             provider=self.name,

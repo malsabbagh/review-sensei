@@ -16,12 +16,19 @@ from review_sensei.budgets import (
     MAX_TOTAL_OUTPUT_BYTES,
     ReviewWorkBudgets,
 )
+from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.models import ReviewResult
 from review_sensei.outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
     ResourceBudget,
+)
+from review_sensei.provider_usage import (
+    ProviderUsageObservation,
+    UsageCapture,
+    capture_provider_usage,
+    take_provider_usage,
 )
 from review_sensei.review_decision_receipt import canonical_decision_receipt
 
@@ -64,6 +71,7 @@ from ..v6_pagination import (
     NoProgressGuard,
     PaginatedRecord,
 )
+from ..v6_provider_usage import adoption_digest
 from ..v6_recovery_ledger import (
     INVENTORY_FAILURE,
     MAX_MARKER_ENCODED_BYTES,
@@ -2129,6 +2137,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     accounting=batch_accounting,
                 )
                 batch_accounting_after: BatchAccounting | None = None
+                batch_usage: UsageCapture | None = None
 
                 def record_batch_usage(after: BatchAccounting) -> None:
                     nonlocal batch_accounting_after
@@ -2320,6 +2329,9 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                                 else None
                             ),
                             effect_kind_label="batch_attempt",
+                            usage_rows=batch_usage.snapshot()
+                            if batch_usage is not None
+                            else (),
                             find_existing_cid=_find_attempt_cid,
                         )
                         comment_ids_by_record_id[attempt_rec.record_id] = acid
@@ -2446,27 +2458,29 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         scope_calls = (
                             context.max_provider_calls + context.provider_call_reserve
                         )
-                    batch_res, batch_calls = _facade().execute_v6_batch(
-                        context,
-                        b,
-                        remaining_provider_calls=min(
-                            RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
-                            prior_window.call_limit - metered_calls,
-                        ),
-                        window=BatchWindow(
-                            deadline_ms,
-                            self.now_fn,
-                            min(
-                                RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING, scope_calls
+                    with capture_provider_usage() as batch_usage:
+                        batch_res, batch_calls = _facade().execute_v6_batch(
+                            context,
+                            b,
+                            remaining_provider_calls=min(
+                                RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
+                                prior_window.call_limit - metered_calls,
                             ),
-                            prior_checkpoint,
-                            bool(prior_attempt and newly_funded(b.batch_id)),
-                            accounting=batch_accounting,
-                            settle=record_batch_usage
-                            if batch_accounting is not None
-                            else None,
-                        ),
-                    )
+                            window=BatchWindow(
+                                deadline_ms,
+                                self.now_fn,
+                                min(
+                                    RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
+                                    scope_calls,
+                                ),
+                                prior_checkpoint,
+                                bool(prior_attempt and newly_funded(b.batch_id)),
+                                accounting=batch_accounting,
+                                settle=record_batch_usage
+                                if batch_accounting is not None
+                                else None,
+                            ),
+                        )
                     if batch_accounting is not None:
                         if batch_accounting_after is None or (
                             batch_accounting_after.usage.provider_calls
@@ -2818,6 +2832,9 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         prior_hint=prior_hint,
                         record=output_rec,
                         effect_kind_label="batch_output",
+                        usage_rows=batch_usage.snapshot()
+                        if batch_usage is not None
+                        else (),
                         find_existing_cid=_find_output_cid,
                         # A prior batch may have stopped, then the last independent
                         # sibling finished. Attach the same single escalation to
@@ -3102,12 +3119,42 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         diagnostic="v6_mutation_sanity_bound_exceeded",
                     )
                 try:
+                    usage_rows = (
+                        take_provider_usage()
+                        if part_rec.part_payload.get("kind") == "outcome"
+                        else ()
+                    )
+                    adoption = None
+                    settings = getattr(context.service, "decision_configuration", None)
+                    if (
+                        usage_rows
+                        and scoped_request.review_remaining
+                        and part_rec.operation_id == scoped_request.operation_id
+                    ):
+                        batch_id = part_rec.part_payload.get("originating_batch_id")
+                        origin = (
+                            outputs_by_id.get(batch_id)
+                            if isinstance(batch_id, str)
+                            else None
+                        )
+                        if (
+                            origin is not None
+                            and origin.operation_id != part_rec.operation_id
+                            and verified_output_plans.get(origin.operation_id)
+                            == origin.plan_sha256
+                        ):
+                            adoption = adoption_digest(part_rec, origin)
                     pcid = self._post_ledger_marker_with_rescan(
                         request=scoped_request,
                         guard=guard,
                         prior_hint=prior_hint,
                         record=part_rec,
                         effect_kind_label="deferred_decision_part",
+                        usage_rows=usage_rows,
+                        usage_adoption=adoption,
+                        usage_decision_policy=settings.digest()
+                        if usage_rows and isinstance(settings, DecisionConfiguration)
+                        else None,
                         find_existing_cid=lambda snap: (
                             snap.comment_ids_by_record_id.get(part_rec.record_id)
                         ),
@@ -3342,33 +3389,34 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                             )
                         ordered_batch_results = list(replayed_prior.batch_results)
 
-            deferred_outcome: DeferredDecisionPassOutcome = (
-                _facade().run_deferred_decision_pass(
-                    context=context,
-                    plan_sha256=plan_sha256_for_deferred,
-                    verified_output_plans=verified_output_plans,
-                    operation_id=scoped_request.operation_id,
-                    batch_results=ordered_batch_results,
-                    outputs_by_id=outputs_by_id,
-                    remaining_review_calls=remaining_deferred_calls,
-                    verify_deadline_ms=verify_deadline_ms,
-                    now_fn=self.now_fn,
-                    existing_parts=verified_deferred_parts,
-                    persist_part=_persist_deferred_part,
-                    on_primary_usage=record_primary_usage,
-                    total_output_limit=total_output_limit,
-                    primary_usage=(
-                        batch_accounting.usage
-                        if batch_accounting
-                        and not accounting_unverified
-                        and not op_calls_unknown
-                        else None
-                    ),
-                    reset_window_allowance=bool(
-                        scoped_request.review_remaining and prior_source_ops
-                    ),
+            with capture_provider_usage("decision"):
+                deferred_outcome: DeferredDecisionPassOutcome = (
+                    _facade().run_deferred_decision_pass(
+                        context=context,
+                        plan_sha256=plan_sha256_for_deferred,
+                        verified_output_plans=verified_output_plans,
+                        operation_id=scoped_request.operation_id,
+                        batch_results=ordered_batch_results,
+                        outputs_by_id=outputs_by_id,
+                        remaining_review_calls=remaining_deferred_calls,
+                        verify_deadline_ms=verify_deadline_ms,
+                        now_fn=self.now_fn,
+                        existing_parts=verified_deferred_parts,
+                        persist_part=_persist_deferred_part,
+                        on_primary_usage=record_primary_usage,
+                        total_output_limit=total_output_limit,
+                        primary_usage=(
+                            batch_accounting.usage
+                            if batch_accounting
+                            and not accounting_unverified
+                            and not op_calls_unknown
+                            else None
+                        ),
+                        reset_window_allowance=bool(
+                            scoped_request.review_remaining and prior_source_ops
+                        ),
+                    )
                 )
-            )
             if deferred_outcome.new_calls > 0:
                 calls_started_this_run += deferred_outcome.new_calls
                 if known_op_calls is not None and not op_calls_unknown:
@@ -3410,6 +3458,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
 
         merged_result = merge_and_admit_v6_batch_results(context, ordered_batch_results)
         assessments: dict[str, PriorFindingResolution] = {}
+        carried_usage: tuple[ProviderUsageObservation, ...] = ()
         verify_calls = 0
         verify_primary_calls = 0
         can_associate_at_primary_limit = (
@@ -3547,15 +3596,19 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                                 operation_model_calls_unknown=op_calls_unknown,
                             ),
                         )
-            assessments, verify_calls = _facade().verify_context_carried_forward_fixes(
-                context,
-                merged_result=merged_result,
-                batch_results=ordered_batch_results,
-                remaining_provider_calls=remaining_verify_calls,
-                timeout_seconds=verify_timeout_seconds,
-                tracker=verification_tracker,
-                total_output_limit=total_output_limit,
-            )
+            with capture_provider_usage("carried-verification") as verify_usage:
+                assessments, verify_calls = (
+                    _facade().verify_context_carried_forward_fixes(
+                        context,
+                        merged_result=merged_result,
+                        batch_results=ordered_batch_results,
+                        remaining_provider_calls=remaining_verify_calls,
+                        timeout_seconds=verify_timeout_seconds,
+                        tracker=verification_tracker,
+                        total_output_limit=total_output_limit,
+                    )
+                )
+            carried_usage = verify_usage.snapshot()
             if verification_tracker is not None and primary_only:
                 verify_primary_calls = verification_tracker.metered_provider_calls
                 if verify_primary_calls:
@@ -3671,6 +3724,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 guard=guard,
                 prior_hint=prior_hint,
                 findings_tuple=findings_tuple,
+                usage_rows=carried_usage,
                 raw_digests=raw_digests,
                 collected=persisted_collected,
             )

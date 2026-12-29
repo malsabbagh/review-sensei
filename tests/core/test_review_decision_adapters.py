@@ -16,6 +16,10 @@ from review_sensei.decision_diagnostics import DecisionAnswerError, DecisionReas
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.provider_usage import (
+    capture_provider_usage,
+    inclusive_completion_tokens,
+)
 from review_sensei.providers import decision
 from review_sensei.providers.decision import (
     OllamaDecisionProvider,
@@ -896,7 +900,13 @@ decision:
                     ],
                 }
             ],
-            "usage": {"input_tokens": 23, "output_tokens": 7},
+            "usage": {
+                "input_tokens": 23,
+                "input_tokens_details": {"cached_tokens": 8},
+                "output_tokens": 7,
+                "output_tokens_details": {"reasoning_tokens": 4},
+                "total_tokens": 30,
+            },
         }
     )
     with unittest.TestCase().assertRaisesRegex(
@@ -924,7 +934,13 @@ decision:
     execution = DecisionExecution(
         ResourceBudgetTracker(ResourceBudget.create()), selected, 16
     )
-    result = adapter.evaluate(request, execution)
+    with capture_provider_usage() as scope:
+        result = adapter.evaluate(request, execution)
+        (attempt,) = scope.snapshot()
+    assert attempt.tokens is not None
+    assert attempt.tokens.cached_prompt_tokens == 8
+    assert attempt.tokens.reasoning_tokens == 4
+    assert inclusive_completion_tokens(attempt.tokens) == 7
     assert result.request_sha256 == request.digest()
     assert result.answers[0].choice == "uncertain"
     [(sent, _)] = wire.requests

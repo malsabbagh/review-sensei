@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -48,6 +48,7 @@ from ..v6_recovery_ledger import (
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
+    V6LedgerRecord,
     WriteIntentRecord,
     batch_output_has_complete_analysis_coverage,
     canonical_sha256,
@@ -167,26 +168,54 @@ class _CollectedLedger:
     batch_outputs: tuple[BatchOutputRecord, ...] = ()
     maintainer_states: tuple[MaintainerStateRecord, ...] = ()
     malformed_app_markers: tuple[tuple[int | None, str], ...] = ()
+    usage_comments: tuple[tuple[int | None, str], ...] = ()
+    usage_comment_ids_by_digest: Mapping[str, int] = field(default_factory=dict)
+    issue_comment_count: int = 0
 
     def verified_plan_and_prompts(
-        self, *, operation_id: str, pr_head_sha: str
+        self,
+        *,
+        operation_id: str,
+        pr_head_sha: str,
+        before_comment_id: int | None = None,
+        comment_position: Callable[[V6LedgerRecord], int] | None = None,
     ) -> tuple[BatchPlanRecord, str, dict[str, str]] | None:
         """Return the unique verified batch plan, digest, and prompt digests or ``None``."""
+
+        def recorded_before(
+            record: BatchPlanRecord | BatchPlanPartRecord | BatchPlanManifestRecord,
+        ) -> bool:
+            if before_comment_id is None:
+                return True
+            position = (
+                comment_position(record)
+                if comment_position is not None
+                else self.comment_ids_by_record_id.get(record.record_id, 0)
+            )
+            return 0 < position < before_comment_id
 
         plans = [
             p
             for p in self.batch_plans
-            if p.operation_id == operation_id and p.pr_head_sha == pr_head_sha
+            if p.operation_id == operation_id
+            and p.pr_head_sha == pr_head_sha
+            and recorded_before(p)
         ]
+        plan_parts = (
+            self.batch_plan_parts
+            if before_comment_id is None
+            else tuple(p for p in self.batch_plan_parts if recorded_before(p))
+        )
         for manifest in self.batch_plan_manifests:
             if (
                 manifest.operation_id == operation_id
                 and manifest.pr_head_sha == pr_head_sha
+                and recorded_before(manifest)
             ):
                 try:
                     plans.append(
                         reconstruct_split_batch_plan(
-                            manifest_rec=manifest, plan_parts=self.batch_plan_parts
+                            manifest_rec=manifest, plan_parts=plan_parts
                         )
                     )
                 except ReviewInputError:

@@ -13,8 +13,20 @@ import certifi
 
 from ..decision_provider import canonical
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
-from ..models import ProviderRequest, ProviderResponse, ProviderTokenUsage
-from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..models import ProviderRequest, ProviderResponse
+from ..provider_usage import (
+    mark_provider_response_received,
+    mark_provider_sent,
+    normalize_usage,
+    report_provider_usage,
+    usage_counter,
+)
+from ..request_packing import (
+    EncodedRequest,
+    consume_transport,
+    observes_provider_transport,
+    primary_adapter,
+)
 from ..review_decision_contract import strict_json
 from ..stage_limits import (
     GENERATION_POLICY,
@@ -84,9 +96,11 @@ class GeminiAPI:
         )
         opened = False
         try:
+            mark_provider_sent()
             response_ctx = self._opener.open(request, timeout=timeout)
             opened = True
             with response_ctx as response:
+                mark_provider_response_received()
                 if response.status != 200:
                     raise ProviderError("Gemini HTTP response was unsuccessful")
                 raw = read_bounded_body(response, maximum, label="Gemini response")
@@ -94,6 +108,7 @@ class GeminiAPI:
                     raise ProviderError("Gemini HTTP response was truncated")
                 return raw.decode("utf-8", errors="strict")
         except HTTPError as exc:
+            mark_provider_response_received()
             exc.close()
             failure = ProviderError if opened else ProviderHTTPRejected
             raise failure(
@@ -216,6 +231,7 @@ class GeminiProvider:
             allowance,
         )
 
+    @observes_provider_transport
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         model = self._effective_model(request)
@@ -233,10 +249,31 @@ class GeminiProvider:
         )
         try:
             value = strict_json(raw)
-            if not isinstance(value, dict) or "error" in value:
+            if not isinstance(value, dict):
+                raise ProviderError("Gemini review response is invalid")
+            observed = value.get("modelVersion")
+            usage = value.get("usageMetadata")
+            reported = usage if isinstance(usage, dict) else {}
+            prompt_count = reported.get("promptTokenCount")
+            output_count = reported.get("candidatesTokenCount")
+            total_count = reported.get("totalTokenCount")
+            thought_count = reported.get("thoughtsTokenCount")
+            tokens = normalize_usage(
+                prompt=prompt_count,
+                output=output_count,
+                total=total_count,
+                cached=reported.get("cachedContentTokenCount"),
+                reasoning=thought_count,
+                reasoning_in_completion=False,
+            )
+            report_provider_usage(
+                model=observed if valid_gemini_model(observed) else None,
+                provider=self.name,
+                tokens=tokens,
+            )
+            if "error" in value:
                 raise ProviderError("Gemini review response is invalid")
             text = _review_text(value)
-            observed = value.get("modelVersion")
             if observed is not None and (
                 not valid_gemini_model(observed)
                 or (observed != model and not observed.startswith(model + "-"))
@@ -244,23 +281,21 @@ class GeminiProvider:
                 raise ProviderError(
                     "Gemini review model version conflicts with the request"
                 )
-            usage = value.get("usageMetadata")
             if usage is not None and not isinstance(usage, dict):
                 raise ProviderError("Gemini review usage is invalid")
-            tokens = (
-                None
-                if usage is None
-                else ProviderTokenUsage(
-                    prompt_tokens=usage.get("promptTokenCount"),
-                    completion_tokens=usage.get("candidatesTokenCount"),
-                    total_tokens=usage.get("totalTokenCount"),
-                )
-            )
+            if any(
+                count is not None and usage_counter(count) is None
+                for count in (prompt_count, output_count, total_count)
+            ) or (
+                "thoughtsTokenCount" in reported
+                and usage_counter(thought_count) is None
+            ):
+                raise ReviewInputError("provider-reported token count is invalid")
             if (
                 tokens is not None
-                and tokens.completion_tokens is not None
                 and output_limit is not None
-                and tokens.completion_tokens > output_limit
+                and (tokens.completion_tokens or 0) + (tokens.reasoning_tokens or 0)
+                > output_limit
             ):
                 raise ProviderError("Gemini review exceeded its output token bound")
             return ProviderResponse(

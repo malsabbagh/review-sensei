@@ -17,10 +17,25 @@ from email.message import Message
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from urllib.response import addinfourl
 
 from review_sensei_github import v6_pilot_runner
+from review_sensei_github.errors import (
+    GitHubHTTPResponseTooLargeError,
+    GitHubResponseTooLargeError,
+)
+from review_sensei_github.v6_pagination import NoProgressGuard
+from review_sensei_github.v6_provider_usage import (
+    USAGE_APPEND_PREFIX,
+    USAGE_PREFIX,
+    UsageSubject,
+)
+from review_sensei_github.v6_recovery_engine import V6RecoveryEngine
 from review_sensei_github.v6_recovery_ledger import (
+    MAX_MARKER_ENCODED_BYTES,
+    AdvisoryProgressHint,
     BatchDispatchRecord,
     BatchOutputRecord,
     BatchPlanRecord,
@@ -29,6 +44,7 @@ from review_sensei_github.v6_recovery_ledger import (
     UnresolvedResultRecord,
     WriteIntentRecord,
     extract_v6_record_markers,
+    format_v6_record_marker,
     record_to_dict,
 )
 from review_sensei_github.v6_workflow_event import plan_workflow
@@ -36,6 +52,7 @@ from review_sensei_github.v6_workflow_event import plan_workflow
 from review_sensei.configuration import ConfigurationError, parse_configuration_text
 from review_sensei.errors import ReviewInputError
 from review_sensei.hosted import plan_hosted_execution
+from review_sensei.provider_usage import ProviderUsageObservation
 from review_sensei.providers.gemini import GEMINI_BASE_URL
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
@@ -1113,7 +1130,25 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             artifacts="none",
             extra_advanced="  review_work:\n    mode: unified\n    batch_prompt_bytes: 23500\n",
         )
-        with self.matrix_fixture(ROUTES[0], policy_text=policy) as (h, requests):
+
+        def usage_response(_request, body, prompt):
+            is_first_file = "src/a.py" in prompt.split("<pull-request-diff>", 1)[-1]
+            return framed_response(
+                json.dumps(
+                    {
+                        "model": body["model"],
+                        "response": '{"summary":"Checked the fixture.","comments":[]}',
+                        "done": True,
+                        "done_reason": "stop",
+                        "prompt_eval_count": 11 if is_first_file else 23,
+                        "eval_count": 2 if is_first_file else 3,
+                    }
+                ).encode()
+            )
+
+        with self.matrix_fixture(
+            ROUTES[0], policy_text=policy, on_provider_prompt=usage_response
+        ) as (h, requests):
             added_lines = 400
             pad_a = "\n".join(f"+    val_{i} = {i}" for i in range(added_lines))
             pad_b = "\n".join(f"+    tok_{i} = {i}" for i in range(added_lines))
@@ -1189,6 +1224,15 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 if isinstance(r, BatchOutputRecord)
             ]
             self.assertEqual(len(batch_outputs_after_crash), 1)
+            [usage_line] = [
+                line
+                for comment in h.pr.comments
+                for line in comment["body"].split("\n")
+                if line.startswith(USAGE_PREFIX)
+            ]
+            # Independently append the same usage part. Its App provenance is
+            # valid but the physical dispatch has already been recorded.
+            h.pr.add_comment(usage_line, is_app=True)
             self.assertTrue(
                 batch_outputs_after_crash[0].batch_id.startswith("batch-000")
             )
@@ -1242,6 +1286,23 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 Counter(pad_a.splitlines() + pad_b.splitlines()),
             )
             self.assertEqual(outcome["model_calls_started"], len(requests))
+            a_calls = 1 + sum(
+                "src/a.py" in r["prompt"].split("<pull-request-diff>", 1)[-1]
+                for r in requests
+            )
+            b_calls = len(requests) + 1 - a_calls
+            usage = outcome["provider_usage"]
+            self.assertTrue(usage["dispatch_inventory_complete"], usage)
+            self.assertEqual(usage["dispatched_attempts"], len(requests) + 1)
+            self.assertEqual(
+                usage["tokens"]["prompt_tokens"]["complete_total"],
+                11 * a_calls + 23 * b_calls,
+            )
+            self.assertEqual(
+                usage["tokens"]["inclusive_output_tokens"]["complete_total"],
+                2 * a_calls + 3 * b_calls,
+            )
+            self.assertIsNone(usage["tokens"]["total_tokens"]["complete_total"])
             self.assertEqual(
                 outcome["operation_model_calls_total"], paid_calls + len(requests)
             )
@@ -1268,6 +1329,516 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 sum(r.provider_calls for r in outputs),
                 outcome["operation_model_calls_total"],
             )
+
+    def test_usage_overflow_follows_publication_and_replays_without_new_spend(self):
+        def with_usage(_request, body, _prompt):
+            return framed_response(
+                json.dumps(
+                    {
+                        "model": body["model"],
+                        "response": '{"summary":"Fixture","comments":[]}',
+                        "done": True,
+                        "done_reason": "stop",
+                        "prompt_eval_count": 23,
+                        "eval_count": 7,
+                    }
+                ).encode()
+            )
+
+        for mode in (
+            "retained",
+            "refused",
+            "flush_failure",
+            "lost_response",
+            "lost_response_readback_unavailable",
+            "usage_not_committed",
+            "lost_intent_response",
+            "oversized_append_responses",
+            "lost_intent_exhausted_read_budget",
+            "intent_not_committed",
+            "unbound_part",
+            "capacity_exhausted",
+            "adaptive_read_budget_exhausted",
+            "inline_growth_reserved",
+        ):
+            with (
+                self.subTest(mode=mode),
+                self.matrix_fixture(on_provider_prompt=with_usage) as (h, requests),
+            ):
+                if mode == "lost_response":
+                    hint = AdvisoryProgressHint(
+                        operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish",
+                        recovery_phase="fixture_resume",
+                        cursor_hint=None,
+                        verified_prefix_count=0,
+                        verified_prefix_digest="",
+                        last_verified_id=None,
+                        stall_count=0,
+                        last_progress_digest="",
+                        transient_error_count=1,
+                    )
+                    h.pr.add_comment(format_v6_record_marker(hint), is_app=True)
+                if mode == "capacity_exhausted":
+                    prior = UsageSubject(REPO_ID, PR_NUMBER, HEAD_B)
+                    (part,) = prior.parts(
+                        "f" * 64,
+                        (
+                            ProviderUsageObservation(
+                                1,
+                                "primary",
+                                "initial",
+                                "response_received",
+                                "fixture",
+                                "m1",
+                                100,
+                            ),
+                        ),
+                    )
+                    previous_intent = prior.append_intent(part)
+                    self.assertIsNotNone(previous_intent)
+                    h.pr.add_comment(previous_intent, is_app=True)
+                    h.pr.add_comment(part, is_app=True)
+                original = h.pr.handle_app
+                original_read = h.pr.handle_wf
+                original_restore = NoProgressGuard.from_advisory_hint
+                original_flush = V6RecoveryEngine._flush_usage_overflow
+                restored_guards = []
+                flushed_guards = []
+                state_on_usage_write = []
+                intent_attempts = []
+                intent_readbacks = []
+                usage_attempts = []
+                usage_readbacks = []
+                readback_unavailable = False
+                readback_budget_drained = False
+                unavailable_reads = []
+                replay_small_pages = False
+                replay_page_sizes = set()
+                read_limit = {
+                    "adaptive_read_budget_exhausted": "4",
+                    "inline_growth_reserved": "100",
+                }.get(mode)
+
+                def restore_guard(*args, **kwargs):
+                    guard = original_restore(*args, **kwargs)
+                    restored_guards.append(guard)
+                    return guard
+
+                def flush_usage(engine, request, guard, journal, **kwargs):
+                    flushed_guards.append(guard)
+                    if mode == "flush_failure":
+                        raise RuntimeError("fixture ancillary flush failure")
+                    return original_flush(engine, request, guard, journal, **kwargs)
+
+                def handle_read(call):
+                    issue_comments = (
+                        call["method"] == "GET"
+                        and f"/issues/{PR_NUMBER}/comments" in call["path"]
+                    )
+                    if issue_comments and readback_unavailable:
+                        unavailable_reads.append(call["path"])
+                        raise TimeoutError("fixture cannot read back the usage part")
+                    if issue_comments and replay_small_pages:
+                        query = parse_qs(urlsplit(call["path"]).query)
+                        size = int(query.get("per_page", ["100"])[0])
+                        replay_page_sizes.add(size)
+                        if size > 1:
+                            raise GitHubResponseTooLargeError("fixture oversized page")
+                    status, headers, payload = original_read(call)
+                    if issue_comments and status == 200 and isinstance(payload, list):
+                        owned = {
+                            c["body"]
+                            for c in payload
+                            if (c.get("performed_via_github_app") or {}).get("slug")
+                            == "reviewsensei"
+                        }
+                        if intent_attempts and not usage_attempts:
+                            intent_readbacks.append(intent_attempts[-1] in owned)
+                        if usage_attempts:
+                            usage_readbacks.append(usage_attempts[-1] in owned)
+                        if read_limit is not None and not replay_small_pages:
+                            headers = {
+                                **headers,
+                                "X-RateLimit-Limit": read_limit,
+                                "X-RateLimit-Remaining": read_limit,
+                            }
+                        if readback_budget_drained:
+                            headers = {**headers, "X-RateLimit-Remaining": "3"}
+                    return status, headers, payload
+
+                def handle_app(call):
+                    nonlocal readback_unavailable, readback_budget_drained
+                    body = str((call.get("body") or {}).get("body", ""))
+                    if call["method"] == "POST" and body.startswith(
+                        USAGE_APPEND_PREFIX
+                    ):
+                        intent_attempts.append(body)
+                        if mode in (
+                            "lost_intent_response",
+                            "lost_intent_exhausted_read_budget",
+                        ):
+                            original(call)
+                            readback_budget_drained = (
+                                mode == "lost_intent_exhausted_read_budget"
+                            )
+                            raise TimeoutError("fixture lost intent response")
+                        if mode == "intent_not_committed":
+                            raise TimeoutError(
+                                "fixture failed before storing the intent"
+                            )
+                        if mode == "oversized_append_responses":
+                            original(call)
+                            raise GitHubHTTPResponseTooLargeError(
+                                "fixture oversized intent transport response"
+                            )
+                    if call["method"] == "POST" and body.startswith(USAGE_PREFIX):
+                        usage_attempts.append(body)
+                        state_on_usage_write.append([r["state"] for r in h.pr.reviews])
+                        self.assertEqual(
+                            sum(
+                                c["body"].startswith(USAGE_APPEND_PREFIX)
+                                for c in h.pr.comments
+                            ),
+                            1,
+                        )
+                        if mode in (
+                            "lost_intent_response",
+                            "oversized_append_responses",
+                        ):
+                            self.assertTrue(any(intent_readbacks))
+                        if mode == "oversized_append_responses":
+                            original(call)
+                            raise GitHubResponseTooLargeError(
+                                "fixture oversized usage client response"
+                            )
+                        if mode in (
+                            "lost_response",
+                            "lost_response_readback_unavailable",
+                        ):
+                            original(call)
+                            readback_unavailable = (
+                                mode == "lost_response_readback_unavailable"
+                            )
+                            raise TimeoutError("fixture lost usage response")
+                        if mode == "usage_not_committed":
+                            raise TimeoutError(
+                                "fixture failed before storing the usage part"
+                            )
+                        if mode == "refused":
+                            return (
+                                403,
+                                {},
+                                {"message": "fixture reporting write refused"},
+                            )
+                    return original(call)
+
+                h.pr.handle_app = handle_app
+                h.pr.handle_wf = handle_read
+                plan = self.plan_event(h, "pull_request")
+                # Exercise ancillary storage while keeping the canonical GitHub
+                # comment bound and ordinary publication flow intact.
+                with (
+                    patch.object(
+                        NoProgressGuard, "from_advisory_hint", side_effect=restore_guard
+                    ),
+                    patch.object(
+                        V6RecoveryEngine, "_flush_usage_overflow", new=flush_usage
+                    ),
+                    patch(
+                        "review_sensei_github.v6_provider_usage.MAX_MARKER_ENCODED_BYTES",
+                        MAX_MARKER_ENCODED_BYTES if read_limit is not None else 900,
+                    ),
+                    patch(
+                        "review_sensei_github.v6_recovery_engine.engine_delivery.REST_PAGE_SIZE",
+                        2,
+                    ),
+                ):
+                    rc, first = self.invoke_v6(
+                        h, "pull_request", run_id=5002, plan_sha=plan["plan_sha"]
+                    )
+                self.assertEqual(rc, 0, first)
+                admitted = mode not in (
+                    "capacity_exhausted",
+                    "adaptive_read_budget_exhausted",
+                    "flush_failure",
+                )
+                expected_posts = int(
+                    admitted
+                    and mode
+                    not in ("intent_not_committed", "lost_intent_exhausted_read_budget")
+                )
+                expected_intents = int(admitted)
+                self.assertEqual(
+                    [r["state"] for r in h.pr.reviews], ["COMMENTED", "APPROVED"]
+                )
+                self.assertEqual(
+                    state_on_usage_write, [["COMMENTED", "APPROVED"]] * expected_posts
+                )
+                self.assertEqual(len(intent_attempts), expected_intents)
+                if mode == "intent_not_committed":
+                    self.assertTrue(intent_readbacks)
+                    self.assertFalse(any(intent_readbacks))
+                if mode == "lost_intent_exhausted_read_budget":
+                    self.assertTrue(any(intent_readbacks))
+                    self.assertEqual(usage_attempts, [])
+                if mode in ("lost_response", "usage_not_committed"):
+                    self.assertTrue(usage_readbacks)
+                    self.assertIs(any(usage_readbacks), mode == "lost_response")
+                if mode == "oversized_append_responses":
+                    self.assertTrue(any(usage_readbacks))
+                if mode == "lost_response":
+                    (effective_guard,) = flushed_guards
+                    self.assertTrue(
+                        any(guard is effective_guard for guard in restored_guards)
+                    )
+                if mode == "flush_failure":
+                    self.assertEqual(len(flushed_guards), 1)
+                    self.assertTrue(first["lease_released"])
+                    self.assertEqual(first["coordinator_state"], "IDLE")
+                self.assertEqual(len(requests), 1)
+                retained = mode in (
+                    "retained",
+                    "lost_response",
+                    "lost_intent_response",
+                    "oversized_append_responses",
+                    "unbound_part",
+                    "inline_growth_reserved",
+                )
+                first_usage = first["provider_usage"]
+                self.assertIs(first_usage["dispatch_inventory_complete"], retained)
+                self.assertEqual(first_usage["dispatched_attempts"], int(retained))
+                for field, count in (("prompt_tokens", 23), ("completion_tokens", 7)):
+                    self.assertEqual(
+                        first_usage["tokens"][field]["complete_total"],
+                        count if retained else None,
+                    )
+                    self.assertEqual(
+                        first_usage["tokens"][field]["known_subtotal"],
+                        count if retained else None,
+                    )
+
+                if mode == "unbound_part":
+                    (line,) = usage_attempts
+                    self.assertEqual(
+                        [c["body"] for c in h.pr.comments if line in c["body"]],
+                        [line],
+                    )
+                    h.pr.comments[:] = [
+                        c for c in h.pr.comments if c["body"] not in intent_attempts
+                    ]
+                if mode == "lost_response_readback_unavailable":
+                    self.assertTrue(unavailable_reads)
+                    self.assertFalse(usage_readbacks)
+                    (line,) = usage_attempts
+                    self.assertEqual(
+                        [c["body"] for c in h.pr.comments if line in c["body"]], [line]
+                    )
+                    readback_unavailable = False
+                replay_small_pages = read_limit is not None
+                readback_budget_drained = False
+                rc, replay = self.invoke_v6(
+                    h, "pull_request", run_id=5003, plan_sha=plan["plan_sha"]
+                )
+                self.assertEqual(rc, 0, replay)
+                self.assertEqual(len(requests), 1)
+                if mode == "unbound_part":
+                    usage = replay["provider_usage"]
+                    self.assertFalse(usage["dispatch_inventory_complete"])
+                    self.assertEqual(usage["dispatched_attempts"], 0)
+                    for field in ("prompt_tokens", "completion_tokens"):
+                        self.assertIsNone(usage["tokens"][field]["known_subtotal"])
+                        self.assertIsNone(usage["tokens"][field]["complete_total"])
+                elif mode == "lost_response_readback_unavailable":
+                    usage = replay["provider_usage"]
+                    self.assertTrue(usage["dispatch_inventory_complete"])
+                    self.assertEqual(usage["dispatched_attempts"], 1)
+                    self.assertEqual(
+                        usage["tokens"]["prompt_tokens"]["complete_total"], 23
+                    )
+                    self.assertEqual(
+                        usage["tokens"]["completion_tokens"]["complete_total"], 7
+                    )
+                else:
+                    self.assertEqual(replay["provider_usage"], first_usage)
+                self.assertEqual(len(state_on_usage_write), expected_posts)
+                self.assertEqual(len(intent_attempts), expected_intents)
+                if replay_small_pages:
+                    self.assertEqual(replay_page_sizes, {100, 12, 5, 1})
+
+    def test_usage_keeps_the_unknown_first_transport_attempt(self):
+        for rejected in (True, False):
+            attempts = 0
+
+            def retry_once(request, body, _prompt):
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    if rejected:
+                        raise HTTPError(request.full_url, 503, "fixture", {}, None)
+                    raise TimeoutError("fixture")
+                return framed_response(
+                    json.dumps(
+                        {
+                            "model": body["model"],
+                            "response": '{"summary":"Retried the fixture.","comments":[]}',
+                            "done": True,
+                            "done_reason": "stop",
+                            "prompt_eval_count": 17,
+                            "eval_count": 4,
+                        }
+                    ).encode()
+                )
+
+            with (
+                self.subTest(rejected=rejected),
+                self.matrix_fixture(ROUTES[0], on_provider_prompt=retry_once) as (
+                    h,
+                    requests,
+                ),
+            ):
+                plan = self.plan_event(h, "pull_request")
+                rc, outcome = self.invoke_v6(
+                    h, "pull_request", run_id=5002, plan_sha=plan["plan_sha"]
+                )
+                usage = outcome["provider_usage"]
+                self.assertTrue(usage["dispatch_inventory_complete"], usage)
+                self.assertEqual(usage["unknown_response_attempts"], int(not rejected))
+                self.assertEqual(len(requests), 2 if rejected else 1)
+                self.assertEqual(usage["dispatched_attempts"], len(requests))
+                if not rejected:
+                    self.assertEqual(rc, 1, outcome)
+                    self.assertEqual(outcome["blocker"], "output_budget")
+                    self.assertIsNone(
+                        usage["tokens"]["prompt_tokens"]["known_subtotal"]
+                    )
+                    h.pr.run_status = "completed"
+                    _, replay = self.invoke_v6(
+                        h, "pull_request", run_id=5003, plan_sha=plan["plan_sha"]
+                    )
+                    self.assertEqual(len(requests), 1)
+                    self.assertEqual(replay["provider_usage"], usage)
+                    continue
+                self.assertEqual(rc, 0, outcome)
+                self.assertEqual(
+                    usage["by_retry"]["transport"]["tokens"]["prompt_tokens"][
+                        "complete_total"
+                    ],
+                    17,
+                )
+                self.assertEqual(usage["tokens"]["prompt_tokens"]["known_subtotal"], 17)
+                self.assertIsNone(usage["tokens"]["prompt_tokens"]["complete_total"])
+
+    def test_usage_survives_replay_and_distinct_same_head_rescan(self):
+        def response(request, body, _prompt):
+            answer = '{"summary":"Checked usage fixture.","comments":[]}'
+            if request.full_url.endswith("/generate"):
+                doc = {
+                    "model": body["model"],
+                    "response": answer,
+                    "done": True,
+                    "done_reason": "stop",
+                    "prompt_eval_count": 30,
+                    "eval_count": 10,
+                }
+            else:
+                doc = {
+                    "model": body["model"],
+                    "provider": "Morph",
+                    "usage": {
+                        "prompt_tokens": 50,
+                        "completion_tokens": 12,
+                        "total_tokens": 62,
+                        "prompt_tokens_details": {"cached_tokens": 5},
+                        "completion_tokens_details": {"reasoning_tokens": 4},
+                        "cost": 0.003,
+                    },
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": answer}}
+                    ],
+                }
+            return framed_response(json.dumps(doc).encode())
+
+        with self.matrix_fixture(ROUTES[0], on_provider_prompt=response) as (
+            h,
+            requests,
+        ):
+            rate_path = h.tmp / "fixture-rates.json"
+            rate_path.write_text(
+                json.dumps(
+                    {
+                        "schema": "reviewsensei:provider-rates:v1",
+                        "version": "offline",
+                        "rates": [
+                            {
+                                "provider": "cloud-ollama",
+                                "model": ROUTES[0].model,
+                                "effective_at_ms": 0,
+                                "currency": "USD",
+                                "uncached_input_per_million": "2",
+                                "cached_input_per_million": "2",
+                                "output_per_million": "5",
+                            }
+                        ],
+                    }
+                )
+            )
+            args = ["--provider-rates", str(rate_path)]
+            plan = self.plan_event(h, "pull_request")
+            rc, first = self.invoke_v6(
+                h,
+                "pull_request",
+                run_id=5002,
+                plan_sha=plan["plan_sha"],
+                extra_args=args,
+            )
+            self.assertEqual(rc, 0, first)
+            self.assertEqual(len(requests), 1)
+            usage = first["provider_usage"]
+            self.assertTrue(usage["dispatch_inventory_complete"], usage)
+            self.assertEqual(
+                usage["cost"]["estimated_complete_totals"], {"USD": "0.000110"}
+            )
+            self.assertEqual(usage["rate_table_version"], "offline")
+
+            rc, replay = self.invoke_v6(
+                h,
+                "pull_request",
+                run_id=5003,
+                plan_sha=plan["plan_sha"],
+                extra_args=args,
+            )
+            self.assertEqual(rc, 0, replay)
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(replay["provider_usage"], usage)
+
+            (h.tmp / ".reviewsensei.yml").write_text(
+                _make_policy(ROUTES[2]), encoding="utf-8"
+            )
+            h.source_comment["body"] = "@reviewsensei rescan"
+            plan = self.plan_event(h, "issue_comment")
+            rc, second = self.invoke_v6(
+                h,
+                "issue_comment",
+                run_id=5004,
+                plan_sha=plan["plan_sha"],
+                extra_args=args,
+            )
+            self.assertEqual(rc, 0, second)
+            self.assertEqual(len(requests), 2)
+            rescan = second["provider_usage"]
+            self.assertTrue(rescan["dispatch_inventory_complete"], rescan)
+            self.assertEqual(rescan["head_sha"], HEAD_A)
+            self.assertEqual(rescan["dispatched_attempts"], 2)
+            self.assertEqual(rescan["tokens"]["prompt_tokens"]["complete_total"], 80)
+            self.assertEqual(
+                rescan["tokens"]["inclusive_output_tokens"]["complete_total"], 22
+            )
+            self.assertEqual(rescan["tokens"]["total_tokens"]["known_subtotal"], 62)
+            self.assertEqual(
+                rescan["cost"]["estimated_known_subtotals"], {"USD": "0.000110"}
+            )
+            self.assertEqual(rescan["cost"]["actual_known_subtotals"], {"USD": "0.003"})
+            self.assertEqual(len(rescan["by_operation"]), 2)
 
     def test_partial_coverage_withholds_approval_and_requires_attention(self):
         policy = _make_policy(ROUTES[0], artifacts="none", reviews="auto-approve")

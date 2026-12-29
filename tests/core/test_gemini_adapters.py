@@ -16,10 +16,19 @@ from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.hosted import plan_hosted_execution
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers.decision import default_decision_registry
 from review_sensei.providers.gemini import GEMINI_BASE_URL, GeminiProvider
 from review_sensei.providers.registry import ProviderSettings, default_registry
-from review_sensei.request_packing import RequestHeld, dispatch_primary
+from review_sensei.request_gateway import (
+    BoundedInMemoryRequestCache,
+    with_request_cache,
+)
+from review_sensei.request_packing import (
+    RequestHeld,
+    dispatch_decision,
+    dispatch_primary,
+)
 from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
@@ -70,6 +79,50 @@ class GeminiAdapterTests(unittest.TestCase):
             settings or self.settings,
             8,
         )
+
+    def test_decision_usage_distinguishes_reported_total_from_absence(self):
+        for total in (None, 0):
+            usage = {"total_input_tokens": 0, "total_output_tokens": 0}
+            if total is not None:
+                usage["total_tokens"] = total
+            with (
+                self.subTest(total=total),
+                capture_provider_usage() as scope,
+                patch(
+                    "review_sensei.providers.gemini.GeminiAPI.post",
+                    return_value=json.dumps(
+                        {"answers": {"prior_1": self.choice}, "usage": usage}
+                    ),
+                ),
+            ):
+                dispatch_decision(self.adapter, self.request, self.work())
+                (row,) = scope.snapshot()
+                self.assertEqual(row.token_counts()["total_tokens"], total)
+
+    def test_decision_usage_reports_cache_and_separate_thoughts(self):
+        raw = json.dumps(
+            {
+                "answers": {"prior_1": self.choice},
+                "usage": {
+                    "total_input_tokens": 10,
+                    "total_cached_tokens": 3,
+                    "total_output_tokens": 0,
+                    "total_thought_tokens": 4,
+                    "total_tokens": 14,
+                },
+            }
+        )
+        with (
+            capture_provider_usage() as scope,
+            patch("review_sensei.providers.gemini.GeminiAPI.post", return_value=raw),
+        ):
+            dispatch_decision(self.adapter, self.request, self.work())
+        (row,) = scope.snapshot()
+        self.assertEqual(row.tokens.cached_prompt_tokens, 3)
+        self.assertEqual(row.tokens.reasoning_tokens, 4)
+        self.assertEqual(row.tokens.completion_tokens, 0)
+        self.assertIs(row.tokens.reasoning_in_completion, False)
+        self.assertEqual(row.tokens.total_tokens, 14)
 
     def test_primary_and_decision_post_the_admitted_wire_on_their_bound_routes(self):
         posts = []
@@ -341,6 +394,127 @@ class GeminiAdapterTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ReviewInputError, "fixed HTTPS endpoint"):
             resolve_inference(cfg, environ={})
+
+    def test_output_cap_includes_separately_reported_thoughts(self):
+        value = {
+            "candidates": [
+                {"finishReason": "STOP", "content": {"parts": [{"text": "review"}]}}
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 10,
+                "candidatesTokenCount": 5,
+                "thoughtsTokenCount": 4,
+                "totalTokenCount": 19,
+            },
+        }
+        for limit, reported_thoughts, error in (
+            (6, 4, "output token bound"),
+            (9, 4, None),
+            (6, "4", "response is invalid"),
+            (6, None, "response is invalid"),
+        ):
+            value["usageMetadata"]["thoughtsTokenCount"] = reported_thoughts
+            provider = GeminiProvider(
+                model="gemini-3.8-flash", api_key="synthetic", max_output_tokens=limit
+            )
+            with (
+                self.subTest(limit=limit, thoughts=reported_thoughts),
+                capture_provider_usage() as scope,
+                patch(
+                    "review_sensei.providers.gemini.GeminiAPI.post",
+                    return_value=json.dumps(value),
+                ),
+            ):
+                request = ProviderRequest("input")
+                tracker = ResourceBudgetTracker(ResourceBudget.create())
+                if error is not None:
+                    with self.assertRaisesRegex(ProviderError, error):
+                        dispatch_primary(provider, request, tracker)
+                else:
+                    self.assertEqual(
+                        dispatch_primary(provider, request, tracker).text, "review"
+                    )
+                (attempt,) = scope.snapshot()
+                self.assertEqual(attempt.tokens.completion_tokens, 5)
+                self.assertEqual(
+                    attempt.tokens.reasoning_tokens,
+                    4 if reported_thoughts == 4 else None,
+                )
+
+    def test_review_total_must_include_separately_reported_thoughts(self):
+        provider = GeminiProvider(model="gemini-3.8-flash", api_key="synthetic")
+        for reported, expected in ((15, None), (19, 19)):
+            value = {
+                "candidates": [
+                    {"finishReason": "STOP", "content": {"parts": [{"text": "review"}]}}
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "candidatesTokenCount": 5,
+                    "cachedContentTokenCount": 3,
+                    "thoughtsTokenCount": 4,
+                    "totalTokenCount": reported,
+                },
+            }
+            with (
+                self.subTest(reported=reported),
+                capture_provider_usage() as scope,
+                with_request_cache(BoundedInMemoryRequestCache()),
+                patch(
+                    "review_sensei.providers.gemini.GeminiAPI.post",
+                    return_value=json.dumps(value),
+                ) as post,
+            ):
+                response = dispatch_primary(
+                    provider,
+                    ProviderRequest("input"),
+                    ResourceBudgetTracker(ResourceBudget.create()),
+                )
+                cached = dispatch_primary(
+                    provider,
+                    ProviderRequest("input"),
+                    ResourceBudgetTracker(ResourceBudget.create()),
+                )
+                post.assert_called_once()
+                (attempt,) = scope.snapshot()
+                self.assertIsNone(attempt.dispatched_at_ms)
+                usage = attempt.tokens
+                self.assertEqual(response.token_usage, usage)
+                self.assertEqual(cached.token_usage, usage)
+                self.assertEqual(usage.cached_prompt_tokens, 3)
+                self.assertIs(usage.reasoning_in_completion, False)
+                self.assertEqual(
+                    (usage.completion_tokens, usage.reasoning_tokens), (5, 4)
+                )
+                self.assertEqual(usage.total_tokens, expected)
+
+    def test_review_receipt_survives_body_and_decode_failures(self):
+        class TimedOutBody(io.BytesIO):
+            def read(self, _size=-1):
+                raise TimeoutError("fixture body read timed out")
+
+        provider = GeminiProvider(model="gemini-3.8-flash", api_key="synthetic")
+        for raw in (b"{invalid", b"\xff", None):
+            response = TimedOutBody() if raw is None else io.BytesIO(raw)
+            response.status = 200
+            opener = SimpleNamespace(open=lambda *_args, **_kwargs: response)
+            with (
+                self.subTest(raw=raw),
+                patch.object(provider._api, "_opener", opener),
+                capture_provider_usage(clock=lambda: 123) as scope,
+                self.assertRaises(ProviderError),
+            ):
+                dispatch_primary(
+                    provider,
+                    ProviderRequest("input"),
+                    ResourceBudgetTracker(ResourceBudget.create()),
+                )
+            (row,) = scope.snapshot()
+            self.assertEqual(
+                (row.state, row.dispatched_at_ms), ("response_received", 123_000)
+            )
+            self.assertIsNone(row.tokens)
+            self.assertIsNone(row.charge)
 
     def test_review_reads_visible_text_only_and_honors_per_call_limits(self):
         provider = GeminiProvider(

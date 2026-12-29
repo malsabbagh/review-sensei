@@ -8,12 +8,15 @@ from dataclasses import replace
 from typing import Any
 
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.provider_usage import capture_provider_usage
 
 from ..errors import (
     GitHubHTTPError,
     GitHubHTTPPermissionError,
     GitHubHTTPRateLimitError,
+    GitHubHTTPResponseTooLargeError,
     GitHubHTTPTransientError,
+    GitHubResponseTooLargeError,
 )
 from ..v6_credential_matrix import (
     CredentialKind,
@@ -23,8 +26,17 @@ from ..v6_fresh_analysis import (
     V6FreshAnalysisError,
 )
 from ..v6_pagination import (
+    REST_PAGE_SIZE,
     NoProgressGuard,
     PaginatedRecord,
+    rest_scan_request_bound,
+)
+from ..v6_provider_usage import (
+    USAGE_APPEND_PREFIX,
+    USAGE_PREFIX,
+    UsageJournal,
+    UsageSubject,
+    usage_journal,
 )
 from ..v6_reassessment_parts import (
     PartJournal,
@@ -75,8 +87,10 @@ from .effects_and_fencing import (
 from .engine_batch_runner import (
     _V6BatchRunnerMixin,
 )
+from .ledger_usage import recovery_usage_summary
 from .ledger_window import (
     _MISSING_MENTION_AFTER_CALLS,
+    _CollectedLedger,
 )
 from .models import (
     _MENTION_EFFECT,
@@ -97,6 +111,9 @@ from .models import (
     render_v6_hold_summary,
     write_v6_step_summary,
 )
+
+USAGE_FLUSH_MAX_SECONDS = 30.0
+USAGE_FLUSH_RELEASE_MARGIN_MS = 30_000
 
 
 class V6RecoveryEngine(_V6BatchRunnerMixin):
@@ -826,8 +843,308 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         *,
         progress_guard: NoProgressGuard | None = None,
     ) -> RecoveryOutcome:
-        """Execute v6 recovery & publication with zero fallback model calls."""
+        """Execute v6 recovery and report usage from the authenticated PR ledger."""
+        guard = (
+            progress_guard
+            if progress_guard is not None
+            else NoProgressGuard(operation_id=request.operation_id)
+        )
+        snapshots: list[_CollectedLedger] = []
+        journal = UsageJournal(
+            UsageSubject(
+                request.repository_id,
+                request.pull_request,
+                request.ownership_proof.pr_head_sha,
+            ),
+            request.operation_id,
+            inline_allowed=lambda: (
+                bool(snapshots)
+                and self._usage_scan_can_fit(
+                    snapshots[0].issue_comment_count + self.mutation_bound.max_writes,
+                    remaining_writes=max(
+                        0,
+                        self.mutation_bound.max_writes
+                        - self.mutation_bound.writes_attempted,
+                    ),
+                )
+            ),
+        )
 
+        def retain_guard(restored: NoProgressGuard) -> None:
+            nonlocal guard
+            guard = restored
+
+        token = usage_journal.set(journal)
+        try:
+            outcome = self._recover_and_publish(
+                request,
+                guard=guard,
+                on_scan=snapshots.append,
+                on_restore_guard=retain_guard,
+                restore_progress=progress_guard is None,
+            )
+        finally:
+            usage_journal.reset(token)
+
+        def summary() -> dict[str, Any]:
+            return recovery_usage_summary(
+                journal,
+                snapshots[0] if snapshots else None,
+                request.provider_rates,
+                operation=outcome.operation_id,
+                repository=f"{request.owner}/{request.repo}",
+                expected_app_id=request.expected_app_id,
+                reported_total=outcome.operation_model_calls_total,
+                reported_unknown=getattr(
+                    outcome, "operation_model_calls_unknown", False
+                ),
+            )
+
+        def flush() -> Mapping[str, Any]:
+            if not snapshots:
+                return summary()
+            comments = snapshots[0].usage_comments
+            for comment_id, body in comments:
+                journal.read_body(body, comment_id=comment_id)
+            # The initial owned scan includes all heads on this PR. Bound its
+            # retained supplemental inventory to one ordinary REST page.
+            retained = sum(
+                "\n" not in body
+                and body.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX))
+                for _, body in comments
+            )
+            self._flush_usage_overflow(
+                request,
+                guard,
+                journal,
+                retained=retained,
+                scanned_comments=snapshots[0].issue_comment_count,
+            )
+            return summary()
+
+        if journal.overflow and request.has_active_write_lease:
+            if request.defer_usage_overflow is None:
+                try:
+                    usage = flush()
+                except Exception:
+                    usage = summary()
+                return replace(outcome, provider_usage=usage)
+            request.defer_usage_overflow(outcome.operation_id, flush)
+        return replace(outcome, provider_usage=summary())
+
+    def _usage_scan_can_fit(
+        self, comment_count: int, *, appends: int = 0, remaining_writes: int = 0
+    ) -> bool:
+        quota = self.client.workflow_quota
+        remaining = quota.remaining
+        if remaining is None:
+            remaining = quota.limit - quota.observed_requests
+        # Preserve room for the other authoritative workflow reads observed
+        # during recovery, including the companion review scan and PR binding.
+        # The append fence uses the App credential and coordinator.
+        # Only its adaptive readback spends workflow-token quota.
+        scan_bound = rest_scan_request_bound(comment_count)
+        workflow_required = scan_bound + self.client.workflow_core_non_comment_reads
+        if workflow_required > min(quota.limit, remaining):
+            return False
+        if self.usage_caller_allowance is None:
+            return True
+        coordinator_cb = getattr(self, "usage_coordinator_requests", None)
+        coordinator_reserve = coordinator_cb() if coordinator_cb is not None else 0
+        caller_non_scan = (
+            max(
+                self.client.workflow_core_non_comment_reads,
+                getattr(self.client, "non_comment_requests", 0),
+            )
+            + coordinator_reserve
+        )
+        # The hosted write fence needs a GitHub read and a two-request
+        # coordinator exchange. Each append or remaining write adds its POST.
+        return (
+            scan_bound
+            + caller_non_scan
+            + (max(remaining_writes, 0) + max(appends, 0)) * 4
+            <= self.usage_caller_allowance()
+        )
+
+    def _flush_usage_overflow(
+        self,
+        request: RecoveryRequest,
+        guard: NoProgressGuard,
+        journal: UsageJournal,
+        *,
+        retained: int,
+        scanned_comments: int,
+    ) -> None:
+        """Settle optional usage appends without changing publication recovery."""
+        started_at = float(self.now_fn())
+        flush_deadline = started_at + USAGE_FLUSH_MAX_SECONDS
+        margin_ms = (
+            max(
+                request.clock_margin_ms if type(request.clock_margin_ms) is int else 0,
+                0,
+            )
+            + USAGE_FLUSH_RELEASE_MARGIN_MS
+        )
+        if type(request.token_expires_at_ms) is int and request.token_expires_at_ms > 0:
+            flush_deadline = min(
+                flush_deadline, (request.token_expires_at_ms - margin_ms) / 1000.0
+            )
+        remaining_job = getattr(self, "remaining_job_seconds", None)
+        if not isinstance(remaining_job, bool) and isinstance(
+            remaining_job, (int, float)
+        ):
+            flush_deadline = min(
+                flush_deadline,
+                started_at
+                + float(remaining_job)
+                - (USAGE_FLUSH_RELEASE_MARGIN_MS / 1000.0),
+            )
+
+        def has_flush_time() -> bool:
+            return float(self.now_fn()) < flush_deadline
+
+        def bounded_readback_execute(
+            *args: Any, **kwargs: Any
+        ) -> DualCredentialResponse:
+            remaining_s = flush_deadline - float(self.now_fn())
+            if remaining_s <= 0:
+                raise TimeoutError("usage flush deadline reached")
+            kwargs["timeout_seconds"] = max(1.0, min(30.0, remaining_s))
+            return self.client.execute(*args, **kwargs)
+
+        path = f"/repos/{request.owner}/{request.repo}/issues/{request.pull_request}/comments"
+        endpoint = "write_intent_comment"
+        fenced_request = (
+            replace(request, clock_margin_ms=margin_ms)
+            if isinstance(request, RecoveryRequest)
+            else request
+        )
+        fence = self._make_write_pre_attempt_hook(
+            request=fenced_request,
+            guard=guard,
+            prior_durable_hint=None,
+            endpoint_id=endpoint,
+            target_path=path,
+        )
+
+        def owns_body(data: object, body: str) -> bool:
+            return (
+                isinstance(data, Mapping)
+                and type(data.get("id")) is int
+                and data["id"] > 0
+                and data.get("body") == body
+                and verify_app_authored_record(
+                    data,
+                    expected_app_id=request.expected_app_id,
+                    expected_bot_login=request.expected_bot_login,
+                    expected_bot_user_id=request.expected_bot_user_id,
+                )
+            )
+
+        def append(body: str) -> int | None:
+            if not has_flush_time():
+                return None
+            fence()
+            if not has_flush_time():
+                return None
+            self.mutation_bound.consume(endpoint, "provider_usage")
+            try:
+                response = self.client.execute(
+                    endpoint,
+                    method="POST",
+                    path=path,
+                    event=request.event,
+                    visibility=request.visibility,
+                    granted_scopes=request.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={"body": body},
+                    timeout_seconds=max(
+                        1.0, min(30.0, flush_deadline - float(self.now_fn()))
+                    ),
+                    now_epoch=self.now_fn(),
+                )
+            except (
+                TimeoutError,
+                ConnectionError,
+                GitHubHTTPTransientError,
+                GitHubHTTPResponseTooLargeError,
+                GitHubResponseTooLargeError,
+            ):
+                pass
+            else:
+                if response.status == 201 and owns_body(response.body, body):
+                    return int(response.body["id"])
+                if 400 <= response.status < 500:
+                    return None
+            # A lost response may follow a successful append. Only a matching
+            # App-authored comment settles it. Never POST again on this path.
+            if not has_flush_time():
+                return None
+            scan = self.paginator.scan_rest(
+                endpoint_id="pr_issue_comments",
+                path=f"{path}?per_page=100",
+                event=request.event,
+                visibility=request.visibility,
+                granted_scopes=request.granted_scopes,
+                progress_guard=guard,
+                phase_name="rescan_usage_append",
+                now_epoch=self.now_fn(),
+                execute_fn=bounded_readback_execute,
+            )
+            return next(
+                (
+                    int(item.payload["id"])
+                    for item in scan.records
+                    if owns_body(item.payload, body)
+                ),
+                None,
+            )
+
+        for line in dict.fromkeys(journal.overflow):
+            if line in journal.lines:
+                continue
+            if retained + 2 > REST_PAGE_SIZE or not has_flush_time():
+                return
+            # After publication the attempted writes bound new comments.
+            comment_count = scanned_comments + self.mutation_bound.writes_attempted + 2
+            if not self._usage_scan_can_fit(comment_count, appends=2):
+                return
+            intent = journal.subject.append_intent(line)
+            if intent is None:
+                continue
+            try:
+                if intent in journal.standalone:
+                    return
+                intent_id = append(intent)
+                if intent_id is None:
+                    return
+                journal.read_body(intent, comment_id=intent_id)
+                comment_count = (
+                    scanned_comments + self.mutation_bound.writes_attempted + 1
+                )
+                if not has_flush_time() or not self._usage_scan_can_fit(
+                    comment_count, appends=1
+                ):
+                    return
+                part_id = append(line)
+                if part_id is None:
+                    return
+            except Exception:
+                # An unsettled reporting append leaves its source incomplete.
+                return
+            journal.read_body(line, comment_id=part_id)
+            retained += 2
+
+    def _recover_and_publish(
+        self,
+        request: RecoveryRequest,
+        *,
+        guard: NoProgressGuard,
+        on_scan: Callable[[_CollectedLedger], None],
+        on_restore_guard: Callable[[NoProgressGuard], None],
+        restore_progress: bool,
+    ) -> RecoveryOutcome:
         if (request.slot_key is not None or request.owner_marker is not None) and (
             request.generation is None or request.generation < 1
         ):
@@ -836,11 +1153,6 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 diagnostic="v6_lease_slot_continuity_unproved",
             )
 
-        guard = (
-            NoProgressGuard(operation_id=request.operation_id)
-            if progress_guard is None
-            else progress_guard
-        )
         guard.ensure_not_stalled()
 
         prior_hint: AdvisoryProgressHint | None = None
@@ -886,6 +1198,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 expected_bot_login=request.expected_bot_login,
                 expected_bot_user_id=request.expected_bot_user_id,
             )
+            on_scan(collected)
             if collected.malformed_app_markers:
                 return self._finalize_hold(
                     request=replace(request, emit_durable_hold_on_pr=False),
@@ -925,12 +1238,13 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             if matching_hints:
                 persisted_hint = matching_hints[-1]
                 prior_hint = persisted_hint
-                if progress_guard is None:
+                if restore_progress:
                     guard = NoProgressGuard.from_advisory_hint(
                         persisted_hint,
                         max_stall_steps=guard.max_stall_steps,
                         max_transient_retries=guard.max_transient_retries,
                     )
+                    on_restore_guard(guard)
                 else:
                     guard.stall_count = max(
                         guard.stall_count, persisted_hint.stall_count
@@ -1649,20 +1963,27 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                             owners = (*owners, request.owner_marker)
                     journal = None
                     try:
-                        if (
-                            request.targeted_reassessment
-                            and request.part_result_loader is not None
-                        ):
-                            journal = self._mention_part_journal(
-                                request, collected, guard, prior_hint, prior_mention
-                            )
-                            raw_findings, raw_digests = request.part_result_loader(
-                                journal
-                            )
-                            if prior_mention and not journal.cursor_id:
-                                raise refuse_part_recovery()
-                        else:
-                            raw_findings, raw_digests = request.initial_result_loader()
+                        with capture_provider_usage(
+                            "mention"
+                            if _MENTION_EFFECT.fullmatch(request.operation_id)
+                            else "primary",
+                        ) as mention_usage:
+                            if (
+                                request.targeted_reassessment
+                                and request.part_result_loader is not None
+                            ):
+                                journal = self._mention_part_journal(
+                                    request, collected, guard, prior_hint, prior_mention
+                                )
+                                raw_findings, raw_digests = request.part_result_loader(
+                                    journal
+                                )
+                                if prior_mention and not journal.cursor_id:
+                                    raise refuse_part_recovery()
+                            else:
+                                raw_findings, raw_digests = (
+                                    request.initial_result_loader()
+                                )
                     except ReviewSenseiError as exc:
                         if not _MENTION_EFFECT.fullmatch(request.operation_id):
                             raise
@@ -1698,6 +2019,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                             operation_model_calls_total=used,
                             missing_evidence=(missing_result,),
                             operation_model_calls_unknown=used is None,
+                            usage_rows=mention_usage.take(),
                         )
                     model_calls_started = 1
                     if _MENTION_EFFECT.fullmatch(request.operation_id):
@@ -1731,6 +2053,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                             guard=guard,
                             prior_hint=prior_hint,
                             findings_tuple=findings_tuple,
+                            usage_rows=mention_usage.take(),
                             raw_digests=raw_digests,
                             collected=replace(
                                 collected,

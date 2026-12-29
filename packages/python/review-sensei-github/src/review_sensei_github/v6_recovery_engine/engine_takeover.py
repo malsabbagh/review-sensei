@@ -15,6 +15,7 @@ from review_sensei.bounded_evidence import (
 )
 from review_sensei.diff import DiffFileRecord, analyze_diff
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.provider_usage import ProviderUsageObservation, take_provider_usage
 
 from ..errors import (
     GitHubHTTPError,
@@ -42,6 +43,15 @@ from ..v6_pagination import (
     NoProgressGuard,
     PaginatedRecord,
     StabilityVerifiedPaginator,
+)
+from ..v6_provider_pricing import ProviderRateTable
+from ..v6_provider_usage import (
+    USAGE_APPEND_PREFIX,
+    USAGE_PREFIX,
+    UsageJournal,
+    UsageSubject,
+    source_digest,
+    usage_journal,
 )
 from ..v6_reassessment_parts import (
     JOINT_DISPATCH_UNCONFIRMED,
@@ -129,6 +139,7 @@ from .effects_and_fencing import (
     verify_write_response_readback,
     verify_writer_ownership,
 )
+from .ledger_usage import recovery_usage_summary
 from .ledger_window import (
     _ambiguous_batch_dispatch_guidance,
     _batch_output_has_complete_analysis_coverage,
@@ -173,6 +184,8 @@ class _V6TakeoverBase:
         broker_fence_verifier: Callable[[WriterOwnershipProof], Mapping[str, Any]]
         | None = None,
         throttle_ledger: ThrottleLedger | None = None,
+        usage_caller_allowance: Callable[[], int] | None = None,
+        usage_coordinator_requests: Callable[[], int] | None = None,
     ) -> None:
         if not isinstance(client, DualCredentialGitHubClient):
             raise TypeError("client must be a DualCredentialGitHubClient")
@@ -188,6 +201,8 @@ class _V6TakeoverBase:
         self.remaining_job_seconds = float(remaining_job_seconds)
         self.now_fn = now_fn
         self.broker_fence_verifier = broker_fence_verifier
+        self.usage_caller_allowance = usage_caller_allowance
+        self.usage_coordinator_requests = usage_coordinator_requests
         self._known_owner_comment_ids: dict[tuple[str, int, int, str], int] = {}
         if throttle_ledger is not None:
             self.client.throttle_ledger = throttle_ledger
@@ -983,13 +998,19 @@ class _V6TakeoverBase:
         comment_ids_by_record_id: dict[str, int] = {}
         owner_comment_ids_by_generation: dict[int, int] = {}
         malformed_app_markers: list[tuple[int | None, str]] = []
+        usage_comments: list[tuple[int | None, str]] = []
+        usage_comment_ids_by_digest: dict[str, int] = {}
 
         for item in comment_records:
             payload = item.payload
             if not isinstance(payload, Mapping):
                 continue
             body = payload.get("body")
-            if not isinstance(body, str) or "<!-- reviewsensei:v6:" not in body:
+            if not isinstance(body, str) or (
+                "<!-- reviewsensei:v6:" not in body
+                and USAGE_PREFIX not in body
+                and USAGE_APPEND_PREFIX not in body
+            ):
                 continue
             raw_cid = payload.get("id", item.record_id)
             cid: int | None = raw_cid if type(raw_cid) is int and raw_cid > 0 else None
@@ -1016,6 +1037,10 @@ class _V6TakeoverBase:
                 if "reviewsensei:v6:owner" in body:
                     # Preserve spoofed owner comments so validate_owner_lineage fails closed.
                     app_marker_comments.append(item)
+                continue
+            if USAGE_PREFIX in body or USAGE_APPEND_PREFIX in body:
+                usage_comments.append((cid, body))
+            if "<!-- reviewsensei:v6:" not in body:
                 continue
             parsed_records: list[V6LedgerRecord] = []
             for raw_line in iter_v6_ledger_lines(body):
@@ -1044,6 +1069,10 @@ class _V6TakeoverBase:
                 rec_id = getattr(rec, "record_id", None)
                 if isinstance(rec_id, str) and cid is not None:
                     comment_ids_by_record_id.setdefault(rec_id, cid)
+                    digest = source_digest(rec)
+                    usage_comment_ids_by_digest[digest] = min(
+                        cid, usage_comment_ids_by_digest.get(digest, cid)
+                    )
                 if isinstance(rec, OwnerMarkerRecord):
                     owners.append(rec)
                     if cid is not None:
@@ -1120,6 +1149,9 @@ class _V6TakeoverBase:
             batch_outputs=tuple(batch_outputs),
             maintainer_states=tuple(maintainer_states),
             malformed_app_markers=tuple(malformed_app_markers),
+            usage_comments=tuple(usage_comments),
+            usage_comment_ids_by_digest=usage_comment_ids_by_digest,
+            issue_comment_count=len(comment_records),
         )
 
     def _collect_ledger_records(
@@ -1533,6 +1565,7 @@ class _V6TakeoverBase:
         step_summary_detail: str | None = None,
         batch_execution_error: Exception | None = None,
         non_submission_proof_comment_id: int | None = None,
+        usage_rows: Sequence[ProviderUsageObservation] = (),
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
@@ -1565,6 +1598,17 @@ class _V6TakeoverBase:
                     f"/repos/{request.owner}/{request.repo}/issues/"
                     f"{request.pull_request}/comments"
                 )
+                hold_body = format_v6_record_comment(hold_record)
+                journal = usage_journal.get()
+                overflow: tuple[str, ...] = ()
+                if journal is not None and usage_rows:
+                    try:
+                        hold_body, overflow = journal.decorate(
+                            hold_body, hold_record, usage_rows
+                        )
+                    except Exception:
+                        overflow = ()
+                        journal.incomplete_operations.add(hold_record.operation_id)
                 self.mutation_bound.consume("write_intent_comment", "durable_hold")
                 hold_resp = self._execute_with_throttle(
                     request=request,
@@ -1585,18 +1629,25 @@ class _V6TakeoverBase:
                         visibility=request.visibility,
                         granted_scopes=request.granted_scopes,
                         credential_kind=CredentialKind.APP_BROKER,
-                        body={"body": format_v6_record_comment(hold_record)},
+                        body={"body": hold_body},
                         allow_checkpoint_reserve_override=True,
                         now_epoch=ts,
                     ),
                 )
-                verify_write_response_readback(
+                hold_cid = verify_write_response_readback(
                     hold_resp,
                     expected_marker=hold_record,
                     expected_app_id=request.expected_app_id,
                     expected_bot_login=request.expected_bot_login,
                     expected_bot_user_id=request.expected_bot_user_id,
                 )
+                if journal is not None:
+                    journal.confirm(
+                        hold_record,
+                        hold_resp.body.get("body"),
+                        overflow,
+                        comment_id=hold_cid if type(hold_cid) is int else None,
+                    )
             except _ThrottlePausedSignal:
                 if request.required_throttle_checkpoint is not None:
                     raise
@@ -2188,6 +2239,9 @@ class _V6TakeoverBase:
         effect_kind_label: str,
         find_existing_cid: Callable[[_CollectedLedger], int | None],
         exception_caption: str | None = None,
+        usage_rows: Sequence[ProviderUsageObservation] = (),
+        usage_adoption: str | None = None,
+        usage_decision_policy: str | None = None,
     ) -> int:
         marker_body = format_v6_record_comment(
             record, legacy_checkpoint_guidance=exception_caption is None
@@ -2196,6 +2250,26 @@ class _V6TakeoverBase:
             decorated = marker_body + "\n\n" + exception_caption
             if len(decorated.encode("utf-8")) <= MAX_MARKER_ENCODED_BYTES:
                 marker_body = decorated
+        journal = usage_journal.get()
+        overflow: tuple[str, ...] = ()
+        if journal is not None and usage_rows:
+            # Historical finding qualification compares the whole review result
+            # comment. Reply results use the line-framed recovery reader.
+            keep_body = isinstance(
+                record, (UnresolvedResultRecord, ResultManifestRecord)
+            ) and (request.effect_kind not in {"issue_reply", "inline_reply"})
+            try:
+                marker_body, overflow = journal.decorate(
+                    marker_body,
+                    record,
+                    usage_rows,
+                    keep_body=keep_body,
+                    adoption=usage_adoption,
+                    decision_policy=usage_decision_policy,
+                )
+            except Exception:
+                overflow = ()
+                journal.incomplete_operations.add(record.operation_id)
         marker_path = (
             f"/repos/{request.owner}/{request.repo}/issues/"
             f"{request.pull_request}/comments"
@@ -2233,6 +2307,10 @@ class _V6TakeoverBase:
                 expected_bot_user_id=request.expected_bot_user_id,
             )
             if type(eff_id) is int and eff_id > 0:
+                if journal is not None:
+                    journal.confirm(
+                        record, resp.body.get("body"), overflow, comment_id=eff_id
+                    )
                 return eff_id
             raise _AmbiguousWriteOutcomeError(
                 "ledger comment response missing positive integer id"
@@ -2275,6 +2353,10 @@ class _V6TakeoverBase:
             if found_cid is not None and _exact_ledger_marker_at(
                 rescan.records, request=request, record=record, comment_id=found_cid
             ):
+                if journal is not None:
+                    for usage_cid, usage_body in rescanned.usage_comments:
+                        journal.read_body(usage_body, comment_id=usage_cid)
+                    journal.confirm(record, None, overflow, comment_id=found_cid)
                 return found_cid
             raise _AmbiguousWriteOutcomeError(
                 f"ledger marker write unconfirmed for {effect_kind_label}"
@@ -2295,6 +2377,9 @@ class _V6TakeoverBase:
                 prior_hint=prior_hint,
                 record=record,
                 effect_kind_label="reassessment_part",
+                usage_rows=take_provider_usage()
+                if "response_bytes" in record.part_payload
+                else (),
                 find_existing_cid=lambda snapshot: (
                     snapshot.comment_ids_by_record_id.get(record.record_id)
                 ),
@@ -2340,6 +2425,9 @@ class _V6TakeoverBase:
                 != cid
             ):
                 raise refuse_part_recovery()
+            journal = usage_journal.get()
+            if journal is not None:
+                journal.updated_mention_cursors[record.record_id] = (cid, record)
 
         records: dict[str, tuple[int, ReassessmentPartRecord]] = {}
         for record in collected.assessment_parts:
@@ -2394,6 +2482,7 @@ class _V6TakeoverBase:
         raw_digests: Sequence[str],
         collected: _CollectedLedger,
         recovered_from: DurableHoldRecord | None = None,
+        usage_rows: Sequence[ProviderUsageObservation] = (),
     ) -> tuple[
         tuple[UnresolvedResultRecord, ...],
         tuple[ResultPartRecord, ...],
@@ -2458,6 +2547,7 @@ class _V6TakeoverBase:
                 prior_hint=prior_hint,
                 record=inline_rec,
                 effect_kind_label="unresolved_result",
+                usage_rows=usage_rows,
                 find_existing_cid=_find_inline_cid,
             )
             if type(cid) is int and cid > 0:
@@ -2615,6 +2705,7 @@ class _V6TakeoverBase:
             prior_hint=prior_hint,
             record=manifest_rec,
             effect_kind_label="result_manifest",
+            usage_rows=usage_rows,
             find_existing_cid=_find_manifest_cid,
         )
         updated_cids[manifest_rec.record_id] = manifest_cid
@@ -2658,6 +2749,7 @@ class _V6TakeoverBase:
         publication_context: Callable[[bool], V6FreshAnalysisContext | None]
         | None = None,
         current_scope: Mapping[str, str | None] | None = None,
+        provider_rates: ProviderRateTable | None = None,
     ) -> TakeoverReconciliationResult:
         """Execute read-only takeover reconciliation strictly on ``GITHUB_TOKEN``."""
 
@@ -2756,6 +2848,22 @@ class _V6TakeoverBase:
                 collected, operation_id=operation_id
             )
         )
+        provider_usage = None
+        if current_head_sha is not None:
+            journal = UsageJournal(
+                UsageSubject(repository_id, pull_request, current_head_sha),
+                operation_id,
+            )
+            provider_usage = recovery_usage_summary(
+                journal,
+                collected,
+                provider_rates,
+                operation=operation_id,
+                repository=f"{owner}/{repo}",
+                expected_app_id=expected_app_id,
+                reported_total=op_calls_total,
+                reported_unknown=op_calls_unknown,
+            )
         owners = collected.owners
         intents = collected.intents
         receipts = collected.receipts
@@ -2841,6 +2949,7 @@ class _V6TakeoverBase:
                     anchor_comment_id=anchor_comment_id,
                     operation_model_calls_total=op_calls_total,
                     operation_model_calls_unknown=op_calls_unknown,
+                    provider_usage=provider_usage,
                 )
 
         if old_generation is not None and old_generation >= 1:
@@ -3447,6 +3556,7 @@ class _V6TakeoverBase:
                 anchor_comment_id=anchor_comment_id,
                 operation_model_calls_total=op_calls_total,
                 operation_model_calls_unknown=op_calls_unknown,
+                provider_usage=provider_usage,
             )
 
         summary = reconcile_immutable_records(intents, receipts)
@@ -3479,6 +3589,7 @@ class _V6TakeoverBase:
                 anchor_comment_id=anchor_comment_id,
                 operation_model_calls_total=op_calls_total,
                 operation_model_calls_unknown=op_calls_unknown,
+                provider_usage=provider_usage,
             )
 
         unsettled_older_holds = tuple(
@@ -3522,6 +3633,7 @@ class _V6TakeoverBase:
                 anchor_comment_id=anchor_comment_id,
                 operation_model_calls_total=op_calls_total,
                 operation_model_calls_unknown=op_calls_unknown,
+                provider_usage=provider_usage,
             )
 
         # The sole confirmed check for an inventory witness has already had
@@ -3792,6 +3904,7 @@ class _V6TakeoverBase:
                 anchor_comment_id=anchor_comment_id,
                 operation_model_calls_total=op_calls_total,
                 operation_model_calls_unknown=op_calls_unknown,
+                provider_usage=provider_usage,
             )
 
         verified_lost_write_hold_cid: int | None = None
@@ -3871,6 +3984,7 @@ class _V6TakeoverBase:
                     anchor_comment_id=anchor_comment_id,
                     operation_model_calls_total=op_calls_total,
                     operation_model_calls_unknown=op_calls_unknown,
+                    provider_usage=provider_usage,
                 )
 
         if adopted:
@@ -3894,6 +4008,7 @@ class _V6TakeoverBase:
             anchor_comment_id=anchor_comment_id,
             operation_model_calls_total=op_calls_total,
             operation_model_calls_unknown=op_calls_unknown,
+            provider_usage=provider_usage,
             verified_lost_write_hold_comment_id=verified_lost_write_hold_cid,
             reconciled_zero_call_mention_hold=reconciled_zero_call_mention_hold,
             recovered_publication_hold=recovered_publication_hold,

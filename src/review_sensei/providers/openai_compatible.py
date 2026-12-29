@@ -35,7 +35,13 @@ import certifi
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
-from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..provider_usage import mark_provider_response_received, mark_provider_sent
+from ..request_packing import (
+    EncodedRequest,
+    consume_transport,
+    observes_provider_transport,
+    primary_adapter,
+)
 from ..stage_limits import (
     GENERATION_POLICY,
     StageLimits,
@@ -602,6 +608,7 @@ class OpenAICompatibleProvider:
             output_tokens,
         )
 
+    @observes_provider_transport
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         timeout = bounded_transport_timeout(
@@ -624,6 +631,9 @@ class OpenAICompatibleProvider:
         evidence = ChatEvidence(
             expected_model=model if self._require_completion_metadata else None,
             output_limit=encoded.output_tokens,
+            observed_provider="openai"
+            if supports_first_party_chat_endpoint(self.base_url)
+            else None,
         )
         try:
             return self._send(http_request, request, model, timeout, evidence)
@@ -647,6 +657,7 @@ class OpenAICompatibleProvider:
             ):
                 if self._opener is urlopen:
                     try:
+                        mark_provider_sent()
                         response_ctx = self._safe_opener.open(
                             http_request, timeout=timeout
                         )
@@ -659,6 +670,7 @@ class OpenAICompatibleProvider:
                         "Hosted Chat requires the built-in HTTPS transport"
                     )
                 else:
+                    mark_provider_sent()
                     response_ctx = self._call_custom_opener(
                         http_request, timeout=timeout
                     )
@@ -683,15 +695,21 @@ class OpenAICompatibleProvider:
                     if evidence.status != 200 and (
                         self._require_completion_metadata or status is not None
                     ):
+                        if evidence.status is not None:
+                            mark_provider_response_received()
                         raise ProviderError(
                             "OpenAI-compatible response has an unexpected HTTP status"
                         )
+                    if evidence.status is not None:
+                        mark_provider_response_received()
                     if self._require_completion_metadata and not has_request_deadline(
                         response
                     ):
                         raise ProviderError(
                             "Hosted Chat response lacks a deadline-bound HTTP reader"
                         )
+                    if evidence.status is None:
+                        mark_provider_response_received()
                     body = _read_chat_body(
                         response,
                         request.max_response_bytes,
@@ -703,6 +721,8 @@ class OpenAICompatibleProvider:
             # Keep a pre-body rejection distinct from uncertain output. Do
             # not open the error body or log HTTP reason text or headers.
             evidence.status = http_status(exc.code)
+            if verified_head and evidence.status is not None:
+                mark_provider_response_received()
             status = evidence.status or 0
             gateway = not supports_first_party_chat_endpoint(self.base_url)
             if gateway:

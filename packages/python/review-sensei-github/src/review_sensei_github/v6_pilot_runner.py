@@ -78,6 +78,7 @@ from .v6_post_delivery import (
     load_latest_v6_review_envelope,
     run_v6_post_delivery,
 )
+from .v6_provider_pricing import ProviderRateTable
 from .v6_reassessment_parts import PartJournal
 from .v6_recovery_engine import (
     DEFAULT_CLOCK_MARGIN_MS,
@@ -648,6 +649,8 @@ class V6PilotRunConfig:
     workspace_id: str | None = None
     correlation_id: str | None = None
     story_id: str | None = None
+    provider_rates: ProviderRateTable | None = None
+    usage_caller_allowance: Callable[[], int] | None = None
 
 
 def _historical_remaining_dispositions(
@@ -885,6 +888,15 @@ class V6PilotRunOutcome:
             payload["analyzed_head_sha"] = self.analyzed_head_sha
         if self.delivery_integrity is not None:
             payload["delivery_integrity"] = dict(self.delivery_integrity)
+        usage = (
+            self.recovery_outcome.provider_usage
+            if self.recovery_outcome is not None
+            else None
+        )
+        if usage is None and self.takeover_reconciliation is not None:
+            usage = self.takeover_reconciliation.provider_usage
+        if usage is not None:
+            payload["provider_usage"] = dict(usage)
         return payload
 
     def write(self, path: Path | None) -> None:
@@ -3103,6 +3115,7 @@ class V6PilotRunner:
                     step_summary_sink=config.step_summary_sink,
                     operation_id=config.operation_id,
                     current_head_sha=config.head_sha,
+                    provider_rates=config.provider_rates,
                     fresh_pull_request_review=fresh_pull_request_review,
                     allow_same_head_rescan=explicit_full_rescan,
                     allow_same_head_review_remaining=same_head_review_remaining,
@@ -3874,6 +3887,7 @@ class V6PilotRunner:
                 return replace(
                     paused,
                     model_calls_started=prior.model_calls_started,
+                    provider_usage=prior.provider_usage,
                     operation_model_calls_total=prior.operation_model_calls_total,
                     operation_model_calls_unknown=prior.operation_model_calls_total
                     is None,
@@ -3883,6 +3897,7 @@ class V6PilotRunner:
         skip_post_delivery = False
         current_binding: V6ReviewBinding | None = None
         effective_configuration = default_configuration()
+        pending_usage_overflow: dict[str, Callable[[], Mapping[str, Any]]] = {}
         try:
             app_transport = self.app_transport_factory(grant)
             dual_client = DualCredentialGitHubClient(
@@ -3909,6 +3924,10 @@ class V6PilotRunner:
                 sleeper=self.sleeper,
                 now_fn=self.clock,
                 broker_fence_verifier=fence_verifier,
+                usage_caller_allowance=config.usage_caller_allowance,
+                usage_coordinator_requests=lambda: max(
+                    4, int(getattr(self.coordinator, "observed_exchange_requests", 0))
+                ),
                 mutation_bound=MutationSanityBound(
                     # Accommodate up to ~250 batches (2 ledger writes each) plus
                     # owner, plan, result, intent, and receipt writes.
@@ -4128,6 +4147,8 @@ class V6PilotRunner:
                 repository_id=config.repository_id,
                 pull_request=config.pull_request,
                 operation_id=config.operation_id,
+                provider_rates=config.provider_rates,
+                defer_usage_overflow=pending_usage_overflow.__setitem__,
                 ownership_proof=proof,
                 event=config.event,
                 visibility=config.visibility,
@@ -4428,6 +4449,7 @@ class V6PilotRunner:
                         receipt_comment_id=adopted_receipt_cid,
                         published_payloads=adopted_payloads,
                         operation_model_calls_total=takeover_recon.operation_model_calls_total,
+                        provider_usage=takeover_recon.provider_usage,
                     )
                     receipt_verified_before_release = adopted_receipt_cid is not None
 
@@ -4929,12 +4951,26 @@ class V6PilotRunner:
                 elif outcome_status == "completed":
                     diag_code = diag_code or "v6_ledger_write_unconfirmed"
             try:
-                rel = self.coordinator.release(
-                    slot_key=grant.slot_key,
-                    generation=grant.generation,
-                    lease_epoch=grant.lease_epoch,
-                    reservation_id=grant.reservation_id,
-                )
+                try:
+                    # The lease still fences optional reporting after normal
+                    # publication. The initial summary survives an append failure.
+                    if recovery_outcome is not None:
+                        flush_usage = pending_usage_overflow.get(
+                            recovery_outcome.operation_id
+                        )
+                        if flush_usage is not None:
+                            recovery_outcome = replace(
+                                recovery_outcome, provider_usage=flush_usage()
+                            )
+                except Exception:
+                    pass
+                finally:
+                    rel = self.coordinator.release(
+                        slot_key=grant.slot_key,
+                        generation=grant.generation,
+                        lease_epoch=grant.lease_epoch,
+                        reservation_id=grant.reservation_id,
+                    )
                 final_state = rel.state
                 if (
                     isinstance(recovery_outcome, RecoveryPaused)
@@ -5442,6 +5478,11 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     parser.add_argument(
         "--outcome", "--publication-outcome", dest="outcome", type=Path, default=None
     )
+    parser.add_argument(
+        "--provider-rates",
+        type=Path,
+        help="Optional local JSON rate table for estimates in the V6 outcome.",
+    )
     parser.add_argument("--step-summary-path", type=Path, default=None)
     parser.add_argument("--initial-findings-json", type=Path, default=None)
     parser.add_argument("--analyze-fresh-pr", action="store_true", default=False)
@@ -5483,6 +5524,14 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     parser.add_argument("--correlation-id", default=None)
     parser.add_argument("--story-id", default=None)
     options = parser.parse_args(list(argv))
+    try:
+        provider_rates = (
+            ProviderRateTable.read(options.provider_rates)
+            if options.provider_rates is not None
+            else None
+        )
+    except ReviewInputError as exc:
+        parser.error(str(exc))
 
     event_path = options.workflow_event_path
     actions_name = os.environ.get("GITHUB_EVENT_NAME")
@@ -5760,11 +5809,27 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         reserve_exchange=retry_requests.reserve_exchange if retry_requests else None,
     )
     writes_enabled = True
+    usage_caller_allowance: Callable[[], int] | None = None
     if options.policy_root is not None:
         try:
-            writes_enabled = _load_trusted_configuration(
-                options.policy_root
-            ).github.writes
+            trusted_policy = _load_trusted_configuration(options.policy_root)
+            writes_enabled = trusted_policy.github.writes
+            if downstream and options.event == "pull_request":
+                # Ordinary consumer retries share a caller allowance with the
+                # App and coordinator. Keep event verification reserved
+                # when sizing the ledger retained by the first run.
+                future_allowance = (
+                    trusted_policy.api_request_limit - 2 * EVENT_READ_ATTEMPTS
+                )
+
+                def review_caller_allowance() -> int:
+                    if retry_requests is None:
+                        return future_allowance
+                    return min(
+                        future_allowance, retry_requests.remaining - EVENT_READ_ATTEMPTS
+                    )
+
+                usage_caller_allowance = review_caller_allowance
         except ReviewInputError:
             writes_enabled = False
 
@@ -5904,6 +5969,8 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         affirmative_non_submission=options.affirmative_non_submission,
         step_summary_sink=options.step_summary_path,
         outcome_path=options.outcome,
+        provider_rates=provider_rates,
+        usage_caller_allowance=usage_caller_allowance,
         initial_findings_path=options.initial_findings_json,
         analyze_fresh_pr=options.analyze_fresh_pr,
         require_published_verdict=bool(

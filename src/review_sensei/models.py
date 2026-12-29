@@ -2495,22 +2495,36 @@ def _validate_observed_identifier(value: str, maximum: int, *, label: str) -> No
 class ProviderTokenUsage:
     """Optional provider-reported counters, independent of local work budgets.
 
-    Missing counters stay unknown. No counter is derived from another counter,
-    and no pricing, reasoning or arbitrary provider data is retained.
+    Missing counters stay unknown. Cached input is a subset of prompt tokens.
+    The adapter declares whether reported reasoning is already in completion.
     """
 
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    cached_prompt_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    reasoning_in_completion: bool | None = None
 
     def __post_init__(self) -> None:
-        for value in (self.prompt_tokens, self.completion_tokens, self.total_tokens):
+        for value in (
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.total_tokens,
+            self.cached_prompt_tokens,
+            self.reasoning_tokens,
+        ):
             if value is not None and (
                 isinstance(value, bool)
                 or not isinstance(value, int)
                 or not 0 <= value <= MAX_PROVIDER_TOKEN_COUNT
             ):
                 raise ReviewInputError("provider-reported token count is invalid")
+        if (
+            self.reasoning_in_completion is not None
+            and type(self.reasoning_in_completion) is not bool
+        ):
+            raise ReviewInputError("provider-reported token basis is invalid")
 
     def to_dict(self) -> dict[str, object]:
         return {
