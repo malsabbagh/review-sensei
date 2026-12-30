@@ -229,7 +229,6 @@ def check(source, core, hosted):
                 head,
                 seed,
                 run_id=83542 + i * 3,
-                expect_hold=True,
             )
             (thread,) = result["pr"]["review_threads"]
             (finding,) = envelope["findings"]

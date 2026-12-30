@@ -965,7 +965,8 @@ finding review, the App's check and any policy-selected approval. Its recorded
 `published_review_verdict` is 0 for clean, 1 for `auto-approve` required fixes
 with a submitted change request and failing `ReviewSensei` check, and 2 for
 either a verified reportable comment-bearing outcome (such as a
-partial/incomplete review, human decision gate, withheld approval, or
+partial/incomplete review, human decision gate including open inline human
+threads via `approval_human_thread_open`, withheld approval, or
 `blocking`/`advisory` required fixes) paired with the policy-appropriate
 `ReviewSensei` check, or a partial review with accepted coverage uncertainty /
 mixed coverage paired with a verified native `APPROVED` verdict, a live

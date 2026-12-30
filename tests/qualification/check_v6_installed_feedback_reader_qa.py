@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ORACLE = ROOT / "tests/qualification/check_v6_installed_targeted_transport_qa.py"
-ORACLE_SHA = "86e746fc2e1b43c875ee292fd61f3beeaf149ca8df5f841ca84f14666c8f81ca"
+ORACLE_SHA = "0f8e61b6a02d2320abeee80808a718da9db2305c1d69a38323e9b6e44f3694a2"
 ERROR = (
     "TypeError: _Wave2BHarness._http_get() got an unexpected keyword argument 'body'"
 )

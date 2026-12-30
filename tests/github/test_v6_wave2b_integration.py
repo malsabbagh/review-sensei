@@ -6300,6 +6300,61 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             out_bad,
         )
 
+    def test_inline_human_thread_open_completes_as_reportable_verdict_two(
+        self,
+    ) -> None:
+        from review_sensei_github import v6_post_delivery
+
+        context = self._fresh_context()
+        context.service.review.return_value = replace(
+            context.service.review.return_value,
+            comments=(
+                ReviewComment(
+                    path="src/a.py",
+                    line=1,
+                    side="RIGHT",
+                    severity="medium",
+                    category="correctness",
+                    body="Confirm whether this fallback is intended.",
+                    blocking=False,
+                    effective_blocking=False,
+                    needs_human=True,
+                ),
+            ),
+        )
+        with patch.object(
+            v6_post_delivery,
+            "_evaluate_open_app_blocking_threads",
+            return_value="approval_human_thread_open",
+        ):
+            rc, out = self._run_workflow_verdict(context)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["published_review_verdict"], 2)
+        self.assertEqual(out["check_conclusion"], "action_required")
+        self.assertEqual(
+            out["post_delivery_diagnostics"],
+            ["human_adjudication_open", "approval_human_thread_open"],
+        )
+        self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+
+    def test_open_human_thread_with_success_check_stays_fail_closed(self) -> None:
+        from review_sensei_github import v6_post_delivery
+
+        context = self._fresh_context()
+        with patch.object(
+            v6_post_delivery,
+            "_evaluate_open_app_blocking_threads",
+            return_value="approval_human_thread_open",
+        ):
+            rc, out = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["status"], "hold")
+        self.assertEqual(out["check_conclusion"], "success")
+        self.assertNotIn("published_review_verdict", out)
+        self.assertIn("approval_human_thread_open", out["post_delivery_diagnostics"])
+        self.assertFalse(any(r.get("state") == "APPROVED" for r in self.pr.reviews))
+
     def _run_blocking_verdict(self) -> tuple[int, dict[str, Any]]:
         context = self._fresh_context()
         context.service.review.return_value = replace(

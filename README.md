@@ -214,17 +214,26 @@ and the exit codes are unchanged by the selected output format. Hosts and
 launchers that select a lane from the historical 0/1 contract pass
 `--exit-semantics operational`.
 
-The v6 GitHub Actions review job succeeds for either completed verdict once
-ReviewSensei verifies publication for the current PR head. A clean review
-records the policy's check and, in auto-approve mode, its eligible native
-approval. Required fixes produce one native `REQUEST_CHANGES` review with the
-summary and inline findings. The job then succeeds while the required
-`ReviewSensei` check reports `failure`. Incomplete coverage, human decisions,
-a changed head, or an unconfirmed write leave the job unsuccessful. An
-ordinary runner or provider error also fails the job regardless of its
-process exit code. A replay verifies the recorded review and check on GitHub.
-If a previous workflow already posted a comment-only review for required
-fixes, an authorized `@reviewsensei rescan` starts a fresh review operation.
+The v6 GitHub Actions review job exits `0` once ReviewSensei verifies
+exact-head publication for any reportable review outcome. Its recorded
+`published_review_verdict` is `0` for clean, `1` for `auto-approve` required
+fixes with a submitted native `REQUEST_CHANGES` review and failing
+`ReviewSensei` check, and `2` for verified reportable comment-bearing outcomes
+(all three verified verdicts exit `0`). Verdict `2` covers both outcomes paired
+with a non-success gate check (`action_required` or `failure`, or `neutral` in
+`advisory` mode) — such as human decisions including open inline human-decision
+threads (`approval_human_thread_open`), `blocking`/`advisory` required fixes,
+and published partial coverage — and outcomes that can legitimately accompany a
+`success` check: policy-withheld approvals (`app_authored`,
+`qualification_unverified`, `auto_approval_disabled`) or partial coverage with
+accepted uncertainty / mixed coverage. Open human-decision threads paired with a
+`success` check do not qualify and fail closed. Operational, publication, or
+verification errors (such as provider or credential errors, denied writes, a
+changed head, or an unconfirmed write/readback) leave `published_review_verdict`
+unset and fail the Actions job so fixing the cause and restarting the job can
+succeed. A replay verifies the recorded review and check on GitHub. If a
+previous workflow already posted a comment-only review for required fixes, an
+authorized `@reviewsensei rescan` starts a fresh review operation.
 
 A local review is a bounded one-shot and needs no GitHub identity, OIDC token,
 broker, or hosted state. `--local-session` is the one explicit
@@ -776,11 +785,16 @@ ReviewSensei publishes one exact-head finding review with its summary and
 valid inline comments. The v6 workflow uses `REQUEST_CHANGES` in auto-approve
 mode for a complete verdict with required fixes and `COMMENT` for other
 finding reviews. Blocking and advisory policies select comment publication.
-Required fixes under either policy leave the review job unsuccessful because
-the native change request is unavailable. ReviewSensei enforces through one stable `ReviewSensei` check run
+Verified reportable comment-bearing outcomes (including `blocking`/`advisory`
+required fixes, human decisions including open inline human threads, withheld
+approvals, and published partial coverage) record `published_review_verdict: 2`
+and let the v6 Actions job exit `0`; non-zero exit is reserved for operational,
+publication, or verification errors. ReviewSensei enforces through one stable `ReviewSensei` check run
 bound to that head and to the App that produced it: `success` for a complete
-review with no required fixes, `failure` when required fixes remain, and
-`action_required` for a partial, incomplete, or unpublished review. An earlier
+review with no required fixes or unresolved required human decisions,
+`failure` when required fixes remain, and `action_required` for a complete
+review with unresolved required human decisions or for a partial, incomplete,
+or unpublished review. An earlier
 conclusion on the same head is superseded by a pending `in_progress` write, so
 a finished review cannot stand in for one that is still running. A repository administrator must
 mark `ReviewSensei` required for it to gate merges; `review-sensei doctor`
