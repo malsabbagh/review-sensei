@@ -1,5 +1,5 @@
 import {
-  generateOnboardingReceipt, readV6Onboarding, requireV6Admission, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
+  generateOnboardingReceipt, readV6Onboarding, requireV6Admission, v6OnboardingFencesV5, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
 } from "../src/v6-onboarding";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -3651,7 +3651,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
 
 
   it("keeps legacy receipts valid when stable enrollment pins a different release", async () => {
-    const { env } = createHarness();
+    const { env } = createHarness({ V6_STABLE_ENABLED: "true" });
     const source = { installationId: 12, repositoryId: 101, repository: "acme/source" };
     const stable = { installationId: 34, repositoryId: 102, repository: "acme/stable" };
     const policy = {
@@ -3684,6 +3684,19 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       await expect(requireV6Admission(env, claims, now)).resolves.toMatchObject({ installationId: identity.installationId });
       await expect(requireV6Admission(env, { ...claims, job_workflow_sha: other.source_sha }, now))
         .rejects.toThrow("v6_lease_unauthorized_tuple");
+      if (tag === "v6-stable") {
+        const rotated = { tag_object: "5".repeat(40), source_sha: "6".repeat(40) };
+        const config = JSON.parse(env.V6_NEW_INSTALL_ONBOARDING!);
+        env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...config, stable_release: rotated });
+        await expect(v6OnboardingFencesV5(env, identity.repositoryId)).resolves.toBe(true);
+        await expect(requireV6Admission(env, claims, now)).rejects.toThrow("v6_lease_unauthorized_tuple");
+        await expect(requireV6Admission(env, { ...claims, job_workflow_sha: rotated.source_sha }, now))
+          .resolves.toMatchObject({ installationId: identity.installationId });
+        delete config.stable_release;
+        env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(config);
+        await expect(v6OnboardingFencesV5(env, identity.repositoryId)).resolves.toBe(true);
+        await expect(requireV6Admission(env, claims, now)).rejects.toThrow("v6_lease_unauthorized_tuple");
+      }
     }
   });
 

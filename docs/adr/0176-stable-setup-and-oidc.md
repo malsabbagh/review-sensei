@@ -31,9 +31,12 @@ attestation. Neither the installer nor runtime resolves a live release tag.
 
 Old receipt-gated activations retain their exact `v6` message and pinned
 identity. New receipts additionally bind `v6-stable`. The optional enrollment
-policy accepts a separate `stable_release` object with `source_sha` and
-`tag_object`. Without it, the existing pin applies to both channels. Set it
-before enrolling a different stable release. Ordinary installs use no receipt.
+policy holds new enrollment until the operator supplies a `stable_release`
+object with `source_sha` and `tag_object`. The stable receipt authenticates
+the App, cutover time, installation, repository and channel. Rotating this
+runtime pin keeps receipts and v5 writer fences intact. Enrolled stable
+runs require `V6_STABLE_ENABLED=true` and the current stable pin. Ordinary
+installs use no receipt or release pin.
 
 Check PR history for both installation branches. If the earlier Worker
 stopped after creating the branch, leave it untouched and propose stable

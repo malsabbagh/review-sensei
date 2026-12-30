@@ -95,7 +95,7 @@ export interface V6Onboarding {
   setupEnabled: boolean;
   startAt: number;
   source: ReleasePin;
-  stable: ReleasePin;
+  stable?: ReleasePin;
   activations: ReadonlyMap<number, SetupActivation>;
 }
 
@@ -178,17 +178,17 @@ export function readV6Onboarding(env: WorkerEnv): V6Onboarding | null {
     activations.set(activation.repositoryId, activation);
   }
   return {
-    setupEnabled: setupEnabled === true,
+    // Source-only policies still admit existing activations. Hold new
+    // enrollment until an operator configures the stable runtime release.
+    setupEnabled: setupEnabled === true && stable !== undefined,
     startAt,
     source: releasePin(policy),
-    // Single-pin configurations retain their original explicit constraint.
-    stable: releasePin(stable ?? policy),
+    stable: stable && releasePin(stable),
     activations,
   };
 }
 
-function policyIdentity(policy: V6Onboarding, tag: EnrollmentTag = V6_STABLE_TAG): string {
-  const pin = tag === V6_STABLE_TAG ? policy.stable : policy.source;
+function policyIdentity(policy: V6Onboarding, pin = policy.stable ?? policy.source): string {
   return JSON.stringify([policy.startAt, pin.tagObject, pin.sourceSha]);
 }
 
@@ -260,7 +260,10 @@ export async function setupSelectionMatches(policy: V6Onboarding, selection: Set
 type EnrollmentTag = typeof V6_ONBOARDING_TAG | typeof V6_STABLE_TAG;
 
 function receiptMessage(env: WorkerEnv, policy: V6Onboarding, identity: SetupInstallIdentity, tag: EnrollmentTag): string {
-  const fields = [env.GITHUB_APP_ID, policyIdentity(policy, tag),
+  // A stable receipt authenticates the enrollment even across release
+  // rotation or a hold. Admission independently checks the current pin.
+  const enrollment = tag === V6_STABLE_TAG ? policy.startAt : policyIdentity(policy, policy.source);
+  const fields = [env.GITHUB_APP_ID, enrollment,
     identity.installationId, identity.repositoryId, identity.repository];
   if (tag === V6_STABLE_TAG) fields.push(tag);
   return JSON.stringify(fields);
@@ -269,6 +272,7 @@ function receiptMessage(env: WorkerEnv, policy: V6Onboarding, identity: SetupIns
 export function generateOnboardingReceipt(
   env: WorkerEnv, policy: V6Onboarding, identity: SetupInstallIdentity, tag: EnrollmentTag,
 ): Promise<string> {
+  if (tag === V6_STABLE_TAG && !policy.stable) throw new Error(V6_ONBOARDING_PAUSED_CODE);
   return issueV6OnboardingReceipt(env.REVIEWSENSEI_SIGNING_KEY ?? "", receiptMessage(env, policy, identity, tag));
 }
 
@@ -315,7 +319,8 @@ export async function requireV6Admission(
   if (policy !== null && activation !== undefined) {
     const channel = await verifyActivation(env, policy, activation);
     const pin = channel === V6_STABLE_TAG ? policy.stable : policy.source;
-    if (activation.repository !== slug || !["pull_request", "issue_comment", "pull_request_review_comment", "workflow_dispatch"].includes(claims.event_name) ||
+    if (!pin || (channel === V6_STABLE_TAG && env.V6_STABLE_ENABLED !== "true") ||
+        activation.repository !== slug || !["pull_request", "issue_comment", "pull_request_review_comment", "workflow_dispatch"].includes(claims.event_name) ||
         !claims.workflow_ref.toLowerCase().startsWith(slug + "/" + SETUP_WORKFLOW_PATH + "@") ||
         claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + channel ||
         (claims.job_workflow_sha !== pin.sourceSha && claims.job_workflow_sha !== pin.tagObject)) {

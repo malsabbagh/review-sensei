@@ -1066,9 +1066,10 @@ describe("v6 onboarding for post-cutover installation events", () => {
       repositories: [{ id: 101, full_name: "acme/widgets" }],
     };
     const installationBody = JSON.stringify(payload);
-    const runtime = { ...env(), REVIEWSENSEI_SIGNING_KEY: "fixture-signing-key", V6_NEW_INSTALL_ONBOARDING: JSON.stringify({
+    const runtime = { ...env(), REVIEWSENSEI_SIGNING_KEY: "fixture-signing-key", V6_STABLE_ENABLED: "true", V6_NEW_INSTALL_ONBOARDING: JSON.stringify({
       app_id: 12345, setup_enabled: true, start_at: "2026-11-28T11:00:00Z",
-      tag_object: "e".repeat(40), source_sha: "f".repeat(40), activations: [],
+      tag_object: "c".repeat(40), source_sha: "d".repeat(40), activations: [],
+      stable_release: { tag_object: "e".repeat(40), source_sha: "f".repeat(40) },
     }) };
     const initial = parseVerifiedDelivery(body(payload), "installation", "delivery-1", 12345)!;
     const onboarding = await attestInstallDelivery(runtime, initial, body(payload), Date.parse("2026-11-28T14:00:00Z"));
@@ -1295,12 +1296,25 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(JSON.stringify(mutationRequests(fake))).toContain("review-sensei-v6.yml@v6-stable");
   });
 
+  it("holds new enrollments with a source-only policy before creating a proposal", async () => {
+    const { runtime, initial, installationBody } = await verifiedSetup();
+    const policy = JSON.parse(runtime.V6_NEW_INSTALL_ONBOARDING);
+    delete policy.stable_release;
+    runtime.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(policy);
+    await expect(attestInstallDelivery(runtime, initial, body(JSON.parse(installationBody)), Date.parse("2026-11-28T14:00:00Z")))
+      .rejects.toThrow("v6_onboarding_paused");
+    const fake = new FakeGitHub();
+    await expect(new GitHubSetupService(runtime, fake).process(initial)).rejects.toThrow();
+    expect(fake.installationToken).not.toHaveBeenCalled();
+    expect(mutationRequests(fake)).toEqual([]);
+  });
+
   it("holds a signed retry when setup is paused and refuses when the approved ref has changed", async () => {
     const { runtime, initial } = await verifiedSetup();
     const policy = JSON.parse(runtime.V6_NEW_INSTALL_ONBOARDING);
     for (const [change, expectedError] of [
       [{ setup_enabled: false }, "v6_onboarding_paused"],
-      [{ tag_object: "7".repeat(40) }, "configuration_unavailable"],
+      [{ stable_release: { ...policy.stable_release, tag_object: "7".repeat(40) } }, "configuration_unavailable"],
     ] as const) {
       const fake = new FakeGitHub();
       const paused = { ...runtime, V6_NEW_INSTALL_ONBOARDING: JSON.stringify({ ...policy, ...change }) };
@@ -1537,6 +1551,12 @@ describe("v6 onboarding for post-cutover installation events", () => {
         expect(await refused.json()).toMatchObject({ diagnostic: { code: "broker_v6_pilot_v5_writer_disabled" } });
       }
       expect((await legacy(active, "review_status")).status).toBe(200);
+      for (const V6_STABLE_ENABLED of [undefined, "false"]) {
+        const held = { ...active, V6_STABLE_ENABLED, V6_STABLE_QUALIFICATION_ENABLED: "true" };
+        expect((await lease(held)).status).toBe(403);
+        expect((await legacy(held)).status).toBe(403);
+      }
+      expect(coordinator).not.toHaveBeenCalled();
       expect((await lease(active)).status).toBe(200);
       expect(coordinator).toHaveBeenCalledTimes(1);
       const paused = JSON.parse(active.V6_NEW_INSTALL_ONBOARDING);

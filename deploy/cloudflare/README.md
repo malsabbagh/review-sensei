@@ -120,6 +120,14 @@ and SHA for the run. A promoted tag can point to a newer commit while an
 older run finishes. Explicit commit pins and enrollment restrictions still
 apply. See [ADR 0176](../../docs/adr/0176-stable-setup-and-oidc.md).
 
+For the optional `V6_NEW_INSTALL_ONBOARDING` policy, leave the top-level
+`tag_object` and `source_sha` intact for existing source receipts. Add
+`stable_release` with its own `tag_object` and `source_sha` to allow new
+enrollments. Update that pair at stable promotion. Stable receipts and v5
+writer fences survive rotation. Missing `stable_release` holds new enrollment
+and enrolled stable runs. A runtime hold also blocks enrolled stable runs.
+Ordinary installations need none of these pins.
+
 After deployment, set the GitHub App webhook URL to:
 
 ```text
