@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.12 - 2026-12-30
+
 - Recheck delivery evidence before reusing a hosted review on the same commit. A changed contract or CI result now holds the verdict without repeating the review ([#864](https://github.com/malsabbagh/review-sensei/issues/864)).
 
 - Keep legacy instance IDs and historical disposition matches visible without applying a live-head decision to another projection ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
@@ -10,6 +12,10 @@
 - Separate confirmed GitHub writes from current approval in hosted workspace projections and hold conflicting readbacks ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
 
 - Add the optional [architecture audit](docs/architecture-audit.md) with pinned Git evidence, scoped rules and incremental replay ([#879](https://github.com/malsabbagh/review-sensei/issues/879)).
+
+## review-sensei-github 0.3.47 - 2026-12-30
+
+- Pin `review-sensei==0.9.12`.
 
 ## 0.9.11 - 2026-12-24
 
