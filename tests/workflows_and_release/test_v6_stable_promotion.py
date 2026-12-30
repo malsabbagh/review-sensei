@@ -512,6 +512,74 @@ class StablePromotionTests(unittest.TestCase):
                     with self.assertRaisesRegex(marshal.Hold, "default"):
                         marshal.verify_public_upgrade(before, after)
 
+    def test_published_rollback_compares_omitted_defaults_and_outputs_against_current(
+        self,
+    ):
+        rollback = self.candidate
+        metadata = json.dumps(self.contract).encode()
+        marshal.verify_published_rollback(rollback, rollback, metadata)
+
+        # Equivalent explicit default on an optional input passes rollback verification.
+        with_implicit = self.candidate.replace(
+            b"    inputs:\n",
+            b"    inputs:\n      optional_flag:\n        type: boolean\n",
+            1,
+        )
+        with_explicit = with_implicit.replace(
+            b"        type: boolean\n",
+            b"        type: boolean\n        default: false\n",
+            1,
+        )
+        with_changed = with_implicit.replace(
+            b"        type: boolean\n",
+            b"        type: boolean\n        default: true\n",
+            1,
+        )
+        self.assertNotEqual(with_implicit, self.candidate)
+        for current, target in (
+            (with_implicit, with_explicit),
+            (with_explicit, with_implicit),
+        ):
+            target_meta = json.dumps(
+                {**self.contract, "workflow_sha256": hashlib.sha256(target).hexdigest()}
+            ).encode()
+            marshal.verify_published_rollback(current, target, target_meta)
+        for current, target in (
+            (with_implicit, with_changed),
+            (with_changed, with_implicit),
+            (with_changed, with_explicit),
+        ):
+            target_meta = json.dumps(
+                {**self.contract, "workflow_sha256": hashlib.sha256(target).hexdigest()}
+            ).encode()
+            with self.assertRaisesRegex(marshal.Hold, "default"):
+                marshal.verify_published_rollback(current, target, target_meta)
+
+        # Dropping an output or optional input present on current holds rollback.
+        with_extra_input = self.candidate.replace(
+            b"    inputs:\n",
+            b"    inputs:\n      extra_input:\n        type: string\n",
+            1,
+        )
+        with self.assertRaisesRegex(marshal.Hold, "removed public stable parameter"):
+            marshal.verify_published_rollback(with_extra_input, rollback, metadata)
+
+        with_extra_output = self.candidate.replace(
+            b"\npermissions:\n",
+            b"\n    outputs:\n      extra_output:\n        value: ok\n\npermissions:\n",
+            1,
+        )
+        self.assertNotEqual(with_extra_output, self.candidate)
+        with self.assertRaisesRegex(marshal.Hold, "removed public stable parameter"):
+            marshal.verify_published_rollback(with_extra_output, rollback, metadata)
+
+        # Contract mismatch still holds rollback.
+        bad_metadata = json.dumps(
+            {**self.contract, "workflow_sha256": "0" * 64}
+        ).encode()
+        with self.assertRaisesRegex(marshal.Hold, "contract mismatch"):
+            marshal.verify_published_rollback(rollback, rollback, bad_metadata)
+
     def test_public_upgrade_allows_additions_but_retains_old_callers(self):
         previous = b"on:\n  workflow_call:\n    inputs:\n      mode:\n        type: boolean\n    secrets:\n      KEY:\n        required: false\n    outputs:\n      url:\n        value: ok\n"
         extended = previous.replace(

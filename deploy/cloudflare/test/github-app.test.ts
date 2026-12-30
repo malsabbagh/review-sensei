@@ -43,7 +43,7 @@ const STABLE_CALLER = readFileSync(new URL("../fixtures/v6-new-install-caller.ym
   .replace("review-sensei-v6.yml@v6\n", "review-sensei-v6.yml@v6-stable\n");
 const TAG = "v5";
 const BASE_SHA = "b".repeat(40);
-const SETUP_BRANCH = "review-sensei/setup-v5-install-2468-v6-stable";
+const SETUP_BRANCH = "review-sensei/setup-v6-2468-stable";
 // GitHub keeps reporting the retired variables permission for installations
 // that accepted it before the cutover. Setup neither requests it nor requires
 // it, and a delivery that still carries it parses exactly like one that does
@@ -1075,7 +1075,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     return { runtime, initial: { ...initial, onboarding }, installationBody };
   }
 
-  it.each([SETUP_BRANCH, "review-sensei/setup-v6-2468-stable", "review-sensei/setup-v6-2468"])(
+  it.each(["review-sensei/setup-v5-install-2468-v6-stable", "review-sensei/setup-v6-2468-stable", "review-sensei/setup-v6-2468"])(
     "preserves a closed proposal on %s after switching enrollment mode", async formerHead => {
       const { runtime, initial } = await verifiedSetup();
       const fake = new FakeGitHub();
@@ -1087,13 +1087,50 @@ describe("v6 onboarding for post-cutover installation events", () => {
         }
         return request(method, path, token, data);
       };
-      const enrolling = formerHead === SETUP_BRANCH;
+      const enrolling = formerHead === "review-sensei/setup-v5-install-2468-v6-stable";
       const service = new GitHubSetupService(enrolling ? runtime : env(), fake);
       const event = enrolling ? initial : delivery({ action: "new_permissions_accepted" });
       expect(await service.process(event)).toMatchObject([
         { status: "skipped_pull_request_exists", pull_request_number: 47 },
       ]);
       expect(mutationRequests(fake)).toEqual([]);
+    },
+  );
+
+  it.each(["enrolled-first", "ordinary-first"] as const)(
+    "serializes overlapping ordinary and enrolled deliveries on the shared ref (%s)",
+    async winner => {
+      const { runtime, initial } = await verifiedSetup();
+      const winnerApi = new FakeGitHub();
+      const loserApi = new FakeGitHub();
+      const winnerService = new GitHubSetupService(winner === "enrolled-first" ? runtime : env(), winnerApi);
+      const loserService = new GitHubSetupService(winner === "enrolled-first" ? env() : runtime, loserApi);
+      const winnerEvent = winner === "enrolled-first" ? initial : delivery({ action: "new_permissions_accepted" });
+      const loserEvent = winner === "enrolled-first" ? delivery({ action: "new_permissions_accepted" }) : initial;
+      const request = winnerApi.request.bind(winnerApi);
+      let interleaved = false;
+      winnerApi.request = async (method, path, token, data) => {
+        if (method === "POST" && path.endsWith("/pulls")) {
+          interleaved = true;
+          const entries = winnerApi.requests.find(r => r.path.endsWith("/git/trees"))?.body?.tree as Array<{path: string; content: string}>;
+          loserApi.branchFiles = Object.fromEntries(entries.map(file => [file.path, file.content]));
+          loserApi.refCollision = true;
+          const loserResult = await loserService.process(loserEvent);
+          expect(loserResult).toMatchObject([
+            {
+              status: winner === "enrolled-first" ? "skipped_branch_conflict" : "held_enrollment_branch_conflict",
+            },
+          ]);
+          expect(mutationRequests(loserApi).filter(r => r.path.endsWith("/pulls"))).toHaveLength(0);
+        }
+        return request(method, path, token, data);
+      };
+      expect(await winnerService.process(winnerEvent)).toMatchObject([{ status: "created" }]);
+      expect(interleaved).toBe(true);
+      expect(mutationRequests(winnerApi).find(r => r.path.endsWith("/git/refs"))?.body?.ref)
+        .toBe("refs/heads/" + SETUP_BRANCH);
+      expect(mutationRequests(winnerApi).find(r => r.path.endsWith("/pulls"))?.body?.head)
+        .toBe(SETUP_BRANCH);
     },
   );
 

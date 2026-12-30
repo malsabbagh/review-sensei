@@ -753,14 +753,12 @@ export class GitHubSetupService {
     let repositoryId: number | undefined;
     let branch: string | undefined;
     const legacyBranch = "review-sensei/setup-v6-" + delivery.installationId;
-    const installBranch = legacyBranch + "-stable";
-    const ordinaryBranch = SETUP_BRANCH_PREFIX + "-install-" + delivery.installationId + "-" + V6_STABLE_TAG;
-    // Mode changes must not reset a maintainer's decision on this installation.
+    const setupBranch = legacyBranch + "-stable";
+    const formerOrdinaryBranch = SETUP_BRANCH_PREFIX + "-install-" + delivery.installationId + "-" + V6_STABLE_TAG;
+    // Both setup modes share one create-only reservation ref per installation
+    // and repository, while still honoring closed proposals on prior refs.
     const proposalHistory = async () => {
-      const heads = policy === null
-        ? [ordinaryBranch, installBranch, legacyBranch]
-        : [installBranch, legacyBranch, ordinaryBranch];
-      for (const head of heads) {
+      for (const head of [setupBranch, legacyBranch, formerOrdinaryBranch]) {
         const number = await this.earlierInstallationPullRequest(repository, installationToken, head, baseBranch);
         if (number !== null) return number;
       }
@@ -793,7 +791,7 @@ export class GitHubSetupService {
       // reserve the setup branch. An ordinary continuation cannot prove
       // whether an installation delivery is concurrently creating it.
       if (selection === undefined) return { repository, status: "skipped_v6_enrollment_required" };
-      const competing = await this.scanCompetingSetupPullRequests(repository, installationToken, installBranch, id, baseBranch, true);
+      const competing = await this.scanCompetingSetupPullRequests(repository, installationToken, setupBranch, id, baseBranch, true);
       if (typeof competing === "number") return { repository, status: "skipped_pull_request_exists", pull_request_number: competing };
       if (competing === "competing") {
         return { repository, status: "skipped_unknown_setup" };
@@ -805,7 +803,7 @@ export class GitHubSetupService {
       repositoryId = id;
       const receipt = await generateOnboardingReceipt(this.env, policy, { installationId, repositoryId, repository: slug }, V6_STABLE_TAG);
       setupFiles = buildV6NewInstallSetupFiles(receipt, installationId, repositoryId);
-      branch = installBranch;
+      branch = setupBranch;
     }
 
     // Inspect the same immutable base used to create the proposed branch.
@@ -866,9 +864,9 @@ export class GitHubSetupService {
       }
       // A preceding deployment may already have proposed setup against
       // this default branch. Leave the original branch and PR to its owner.
-      // Concurrent ordinary deliveries must contend for the same ref even
-      // when they observed different commits. An existing ref never authorizes a POST.
-      branch = ordinaryBranch;
+      // Ordinary and enrolled deliveries contend for the same ref even
+      // across mode switches or base advances. An existing ref never authorizes a POST.
+      branch = setupBranch;
       const history = await proposalHistory();
       if (history !== null) {
         return { repository, status: "skipped_pull_request_exists", pull_request_number: history };

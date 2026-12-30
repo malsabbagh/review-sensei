@@ -945,9 +945,11 @@ review workflow that exactly matches its own older valid public workflow SHA is
 recognized as managed stale content, while retained markers do not make edited
 content migratable. The current setup-v5 workflow contains exactly one valid
 tagged reusable-workflow reference; the byte-exact previously released two-job
-v4 caller remains recognizable for manual migration. Ordinary setup branches are
-create-only and shared across base changes for one installation. Only the delivery that creates
-the ref can open a PR in either ordinary setup or verified enrollment.
+v4 caller remains recognizable for manual migration. Ordinary setup and
+stable enrollment share one create-only branch per repository and installation
+(`review-sensei/setup-v6-<installation>-stable`) across base changes. Only the
+delivery that creates the ref can open a PR in either ordinary setup or
+verified enrollment.
 Redelivery recognizes an existing proposal and respects a closed one
 across setup modes. A ref without a proposal requires operator recovery,
 even when the author, parent and generated files all match. See the

@@ -50,8 +50,11 @@ installs use no receipt or release pin.
 
 Reserve PR creation for the delivery that created the ref in both ordinary
 setup and enrollment. Require operator recovery for an orphaned branch.
-Use one create-only stable enrollment branch per repository and installation
-across all default-branch revisions. Respect closed proposals on both channels.
+Ordinary setup and stable enrollment share one create-only branch per
+repository and installation (`review-sensei/setup-v6-<installation>-stable`)
+across all default-branch revisions so overlapping deliveries across a mode
+switch cannot open two proposals. Respect closed proposals across both modes
+and prior branch names.
 An orphaned legacy source ref cannot block the independent stable ref. A stale
 stable ref stays held for operator recovery. Never move it automatically.
 

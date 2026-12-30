@@ -393,10 +393,12 @@ and confirm there is no existing caller or outstanding writer before using
 [manual stable setup](../../docs/installation.md#manual-setup-for-a-complex-v6-caller).
 Do not bypass verified enrollment for an existing installation.
 
-Ordinary setup uses one create-only branch per repository and installation,
-`review-sensei/setup-v5-install-<installation>-v6-stable`. Only the delivery
-that creates this ref may open a PR. An existing matching branch without
-a proposal logs `held_setup_branch_conflict`. A mismatch returns
+Ordinary setup and verified stable enrollment share one create-only branch
+per repository and installation, `review-sensei/setup-v6-<installation>-stable`.
+Only the delivery that creates this ref may open a PR, preventing overlapping
+deliveries across a mode switch from opening two proposals. An existing
+matching branch without a proposal logs `held_setup_branch_conflict` (or
+`held_enrollment_branch_conflict` in receipt mode). A mismatch returns
 `skipped_branch_conflict`. Reconcile open proposals with their owners and
 respect closed proposals. For an orphan, follow the same pause, verification
 and archive steps as for enrollment before redelivery. Never move an

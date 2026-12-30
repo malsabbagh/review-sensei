@@ -688,30 +688,35 @@ qualifies the target before promotion. The Worker authenticates GitHub's
 signed workflow ref and SHA without fetching the current tag target.
 Before restoring a previous stable target, verify its recorded signed
 commit and published pair. Run the following from the current trusted
-checkout with the full prior commit in ROLLBACK_SOURCE. Use the current
-shipped caller inventory, including callers installed after that release.
-This command checks only the bundled caller and the interfaces recorded in
-SHIPPED_CALLERS. It cannot discover deployed callers. Before restoration,
-reconcile release records with active installations. For every installed
-caller, including those matching an inventory entry, record all consumed
-workflow outputs and verify their names and expected values against the
-exact rollback target. The inventory does not check output consumption.
-Keep admission held for any missing, changed or unverified output.
-Separately verify
-every unlisted or customized caller against the exact rollback workflow,
-including all supplied inputs, secrets and effective permissions. Record
-the inventory and results with the rollback decision. If an installation
-or interface cannot be verified, keep admission held.
+checkout with the full current commit in `CURRENT_SOURCE` and the full
+prior commit in `ROLLBACK_SOURCE`. Use the current shipped caller
+inventory, including callers installed after that release. This command
+checks the rollback target against the bundled caller, the interfaces
+recorded in `SHIPPED_CALLERS`, and the current promoted workflow's
+public interface (inputs, secrets, outputs, requiredness, types, and
+effective defaults including implicit defaults for omitted optional
+inputs). It cannot discover deployed callers or compare output value
+semantics. Before restoration, reconcile release records with active
+installations. For every installed caller, including those matching an
+inventory entry, verify that consumed workflow outputs retain their
+expected values against the exact rollback target. Keep admission held
+for any missing, changed or unverified output or default. Separately
+verify every unlisted or customized caller against the exact rollback
+workflow, including all supplied inputs, secrets and effective
+permissions. Record the inventory and results with the rollback
+decision. If an installation or interface cannot be verified, keep
+admission held.
 
 ```sh
-python3 -B - "$ROLLBACK_SOURCE" <<'PYTHON'
+python3 -B - "$CURRENT_SOURCE" "$ROLLBACK_SOURCE" <<'PYTHON'
 import sys
 sys.path.insert(0, "scripts")
 import promote_v6_stable as gate
-source = sys.argv[1]
-gate.verify_published_workflow(
-    gate.docs.release_file(source, gate.STABLE_CALLEE),
-    gate.docs.release_file(source, gate.SETUP_CONTRACT),
+current, rollback = sys.argv[1], sys.argv[2]
+gate.verify_published_rollback(
+    gate.docs.release_file(current, gate.STABLE_CALLEE),
+    gate.docs.release_file(rollback, gate.STABLE_CALLEE),
+    gate.docs.release_file(rollback, gate.SETUP_CONTRACT),
 )
 PYTHON
 ```

@@ -827,6 +827,14 @@ def verify_public_upgrade(previous: bytes, candidate: bytes):
                 raise Hold("changed public stable input default")
 
 
+def verify_published_rollback(
+    current_callee: bytes, rollback_callee: bytes, rollback_metadata: bytes
+):
+    """Verify rollback contract and preserve current callers' public interface."""
+    verify_published_workflow(rollback_callee, rollback_metadata)
+    verify_public_upgrade(current_callee, rollback_callee)
+
+
 def preflight(plan, directory):
     current_main(plan)
     prior = lease(plan)
