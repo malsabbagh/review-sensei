@@ -791,8 +791,10 @@ approvals, and published partial coverage) record `published_review_verdict: 2`
 and let the v6 Actions job exit `0`; non-zero exit is reserved for operational,
 publication, or verification errors. ReviewSensei enforces through one stable `ReviewSensei` check run
 bound to that head and to the App that produced it: `success` for a complete
-review with no required fixes, `failure` when required fixes remain, and
-`action_required` for a partial, incomplete, or unpublished review. An earlier
+review with no required fixes or unresolved required human decisions,
+`failure` when required fixes remain, and `action_required` for a complete
+review with unresolved required human decisions or for a partial, incomplete,
+or unpublished review. An earlier
 conclusion on the same head is superseded by a pending `in_progress` write, so
 a finished review cannot stand in for one that is still running. A repository administrator must
 mark `ReviewSensei` required for it to gate merges; `review-sensei doctor`
