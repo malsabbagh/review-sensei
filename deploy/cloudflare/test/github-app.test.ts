@@ -1032,8 +1032,11 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(await new GitHubSetupService(runtime, fake).process(initial)).toMatchObject([{ status: "created" }]);
     const tree = fake.requests.find(({ path }) => path.endsWith("/git/trees"))?.body?.tree as Array<{path: string; content: string}>;
     expect(tree.map(file => file.path)).toEqual([SETUP_FILE_PATHS[0]]);
-    expect(tree[0]?.content).toContain("review-sensei-v6.yml@v6");
-    expect(fake.requests.some(({ path, method }) => method === "POST" && path.endsWith("/pulls"))).toBe(true);
+    expect(tree[0]?.content).toContain("review-sensei-v6.yml@v6-stable");
+    const pull = fake.requests.find(({ path, method }) => method === "POST" && path.endsWith("/pulls"));
+    expect(pull?.body?.draft).toBe(true);
+    expect(pull?.body?.body).toContain("confirm the promoted release matches the enrollment pin");
+    expect(fake.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
   });
 
   it("holds for customized callers, competing setup PRs, and incomplete open-PR reads", async () => {
@@ -1186,7 +1189,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       const service = new GitHubSetupService({ ...settings, V6_STABLE_ENABLED: flag }, fake);
       expect(await service.process(event)).toMatchObject([{ status: "created" }]);
       const pull = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
-      expect(pull?.body?.draft).toBe(flag === "true" ? undefined : true);
+      expect(pull?.body?.draft).toBe(flag === "true" && !event.onboarding ? undefined : true);
       expect(String(pull?.body?.body).includes("enable stable admission")).toBe(flag !== "true");
       expect(pull?.body?.body).toContain("review-sensei-v6.yml@v6-stable");
       expect(fake.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
@@ -1238,7 +1241,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       }
       return request(method, path, token, data);
     };
-    fake.setupHistory = [{ number: 42, head: { ref: branch, repo: { id: 101 } } }];
+    fake.setupHistory = [{ number: 42, base: { ref: "main" }, head: { ref: branch, repo: { id: 101 } } }];
     const update = { ...initial, action: "new_permissions_accepted", onboarding: undefined };
     for (const config of [runtime, env()]) {
       fake.requests.length = 0;
@@ -1247,6 +1250,17 @@ describe("v6 onboarding for post-cutover installation events", () => {
       ]);
       expect(mutationRequests(fake)).toEqual([]);
     }
+  });
+
+  it.each(["", "-stable"])("ignores a receipt PR targeting a former default branch (%s)", async suffix => {
+    const fake = new FakeGitHub();
+    fake.setupHistory = [{
+      number: 17, base: { ref: "old-main" },
+      head: { ref: "review-sensei/setup-v6-2468" + suffix, repo: { id: 101 } },
+    }];
+    expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "created" }]);
+    const pull = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
+    expect(pull?.body).toMatchObject({ head: SETUP_BRANCH, base: "main" });
   });
 
   it("reuses a prior proposal on original redelivery even with all files and branches removed", async () => {

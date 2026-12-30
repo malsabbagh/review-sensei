@@ -709,7 +709,7 @@ def verify_worker_contract(callee: bytes):
             candidate,
             set(job["with"]),
             set(job["secrets"]),
-            job.get("permissions", workflow["permissions"]),
+            job.get("permissions", workflow.get("permissions", {})),
         )
         for interface in SHIPPED_CALLERS.values():
             require_compatible_caller(candidate, *interface)
@@ -733,16 +733,10 @@ def check_worker_deployment():
     identity = signed_identity(docs.api, TAG)
     _, source = identity
 
-    def blob(path):
-        return subprocess.run(
-            ["git", "--no-replace-objects", "cat-file", "blob", f"{source}:{path}"],
-            cwd=ROOT,
-            capture_output=True,
-            check=True,
-            timeout=30,
-        ).stdout
-
-    verify_published_workflow(blob(STABLE_CALLEE), blob(SETUP_CONTRACT))
+    verify_published_workflow(
+        docs.release_file(source, STABLE_CALLEE),
+        docs.release_file(source, SETUP_CONTRACT),
+    )
     if signed_identity(docs.api, TAG) != identity:
         raise Hold("stable changed during Worker qualification")
     return source

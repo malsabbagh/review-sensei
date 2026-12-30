@@ -914,6 +914,7 @@ export class GitHubSetupService {
     const pin = installationId === undefined ? explicitWorkflowRef(this.env) : undefined;
     const pinConflict = Boolean(pin && pin !== STABLE_WORKFLOW_REF);
     const holds: string[] = [];
+    if (installationId !== undefined) holds.push("confirm the promoted release matches the enrollment pin");
     if (this.env.V6_STABLE_ENABLED !== "true") holds.push("enable stable admission");
     if (pinConflict) holds.push("clear or align the explicit workflow pin with the stable caller");
     const notice = holds.length
@@ -931,8 +932,8 @@ export class GitHubSetupService {
         base: baseBranch,
         body: installationId !== undefined
           ? notice + "This setup proposes `review-sensei-v6.yml@v6-stable` for GitHub App installation " + installationId +
-            " and repository " + repositoryId + ". Before merging, confirm the stable release identity " +
-            "in the enrollment policy, settle outstanding writes, and complete the v5 writer fence and token drain."
+            " and repository " + repositoryId + ". Before merging, settle outstanding writes " +
+            "and complete the v5 writer fence and token drain."
           : notice + setupV6PullRequestBody(importedConfiguration?.carried ?? [], replaceCaller, V6_STABLE_TAG),
       },
     );
@@ -1233,12 +1234,11 @@ export class GitHubSetupService {
           return "incomplete";
         }
         if (!/^review-sensei\/setup(?:-|$)/.test(item.head.ref)) continue;
-        // Receipt proposals are keyed by installation, not base. They can
-        // outlive a policy change or reinstall and still target these files.
-        if (baseBranch && !/^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref)) {
-          // The branch name records the original base commit. An open PR
-          // continues to target the default branch after that commit moves.
-          if (!/^review-sensei\/setup-v[345]-[a-f0-9]{12}-/.test(item.head.ref)) continue;
+        if (baseBranch) {
+          // PRs follow their target branch as it advances. Receipt branches
+          // encode the installation, so check their actual target as well.
+          const receipt = /^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref);
+          if (!receipt && !/^review-sensei\/setup-v[345]-[a-f0-9]{12}-/.test(item.head.ref)) continue;
           if (!isObject(item.base) || typeof item.base.ref !== "string" || !item.base.ref) return "incomplete";
           if (item.base.ref !== baseBranch) continue;
         }

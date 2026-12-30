@@ -19,5 +19,5 @@ if __name__ == "__main__":
         subprocess.SubprocessError,
     ):
         sys.exit(
-            "Worker deployment held. Check GitHub access, fetch the signed stable commit and verify the caller contract."
+            "Worker deployment held. Check GitHub access, the signed stable release and the caller contract."
         )

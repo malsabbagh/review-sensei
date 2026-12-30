@@ -80,11 +80,11 @@ an unfenced setup branch.
 
 ## Configure and deploy
 
-Use Python 3.11+ with PyYAML and the repository development dependencies,
-an authenticated GitHub CLI and a checkout containing the promoted commit.
-The package deploy command first checks the bundled caller against the
-signed stable workflow and rechecks its identity. If the commit is absent,
-fetch it with `git fetch origin refs/tags/v6-stable`. Run from this directory.
+Use Python 3.11+ with PyYAML, the repository development dependencies and
+an authenticated GitHub CLI. The package deploy command reads the workflow
+and contract from GitHub at the signed stable commit, checks compatibility
+and rechecks the release identity. A shallow checkout is sufficient.
+Run from this directory.
 
 ```bash
 npm ci
@@ -336,12 +336,13 @@ only. Any pre-existing or concurrent mismatch returns
 The legacy broker accepts its configured tag and migration channels `v4`
 and `v5` only on the canonical reusable workflow path.
 
-Deploying the Worker does not replay old webhook deliveries. After deployment,
-trigger a fresh `installation.new_permissions_accepted` delivery by accepting
-the App permission update, or remove and re-add the repository to the App. The
-resulting migration PR is the only repository write; merge it after review.
-No uninstall or manual deletion is required, and repository learnings and
-existing variable/secret values are preserved.
+Deployment does not replay old deliveries. Ordinary setup can retry a
+fresh install on permission acceptance or repository addition. In receipt
+mode, grant the required permissions and redeliver the original signed
+installation event with the authenticated selection. Only that selection
+can propose setup. Enrolled proposals always open in draft. Verify the
+promoted release matches the enrollment pin and complete the writer
+cutover before marking the PR ready.
 
 ### Setup-v5 execution and broker boundary
 

@@ -330,11 +330,10 @@ def channel_run(workflow: str, tag: str, source: str) -> dict[str, Any]:
     return run
 
 
-def npm_consumer_policy(source: str) -> bool:
-    """Read the immutable workflow's policy as bounded data, never code."""
+def release_file(source: str, path: str) -> bytes:
+    """Read a fixed repository path at an immutable release commit as data."""
     if not SHA.fullmatch(source):
-        raise ValueError("Pages npm consumer policy source is invalid")
-    path = ".github/workflows/publish-npm.yml"
+        raise ValueError("Invalid release commit")
     metadata = api(f"contents/{path}?ref={source}")
     if (
         not isinstance(metadata, dict)
@@ -348,15 +347,20 @@ def npm_consumer_policy(source: str) -> bool:
         or not isinstance(metadata.get("sha"), str)
         or not SHA.fullmatch(metadata["sha"])
     ):
-        raise ValueError("Pages npm consumer policy workflow is invalid")
+        raise ValueError("Invalid release file metadata")
     content = base64.b64decode("".join(metadata["content"].splitlines()), validate=True)
     if (
         len(content) != metadata["size"]
         or hashlib.sha1(f"blob {len(content)}\0".encode() + content).hexdigest()
         != metadata["sha"]
     ):
-        raise ValueError("Pages npm consumer policy blob identity differs")
-    text = content.decode("utf-8")
+        raise ValueError("Release file blob identity differs")
+    return content
+
+
+def npm_consumer_policy(source: str) -> bool:
+    """Read the immutable workflow's policy as bounded data, never code."""
+    text = release_file(source, ".github/workflows/publish-npm.yml").decode("utf-8")
     declarations = [
         line.strip()
         for line in text.splitlines()

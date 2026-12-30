@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -232,6 +233,21 @@ class StablePromotionTests(unittest.TestCase):
         return self.data[path]
 
     def github(self, path):
+        if path.startswith("contents/"):
+            name, ref = path.removeprefix("contents/").split("?ref=")
+            self.assertEqual(ref, PRIOR)
+            blob = {
+                marshal.STABLE_CALLEE: self.candidate,
+                marshal.SETUP_CONTRACT: json.dumps(self.contract).encode(),
+            }[name]
+            return {
+                "type": "file",
+                "path": name,
+                "size": len(blob),
+                "sha": hashlib.sha1(f"blob {len(blob)}\0".encode() + blob).hexdigest(),
+                "content": base64.b64encode(blob).decode(),
+                "encoding": "base64",
+            }
         if path == "branches/main":
             return {"protected": True, "commit": {"sha": self.main}}
         if path.startswith("actions/runs/"):
@@ -468,27 +484,14 @@ class StablePromotionTests(unittest.TestCase):
         self.signer.assert_not_called()
 
     def test_worker_deployment_checks_exact_stable_and_detects_a_moving_tag(self):
-        def read_blob(args, **kwargs):
-            self.assertEqual(
-                args[:4], ["git", "--no-replace-objects", "cat-file", "blob"]
-            )
-            data = {
-                f"{PRIOR}:{marshal.STABLE_CALLEE}": self.candidate,
-                f"{PRIOR}:{marshal.SETUP_CONTRACT}": json.dumps(self.contract).encode(),
-            }[args[-1]]
-            return subprocess.CompletedProcess(args, 0, stdout=data)
-
-        self.process.side_effect = read_blob
         self.assertEqual(marshal.check_worker_deployment(), PRIOR)
-        self.assertEqual(self.process.call_count, 2)
+        self.process.assert_not_called()
         # Keep the production signed_identity and docs.api. Simulate a
         # promotion at the gh subprocess boundary after the first tag read.
         reads = []
         prefix = f"repos/{marshal.docs.REPOSITORY}/"
 
         def moving_release(args, **kwargs):
-            if args[0] == "git":
-                return read_blob(args, **kwargs)
             self.assertEqual(args[:2], ["gh", "api"])
             self.assertEqual(args[3:], ["--hostname", "github.com"])
             self.assertTrue(args[2].startswith(prefix))
@@ -510,6 +513,8 @@ class StablePromotionTests(unittest.TestCase):
             [
                 "git/ref/tags/v6-stable",
                 "git/tags/" + PREVIOUS,
+                f"contents/{marshal.STABLE_CALLEE}?ref={PRIOR}",
+                f"contents/{marshal.SETUP_CONTRACT}?ref={PRIOR}",
                 "git/ref/tags/v6-stable",
                 "git/tags/" + OBJECT,
             ],
@@ -529,6 +534,34 @@ class StablePromotionTests(unittest.TestCase):
         self.contract["workflow_sha256"] = hashlib.sha256(self.candidate).hexdigest()
         with self.assertRaisesRegex(marshal.Hold, "incompatible"):
             marshal.check_worker_deployment()
+
+    def test_job_permissions_override_or_replace_caller_defaults(self):
+        import yaml
+
+        caller = self.temp / marshal.WORKER_CALLER
+        caller.parent.mkdir(parents=True)
+        workflow = yaml.load(
+            (ROOT / marshal.WORKER_CALLER).read_bytes(), Loader=yaml.BaseLoader
+        )
+        permissions = workflow.pop("permissions")
+        job = workflow["jobs"]["review"]
+        for empty in (False, True):
+            if empty:
+                workflow["permissions"] = permissions
+            job["permissions"] = {} if empty else permissions
+            data = yaml.safe_dump(workflow).encode()
+            caller.write_bytes(data)
+            with (
+                patch.object(marshal, "ROOT", self.temp),
+                patch.object(
+                    marshal, "WORKER_CALLER_SHA256", hashlib.sha256(data).hexdigest()
+                ),
+            ):
+                if empty:
+                    with self.assertRaisesRegex(marshal.Hold, "permissions"):
+                        marshal.verify_worker_contract(self.candidate)
+                else:
+                    marshal.verify_worker_contract(self.candidate)
 
     def test_job_permissions_cannot_exceed_installed_caller(self):
         elevated = self.candidate.replace(

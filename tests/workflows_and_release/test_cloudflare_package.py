@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -63,20 +64,16 @@ class CloudflarePackageTests(unittest.TestCase):
                 shutil.copy(script, scripts)
             for name, body in {
                 "python3": 'exec "$TEST_PYTHON" "$@"',
-                "gh": """
+                "gh": r"""
 case "$2" in
   */git/ref/tags/v6-stable) cat "$HOME/ref" ;;
   */git/tags/*) cat "$HOME/tag" ;;
+  */contents/*/review-sensei-v6.yml\?ref=*) cat "$HOME/workflow" ;;
+  */contents/*/v6-setup-contract.json\?ref=*) cat "$HOME/contract" ;;
   *) exit 1 ;;
 esac
 """,
-                "git": """
-case "$4" in
-  *:*/review-sensei-v6.yml) cat "$HOME/workflow" ;;
-  *:*/v6-setup-contract.json) cat "$HOME/contract" ;;
-  *) exit 1 ;;
-esac
-""",
+                "git": "exit 1",
                 "wrangler": 'echo "$@" >> "$HOME/invocations"',
             }.items():
                 executable = tools / name
@@ -103,17 +100,36 @@ esac
                 b"      repository_id:", b"      unsupported:", 1
             )
             self.assertNotEqual(workflow, incompatible)
+
+            def store_file(name, path, data):
+                (root / name).write_text(
+                    json.dumps(
+                        {
+                            "type": "file",
+                            "path": path,
+                            "size": len(data),
+                            "sha": hashlib.sha1(
+                                f"blob {len(data)}\0".encode() + data
+                            ).hexdigest(),
+                            "content": base64.b64encode(data).decode(),
+                            "encoding": "base64",
+                        }
+                    )
+                )
+
             marker = root / "invocations"
             for candidate in (incompatible, workflow):
-                (root / "workflow").write_bytes(candidate)
-                (root / "contract").write_text(
+                store_file("workflow", path, candidate)
+                store_file(
+                    "contract",
+                    "packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json",
                     json.dumps(
                         {
                             "workflow_path": path,
                             "stable_installation": "exact-published-python-pair/v1",
                             "workflow_sha256": hashlib.sha256(candidate).hexdigest(),
                         }
-                    )
+                    ).encode(),
                 )
                 result = subprocess.run(
                     ["npm", "run", "deploy"],

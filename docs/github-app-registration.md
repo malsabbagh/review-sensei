@@ -230,6 +230,13 @@ setup PR. Add the secret manually when enabling cloud mode.
 | `installation_repositories.added` | Inspect only added repositories | At most one deterministic stable setup PR per repository |
 | removed/deleted/suspended/unsupported | Do not reconcile setup | No setup write |
 
+In receipt mode, only the authenticated selection from the original
+installation event can create a proposal. Permission updates and repository
+additions can recognize an existing proposal. After granting permissions,
+redeliver the original signed installation event for the selected repositories.
+Enrolled proposals start in draft even when stable admission is enabled.
+Check the promoted release against the enrollment pin before marking one ready.
+
 The Worker creates a branch from the default branch head and proposes only
 the generated paths. An empty repository needs a first commit before setup.
 Setup never fetches the release channel. Runtime authorization checks GitHub's

@@ -26,6 +26,7 @@ starter does not establish that prior writers have drained. Require verified enr
 replacement and a manual cutover for other legacy callers.
 Hold caller replacements while stable admission is disabled. In optional
 receipt mode, only a verified installation selection can propose setup.
+The proposal stays in draft pending operator confirmation of the release pin.
 Keep existing source and stable callers installed. Leave custom callers and
 runner choices for manual migration. Release CI owns compatibility, signed
 promotion and package qualification. The standalone migration CLI keeps its
