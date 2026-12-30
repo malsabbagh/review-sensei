@@ -72,7 +72,9 @@ and concurrent workflow revisions on both channels.
 
 Use the Worker package deployment command to check the bundled caller
 against the current signed stable workflow before publishing the Worker.
-Preserve production bindings and operator holds. Before rotating an explicit
+Preserve production bindings and operator holds. Review historical v4 and
+v5 revisions and configure withdrawals before deploying. Hold rollout if
+the trusted revision history is incomplete. Before rotating an explicit
 enrollment pin, block new acquisitions with `V6_ROLLBACK_REPOSITORIES` and
 drain all affected leases through reconciliation under the original pin.
 See the [operator procedure](../../deploy/cloudflare/README.md). Verify a new setup PR

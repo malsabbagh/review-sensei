@@ -682,7 +682,11 @@ def require_compatible_caller(candidate, inputs, secrets, permissions):
         ):
             raise Hold("stable candidate exceeds Worker caller permissions")
     for section, supplied in (("inputs", inputs), ("secrets", secrets)):
-        declared = contract[section]
+        declared = contract.get(section, {})
+        if not isinstance(declared, dict) or any(
+            not isinstance(spec, dict) for spec in declared.values()
+        ):
+            raise Hold("invalid stable workflow_call declaration")
         required = {
             key
             for key, spec in declared.items()

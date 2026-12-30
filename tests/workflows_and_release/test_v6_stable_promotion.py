@@ -535,6 +535,23 @@ class StablePromotionTests(unittest.TestCase):
         with self.assertRaisesRegex(marshal.Hold, "incompatible"):
             marshal.check_worker_deployment()
 
+    def test_missing_or_malformed_callable_sections_hold_promotion(self):
+        import yaml
+
+        for section in ("inputs", "secrets"):
+            for invalid in (None, [], "invalid", {"example": "invalid"}):
+                with self.subTest(section=section, invalid=invalid):
+                    candidate = yaml.load(self.candidate, Loader=yaml.BaseLoader)
+                    contract = candidate["on"]["workflow_call"]
+                    if invalid is None:
+                        del contract[section]
+                    else:
+                        contract[section] = invalid
+                    with self.assertRaises(marshal.Hold):
+                        marshal.verify_worker_contract(
+                            yaml.safe_dump(candidate).encode()
+                        )
+
     def test_job_permissions_override_or_replace_caller_defaults(self):
         import yaml
 

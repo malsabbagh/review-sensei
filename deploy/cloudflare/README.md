@@ -122,6 +122,17 @@ A hold defers managed caller replacements. New repositories still receive a stab
 When stable admission is off or unset, both ordinary and enrolled setup
 open a draft. Enable admission and mark the proposal ready manually.
 
+If GitHub rejects a draft, the Worker logs `held_draft_creation_rejected`
+with the delivery ID and keeps the setup branch for recovery. It never
+retries as a ready PR. Check [draft availability](https://docs.github.com/en/rest/pulls/pulls)
+and App permissions. After correcting access, redeliver the original event.
+If drafts are unavailable, keep the branch unmerged. Verify the App author,
+unchanged default-branch parent, generated files and stable admission.
+For enrollment, also confirm the promoted release, activate the receipt,
+fence the legacy writer, settle outstanding writes and wait for token drain.
+Only then may a maintainer manually open a PR from that verified branch.
+If the parent or generated files have changed, stop for manual reconciliation.
+
 Explicit `V6_WORKFLOW_REF` and `V6_PILOT_WORKFLOW_REF` values use the full
 workflow path followed by `@refs/tags/<tag>` or an exact 40-hex commit pin.
 Branch refs such as `@refs/heads/main` are unsupported. Configure a trusted
@@ -137,6 +148,14 @@ The broker and coordinator use the verified GitHub Actions OIDC workflow ref
 and SHA for the run. A promoted tag can point to a newer commit while an
 older run finishes. Explicit commit pins and enrollment restrictions still
 apply. See [ADR 0176](../../docs/adr/0176-stable-setup-and-oidc.md).
+
+Before deploying this policy, review the release history for both accepted
+legacy channels. A rerun of an older v4 or v5 job can obtain fresh signed
+claims even if the channel has moved. Identify any revisions no longer
+trusted for fresh exchanges and configure their withdrawal before rollout.
+If the history is incomplete or the retirement decision is pending, hold
+deployment. Repeat this review before retiring a release. Tag movement
+alone never withdraws authority.
 
 To withdraw specific legacy workflow revisions, set the dashboard variable
 `REVOKED_LEGACY_WORKFLOW_SHAS` to comma-separated full 40-hex workflow SHAs.

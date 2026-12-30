@@ -684,14 +684,16 @@ export class GitHubSetupService {
       if (!hasSetupPermissions(token.permissions)) {
         throw new GitHubSetupError("GitHub App installation lacks setup permissions");
       }
-      results.push(
-        await this.ensureSetupPullRequest(
-          repository,
-          token.token,
-          setupFiles,
-          onboarding === null ? undefined : { policy: onboarding, delivery },
-        ),
+      const result = await this.ensureSetupPullRequest(
+        repository,
+        token.token,
+        setupFiles,
+        onboarding === null ? undefined : { policy: onboarding, delivery },
       );
+      if (result.status === "held_draft_creation_rejected") {
+        console.info("github_setup_held", { delivery_id: delivery.deliveryId, reason: result.status });
+      }
+      results.push(result);
     }
     return results;
   }
@@ -778,15 +780,15 @@ export class GitHubSetupService {
       }
       // Respect open and closed proposals on either channel. A legacy branch
       // left behind before PR creation can stay untouched during stable setup.
-      const prior = await this.earlierInstallationPullRequest(repository, installationToken, installBranch) ??
-        await this.earlierInstallationPullRequest(repository, installationToken, legacyBranch);
+      const prior = await this.earlierInstallationPullRequest(repository, installationToken, installBranch, baseBranch) ??
+        await this.earlierInstallationPullRequest(repository, installationToken, legacyBranch, baseBranch);
       if (prior !== null) return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
 
       // In receipt mode only the attested installation selection may
       // reserve the setup branch. An ordinary continuation cannot prove
       // whether an installation delivery is concurrently creating it.
       if (selection === undefined) return { repository, status: "skipped_v6_enrollment_required" };
-      const competing = await this.scanCompetingSetupPullRequests(repository, installationToken, installBranch, id);
+      const competing = await this.scanCompetingSetupPullRequests(repository, installationToken, installBranch, id, baseBranch, true);
       if (competing === "competing") {
         return { repository, status: "skipped_unknown_setup" };
       }
@@ -900,6 +902,7 @@ export class GitHubSetupService {
       repository,
       installationToken,
       branch,
+      baseBranch,
     );
     if (existingAfterBranch !== null) {
       return {
@@ -944,6 +947,7 @@ export class GitHubSetupService {
         repository,
         installationToken,
         branch,
+        baseBranch,
       );
       if (existingAfterCreate !== null) {
         return {
@@ -952,6 +956,11 @@ export class GitHubSetupService {
           pull_request_number: existingAfterCreate,
         };
       }
+    }
+    // A plan or policy can reject draft creation. Never silently publish
+    // a ready PR. Leave the verified branch available for operator recovery.
+    if (holds.length && [400, 403, 422].includes(response.status)) {
+      return { repository, status: "held_draft_creation_rejected" };
     }
     const pullRequest = jsonObject(
       requireSuccessful(response),
@@ -1217,7 +1226,8 @@ export class GitHubSetupService {
     token: string,
     branch: string,
     repositoryId: number | undefined,
-    baseBranch?: string,
+    baseBranch: string,
+    enrollment = false,
   ): Promise<"none" | "competing" | "incomplete" | number> {
     for (let page = 1; page <= MAX_OPEN_SETUP_SCAN_PAGES; page += 1) {
       const response = await this.request(
@@ -1234,19 +1244,19 @@ export class GitHubSetupService {
           return "incomplete";
         }
         if (!/^review-sensei\/setup(?:-|$)/.test(item.head.ref)) continue;
-        if (baseBranch) {
+        if (!enrollment) {
           // PRs follow their target branch as it advances. Receipt branches
           // encode the installation, so check their actual target as well.
           const receipt = /^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref);
           if (!receipt && !/^review-sensei\/setup-v[345]-[a-f0-9]{12}-/.test(item.head.ref)) continue;
-          if (!isObject(item.base) || typeof item.base.ref !== "string" || !item.base.ref) return "incomplete";
-          if (item.base.ref !== baseBranch) continue;
         }
+        if (!isObject(item.base) || typeof item.base.ref !== "string" || !item.base.ref) return "incomplete";
+        if (item.base.ref !== baseBranch) continue;
         if (repositoryId === undefined || !isObject(item.head.repo) || !positiveInteger(item.head.repo.id)) {
           return "incomplete";
         }
         if (item.head.repo.id === repositoryId && item.head.ref !== branch) {
-          if (baseBranch) return pullRequestNumber(item) ?? "incomplete";
+          if (!enrollment) return pullRequestNumber(item) ?? "incomplete";
           return "competing";
         }
       }
@@ -1264,13 +1274,16 @@ export class GitHubSetupService {
     repository: string,
     token: string,
     branch: string,
+    baseBranch: string,
   ): Promise<number | null> {
-    const query = new URLSearchParams({ head: repository.split("/", 1)[0] + ":" + branch, state: "all", per_page: "1" });
+    // A closed proposal records operator intent across default branch changes.
+    // Open proposals must target the current default branch.
+    const query = new URLSearchParams({ head: repository.split("/", 1)[0] + ":" + branch, state: "closed", per_page: "1" });
     const data = requireSuccessful(await this.request(
       "GET", `/repos/${repositoryPath(repository)}/pulls?${query.toString()}`, token,
     ));
     if (!Array.isArray(data)) throw new GitHubSetupError("github_setup_history_unavailable");
-    if (data.length === 0) return null;
+    if (data.length === 0) return this.existingPullRequest(repository, token, branch, baseBranch);
     const number = pullRequestNumber(data[0]);
     if (number === null) throw new GitHubSetupError("github_setup_history_unavailable");
     return number;
@@ -1280,10 +1293,12 @@ export class GitHubSetupService {
     repository: string,
     token: string,
     branch: string,
+    baseBranch: string,
   ): Promise<number | null> {
     const owner = repository.split("/", 1)[0];
     const query = new URLSearchParams({
       head: `${owner}:${branch}`,
+      base: baseBranch,
       state: "open",
     });
     const response = await this.request(

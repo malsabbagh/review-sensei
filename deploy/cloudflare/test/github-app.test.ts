@@ -202,7 +202,7 @@ class FakeGitHub {
         hasNextPage: this.setupHistoryTruncated,
       };
     }
-    if (method === "GET" && path.includes("state=all&per_page=1")) {
+    if (method === "GET" && path.includes("state=closed&per_page=1")) {
       const number = this.earlierInstallationPullRequest;
       return { status: 200, data: number === null ? [] : [{ number }] };
     }
@@ -1050,7 +1050,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       fake.files[SETUP_FILE_PATHS[0]] = state === "custom caller" ? "name: Customer-owned workflow\n" : null;
       fake.setupHistoryTruncated = state === "truncated";
       fake.setupHistory = state !== "competing PR" ? [] : [{
-        state: "open",
+        state: "open", base: { ref: "main" },
         head: { ref: "review-sensei/setup-v5-000000000000-v5", repo: { id: 101 } },
       }];
       expect(await new GitHubSetupService(runtime, fake).process(initial)).toEqual([
@@ -1102,7 +1102,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       fake.setupHistoryPages.set(2, {
         data: [
           ordinaryPr(101),
-          { state: "open", head: { ref: "review-sensei/setup-v5-000000000000-v5", repo: { id: 101 } } },
+          { state: "open", base: { ref: "main" }, head: { ref: "review-sensei/setup-v5-000000000000-v5", repo: { id: 101 } } },
         ],
         hasNextPage: false,
       });
@@ -1235,7 +1235,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     const branch = "review-sensei/setup-v6-2468" + suffix;
     const request = fake.request.bind(fake);
     fake.request = async (method, path, token, data) => {
-      if (path.includes("state=all")) {
+      if (path.includes("state=closed")) {
         fake.earlierInstallationPullRequest =
           new URL(path, "https://api.github.com").searchParams.get("head") === "acme:" + branch ? 42 : null;
       }
@@ -1274,7 +1274,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       { repository: "acme/widgets", status: "skipped_pull_request_exists", pull_request_number: 42 },
     ]);
     expect(mutationRequests(fake)).toEqual([]);
-    expect(fake.requests[1]?.path).toContain("state=all");
+    expect(fake.requests[1]?.path).toContain("state=closed");
   });
 
   it("retries past a legacy branch without overwriting it and respects prior legacy PRs", async () => {
@@ -1286,7 +1286,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       fake.branchFiles[SETUP_FILE_PATHS[0]] = buildV6SetupFiles("v6")[0].content;
       fake.request = async (method, path, token, data) => {
         fake.branchExists = path.endsWith("/branches/" + encodeURIComponent(legacy));
-        if (path.includes("state=all")) {
+        if (path.includes("state=closed")) {
           fake.earlierInstallationPullRequest = hasPriorPr &&
             new URL(path, "https://api.github.com").searchParams.get("head") === "acme:" + legacy ? 29 : null;
         }
@@ -1302,6 +1302,50 @@ describe("v6 onboarding for post-cutover installation events", () => {
         expect(fake.requests.find(r => r.path.endsWith("/pulls"))?.body?.head).toBe(legacy + "-stable");
         expect(JSON.stringify(mutationRequests(fake))).toContain("review-sensei-v6.yml@v6-stable");
       }
+    }
+  });
+
+  it.each(["", "-stable"])("enrollment ignores an open proposal against a former default branch (%s)", async suffix => {
+    const { runtime, initial } = await verifiedSetup();
+    const fake = new FakeGitHub();
+    const branch = "review-sensei/setup-v6-2468" + suffix;
+    const prior = { number: 19, state: "open", base: { ref: "old-main" }, head: { ref: branch, repo: { id: 101 } } };
+    fake.setupHistory = [prior];
+    const request = fake.request.bind(fake);
+    fake.request = async (method, path, token, data) => {
+      const query = new URL(path, "https://api.github.com").searchParams;
+      if (query.get("head") === "acme:" + branch && query.get("state") !== "closed") {
+        return { status: 200, data: query.get("base") === "main" ? [] : [prior] };
+      }
+      return request(method, path, token, data);
+    };
+    expect(await new GitHubSetupService(runtime, fake).process(initial)).toMatchObject([{ status: "created" }]);
+    expect(fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"))?.body)
+      .toMatchObject({ base: "main", draft: true });
+  });
+
+  it.each([400, 403, 422])("holds a rejected draft without retrying as ready (%s)", async status => {
+    const { runtime, initial } = await verifiedSetup();
+    const fake = new FakeGitHub();
+    const request = fake.request.bind(fake);
+    const log = vi.spyOn(console, "info").mockImplementation(() => {});
+    const attempts: unknown[] = [];
+    fake.request = async (method, path, token, data) => {
+      if (method === "POST" && path.endsWith("/pulls")) {
+        attempts.push(data);
+        return { status, data: { message: "draft unavailable" } };
+      }
+      return request(method, path, token, data);
+    };
+    try {
+      expect(await new GitHubSetupService(runtime, fake).process(initial))
+        .toMatchObject([{ status: "held_draft_creation_rejected" }]);
+      expect(log).toHaveBeenCalledWith("github_setup_held", {
+        delivery_id: initial.deliveryId, reason: "held_draft_creation_rejected",
+      });
+      expect(attempts).toEqual([expect.objectContaining({ draft: true })]);
+    } finally {
+      log.mockRestore();
     }
   });
 
