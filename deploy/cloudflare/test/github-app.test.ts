@@ -183,7 +183,7 @@ class FakeGitHub {
       };
     }
     if (method === "GET" && path.includes("/pulls?state=open&per_page=100&page=")) {
-      const pageMatch = /&page=(\d+)$/.exec(path);
+      const pageMatch = /&page=(\d+)&base=/.exec(path);
       const page = pageMatch ? Number(pageMatch[1]) : 1;
       const customPage = this.setupHistoryPages.get(page);
       if (customPage !== undefined) {
@@ -992,6 +992,18 @@ describe("setup repository reconciliation", () => {
       expect(mutationRequests(fake)).toEqual([]);
     },
   );
+
+  it("bounds ordinary setup scans to the default base and holds an incomplete result", async () => {
+    const fake = new FakeGitHub();
+    fake.setupHistoryTruncated = true;
+    expect(await serviceWith(fake).process(delivery())).toMatchObject([
+      { status: "skipped_open_pull_requests_incomplete" },
+    ]);
+    const scans = fake.requests.filter(r => r.path.includes("/pulls?state=open"));
+    expect(scans).toHaveLength(5);
+    expect(scans.every(r => new URL(r.path, "https://api.github.com").searchParams.get("base") === "main")).toBe(true);
+    expect(mutationRequests(fake)).toEqual([]);
+  });
 
   it.each([true, false])("respects a closed ordinary draft on redelivery (branch retained: %s)", async retained => {
     const fake = new FakeGitHub();

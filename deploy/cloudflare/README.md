@@ -366,6 +366,13 @@ The legacy catalog contains the union of byte-exact released pre-marker and
 setup-v2 Worker/Python artifacts. Current-v3 recognition is byte-exact for any
 valid public workflow SHA so v3 clients can migrate. The Worker recognizes exact released
 legacy callers. A caller with a custom runner needs manual migration.
+Setup checks up to five pages of 100 open PRs targeting the default branch.
+If `skipped_open_pull_requests_incomplete` persists, pause setup and check
+the full proposal history with a maintainer. Reconcile prior proposals
+and confirm there is no existing caller or outstanding writer before using
+[manual stable setup](../../docs/installation.md#manual-setup-for-a-complex-v6-caller).
+Do not bypass verified enrollment for an existing installation.
+
 Ordinary setup uses one create-only branch per repository and installation,
 `review-sensei/setup-v5-install-<installation>-v6-stable`. Only the delivery
 that creates this ref may open a PR. An existing matching branch without

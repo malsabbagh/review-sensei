@@ -1216,7 +1216,7 @@ export class GitHubSetupService {
     for (let page = 1; page <= MAX_OPEN_SETUP_SCAN_PAGES; page += 1) {
       const response = await this.request(
         "GET",
-        `/repos/${repositoryPath(repository)}/pulls?state=open&per_page=${OPEN_SETUP_SCAN_PAGE_SIZE}&page=${page}`,
+        `/repos/${repositoryPath(repository)}/pulls?state=open&per_page=${OPEN_SETUP_SCAN_PAGE_SIZE}&page=${page}&base=${encodeURIComponent(baseBranch)}`,
         token,
       );
       const data = requireSuccessful(response);

@@ -496,6 +496,22 @@ class StablePromotionTests(unittest.TestCase):
         self.assertEqual(self.process.call_count, 1)
         self.signer.assert_not_called()
 
+    def test_public_upgrade_compares_effective_optional_defaults(self):
+        for kind, implicit, changed in (
+            ("string", "''", "different"),
+            ("number", "0.0", "1"),
+            ("boolean", "false", "true"),
+        ):
+            with self.subTest(kind=kind):
+                old = f"on:\n  workflow_call:\n    inputs:\n      option:\n        type: {kind}\n".encode()
+                equivalent = old + f"        default: {implicit}\n".encode()
+                other = old + f"        default: {changed}\n".encode()
+                marshal.verify_public_upgrade(old, equivalent)
+                marshal.verify_public_upgrade(equivalent, old)
+                for before, after in ((old, other), (other, old), (other, equivalent)):
+                    with self.assertRaisesRegex(marshal.Hold, "default"):
+                        marshal.verify_public_upgrade(before, after)
+
     def test_public_upgrade_allows_additions_but_retains_old_callers(self):
         previous = b"on:\n  workflow_call:\n    inputs:\n      mode:\n        type: boolean\n    secrets:\n      KEY:\n        required: false\n    outputs:\n      url:\n        value: ok\n"
         extended = previous.replace(

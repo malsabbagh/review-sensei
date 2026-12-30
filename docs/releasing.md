@@ -692,7 +692,12 @@ checkout with the full prior commit in ROLLBACK_SOURCE. Use the current
 shipped caller inventory, including callers installed after that release.
 This command checks only the bundled caller and the interfaces recorded in
 SHIPPED_CALLERS. It cannot discover deployed callers. Before restoration,
-reconcile release records with active installations. Separately verify
+reconcile release records with active installations. For every installed
+caller, including those matching an inventory entry, record all consumed
+workflow outputs and verify their names and expected values against the
+exact rollback target. The inventory does not check output consumption.
+Keep admission held for any missing, changed or unverified output.
+Separately verify
 every unlisted or customized caller against the exact rollback workflow,
 including all supplied inputs, secrets and effective permissions. Record
 the inventory and results with the rollback decision. If an installation
@@ -1258,7 +1263,9 @@ the signed release workflow inputs and secrets. Preserve each shipped
 interface in `SHIPPED_CALLERS` when the Worker fixture changes. For
 every forward promotion, preflight reads the workflow at the signed source
 bound to the current tag lease. It rejects removed inputs, secrets and
-outputs, input type changes and new requirements. Initial publication has
+outputs, changes to inherited optional input defaults or types, and new
+requirements. Migrate callers and record a compatibility decision before
+changing a default on this channel. Initial publication has
 no predecessor. Review effective permission changes separately. Record
 the minimal and full public interfaces for manual and migration callers
 in the protected inventory before shipping changes. The v0.9.11 entries

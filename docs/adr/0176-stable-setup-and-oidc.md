@@ -56,7 +56,7 @@ An orphaned legacy source ref cannot block the independent stable ref. A stale
 stable ref stays held for operator recovery. Never move it automatically.
 
 This decision amends [ADR 0148](0148-v6-stable-release-channel.md) to allow
-draft staging before first activation. Keep stable admission disabled and
+draft staging after the first signed promotion and before general activation. Keep stable admission disabled and
 proposals in draft until both post-promotion canaries pass against the
 promoted revision. Only then enable admission and mark proposals ready.
 A successful deployment preflight alone does not authorize activation.

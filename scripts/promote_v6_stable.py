@@ -765,6 +765,28 @@ def check_worker_deployment():
     return source
 
 
+def effective_default(spec):
+    # GitHub workflow_call inputs have typed defaults even when omitted.
+    implicit = {"string": "", "boolean": "false", "number": "0"}
+    kind = spec["type"]
+    value = spec.get("default", implicit[kind])
+    if not isinstance(value, str):
+        raise Hold("invalid public stable default")
+    if kind == "boolean":
+        return value.lower()
+    if kind == "number":
+        from decimal import Decimal, InvalidOperation
+
+        try:
+            result = Decimal(value)
+        except InvalidOperation:
+            raise Hold("invalid public stable numeric default") from None
+        if not result.is_finite():
+            raise Hold("invalid public stable numeric default")
+        return result
+    return value
+
+
 def verify_public_upgrade(previous: bytes, candidate: bytes):
     """Retain the callable surface of the signed source under the promotion lease."""
     import yaml
@@ -796,6 +818,13 @@ def verify_public_upgrade(previous: bytes, candidate: bytes):
                 raise Hold("newly required public stable parameter")
             if section == "inputs" and key in before and spec["type"] != prior["type"]:
                 raise Hold("changed public stable input type")
+            if (
+                section == "inputs"
+                and key in before
+                and prior.get("required", "false").lower() != "true"
+                and effective_default(prior) != effective_default(spec)
+            ):
+                raise Hold("changed public stable input default")
 
 
 def preflight(plan, directory):
