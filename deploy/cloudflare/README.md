@@ -127,13 +127,18 @@ the legacy broker. `v6-stable` is always admitted in standard GA mode
 ordinary repositories receive a ready `@v6-stable` proposal whenever the
 coordinator admits ordinary `@v6-stable` runs for that repository, and a
 draft otherwise (including conflicting explicit workflow pins, unset or
-non-`v6` `V6_WORKFLOW_TAG`, or `V6_PILOT_REPOSITORIES` restrictions).
-Verified enrollment proposals remain in draft pending operator
-confirmation of the release pin. Deploying this Worker immediately
-activates ordinary `@v6-stable` admission even if `V6_STABLE_ENABLED=false`
-was previously set: verify both post-promotion canaries on the prior
-Worker and migrate any intentional stable hold to `V6_ROLLBACK_REPOSITORIES`,
-`REVOKED_V6_WORKFLOW_SHAS`, or `BROKER_ADMISSION_MODE` before upgrading.
+non-`v6` `V6_WORKFLOW_TAG`, `V6_PILOT_REPOSITORIES`, or
+`V6_ROLLBACK_REPOSITORIES` holds). Verified enrollment proposals remain in
+draft pending operator confirmation of the release pin. Deploying this
+Worker immediately activates both ordinary and receipt-enrolled `@v6-stable`
+admission even if `V6_STABLE_ENABLED=false` was previously set: verify both
+post-promotion canaries on the prior Worker before upgrading. The remaining
+controls have distinct scopes (not interchangeable):
+`V6_ROLLBACK_REPOSITORIES` blocks only new acquisitions for listed
+repositories (not future installs or settlement), `REVOKED_V6_WORKFLOW_SHAS`
+withdraws only listed revisions, and `BROKER_ADMISSION_MODE` applies a
+global Worker hold. If you need a blanket hold, verify
+`BROKER_ADMISSION_MODE` or defer deployment.
 
 If GitHub rejects a draft, the Worker logs `held_draft_creation_rejected`
 with the delivery ID and keeps the setup branch for recovery. It never

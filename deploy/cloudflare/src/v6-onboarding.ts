@@ -41,6 +41,9 @@ export function stableV6Enabled(env: WorkerEnv): boolean {
 
 /** Whether the coordinator admits ordinary @v6-stable runs for this repository. */
 export function ordinaryStableAdmitted(env: WorkerEnv, repository?: string): boolean {
+  if (repository && v6RollbackRepositories(env).has(repository.toLowerCase())) {
+    return false;
+  }
   const enabledRepos = v6EnabledRepositories(env);
   if (enabledRepos.size > 0 && (!repository || !enabledRepos.has(repository.toLowerCase()))) {
     return false;

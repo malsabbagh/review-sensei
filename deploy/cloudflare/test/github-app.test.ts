@@ -2029,6 +2029,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     { label: "non-v6 V6_WORKFLOW_TAG", settings: { V6_WORKFLOW_TAG: "v6-pilot" }, draft: true },
     { label: "pilot-only other repo", settings: { V6_PILOT_REPOSITORIES: "other/repo" }, draft: true },
     { label: "pilot-only matching repo without explicit stable ref", settings: { V6_PILOT_REPOSITORIES: "acme/widgets" }, draft: true },
+    { label: "rollback hold on target repo", settings: { V6_ROLLBACK_REPOSITORIES: "acme/widgets" }, draft: true },
     {
       label: "pilot-only other repo with explicit stable ref",
       settings: {

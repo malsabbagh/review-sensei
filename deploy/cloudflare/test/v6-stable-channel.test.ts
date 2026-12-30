@@ -44,6 +44,9 @@ describe("stable channel rollout controls", () => {
     expect(ordinaryStableAdmitted({
       ...mode, V6_PILOT_REPOSITORIES: "other/repo", V6_WORKFLOW_REF: STABLE_WORKFLOW_REF,
     }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_ROLLBACK_REPOSITORIES: "acme/widgets" }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_PILOT_ROLLBACK_REPOSITORIES: "acme/widgets" }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_ROLLBACK_REPOSITORIES: "other/repo" }, "acme/widgets")).toBe(true);
   });
 
   it("rejects reused slugs, moved paths, non-release refs, and policy overrides", () => {

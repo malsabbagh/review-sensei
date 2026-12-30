@@ -1287,14 +1287,19 @@ The Worker qualification flag is deliberately not enabled by this change.
 `V6_STABLE_QUALIFICATION_ENABLED=true` admits immutable `vX.Y.Z` release
 candidates in the fixed public canary. Because this Worker removes
 `V6_STABLE_ENABLED`, deploying it in standard GA mode (`V6_WORKFLOW_TAG=v6`
-without pilot, pin, or enrollment overrides) immediately activates ordinary
-`@v6-stable` admission even if `V6_STABLE_ENABLED=false` was previously set
-in production. Before deploying this Worker, run and verify **both**
-exact-head post-promotion canaries (clean `APPROVED` and required-fix
-`CHANGES_REQUESTED`) via `@v6-stable` while the previous Worker's
-canary-only path is still active, and migrate any intentional stable hold
-to `V6_ROLLBACK_REPOSITORIES`, `REVOKED_V6_WORKFLOW_SHAS`, or
-`BROKER_ADMISSION_MODE` (verifying the migrated hold before upgrading).
+without pilot, pin, or enrollment overrides) immediately activates both
+ordinary and receipt-enrolled `@v6-stable` admission even if
+`V6_STABLE_ENABLED=false` was previously set in production. Before deploying
+this Worker, run and verify **both** exact-head post-promotion canaries
+(clean `APPROVED` and required-fix `CHANGES_REQUESTED`) via `@v6-stable`
+while the previous Worker's canary-only path is still active. The remaining
+controls are not interchangeable with the removed stable-wide flag:
+`V6_ROLLBACK_REPOSITORIES` blocks only new lease acquisitions for listed
+repositories (it does not cover future installs or stop settlement);
+`REVOKED_V6_WORKFLOW_SHAS` withdraws only listed workflow revisions across
+v6 paths (including settlement); and `BROKER_ADMISSION_MODE` provides a
+global Worker hold. If you still need a blanket hold, verify
+`BROKER_ADMISSION_MODE` or defer deployment.
 The App always proposes `@v6-stable` for new installations. Release
 qualification owns the stable workflow contract. Only the protected release
 operator should enable flags or move a signed channel ref.
