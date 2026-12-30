@@ -1018,7 +1018,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       expect(workflow).toContain("malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6");
       expect(workflow).toContain("# ReviewSensei v6 installation ID: " + installationId);
       expect(fake.requests.find(({ path, method }) => method === "POST" && path.endsWith("/pulls"))?.body)
-        .toMatchObject({ head: "review-sensei/setup-v6-" + installationId + "-stable-" + BASE_SHA });
+        .toMatchObject({ head: "review-sensei/setup-v6-" + installationId + "-stable" });
     }
   });
 
@@ -1252,7 +1252,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
   });
 
-  it.each(["", "-stable", "-stable-" + "a".repeat(40)])("ignores a receipt PR targeting a former default branch (%s)", async suffix => {
+  it.each(["", "-stable"])("ignores a receipt PR targeting a former default branch (%s)", async suffix => {
     const fake = new FakeGitHub();
     fake.setupHistory = [{
       number: 17, base: { ref: "old-main" },
@@ -1298,8 +1298,8 @@ describe("v6 onboarding for post-cutover installation events", () => {
         expect(mutationRequests(fake)).toEqual([]);
       } else {
         expect(result).toMatchObject([{ status: "created" }]);
-        expect(fake.requests.find(r => r.path.endsWith("/git/refs"))?.body?.ref).toBe("refs/heads/" + legacy + "-stable-" + BASE_SHA);
-        expect(fake.requests.find(r => r.path.endsWith("/pulls"))?.body?.head).toBe(legacy + "-stable-" + BASE_SHA);
+        expect(fake.requests.find(r => r.path.endsWith("/git/refs"))?.body?.ref).toBe("refs/heads/" + legacy + "-stable");
+        expect(fake.requests.find(r => r.path.endsWith("/pulls"))?.body?.head).toBe(legacy + "-stable");
         expect(JSON.stringify(mutationRequests(fake))).toContain("review-sensei-v6.yml@v6-stable");
       }
     }
@@ -1324,32 +1324,53 @@ describe("v6 onboarding for post-cutover installation events", () => {
       .toMatchObject({ base: "main", draft: true });
   });
 
-  it.each([false, true])("reserves a new immutable base after an interrupted enrollment, former PR=%s", async former => {
+  it("serializes two enrollment deliveries across a default branch advance", async () => {
     const { runtime, initial } = await verifiedSetup();
     const fake = new FakeGitHub();
-    const stem = "review-sensei/setup-v6-2468-stable";
-    const old = stem + "-" + "e".repeat(40);
+    const service = new GitHubSetupService(runtime, fake);
     const request = fake.request.bind(fake);
-    const previous = { number: 19, state: "open", base: { ref: "old-main" }, head: { ref: old, repo: { id: 101 } } };
-    if (former) fake.setupHistory = [previous];
+    let advanced = false;
     fake.request = async (method, path, token, data) => {
-      if (path.endsWith("/branches/" + encodeURIComponent(old)) ||
-          path.endsWith("/branches/" + encodeURIComponent(stem))) {
-        return { status: 200, data: { commit: { parents: [{ sha: "e".repeat(40) }] } } };
+      if (advanced && path.endsWith("/git/ref/heads/main")) {
+        return { status: 200, data: { object: { sha: "e".repeat(40) } } };
+      }
+      if (method === "POST" && path.endsWith("/git/refs") && !advanced) {
+        const response = await request(method, path, token, data);
+        advanced = true;
+        fake.branchExists = true;
+        // First ref exists but its PR does not. The second run reads a new
+        // default head and cannot reuse the original parent or reserve another ref.
+        expect(await service.process(initial)).toMatchObject([{ status: "held_enrollment_branch_conflict" }]);
+        return response;
       }
       return request(method, path, token, data);
     };
-    const service = new GitHubSetupService(runtime, fake);
     expect(await service.process(initial)).toMatchObject([{ status: "created" }]);
-    const refs = mutationRequests(fake).filter(r => r.path.includes("/git/refs"));
-    expect(refs).toHaveLength(1);
-    expect(refs[0]).toMatchObject({ method: "POST", body: { ref: "refs/heads/" + stem + "-" + BASE_SHA } });
-    expect(fake.requests.find(r => r.path.endsWith("/pulls"))?.body)
-      .toMatchObject({ base: "main", head: stem + "-" + BASE_SHA, draft: true });
-    fake.setupHistory = [{ ...previous, base: { ref: "main" } }];
+    expect(advanced).toBe(true);
+    expect(mutationRequests(fake).filter(r => r.path.endsWith("/git/refs"))).toHaveLength(1);
+    expect(mutationRequests(fake).filter(r => r.path.endsWith("/pulls"))).toHaveLength(1);
     fake.requests.length = 0;
-    expect(await service.process(initial)).toMatchObject([{ status: "skipped_pull_request_exists", pull_request_number: 19 }]);
+    fake.earlierInstallationPullRequest = 42;
+    expect(await service.process(initial)).toMatchObject([{ status: "skipped_pull_request_exists", pull_request_number: 42 }]);
     expect(mutationRequests(fake)).toEqual([]);
+    expect(fake.requests.some(r => r.path.includes("setup-v6-2468-stable&state=closed"))).toBe(true);
+  });
+
+  it("holds an orphaned ref until an operator releases the stale reservation", async () => {
+    const { runtime, initial } = await verifiedSetup();
+    const fake = new FakeGitHub();
+    const service = new GitHubSetupService(runtime, fake);
+    const request = fake.request.bind(fake);
+    fake.branchExists = true;
+    fake.request = async (method, path, token, data) => {
+      if (path.endsWith("/git/ref/heads/main")) return { status: 200, data: { object: { sha: "e".repeat(40) } } };
+      return request(method, path, token, data);
+    };
+    expect(await service.process(initial)).toMatchObject([{ status: "held_enrollment_branch_conflict" }]);
+    expect(mutationRequests(fake)).toEqual([]);
+    fake.branchExists = false;
+    expect(await service.process(initial)).toMatchObject([{ status: "created" }]);
+    expect(fake.requests.find(r => r.path.endsWith("/git/commits"))?.body?.parents).toEqual(["e".repeat(40)]);
   });
 
   it.each([400, 403, 422])("holds a rejected draft without retrying as ready (%s)", async status => {

@@ -132,10 +132,15 @@ For enrollment, also confirm the promoted release, activate the receipt,
 fence the legacy writer, settle outstanding writes and wait for token drain.
 Only then may a maintainer manually open a PR from that verified branch.
 If the parent or generated files have changed, stop for manual reconciliation.
-After a default-branch advance, redelivery reserves a separate enrollment
-branch named `review-sensei/setup-v6-<installation>-stable-<base-sha>`.
-It never force-moves an old ref. Open proposals targeting the current
-default branch still prevent duplicate setup.
+Enrollment uses one create-only branch per installation and repository,
+`review-sensei/setup-v6-<installation>-stable`. A parent mismatch or
+unrecognized branch logs `held_enrollment_branch_conflict`. Pause setup
+and wait for in-flight deliveries to finish. If the branch backs an open
+proposal, reconcile that PR with its owner. A closed proposal blocks
+redelivery even after the default branch advances. For a verified App-owned
+orphan with no PR, a maintainer can archive the branch under a different
+name, resume setup and redeliver the original signed event. Never move an
+unknown or customer-owned branch. The Worker never replaces an existing ref.
 
 Explicit `V6_WORKFLOW_REF` and `V6_PILOT_WORKFLOW_REF` values use the full
 workflow path followed by `@refs/tags/<tag>` or an exact 40-hex commit pin.

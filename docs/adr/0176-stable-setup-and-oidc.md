@@ -48,10 +48,16 @@ runtime pin keeps receipts and v5 writer fences intact. Enrolled stable
 runs require `V6_STABLE_ENABLED=true` and the current stable pin. Ordinary
 installs use no receipt or release pin.
 
-Check PR history for both installation branches. If the earlier Worker
-stopped after creating the branch, leave it untouched and propose stable
-on a separate branch ending in `-stable-<base-sha>`. The full base commit
-keeps retries deterministic without moving an earlier branch.
+Use one create-only stable enrollment branch per repository and installation
+across all default-branch revisions. Respect closed proposals on both channels.
+An orphaned legacy source ref cannot block the independent stable ref. A stale
+stable ref stays held for operator recovery. Never move it automatically.
+
+This decision amends [ADR 0148](0148-v6-stable-release-channel.md) to allow
+draft staging before first activation. Keep stable admission disabled and
+proposals in draft until both post-promotion canaries pass against the
+promoted revision. Only then enable admission and mark proposals ready.
+A successful deployment preflight alone does not authorize activation.
 
 ## Consequences and alternatives
 

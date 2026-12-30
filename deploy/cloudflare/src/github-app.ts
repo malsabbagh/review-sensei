@@ -690,7 +690,7 @@ export class GitHubSetupService {
         setupFiles,
         onboarding === null ? undefined : { policy: onboarding, delivery },
       );
-      if (result.status === "held_draft_creation_rejected") {
+      if (result.status === "held_draft_creation_rejected" || result.status === "held_enrollment_branch_conflict") {
         console.info("github_setup_held", { delivery_id: delivery.deliveryId, reason: result.status });
       }
       results.push(result);
@@ -805,13 +805,8 @@ export class GitHubSetupService {
 
     // Inspect the same immutable base used to create the proposed branch.
     const baseSha = await this.defaultHeadSha(repository, installationToken, baseBranch);
-    // Reserve an independent ref for this immutable base. A draft rejected
-    // on an earlier base (or a PR against a former default) can retain its ref.
-    if (branch !== undefined) {
-      branch += "-" + baseSha;
-      const prior = await this.earlierInstallationPullRequest(repository, installationToken, branch, baseBranch);
-      if (prior !== null) return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
-    }
+    // The installation ref is the create-only reservation across base changes.
+    // Never mint a second ref when an earlier delivery won the race.
     const files = await this.readSetupFiles(repository, installationToken, baseSha);
     const caller = files[SETUP_WORKFLOW_PATH];
     const v6Caller = setupFiles[0];
@@ -885,7 +880,7 @@ export class GitHubSetupService {
       repositoryFiles,
       legacyConfig,
     ))) {
-      return { repository, status: "skipped_branch_conflict" };
+      return { repository, status: installationId === undefined ? "skipped_branch_conflict" : "held_enrollment_branch_conflict" };
     }
     if (!branchAlreadyExists) {
       const created = await this.createBranch(
@@ -903,15 +898,13 @@ export class GitHubSetupService {
         repositoryFiles,
         legacyConfig,
       ))) {
-        return { repository, status: "skipped_branch_conflict" };
+        return { repository, status: installationId === undefined ? "skipped_branch_conflict" : "held_enrollment_branch_conflict" };
       }
     }
-    const existingAfterBranch = await this.existingPullRequest(
-      repository,
-      installationToken,
-      branch,
-      baseBranch,
-    );
+    // Recheck operator decisions after branch reservation as well as before.
+    const existingAfterBranch = installationId === undefined
+      ? await this.existingPullRequest(repository, installationToken, branch, baseBranch)
+      : await this.earlierInstallationPullRequest(repository, installationToken, branch, baseBranch);
     if (existingAfterBranch !== null) {
       return {
         repository,
@@ -1255,7 +1248,7 @@ export class GitHubSetupService {
         if (!enrollment) {
           // PRs follow their target branch as it advances. Receipt branches
           // encode the installation, so check their actual target as well.
-          const receipt = /^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable(?:-[a-f0-9]{40})?)?$/.test(item.head.ref);
+          const receipt = /^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref);
           if (!receipt && !/^review-sensei\/setup-v[345]-[a-f0-9]{12}-/.test(item.head.ref)) continue;
         }
         if (!isObject(item.base) || typeof item.base.ref !== "string" || !item.base.ref) return "incomplete";
@@ -1264,7 +1257,7 @@ export class GitHubSetupService {
           return "incomplete";
         }
         if (item.head.repo.id === repositoryId && item.head.ref !== branch) {
-          if (!enrollment || item.head.ref.startsWith(branch + "-")) return pullRequestNumber(item) ?? "incomplete";
+          if (!enrollment) return pullRequestNumber(item) ?? "incomplete";
           return "competing";
         }
       }
