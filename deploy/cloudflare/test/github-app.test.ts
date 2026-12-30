@@ -61,6 +61,7 @@ function env(): WorkerEnv {
     GITHUB_APP_PRIVATE_KEY: "unused-by-test-adapter",
     GITHUB_APP_WEBHOOK_SECRET: "unused",
     PUBLIC_WORKFLOW_TAG: TAG,
+    V6_WORKFLOW_TAG: "v6",
   } as WorkerEnv;
 }
 
@@ -424,7 +425,7 @@ describe("installation and migration events", () => {
     ["installation_repositories", "added"],
   ])("writes only the stable caller without release lookups on %s.%s", async (event, action) => {
     for (const settings of [
-      {},
+      { V6_WORKFLOW_TAG: undefined },
       { PUBLIC_WORKFLOW_TAG: "bad.lock", V6_WORKFLOW_TAG: "v6" },
       { V6_WORKFLOW_TAG: "v6", V6_STABLE_QUALIFICATION_ENABLED: "true" },
       { V6_WORKFLOW_TAG: "v6" },
@@ -2021,6 +2022,40 @@ describe("v6 onboarding for post-cutover installation events", () => {
     const pull = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
     expect(pull?.body?.draft).toBeUndefined();
     expect(pull?.body?.body).not.toContain("explicit workflow pin");
+  });
+
+  it.each([
+    { label: "unset V6_WORKFLOW_TAG", settings: { V6_WORKFLOW_TAG: undefined }, draft: true },
+    { label: "non-v6 V6_WORKFLOW_TAG", settings: { V6_WORKFLOW_TAG: "v6-pilot" }, draft: true },
+    { label: "pilot-only other repo", settings: { V6_PILOT_REPOSITORIES: "other/repo" }, draft: true },
+    { label: "pilot-only matching repo without explicit stable ref", settings: { V6_PILOT_REPOSITORIES: "acme/widgets" }, draft: true },
+    {
+      label: "pilot-only other repo with explicit stable ref",
+      settings: {
+        V6_PILOT_REPOSITORIES: "other/repo",
+        V6_WORKFLOW_REF: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable",
+      },
+      draft: true,
+    },
+    {
+      label: "pilot-only matching repo with explicit stable ref",
+      settings: {
+        V6_PILOT_REPOSITORIES: "acme/widgets",
+        V6_WORKFLOW_REF: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable",
+      },
+      draft: false,
+    },
+  ])("aligns ordinary setup draft state with coordinator admission ($label)", async ({ settings, draft }) => {
+    const fake = new FakeGitHub();
+    const runtime = { ...env(), ...settings };
+    expect(await new GitHubSetupService(runtime, fake).process(delivery())).toMatchObject([{ status: "created" }]);
+    const pull = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
+    expect(pull?.body?.draft).toBe(draft ? true : undefined);
+    if (draft) {
+      expect(pull?.body?.body).toContain("align Worker workflow admission settings with the stable caller");
+    } else {
+      expect(pull?.body?.body).not.toContain("align Worker workflow admission settings");
+    }
   });
 
   it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"] as const)(

@@ -4,6 +4,7 @@ import {
   STABLE_WORKFLOW_REF,
   explicitWorkflowRef,
   generateOnboardingReceipt,
+  ordinaryStableAdmitted,
   readV6Onboarding,
   setupSelectionStatus,
   type V6Onboarding,
@@ -898,14 +899,20 @@ export class GitHubSetupService {
       return { repository, status: installationId === undefined
         ? "held_setup_branch_conflict" : "held_enrollment_branch_conflict" };
     }
-    // Always propose the same bundled caller. An explicit coordinator pin
-    // can block its use, so flag that conflict before merge without disclosing
-    // the pin or resolving either release. Enrollment has its own policy.
-    const pin = installationId === undefined ? explicitWorkflowRef(this.env) : undefined;
-    const pinConflict = Boolean(pin && pin !== STABLE_WORKFLOW_REF);
+    // Always propose the same bundled caller. Keep ordinary proposals in draft
+    // whenever the coordinator would reject @v6-stable for this repository,
+    // without disclosing pins or resolving releases. Enrollment has its own policy.
     const holds: string[] = [];
-    if (installationId !== undefined) holds.push("confirm the promoted release matches the enrollment pin");
-    if (pinConflict) holds.push("clear or align the explicit workflow pin with the stable caller");
+    if (installationId !== undefined) {
+      holds.push("confirm the promoted release matches the enrollment pin");
+    } else if (!ordinaryStableAdmitted(this.env, repository)) {
+      const pin = explicitWorkflowRef(this.env);
+      holds.push(
+        pin && pin !== STABLE_WORKFLOW_REF
+          ? "clear or align the explicit workflow pin with the stable caller"
+          : "align Worker workflow admission settings with the stable caller",
+      );
+    }
     const notice = holds.length
       ? "**Keep this PR in draft.** The App operator must " + holds.join(" and ") +
         " before marking this PR ready.\n\n"

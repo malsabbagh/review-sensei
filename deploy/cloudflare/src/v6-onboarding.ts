@@ -39,6 +39,19 @@ export function stableV6Enabled(env: WorkerEnv): boolean {
     !env.V6_PILOT_REPOSITORIES?.trim();
 }
 
+/** Whether the coordinator admits ordinary @v6-stable runs for this repository. */
+export function ordinaryStableAdmitted(env: WorkerEnv, repository?: string): boolean {
+  const enabledRepos = v6EnabledRepositories(env);
+  if (enabledRepos.size > 0 && (!repository || !enabledRepos.has(repository.toLowerCase()))) {
+    return false;
+  }
+  const pinnedRef = explicitWorkflowRef(env);
+  if (pinnedRef) {
+    return pinnedRef === STABLE_WORKFLOW_REF;
+  }
+  return stableV6Enabled(env);
+}
+
 export const V6_ONBOARDING_WORKFLOW = ".github/workflows/review-sensei-v6.yml";
 export const STABLE_WORKFLOW_REF = PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + V6_STABLE_TAG;
 

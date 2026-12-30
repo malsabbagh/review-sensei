@@ -62,8 +62,10 @@ stable ref stays held for operator recovery. Never move it automatically.
 This decision amends [ADR 0148](0148-v6-stable-release-channel.md) to allow
 draft staging after the first signed promotion and before general activation.
 Enrolled proposals stay in draft pending operator confirmation of the
-release pin, and ordinary installs open in draft whenever an explicit
-workflow pin conflicts with `@v6-stable`. A successful deployment preflight
+release pin, and ordinary installs open in draft whenever the coordinator
+configuration would reject `@v6-stable` for that repository (conflicting
+explicit workflow pins, unset or non-`v6` `V6_WORKFLOW_TAG`, or
+`V6_PILOT_REPOSITORIES` restrictions). A successful deployment preflight
 alone does not authorize activation.
 
 ## Consequences and alternatives
@@ -94,8 +96,13 @@ and concurrent workflow revisions on both channels.
 ## Rollout and rollback
 
 The first signed stable promotion must precede publication of this Worker,
-including draft-only operation. Draft staging begins after promotion and
-may precede general activation. An absent stable ref holds publication.
+including draft-only operation. Because removing `V6_STABLE_ENABLED` makes
+deployment in GA mode activate ordinary `@v6-stable` admission even if
+`V6_STABLE_ENABLED=false` was set, verify both exact-head post-promotion
+canaries on the prior Worker before deploying this release, and migrate
+any intentional stable hold to `V6_ROLLBACK_REPOSITORIES`,
+`REVOKED_V6_WORKFLOW_SHAS`, or `BROKER_ADMISSION_MODE` beforehand. An
+absent stable ref holds publication.
 Use the Worker package deployment command to check the bundled caller
 against the current signed stable workflow before publishing the Worker.
 Preserve production bindings and operator holds. Review historical v4 and

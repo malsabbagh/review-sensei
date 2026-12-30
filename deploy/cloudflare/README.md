@@ -124,11 +124,16 @@ operate.
 Keep `V6_WORKFLOW_TAG=v6` for source callers and `PUBLIC_WORKFLOW_TAG=v5` for
 the legacy broker. `v6-stable` is always admitted in standard GA mode
 (`V6_WORKFLOW_TAG=v6` with no pilot, pin, or enrollment overrides). New
-ordinary repositories receive a ready `@v6-stable` proposal unless an
-explicit workflow pin conflicts. Verified enrollment proposals remain in
-draft pending operator confirmation of the release pin. Use
-`V6_ROLLBACK_REPOSITORIES`, `REVOKED_V6_WORKFLOW_SHAS`, or
-`BROKER_ADMISSION_MODE` when you need to hold or withdraw runs.
+ordinary repositories receive a ready `@v6-stable` proposal whenever the
+coordinator admits ordinary `@v6-stable` runs for that repository, and a
+draft otherwise (including conflicting explicit workflow pins, unset or
+non-`v6` `V6_WORKFLOW_TAG`, or `V6_PILOT_REPOSITORIES` restrictions).
+Verified enrollment proposals remain in draft pending operator
+confirmation of the release pin. Deploying this Worker immediately
+activates ordinary `@v6-stable` admission even if `V6_STABLE_ENABLED=false`
+was previously set: verify both post-promotion canaries on the prior
+Worker and migrate any intentional stable hold to `V6_ROLLBACK_REPOSITORIES`,
+`REVOKED_V6_WORKFLOW_SHAS`, or `BROKER_ADMISSION_MODE` before upgrading.
 
 If GitHub rejects a draft, the Worker logs `held_draft_creation_rejected`
 with the delivery ID and keeps the setup branch for recovery. It never
