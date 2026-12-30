@@ -1,5 +1,4 @@
 import type { WorkerEnv } from "./env";
-import type { PublicWorkflowRuntimeShas } from "./github-api";
 import type { VerifiedDelivery } from "./github-app";
 import type { OidcClaims } from "./oidc";
 import {
@@ -243,19 +242,30 @@ export async function setupSelectionMatches(policy: V6Onboarding, selection: Set
   return (await setupSelectionStatus(policy, selection)) === "matched";
 }
 
-function receiptMessage(env: WorkerEnv, policy: V6Onboarding, identity: SetupInstallIdentity): string {
-  return JSON.stringify([env.GITHUB_APP_ID, policyIdentity(policy),
-    identity.installationId, identity.repositoryId, identity.repository]);
+// Historical receipts were issued exclusively for bare v6. Keep their exact
+// message bytes and bind new receipts to stable so neither can cross channels.
+type EnrollmentTag = typeof V6_ONBOARDING_TAG | typeof V6_STABLE_TAG;
+
+function receiptMessage(env: WorkerEnv, policy: V6Onboarding, identity: SetupInstallIdentity, tag: EnrollmentTag): string {
+  const fields = [env.GITHUB_APP_ID, policyIdentity(policy),
+    identity.installationId, identity.repositoryId, identity.repository];
+  if (tag === V6_STABLE_TAG) fields.push(tag);
+  return JSON.stringify(fields);
 }
 
-export function generateOnboardingReceipt(env: WorkerEnv, policy: V6Onboarding, identity: SetupInstallIdentity): Promise<string> {
-  return issueV6OnboardingReceipt(env.REVIEWSENSEI_SIGNING_KEY ?? "", receiptMessage(env, policy, identity));
+export function generateOnboardingReceipt(
+  env: WorkerEnv, policy: V6Onboarding, identity: SetupInstallIdentity, tag: EnrollmentTag,
+): Promise<string> {
+  return issueV6OnboardingReceipt(env.REVIEWSENSEI_SIGNING_KEY ?? "", receiptMessage(env, policy, identity, tag));
 }
 
-async function verifyActivation(env: WorkerEnv, policy: V6Onboarding, activation: SetupActivation): Promise<void> {
-  if (!(await verifyV6OnboardingReceipt(
-    env.REVIEWSENSEI_SIGNING_KEY ?? "", receiptMessage(env, policy, activation), activation.receipt,
-  ))) throw new Error("configuration_unavailable");
+async function verifyActivation(env: WorkerEnv, policy: V6Onboarding, activation: SetupActivation): Promise<EnrollmentTag> {
+  for (const tag of [V6_STABLE_TAG, V6_ONBOARDING_TAG] as const) {
+    if (await verifyV6OnboardingReceipt(
+      env.REVIEWSENSEI_SIGNING_KEY ?? "", receiptMessage(env, policy, activation, tag), activation.receipt,
+    )) return tag;
+  }
+  throw new Error("configuration_unavailable");
 }
 
 export async function v6OnboardingFencesV5(env: WorkerEnv, repositoryId: number): Promise<boolean> {
@@ -266,17 +276,8 @@ export async function v6OnboardingFencesV5(env: WorkerEnv, repositoryId: number)
   return true;
 }
 
-export function onboardingRuntimeMatches(
-  policy: Pick<V6Onboarding, "tagObject" | "sourceSha">,
-  runtime: PublicWorkflowRuntimeShas,
-): boolean {
-  return runtime.refSha === policy.tagObject && runtime.commitSha === policy.sourceSha;
-}
-
 interface V6EnrollmentAuthorization {
   installationId: number;
-  tagObject: string;
-  sourceSha: string;
   firstPrAfter: number;
 }
 
@@ -299,16 +300,16 @@ export async function requireV6Admission(
   const activation = policy?.activations.get(claims.repository_id);
   const slug = claims.repository.toLowerCase();
   if (policy !== null && activation !== undefined) {
+    const channel = await verifyActivation(env, policy, activation);
     if (activation.repository !== slug || !["pull_request", "issue_comment", "pull_request_review_comment", "workflow_dispatch"].includes(claims.event_name) ||
         !claims.workflow_ref.toLowerCase().startsWith(slug + "/" + SETUP_WORKFLOW_PATH + "@") ||
-        claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + V6_ONBOARDING_TAG ||
+        claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + channel ||
         (claims.job_workflow_sha !== policy.sourceSha && claims.job_workflow_sha !== policy.tagObject)) {
       throw new Error("v6_lease_unauthorized_tuple");
     }
-    await verifyActivation(env, policy, activation);
     const firstPrAfter = (activation.fencedAt ?? Infinity) + LEGACY_TOKEN_DRAIN_MS;
     if (!(now >= firstPrAfter)) throw new Error("v6_lease_unauthorized_tuple");
-    return { installationId: activation.installationId, tagObject: policy.tagObject, sourceSha: policy.sourceSha, firstPrAfter };
+    return { installationId: activation.installationId, firstPrAfter };
   }
   if (policy !== null) {
     if (

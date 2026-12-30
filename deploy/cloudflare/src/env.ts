@@ -9,7 +9,7 @@ export interface WorkerEnv {
   GITHUB_APP_ID: string;
   GITHUB_APP_PRIVATE_KEY: string;
   GITHUB_APP_WEBHOOK_SECRET: string;
-  /** Install-time update channel resolved before a setup caller is generated. */
+  /** Accepted legacy broker channel. App installs always use v6-stable. */
   PUBLIC_WORKFLOW_TAG: string;
   /** Optional read token for public workflow tag resolution when anonymous REST quota is exhausted. */
   PUBLIC_WORKFLOW_READ_TOKEN?: string;
@@ -28,7 +28,7 @@ export interface WorkerEnv {
   V6_WORKFLOW_REF?: string;
   /** Optional validated v6 reusable workflow tag. */
   V6_WORKFLOW_TAG?: string;
-  /** Enable the qualified v6-stable channel and default it for fresh installs. */
+  /** Allow ordinary v6-stable runs at the coordinator. */
   V6_STABLE_ENABLED?: string;
   /** Qualify release tags and post-promotion stable PRs only in the fixed public canary. */
   V6_STABLE_QUALIFICATION_ENABLED?: string;

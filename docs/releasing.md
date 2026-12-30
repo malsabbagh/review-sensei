@@ -662,7 +662,7 @@ the leased push in the same fail-closed operation:
 Read back the new signed object and peeled source. The [post-move validator](major-tag-validation.md)
 runs independently. A package release grants no approval for this owner operation.
 
-The customer setup contract follows the separate `v5` tag in the public
+The legacy setup-v5 contract follows the separate `v5` tag in the public
 `malsabbagh/review-sensei` repository. This tag is not a package-version tag:
 it identifies the reviewed reusable workflow snapshot and may be moved only by
 the release owner as part of an approved public cutoff. Do not move it from an
@@ -675,7 +675,7 @@ Keep these names distinct:
   not a tag: it currently matches the workflow tag below only because the
   cutover promoted both, and a later tag move must not renumber the caller
   format.
-- **`v5`** is the movable public workflow channel. Generated callers use
+- **`v5`** is the legacy public workflow channel. Existing v5 callers use
   `@v5`. Configure the Worker with `PUBLIC_WORKFLOW_TAG=v5`.
 - **`0.6.14` / `v0.6.14`** is the immutable Python and npm package cutoff.
   `release.yml` publishes PyPI from `v*.*.*` tags. Do not create a package tag
@@ -683,14 +683,10 @@ Keep these names distinct:
   confuse the workflow channel with a library version.
 
 The broker still accepts both the `v4` and `v5` workflow tags during
-migration. New generated callers pin the `v5` workflow tag.
-
-After the audited public snapshot is published, configure the Cloudflare
-Worker with `PUBLIC_WORKFLOW_TAG=v5` and deploy it. Move `v5` to the reviewed
-public snapshot, then trigger a fresh App installation/permission event to
-reconcile repositories. The broker resolves the tag at capability exchange
-time and checks the runtime workflow SHA against that resolution. The reusable
-workflow installs its source fallback from the executing workflow SHA directly.
+migration. New App proposals always use `@v6-stable`. The release owner
+qualifies the target before promotion. The Worker authenticates GitHub's
+signed workflow ref and SHA without fetching the current tag target.
+See [ADR 0176](adr/0176-stable-setup-and-oidc.md) for rollback implications.
 
 A Python/PyPI release still uses an immutable `vX.Y.Z` tag and the `Release`
 workflow above. Publishing an npm package or deploying the Worker does not move
@@ -917,9 +913,10 @@ published but not all five; finish the remaining lanes (for example the npm
 launcher after platform packages per ADR 0031) before retrying promotion with
 the same manifest. A `failed` state means every lane is still unpublished and
 also blocks promotion until a fresh manifest is built from new artifact bytes.
-Rollback uses the previous immutable channel target and records both SHAs. If
-the write-channel tag moves during a run, the default is fail-closed retry; bounded grace exists
-only as an explicit in-memory authorized record for that run.
+Rollback uses the previous immutable channel target and records both SHAs.
+The legacy release-manifest helper requires an explicit per-run exception
+when its channel moves. The Worker independently authorizes signed run
+identities as described in [ADR 0176](adr/0176-stable-setup-and-oidc.md).
 
 Implemented by this change: the manifest schema, digest builder, identity
 proof APIs, canary-binding record, and promotion/rollback records. Operator-only:

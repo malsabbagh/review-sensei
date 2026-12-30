@@ -1184,14 +1184,21 @@ class V6WorkerCompatibilityAndManagedUpgradeTests(_MatrixTestBase):
 
         github_app_ts = (WORKER_DIR / "src/github-app.ts").read_text(encoding="utf-8")
         self.assertIn("review-sensei/setup-v6-", github_app_ts)
-        self.assertIn(
-            "# ReviewSensei v6 installation ID: [1-9][0-9]*\\n"
-            "# ReviewSensei v6 repository ID: [1-9][0-9]*\\n"
-            "# ReviewSensei v6 enrollment receipt: [A-Za-z0-9_-]{43}\\n",
-            github_app_ts,
-        )
-        self.assertIn("v6_setup_caller_contract_mismatch", github_app_ts)
-        self.assertIn("v6_setup_runner_contract_mismatch", github_app_ts)
+        self.assertEqual(wrangler["vars"]["V6_STABLE_ENABLED"], "true")
+        self.assertIn("buildV6SetupFiles(V6_STABLE_TAG)", github_app_ts)
+        for module in (
+            "github-app",
+            "token-broker",
+            "v6-pr-coordinator",
+            "v6-onboarding",
+        ):
+            source = (WORKER_DIR / f"src/{module}.ts").read_text(encoding="utf-8")
+            for resolver in (
+                "publicWorkflowRuntimeShas(",
+                "publicWorkflowSha(",
+                "workflowRuntimeShas(",
+            ):
+                self.assertNotIn(resolver, source, module)
         self.assertEqual(
             (WORKER_FIXTURES / "v6-new-install-caller.yml").read_bytes(),
             (PACKAGE_FIXTURES / "v6-caller.yml").read_bytes(),
@@ -2583,7 +2590,7 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
         )
         self.assertIn('env.V6_WORKFLOW_TAG?.trim() === "v6"', onboarding_ts)
         self.assertIn(
-            'claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + V6_ONBOARDING_TAG',
+            'claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + channel',
             onboarding_ts,
         )
 

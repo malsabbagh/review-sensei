@@ -1,4 +1,4 @@
-import { V6_ONBOARDING_TAG, V6_STABLE_TAG, V6_ONBOARDING_WORKFLOW, stableV6Enabled, stableV6CandidateTag, onboardingRuntimeMatches, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
+import { V6_STABLE_TAG, V6_ONBOARDING_WORKFLOW, stableV6Enabled, stableV6CandidateTag, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
 import { DurableObject } from "cloudflare:workers";
 import { brokerDiagnostic } from "./broker-diagnostics";
 import type { BrokerDispatchControl } from "./broker-dispatch-control";
@@ -12,7 +12,6 @@ import {
   type LivePullRequestReview,
   type LivePullRequestReviewComment,
   type PullRequestBinding,
-  type PublicWorkflowRuntimeShas,
   type RevocationResult,
   type WorkflowRunAttemptInfo,
 } from "./github-api";
@@ -201,7 +200,6 @@ export interface V6AuditSink {
 
 export interface V6ProviderAdapter {
   verifyOidc(token: string, options?: OidcValidationOptions): Promise<OidcClaims>;
-  workflowRuntimeShas(refOrTag: string): Promise<PublicWorkflowRuntimeShas>;
   appBotLogin(): Promise<string>;
   installationFor(repository: string): Promise<number | null>;
   readOnlyToken(
@@ -1437,10 +1435,6 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
     });
   }
 
-  async workflowRuntimeShas(tag: string): Promise<PublicWorkflowRuntimeShas> {
-    return this.github.publicWorkflowRuntimeShas(tag);
-  }
-
   async appBotLogin(): Promise<string> {
     return this.github.appBotLogin();
   }
@@ -1775,15 +1769,11 @@ export class V6PrCoordinatorEngine {
     );
     const pr = body.pull_request ?? parseCanonicalSlotKey(body.slot_key)?.pullRequest;
     if (enrollment === null) {
-      await this.verifyPinnedWorkflow(env, claims, isPositiveSafeInt(pr) ? pr : undefined);
+      this.verifyPinnedWorkflow(env, claims, isPositiveSafeInt(pr) ? pr : undefined);
     }
 
     const installationId = await this.provider.installationFor(claims.repository);
     if (installationId === null || (enrollment !== null && installationId !== enrollment.installationId)) {
-      throw new Error("v6_lease_unauthorized_tuple");
-    }
-    if (enrollment !== null &&
-        !onboardingRuntimeMatches(enrollment, await this.provider.workflowRuntimeShas(V6_ONBOARDING_TAG))) {
       throw new Error("v6_lease_unauthorized_tuple");
     }
     const readToken = await this.provider.readOnlyToken(
@@ -1815,7 +1805,12 @@ export class V6PrCoordinatorEngine {
     };
   }
 
-  private async verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims, pullRequest: number | undefined): Promise<void> {
+  private verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims, pullRequest: number | undefined): void {
+    // verifyOidcAssertion binds this run to its original workflow identity.
+    // Tag promotion must not invalidate an already authenticated run.
+    if (!SHA1_HEX40_PATTERN.test(claims.job_workflow_sha)) {
+      throw new Error("v6_lease_unauthorized_tuple");
+    }
     const pinnedRef = env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim();
     const pinnedTag = env.V6_WORKFLOW_TAG?.trim() || env.V6_PILOT_WORKFLOW_TAG?.trim();
 
@@ -1834,24 +1829,8 @@ export class V6PrCoordinatorEngine {
         }
         return;
       }
-      if (refPart.startsWith("refs/tags/")) {
-        const tag = validatePublicWorkflowTag(refPart.slice("refs/tags/".length));
-        const runtime = await this.provider.workflowRuntimeShas(tag);
-        if (
-          claims.job_workflow_sha !== runtime.commitSha &&
-          claims.job_workflow_sha !== runtime.refSha
-        ) {
-          throw new Error("v6_lease_unauthorized_tuple");
-        }
-        return;
-      }
-      const runtime = await this.provider.workflowRuntimeShas(refPart);
-      if (
-        claims.job_workflow_sha !== runtime.commitSha &&
-        claims.job_workflow_sha !== runtime.refSha
-      ) {
-        throw new Error("v6_lease_unauthorized_tuple");
-      }
+      if (!refPart.startsWith("refs/tags/")) throw new Error("v6_lease_unauthorized_tuple");
+      validatePublicWorkflowTag(refPart.slice("refs/tags/".length));
       return;
     }
 
@@ -1859,11 +1838,6 @@ export class V6PrCoordinatorEngine {
     const candidateTag = stableV6CandidateTag(env, claims, pullRequest);
     if (claims.job_workflow_ref === stableRef || candidateTag !== null) {
       if (candidateTag === null && !stableV6Enabled(env)) {
-        throw new Error("v6_lease_unauthorized_tuple");
-      }
-      const runtime = await this.provider.workflowRuntimeShas(candidateTag ?? V6_STABLE_TAG);
-      if (runtime.refSha === runtime.commitSha ||
-          (claims.job_workflow_sha !== runtime.commitSha && claims.job_workflow_sha !== runtime.refSha)) {
         throw new Error("v6_lease_unauthorized_tuple");
       }
       return;
@@ -1877,13 +1851,6 @@ export class V6PrCoordinatorEngine {
         `${PUBLIC_REPOSITORY}/.github/workflows/review-sensei-run.yml@refs/tags/${validatedTag}`,
       ]);
       if (!acceptedRefs.has(claims.job_workflow_ref)) {
-        throw new Error("v6_lease_unauthorized_tuple");
-      }
-      const runtime = await this.provider.workflowRuntimeShas(validatedTag);
-      if (
-        claims.job_workflow_sha !== runtime.commitSha &&
-        claims.job_workflow_sha !== runtime.refSha
-      ) {
         throw new Error("v6_lease_unauthorized_tuple");
       }
       return;

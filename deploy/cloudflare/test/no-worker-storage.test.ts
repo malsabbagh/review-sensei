@@ -63,6 +63,7 @@ describe("worker storage and v6 coordinator boundary", () => {
     expect(parsed.vars).toEqual({
       PUBLIC_WORKFLOW_TAG: "v5",
       V6_WORKFLOW_TAG: "v6",
+      V6_STABLE_ENABLED: "true",
     });
     expect(parsed.durable_objects?.bindings).toEqual([
       { name: "V6_PR_COORDINATOR", class_name: "V6PrCoordinator" },

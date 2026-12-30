@@ -422,10 +422,8 @@ is no longer needed.
 
 The setup-v5 caller example in
 [`examples/github-actions/review-sensei-review.yml`](../examples/github-actions/review-sensei-review.yml)
-uses the operator-managed `v5` git tag directly. The Worker validates that tag
-during installation/reconciliation, and the broker resolves the same tag when
-authorizing a run (using the public Git ref advertisement before a bounded REST
-fallback on GitHub.com). That workflow
+is a legacy `@v5` caller. The broker checks the workflow ref and SHA signed
+by GitHub for each run. New App setups use `@v6-stable`. The legacy workflow
 installs the exact release its workflow commit belongs to (the version its
 `pyproject.toml` declares) from PyPI in a separate `RUNNER_TEMP` environment;
 no repository variable selects it. The published hosted 0.3.13 workflow uses
@@ -758,16 +756,15 @@ installs the version its own workflow commit declares and proves that identity
 against the compatibility manifest, so moving a channel tag does not
 retroactively change an in-flight or rerun job. A job whose broker or identity
 check cannot be satisfied fails closed - retrying the same stale event does not
-pass, and a fresh triggering event is the supported recovery. When a
-write-channel tag moves during a run, the default is fail-closed retry; bounded
-grace exists only as an explicit in-memory authorized record for that run.
+pass, and a fresh triggering event is the supported recovery. The Worker checks
+the run's signed identity, so a channel promotion alone does not interrupt
+a valid run or revoke a grant. Use an admission hold to stop authorization.
 Because the ledger lives in the broker-attested comment, a job that dies
 mid-transaction leaves the transaction record behind: the next run resumes from
 the record instead of starting clean, a completed analysis continues from
 `publication_pending`, publication failures stay retryable, and a suppressed
-transaction hands off terminally as above. A Worker deploy during in-flight
-runs is safe by the same rule: the broker accepts both channel targets across a
-migration, and an existing run's accepted identity state is preserved.
+transaction hands off terminally as above. Before deploying a Worker, confirm
+that it still accepts the workflow refs used by active runs.
 
 Package publication, public channel movement, App permission acceptance,
 Worker deployment, production settings changes, and paid live inference remain
@@ -879,14 +876,11 @@ informative, and no merge waits on it.
 
 ## Setup-v5 and tag-based reusable workflow
 
-The current generated setup is version 5. The caller is a thin bootstrap: it
-resolves the pull-request trigger from the trusted default branch, passes only
-bounded event inputs to the public `malsabbagh/review-sensei` reusable workflow
-at the operator-managed `v5` git tag, and reads no repository variables. It
-requests `contents: read`, `pull-requests: read`, `issues: read`, and
-`id-token: write`; whether anything is published is `github.writes` in
-`.reviewsensei.yml`, and each write is authorized by the broker for that
-operation rather than by a permission the caller grants.
+The setup marker remains version 5. The GitHub App generates a thin caller for
+`review-sensei-v6.yml@v6-stable` using its bundled template. The caller passes
+bounded event inputs and requests read access to contents, pull requests, issues,
+checks and actions plus `id-token: write`. Enable publication with `github.writes`
+in `.reviewsensei.yml`. The broker authorizes each write operation.
 The reusable workflow resolves the trusted configuration plan once and derives
 the backend, endpoint, model, and credential name from it. Cloud review and
 reply operations run on `ubuntu-latest`; local review and reply operations run
@@ -927,15 +921,9 @@ Setup reconciliation is PR-only and changes only the three generated paths.
 `installation_repositories.added` inspect absent, legacy, and v2 clients.
 They reuse an existing open setup PR and produce at most one deterministic
 `review-sensei/setup-v5-<base12>-<tag>` PR for the exact base and update
-channel. Open setup PRs from an earlier setup version are not recognized,
-because lookup matches the current v5 branch name; a delivery after a version
-change therefore opens the v5 migration PR alongside an unresolved
-`review-sensei/setup-v4-...` PR, and operators should close the superseded
-one. Current tag-following setup-v5 is a no-op. A byte-exact
-managed v3/v4 workflow or a managed v5 workflow following another valid tag is
-stale and is migrated; custom,
-malformed, and future versions are skipped without writes. A deployment alone
-does not replay old events.
+channel. New proposals target `v6-stable`. Existing `@v6` and `@v6-stable`
+callers stay on their current channel. Custom and unknown callers are skipped.
+Deployment alone does not replay old events.
 
 Released pre-marker and setup-v2 clients are recognized from exact historical
 generated bytes. Present setup-v3 files must exactly match generated files; a
@@ -948,19 +936,11 @@ create-only and bind the base
 and update channel in their names. Existing branches are reused only after App-author, exact-parent,
 canonical-content, and generated-path checks. A pre-existing or concurrent
 collision reports `skipped_branch_conflict`; the App never force-moves a ref.
-The broker resolves the configured tag at capability exchange time and requires
-the runtime workflow SHA to match that resolution; a caller using another ref
-is rejected.
-
-The release order is: merge the implementation; publish the audited public
-snapshot; set Worker `PUBLIC_WORKFLOW_TAG` only; deploy the Worker; move the
-public `v5` tag to that same snapshot; update and accept
-App permissions or reinstall/re-add the App;
-verify setup PR reconciliation; merge desired setup PRs; enable repository
-opt-ins; and only then run hosted acceptance. Rollback is a code-only
-revert/redeploy that preserves delivery and broker ledger migrations; close or
-revert unmerged setup PRs rather than writing the default branch directly.
-
+The Worker never resolves release tags during setup or capability exchange.
+It verifies the workflow ref and SHA in the GitHub Actions OIDC assertion.
+The signed run identity remains valid across tag movement subject to normal
+expiry, scope and policy checks. See [ADR 0176](adr/0176-stable-setup-and-oidc.md)
+for rollout and rollback.
 
 ## Replying to human-review findings (0.6.14)
 

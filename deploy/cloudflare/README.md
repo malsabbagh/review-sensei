@@ -105,24 +105,19 @@ must exactly match the secret in the GitHub App webhook settings.
 non-secret Worker variable only for a GitHub-compatible API endpoint you
 operate.
 
-Before the first production deploy, replace the workflow placeholder in
-`wrangler.jsonc` (or set equivalent dashboard variables):
+The checked-in configuration enables `V6_STABLE_ENABLED=true` for stable
+runtime admission. Keep `V6_WORKFLOW_TAG=v6` for existing source callers and
+`PUBLIC_WORKFLOW_TAG=v5` for the legacy broker. Preserve operator overrides
+when deploying. An explicit runtime hold never redirects setup to a different
+channel.
 
-```text
-PUBLIC_WORKFLOW_TAG=v5
-```
-
-`PUBLIC_WORKFLOW_TAG` is the v5 update channel. During setup the Worker
-resolves the tag through GitHub's public Git ref advertisement before writing
-generated callers; it retains the REST ref lookup as a fallback. This avoids
-GitHub's low anonymous REST quota while preserving the tag-to-commit check.
-The OIDC broker resolves the observed public tag from the OIDC
-`job_workflow_ref` at capability exchange time and requires the runtime workflow
-SHA to match that resolution. During channel migrations the broker accepts both
-`v4` and `v5` while `PUBLIC_WORKFLOW_TAG` remains the write channel for new
-setup output. Moving the tag is therefore an operator-controlled release
-action; protect the tag and publish the reviewed snapshot before moving it. A
-Worker deploy does not create or move the public tag.
+The App renders `review-sensei-v6.yml@v6-stable` from the bundled caller for
+new installations, repository additions and managed upgrades. It reads no
+release tags, public workflow files or remote contracts during setup.
+The broker and coordinator use the verified GitHub Actions OIDC workflow ref
+and SHA for the run. A promoted tag can point to a newer commit while an
+older run finishes. Explicit commit pins and enrollment restrictions still
+apply. See [ADR 0176](../../docs/adr/0176-stable-setup-and-oidc.md).
 
 After deployment, set the GitHub App webhook URL to:
 
@@ -242,17 +237,13 @@ explicit operator cleanup.
 
 ### Existing installations and setup migrations
 
-Generated files are marked `ReviewSensei setup version: 5`. On a new setup
-delivery, the Worker reads only the three generated paths from the repository's
-default branch, bounded to 128 KiB each. An older ReviewSensei setup (including
-the original unmarked workflow/configuration) causes the existing setup branch
-to be refreshed and a migration PR to be opened. A current setup is a no-op.
-The setup-v5 caller follows `malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml`
-at the configured `PUBLIC_WORKFLOW_TAG` (default `v5`); invalid values or an
-unavailable tag fail closed before any setup write.
-If a known path contains custom content, a malformed marker, or a future setup
-version, the Worker skips it without overwriting the file and reports the
-`skipped_unknown_setup` outcome in its internal result. The retired
+Generated files are marked `ReviewSensei setup version: 5`. The Worker
+inspects the three generated paths at one default-branch commit, bounded
+to 128 KiB each. A recognized legacy caller can receive a migration PR.
+Existing `@v6` and `@v6-stable` callers keep their channels. The App
+preserves the operator's configuration and existing cleanup workflow on
+caller-only upgrades. Unknown callers are skipped without writes.
+The retired
 `.github/review-sensei/config.yml` path is not part of the managed set: the
 Worker reads it once, only when it is about to open a setup pull request, to
 translate recognized operator settings into the generated `.reviewsensei.yml`
@@ -262,19 +253,16 @@ workflow is what retires it.
 
 The legacy catalog contains the union of byte-exact released pre-marker and
 setup-v2 Worker/Python artifacts. Current-v3 recognition is byte-exact for any
-valid public workflow SHA so v3 clients can migrate. Current-v5 recognition is
-byte-exact for the configured tag; a caller that follows another valid tag is
-managed stale content and is migrated. Edited or inconsistent content remains
-unknown. Migration uses a create-only branch named
+valid public workflow SHA so v3 clients can migrate. The Worker recognizes exact released
+legacy callers. A caller with a custom runner needs manual migration.
+Migration uses a create-only branch named
 `review-sensei/setup-v5-<base12>-<tag>`. An existing branch is reusable only
 when its parent is the named base SHA, its author is the ReviewSensei App, its
 exact generated content is current, and its comparison changes generated paths
 only. Any pre-existing or concurrent mismatch returns
 `skipped_branch_conflict`; setup never force-moves a ref.
-The broker accepts the configured write-channel tag (`v5` by default) and,
-during migration, also accepts `v4`. The runtime SHA must match the resolved
-tag, so a stale caller must merge its tag-following migration PR before it can
-obtain a new cloud capability.
+The legacy broker accepts its configured tag and migration channels `v4`
+and `v5` only on the canonical reusable workflow path.
 
 Deploying the Worker does not replay old webhook deliveries. After deployment,
 trigger a fresh `installation.new_permissions_accepted` delivery by accepting
@@ -303,9 +291,8 @@ retrieves, logs, persists, or reveals any of those values.
 
 The isolated `POST /github/token` route accepts a bounded OIDC exchange for
 `review_publish`, `review_status`, `inline_reply`, `issue_reply`, or
-`learning_write`. It
-resolves the configured workflow tag, verifies its tag ref and runtime SHA,
-and checks repository identity; it rejects
+`learning_write`. It checks the signed workflow identity against the allowed
+refs and binds the run attestation to both ref and SHA. It rejects
 forks and unsupported runner environments/events, resolves the installation server-side,
 and refuses an OIDC `iat` older than five minutes. There is no replay set
 and no worker rate counter. Public JWKS reads are cached for five minutes with
@@ -315,8 +302,8 @@ operation record already exists; otherwise it is `enrolled`. A session grant
 is an HMAC over the scope, attestation digest, audience, run id hash, and
 expiry, with a 10-minute TTL. The Worker does not record one-use; the
 repository records the consumed grant digest. The route is no-store and has no
-CORS contract. `PUBLIC_WORKFLOW_TAG` is the only workflow-channel Worker
-variable and must be set before deployment.
+CORS contract. Grant verification authenticates the original scope and run
+identity locally, without contacting GitHub for the current tag target.
 
 For a failed exchange, stream the Worker logs while reproducing the workflow:
 

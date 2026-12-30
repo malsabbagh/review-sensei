@@ -1,6 +1,5 @@
 import { GitHubApi } from "../src/github-api";
 import * as oidc from "../src/oidc";
-import * as setupContent from "../src/setup-content";
 import v6Contract from "../../../packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json";
 import worker from "../src/worker";
 import { attestInstallDelivery } from "../src/v6-onboarding";
@@ -40,10 +39,11 @@ import {
 } from "../src/setup-content";
 
 const SHA = "a".repeat(40);
-const V6_SOURCE_WORKFLOW = readFileSync(new URL("../../../.github/workflows/review-sensei-v6.yml", import.meta.url), "utf8");
+const STABLE_CALLER = readFileSync(new URL("../fixtures/v6-new-install-caller.yml", import.meta.url), "utf8")
+  .replace("review-sensei-v6.yml@v6\n", "review-sensei-v6.yml@v6-stable\n");
 const TAG = "v5";
 const BASE_SHA = "b".repeat(40);
-const SETUP_BRANCH = `review-sensei/setup-v5-${BASE_SHA.slice(0, 12)}-${TAG}`;
+const SETUP_BRANCH = `review-sensei/setup-v5-${BASE_SHA.slice(0, 12)}-v6-stable`;
 // GitHub keeps reporting the retired variables permission for installations
 // that accepted it before the cutover. Setup neither requests it nor requires
 // it, and a delivery that still carries it parses exactly like one that does
@@ -115,15 +115,7 @@ class FakeGitHub {
   liveInstallationCreatedAt = Date.parse("2026-11-28T12:00:00Z");
   readonly installationGenerationMatches = vi.fn(async (_repo: string, installationId: number, createdAt: number) =>
     installationId === this.liveInstallationId && createdAt === this.liveInstallationCreatedAt);
-  readonly publicWorkflowRuntimeShas = vi.fn(async (tag?: string) =>
-    tag === "v6-stable"
-      ? { refSha: "8".repeat(40), commitSha: "9".repeat(40) }
-      : { refSha: "e".repeat(40), commitSha: "f".repeat(40) });
-  publicCallee: string | null = V6_SOURCE_WORKFLOW;
-  stableCallee = V6_SOURCE_WORKFLOW + "\n# distinct signed stable version\n";
-  stableInstallMode = "exact-published-python-pair/v1";
-  stableContractAvailable = true;
-  publicTagVerified = true;
+  readonly publicWorkflowRuntimeShas = vi.fn(async () => { throw new Error("unexpected tag lookup"); });
   repositoryId = 101;
   repositoryIds = new Map<string, number>();
   setupHistory: unknown[] = [];
@@ -134,7 +126,7 @@ class FakeGitHub {
   fork = false;
   files: SetupFiles = Object.fromEntries(SETUP_FILE_PATHS.map((path) => [path, null]));
   branchFiles: SetupFiles = Object.fromEntries(
-    buildSetupFiles(TAG).map(({ path, content }) => [path, content]),
+    buildV6SetupFiles("v6-stable").map(({ path, content }) => [path, content]),
   );
   branchExists = false;
   branchManaged = true;
@@ -150,31 +142,7 @@ class FakeGitHub {
 
   async request(method: string, path: string, _token: string | undefined, requestBody?: Record<string, unknown>) {
     this.requests.push({ method, path, body: requestBody });
-    if (method === "GET" && path === "/repos/malsabbagh/review-sensei/git/tags/" + "8".repeat(40)) {
-      return { status: 200, data: { sha: "8".repeat(40), tag: "v6-stable", object: { type: "commit", sha: "9".repeat(40) },
-        verification: { verified: this.publicTagVerified } } };
-    }
-    if (method === "GET" && path === "/repos/malsabbagh/review-sensei/contents/.github/workflows/review-sensei-v6.yml?ref=" + "9".repeat(40)) {
-      return { status: 200, data: { type: "file", encoding: "base64", content: Buffer.from(this.stableCallee).toString("base64") } };
-    }
-    if (method === "GET" && path.endsWith("/fixtures/v6-setup-contract.json?ref=" + "9".repeat(40))) {
-      if (!this.stableContractAvailable) return { status: 404, data: null };
-      return { status: 200, data: { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify({
-        workflow_path: ".github/workflows/review-sensei-v6.yml",
-        workflow_sha256: createHash("sha256").update(this.stableCallee).digest("hex"),
-        caller_sha256: createHash("sha256").update(buildV6SetupFiles("v6")[0].content).digest("hex"),
-        stable_installation: this.stableInstallMode,
-      })).toString("base64") } };
-    }
-    if (method === "GET" && path === "/repos/malsabbagh/review-sensei/git/tags/" + "e".repeat(40)) {
-      return { status: 200, data: { sha: "e".repeat(40), tag: "v6", object: { type: "commit", sha: "f".repeat(40) },
-        verification: { verified: this.publicTagVerified } } };
-    }
-    if (method === "GET" && path === "/repos/malsabbagh/review-sensei/contents/.github/workflows/review-sensei-v6.yml?ref=" + "f".repeat(40)) {
-      return this.publicCallee === null ? { status: 404, data: null } : {
-        status: 200, data: { type: "file", encoding: "base64", content: Buffer.from(this.publicCallee).toString("base64") },
-      };
-    }
+    if (path.startsWith("/repos/malsabbagh/review-sensei/")) throw new Error("unexpected release read");
     if (method === "GET" && /^\/repos\/acme\/(widgets|one|two)$/.test(path)) {
       return { status: 200, data: { default_branch: "main", id: this.repositoryIds.get(path) ?? this.repositoryId, fork: this.fork } };
     }
@@ -452,26 +420,27 @@ describe("installation and migration events", () => {
     expect(fake.requests).toEqual([]);
   });
 
-  it("rejects an invalid configured tag before any setup write", async () => {
-    const fake = new FakeGitHub();
-    const invalidEnvironment = {
-      ...env(),
-      PUBLIC_WORKFLOW_TAG: "v4.lock",
-    } as WorkerEnv;
-
-    await expect(
-      new GitHubSetupService(invalidEnvironment, fake).process(delivery()),
-    ).rejects.toThrow("PUBLIC_WORKFLOW_TAG");
-    expect(mutationRequests(fake)).toEqual([]);
-  });
-
-  it("fails closed when the configured tag cannot be resolved", async () => {
-    const fake = new FakeGitHub();
-    fake.publicWorkflowSha.mockRejectedValue(new Error("public workflow tag unavailable"));
-
-    await expect(serviceWith(fake).process(delivery())).rejects.toThrow("public workflow tag unavailable");
-    expect(fake.installationToken).not.toHaveBeenCalled();
-    expect(mutationRequests(fake)).toEqual([]);
+  it.each([
+    ["installation", "created"],
+    ["installation", "new_permissions_accepted"],
+    ["installation_repositories", "added"],
+  ])("writes only the stable caller without release lookups on %s.%s", async (event, action) => {
+    for (const settings of [
+      {},
+      { PUBLIC_WORKFLOW_TAG: "bad.lock", V6_WORKFLOW_TAG: "v6" },
+      { V6_WORKFLOW_TAG: "v6", V6_STABLE_QUALIFICATION_ENABLED: "true", V6_STABLE_ENABLED: "false" },
+      { V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" },
+    ]) {
+      const fake = new FakeGitHub();
+      fake.publicWorkflowSha.mockRejectedValue(new Error("offline"));
+      const service = new GitHubSetupService({ ...env(), ...settings }, fake);
+      expect(await service.process(delivery({ event, action }))).toMatchObject([{ status: "created" }]);
+      const tree = fake.requests.find(r => r.path.endsWith("/git/trees"))?.body?.tree;
+      expect(tree).toContainEqual(expect.objectContaining({ path: SETUP_FILE_PATHS[0], content: STABLE_CALLER }));
+      expect(fake.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
+      expect(fake.publicWorkflowSha).not.toHaveBeenCalled();
+      expect(fake.requests.every(r => r.path.startsWith("/repos/acme/widgets/") || r.path === "/repos/acme/widgets")).toBe(true);
+    }
   });
 
   it.each([
@@ -515,7 +484,7 @@ describe("setup repository reconciliation", () => {
     const results = await serviceWith(fake).process(delivery());
 
     expect(results).toEqual([{ repository: "acme/widgets", status: "created", pull_request_number: 42 }]);
-    expect(fake.publicWorkflowSha).toHaveBeenCalledWith(TAG);
+    expect(fake.publicWorkflowSha).not.toHaveBeenCalled();
     expect(fake.installationToken).toHaveBeenCalledWith(2468, "acme/widgets", {
       contents: "write",
       pull_requests: "write",
@@ -660,7 +629,7 @@ describe("setup repository reconciliation", () => {
       ({ method, path }) => method === "POST" && path.endsWith("/pulls"),
     );
     expect(String(pullRequest?.body?.body)).toContain(
-      "carried these settings into .reviewsensei.yml: inference.backend, advanced.endpoint.base_url",
+      "carried these settings into `.reviewsensei.yml`: inference.backend, advanced.endpoint.base_url",
     );
   });
 
@@ -669,7 +638,7 @@ describe("setup repository reconciliation", () => {
     // customized, or migrated - makes a variables request of any kind.
     const current = new FakeGitHub();
     current.files = Object.fromEntries(
-      buildSetupFiles(TAG).map(({ path, content }) => [path, content]),
+      buildV6SetupFiles("v6-stable").map(({ path, content }) => [path, content]),
     );
     const previous = new FakeGitHub();
     previous.files = { ...current.files, [CONFIG_PATH]: historicalFixture("previous-generated-v5-full-config.yml") };
@@ -791,7 +760,7 @@ describe("setup repository reconciliation", () => {
     ]);
   });
 
-  it("does not migrate an edited managed v5 uninstall or config file", async () => {
+  it("preserves operator edits to the uninstall workflow and config in caller-only upgrades", async () => {
     for (const index of [1, 2]) {
       const fake = new FakeGitHub();
       const files = Object.fromEntries(
@@ -800,11 +769,9 @@ describe("setup repository reconciliation", () => {
       const path = SETUP_FILE_PATHS[index]!;
       files[path] = `${files[path]!}\n# customer note\n`;
       fake.files = files;
-
-      expect(await serviceWith(fake).process(delivery())).toEqual([
-        { repository: "acme/widgets", status: "skipped_unknown_setup" },
-      ]);
-      expect(mutationRequests(fake)).toEqual([]);
+      expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "created" }]);
+      const tree = mutationRequests(fake).find(r => r.path.endsWith("/git/trees"))?.body?.tree;
+      expect(tree).toEqual([expect.objectContaining({ path: SETUP_FILE_PATHS[0], content: STABLE_CALLER })]);
     }
   });
 
@@ -821,7 +788,7 @@ describe("setup repository reconciliation", () => {
       const tree = fake.requests.find(({ path }) => path.endsWith("/git/trees"));
       const entries = tree?.body?.tree as Array<{ path: string; content: string }>;
       const caller = entries.find(({ path }) => path === SETUP_FILE_PATHS[0])?.content;
-      expect(caller).toEqual(buildSetupFiles(TAG)[0].content);
+      expect(caller).toEqual(STABLE_CALLER);
       expect(caller).toContain("contains(github.event.comment.body, '@reviewsensei')");
       expect(caller).not.toEqual(senseiOnlyV5WorkflowTemplate(TAG));
     }
@@ -840,7 +807,7 @@ describe("setup repository reconciliation", () => {
       const tree = fake.requests.find(({ path }) => path.endsWith("/git/trees"));
       const entries = tree?.body?.tree as Array<{ path: string; content: string }>;
       const caller = entries.find(({ path }) => path === SETUP_FILE_PATHS[0])?.content;
-      expect(caller).toEqual(buildSetupFiles(TAG)[0].content);
+      expect(caller).toEqual(STABLE_CALLER);
       expect(caller).toContain("contains(github.event.comment.body, '@reviewsensei')");
       expect(caller).not.toEqual(keywordRescanV5WorkflowTemplate(TAG));
     }
@@ -859,8 +826,8 @@ describe("setup repository reconciliation", () => {
       const tree = fake.requests.find(({ path }) => path.endsWith("/git/trees"));
       const entries = tree?.body?.tree as Array<{ path: string; content: string }>;
       const caller = entries.find(({ path }) => path === SETUP_FILE_PATHS[0])?.content;
-      expect(caller).toEqual(buildSetupFiles(TAG)[0].content);
-      expect(caller).toContain("accept-coverage-uncertainty");
+      expect(caller).toEqual(STABLE_CALLER);
+      expect(caller).toContain("review-sensei-v6.yml@v6-stable");
     }
   });
 
@@ -869,9 +836,9 @@ describe("setup repository reconciliation", () => {
     fake.files = Object.fromEntries(buildSetupFiles(TAG).map(({ path, content }) => [path, content]));
     fake.files[SETUP_FILE_PATHS[0]] = preparedRecoveryWorkflowTemplate(TAG) + (edited ? "# operator-owned edit\n" : "");
     expect(await serviceWith(fake).process(delivery())).toEqual([
-      { repository: "acme/widgets", status: edited ? "skipped_unknown_setup" : "skipped_current" },
+      { repository: "acme/widgets", status: edited ? "skipped_unknown_setup" : "created", ...(edited ? {} : { pull_request_number: 42 }) },
     ]);
-    expect(mutationRequests(fake)).toEqual([]);
+    if (edited) expect(mutationRequests(fake)).toEqual([]);
     expect(preparedRecoveryWorkflowTemplate(TAG)).toEqual(buildSetupFiles(TAG)[0].content);
   });
 
@@ -891,7 +858,7 @@ describe("setup repository reconciliation", () => {
     ).toMatchObject({ head: SETUP_BRANCH, base: "main" });
   });
 
-  it("migrates the released resolve-trigger caller with the runner switch", async () => {
+  it("holds the released resolve-trigger caller for manual runner migration", async () => {
     const fake = new FakeGitHub();
     const files = Object.fromEntries(
       buildSetupFiles(TAG).map(({ path, content }) => [path, content]),
@@ -905,13 +872,9 @@ describe("setup repository reconciliation", () => {
     fake.files = files;
 
     expect(await serviceWith(fake).process(delivery())).toEqual([
-      { repository: "acme/widgets", status: "created", pull_request_number: 42 },
+      { repository: "acme/widgets", status: "skipped_runner_selection_unverified" },
     ]);
-    expect(
-      fake.requests.find(
-        ({ method, path }) => method === "POST" && path.endsWith("/pulls"),
-      )?.body,
-    ).toMatchObject({ head: SETUP_BRANCH, base: "main" });
+    expect(mutationRequests(fake)).toEqual([]);
   });
 
   it("migrates the released provider-parity v4 caller without resolve-trigger", async () => {
@@ -1028,9 +991,9 @@ describe("setup repository reconciliation", () => {
     expect(mutationRequests(fake)).toEqual([]);
   });
 
-  it("does not write when setup-v4 is already current", async () => {
+  it("does not write when the stable caller is already current", async () => {
     const fake = new FakeGitHub();
-    fake.files = Object.fromEntries(buildSetupFiles(TAG).map(({ path, content }) => [path, content]));
+    fake.files = Object.fromEntries(buildV6SetupFiles("v6-stable").map(({ path, content }) => [path, content]));
     expect(await serviceWith(fake).process(delivery())).toEqual([
       { repository: "acme/widgets", status: "skipped_current" },
     ]);
@@ -1043,10 +1006,10 @@ describe("setup repository reconciliation", () => {
     // stays `unknown`: a mention must never be read as a live tag and
     // rewritten.
     const files = Object.fromEntries(
-      buildSetupFiles(TAG).map(({ path, content }) => [path, content]),
+      buildV6SetupFiles("v6-stable").map(({ path, content }) => [path, content]),
     );
     const current = files[SETUP_FILE_PATHS[0]]!;
-    const reference = `malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@${TAG}`;
+    const reference = `malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable`;
 
     const currentFake = new FakeGitHub();
     currentFake.files = files;
@@ -1265,7 +1228,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
   });
 
-  it("keeps old delivery replays, permission updates, and repository additions on v5", async () => {
+  it("keeps old delivery replays, permission updates, and repository additions on stable", async () => {
     const { runtime, initial } = await verifiedSetup(2468, "2026-11-28T10:59:59Z");
     expect(initial.onboarding).toBeUndefined();
     for (const delivery of [
@@ -1276,7 +1239,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       const fake = new FakeGitHub();
       const service = new GitHubSetupService(runtime, fake);
       expect(await service.process(delivery)).toMatchObject([{ status: "created" }]);
-      expect(JSON.stringify(mutationRequests(fake))).toContain("review-sensei-run.yml@v5");
+      expect(JSON.stringify(mutationRequests(fake))).toContain("review-sensei-v6.yml@v6-stable");
       expect(fake.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
       expect(fake.installationGenerationMatches).not.toHaveBeenCalled();
     }
@@ -1296,21 +1259,12 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(fake.requests[1]?.path).toContain("state=all");
   });
 
-  it("stops before setup writes when the signed v6 ref is unavailable, moved, or lightweight", async () => {
+  it("uses stable without resolving an enrollment tag during setup", async () => {
     const { runtime, initial } = await verifiedSetup();
-    for (const problem of ["missing", "moved", "lightweight"]) {
-      const fake = new FakeGitHub();
-      if (problem === "missing") {
-        fake.publicWorkflowRuntimeShas.mockRejectedValue(new Error("public_workflow_ref_invalid"));
-      } else {
-        fake.publicWorkflowRuntimeShas.mockResolvedValue({
-          commitSha: "f".repeat(40),
-          refSha: (problem === "moved" ? "d" : "f").repeat(40),
-        });
-      }
-      await expect(new GitHubSetupService(runtime, fake).process(initial)).rejects.toThrow("public_workflow_ref_invalid");
-      expect(mutationRequests(fake)).toEqual([]);
-    }
+    const fake = new FakeGitHub();
+    expect(await new GitHubSetupService(runtime, fake).process(initial)).toMatchObject([{ status: "created" }]);
+    expect(fake.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
+    expect(JSON.stringify(mutationRequests(fake))).toContain("review-sensei-v6.yml@v6-stable");
   });
 
   it("holds a signed retry when setup is paused and refuses when the approved ref has changed", async () => {
@@ -1444,7 +1398,8 @@ describe("v6 onboarding for post-cutover installation events", () => {
         "/repos/acme/one/git/trees", "/repos/acme/two/git/trees",
       ]);
       expect(mutationRequests(fake).every(({ path }) => !path.includes("/widgets/"))).toBe(true);
-      expect(workflowRuntime).toHaveBeenCalledTimes(2);
+      expect(workflowRuntime).not.toHaveBeenCalled();
+      expect(legacyTag).not.toHaveBeenCalled();
     } finally {
       for (const spy of [now, request, setupToken, legacyTag, workflowRuntime, generation, view]) spy.mockRestore();
     }
@@ -1482,7 +1437,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       const tree = fake.requests.find(({ path }) => path.endsWith("/git/trees"))?.body?.tree as Array<{path: string; content: string}>;
       const caller = tree.find(({ path }) => path === SETUP_FILE_PATHS[0])?.content ?? "";
       const receipt = /^# ReviewSensei v6 enrollment receipt: ([A-Za-z0-9_-]{43})$/m.exec(caller)?.[1];
-      const callee = /^    uses: (.+)@v6$/m.exec(caller)?.[1];
+      const callee = /^    uses: (.+)@v6-stable$/m.exec(caller)?.[1];
       expect(receipt).toBeDefined();
       expect(callee).toBe("malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml");
       const claims: oidc.OidcClaims = {
@@ -1490,7 +1445,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
         sub: "fixture", jti: "fixture", repository: "acme/widgets", repository_owner: "acme",
         repository_id: 101, actor: "maintainer", actor_id: 7, event_name: "pull_request",
         workflow: "ReviewSensei review", workflow_ref: "acme/widgets/.github/workflows/review-sensei-review.yml@refs/pull/42/merge",
-        workflow_sha: SHA, job_workflow_ref: callee + "@refs/tags/v6", job_workflow_sha: "f".repeat(40),
+        workflow_sha: SHA, job_workflow_ref: callee + "@refs/tags/v6-stable", job_workflow_sha: "f".repeat(40),
         ref: "refs/pull/42/merge", sha: SHA, run_id: "1", run_number: "1", run_attempt: "1",
         runner_environment: "github-hosted",
       };
@@ -1566,7 +1521,11 @@ describe("v6 onboarding for post-cutover installation events", () => {
       installLookup.mockResolvedValue(2468);
       auth.mockResolvedValue({ ...claims, repository_id: 102 });
       expect((await lease(active)).status).toBe(403);
+      auth.mockResolvedValue({ ...claims, job_workflow_ref: callee + "@refs/tags/v6" });
+      expect((await lease(active)).status).toBe(403);
       expect(coordinator).toHaveBeenCalledTimes(2);
+      expect(workflowRuntime).not.toHaveBeenCalled();
+      expect(legacyTag).not.toHaveBeenCalled();
     } finally {
       for (const spy of [now, setupTransport, legacyTag, setupToken, workflowRuntime, head, installLookup, capability, repo, generation, auth]) {
         spy.mockRestore();
@@ -1603,7 +1562,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       const retry = new FakeGitHub();
       retry.files[LEGACY_CONFIG_PATH] = baseConfig;
       retry.branchExists = true;
-      retry.branchFiles = Object.fromEntries(buildV6SetupFiles().map(file => [file.path, file.content]));
+      retry.branchFiles = Object.fromEntries(buildV6SetupFiles("v6-stable").map(file => [file.path, file.content]));
       retry.branchFiles[CONFIG_PATH] = branchConfig;
       expect(await new GitHubSetupService(gaEnv, retry).process(delivery())).toMatchObject([{ status }]);
       expect(retry.requests.some(r => r.path.endsWith("/git/trees"))).toBe(false);
@@ -1626,7 +1585,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       const tree = fake.requests.find(request => request.path.endsWith("/git/trees"))?.body?.tree as Array<{ path: string; content: string }>;
       expect(tree.map(file => file.path)).toEqual([SETUP_FILE_PATHS[0]]);
       expect(fake.files[CONFIG_PATH]).toBe(policy);
-      expect(createHash("sha256").update(tree[0].content).digest("hex")).toBe(v6Contract.caller_sha256);
+      expect(tree[0].content).toBe(STABLE_CALLER);
       fake.files[SETUP_FILE_PATHS[0]] = tree[0].content;
       fake.requests.length = 0;
       expect(await service.process(delivery())).toMatchObject([{ status: "skipped_current" }]);
@@ -1639,7 +1598,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     let flipped = false;
     race.request = async (method, path, token, body) => {
       const response = await origRequest(method, path, token, body);
-      if (!flipped && method === "GET" && path.includes("/contents/")) {
+      if (!flipped && method === "GET" && path.endsWith("/git/ref/heads/main")) {
         flipped = true;
         race.files[SETUP_FILE_PATHS[0]] = buildV6SetupFiles("v6")[0].content;
       }
@@ -1647,6 +1606,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     };
     const raceService = new GitHubSetupService(envV6, race);
     await expect(raceService.process(delivery())).resolves.toMatchObject([{ status: "skipped_current" }]);
+    expect(flipped).toBe(true);
     expect(race.requests.filter(request => request.method !== "GET")).toEqual([]);
   });
 
@@ -1673,66 +1633,13 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
   });
 
-  it("refuses an unverified source or incompatible callable before any setup writes", async () => {
-    for (const failure of ["unsigned", "lightweight", "different source", "missing", "type", "retired input", "secret", "BOM"]) {
-      const fake = new FakeGitHub();
-      fake.files[SETUP_FILE_PATHS[0]] = buildSetupFiles("v5")[0].content;
-      if (failure === "unsigned") fake.publicTagVerified = false;
-      if (failure === "lightweight") fake.publicWorkflowRuntimeShas.mockResolvedValue({ commitSha: SHA, refSha: SHA });
-      if (failure === "different source") fake.publicWorkflowRuntimeShas.mockResolvedValue({ commitSha: SHA, refSha: "e".repeat(40) });
-      if (failure === "missing") fake.publicCallee = null;
-      if (failure === "BOM") fake.publicCallee = "\ufeff" + V6_SOURCE_WORKFLOW;
-      if (failure === "type") fake.publicCallee = V6_SOURCE_WORKFLOW.replace("type: string", "type: number");
-      if (failure === "retired input") fake.publicCallee = V6_SOURCE_WORKFLOW.replace("      head_sha:", "      model:");
-      if (failure === "secret") fake.publicCallee = V6_SOURCE_WORKFLOW.replace("OPENROUTER_API_KEY:", "OTHER_KEY:");
-      const service = new GitHubSetupService({ ...env(), V6_WORKFLOW_TAG: "v6" }, fake);
-      await expect(service.process(delivery()), failure).rejects.toThrow();
-      expect(fake.requests.filter(request => request.method !== "GET"), failure).toEqual([]);
-    }
+  it("checks the local stable template against the qualified caller fixture in CI", () => {
+    const normalized = STABLE_CALLER.replace("review-sensei-v6.yml@v6-stable\n", "review-sensei-v6.yml@v6\n");
+    expect(createHash("sha256").update(normalized).digest("hex")).toBe(v6Contract.caller_sha256);
+    expect(buildV6SetupFiles("v6-stable")[0].content).toBe(STABLE_CALLER);
   });
 
-  it("checks the rendered caller and rejects the legacy workflow on the v6 channel", async () => {
-    const generated = buildV6SetupFiles("v6");
-    const changed = { ...generated[0], content: generated[0].content.replace("      repository_id:", "      model:") };
-    const missingNamedBinding = {
-      ...generated[0],
-      content: generated[0].content.replace("      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}\n", ""),
-    };
-    const midFileReceipt = {
-      ...generated[0],
-      content:
-        generated[0].content +
-        "# ReviewSensei v6 installation ID: 12\n" +
-        "# ReviewSensei v6 repository ID: 34\n" +
-        `# ReviewSensei v6 enrollment receipt: ${"a".repeat(43)}\n`,
-    };
-    for (const candidate of [changed, missingNamedBinding, midFileReceipt]) {
-      const renderer = vi.spyOn(setupContent, "buildV6SetupFiles").mockReturnValue([candidate, ...generated.slice(1)]);
-      try {
-        for (const runtime of [{ ...env(), V6_WORKFLOW_TAG: "v6" }, { ...env(), PUBLIC_WORKFLOW_TAG: "v6" }]) {
-          const fake = new FakeGitHub();
-          await expect(new GitHubSetupService(runtime, fake).process(delivery())).rejects.toThrow("v6_setup_caller_contract_mismatch");
-          expect(fake.requests.filter(request => request.method !== "GET")).toEqual([]);
-        }
-      } finally {
-        renderer.mockRestore();
-      }
-    }
-  });
-
-  it("keeps fresh installs on v6 while the canary qualifies the promoted tag", async () => {
-    const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_QUALIFICATION_ENABLED: "true" };
-    const fresh = new FakeGitHub();
-    await expect(new GitHubSetupService(runtime, fresh).process(delivery()))
-      .resolves.toMatchObject([{ status: "created" }]);
-    const tree = fresh.requests.find(r => r.method === "POST" && r.path.endsWith("/git/trees"));
-    expect(tree?.body?.tree).toEqual(expect.arrayContaining([
-      expect.objectContaining({ path: SETUP_FILE_PATHS[0], content: buildV6SetupFiles("v6")[0].content }),
-    ]));
-    expect(fresh.publicWorkflowRuntimeShas).not.toHaveBeenCalledWith("v6-stable");
-  });
-
-  it("selects stable for fresh installs only after stable activation", async () => {
+  it("selects stable for fresh installs and leaves existing source callers in place", async () => {
     const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
     const fresh = new FakeGitHub();
     await expect(new GitHubSetupService(runtime, fresh).process(delivery()))
@@ -1769,39 +1676,12 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(pull?.body?.body).toContain("review-sensei-v6.yml@v6-stable");
   });
 
-  it("does not install a signed stable ref without its published-only contract", async () => {
-    const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
-    for (const unavailable of [false, true]) {
-      const github = new FakeGitHub();
-      github.stableInstallMode = "source-build";
-      github.stableContractAvailable = !unavailable;
-      await expect(new GitHubSetupService(runtime, github).process(delivery()))
-        .rejects.toThrow("v6_setup_runner_contract_mismatch");
-      expect(github.requests.filter(r => r.method !== "GET")).toEqual([]);
-    }
-  });
-
-  it("fails closed without setup writes when stable cannot be resolved", async () => {
-    const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
-    const github = new FakeGitHub();
-    github.publicWorkflowRuntimeShas.mockImplementation(async tag => {
-      if (tag === "v6-stable") throw new Error("public_workflow_ref_invalid");
-      return { refSha: "e".repeat(40), commitSha: "f".repeat(40) };
-    });
-    await expect(new GitHubSetupService(runtime, github).process(delivery()))
-      .rejects.toThrow("public_workflow_ref_invalid");
-    expect(github.requests.filter(r => r.method !== "GET")).toEqual([]);
-  });
-
-  it("defaults fresh installs and managed v5 reinstalls to official v6 when V6_WORKFLOW_TAG='v6'", async () => {
+  it("defaults fresh installs and managed v5 reinstalls to stable with a source channel configured", async () => {
     const gaEnv: WorkerEnv = {
       ...env(),
       V6_WORKFLOW_TAG: "v6",
     };
-    const expectedV6Caller = readFileSync(
-      new URL("../fixtures/v6-new-install-caller.yml", import.meta.url),
-      "utf8",
-    );
+    const expectedV6Caller = STABLE_CALLER;
 
     // 1. Fresh install on any repository proposes official v6 caller (no receipt headers), uninstall workflow, and .reviewsensei.yml.
     const freshGithub = new FakeGitHub();

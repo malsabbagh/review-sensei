@@ -1,0 +1,62 @@
+# ADR 0176 — Stable App setup and signed run identity
+
+- Status: Proposed
+- Date: 2026-12-30
+- Reviewers: ReviewSensei maintainers
+- Related issue: [#64](https://github.com/malsabbagh/review-sensei/issues/64) (original Worker setup)
+- PR: pending
+
+## Context
+
+A change to the development workflow blocked production installations. The
+Worker compared `v6` to a bundled workflow digest before selecting
+`v6-stable`. Resolving a moving tag again during authorization could also
+interrupt a run that started before promotion.
+
+## Decision and scope
+
+The GitHub App renders `review-sensei-v6.yml@v6-stable` from a bundled
+template for new installations, repository additions and managed upgrades.
+Keep existing source and stable callers installed. Leave custom callers and
+runner choices for manual migration. Release CI owns compatibility, signed
+promotion and package qualification. The standalone migration CLI keeps its
+own validation.
+
+Verify the GitHub Actions OIDC signature, issuer, audience and time window.
+Match the signed `job_workflow_ref` against the allowed workflow paths and
+channels. Use `job_workflow_sha` as the run identity. Preserve explicit
+commit pins, installation and repository checks, PR scope, writer fences
+and grant expiry. Verify session grants against the original authenticated
+attestation. Neither the installer nor runtime resolves a live release tag.
+
+Old receipt-gated activations retain their exact `v6` message and pinned
+identity. New receipts additionally bind `v6-stable`. Operators using this
+optional policy must supply the stable release identity before enrollment.
+Ordinary installs use no receipt.
+
+## Consequences and alternatives
+
+A tag move alone cannot revoke a previously issued grant or exclude a rerun
+using an earlier workflow revision with fresh signed claims. Keep release tags
+protected. Use the admission hold and existing rollback controls to stop work.
+A local workflow checksum would couple deployments to releases again.
+Resolving only the chosen tag would still interrupt in-flight runs.
+
+## Validation
+
+Exercise fresh installs and additions with offline tag resolvers, existing
+callers, receipt isolation, explicit pins, malformed claims, grant tampering,
+and concurrent workflow revisions on both channels.
+
+## Rollout and rollback
+
+Preserve production bindings and operator holds. Verify a new setup PR
+and a review through the stable channel before broad rollout. If necessary,
+hold admission, account for outstanding writers and restore the prior Worker.
+Reconcile any new stable receipts before reverting to a version that only
+recognizes legacy receipts. A rollback does not undo setup PRs.
+
+## Follow-up
+
+Keep both channels in the release compatibility matrix and exercise a tag
+promotion with an active review during release qualification.
