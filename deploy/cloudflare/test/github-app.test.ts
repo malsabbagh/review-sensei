@@ -497,7 +497,7 @@ describe("setup repository reconciliation", () => {
       .toMatchObject({ head: SETUP_BRANCH, base: "main" });
   });
 
-  it("reuses a canonical create-only branch when only a legacy config exists", async () => {
+  it("holds a canonical orphan even when only a legacy config exists", async () => {
     const fake = new FakeGitHub();
     fake.branchExists = true;
     fake.files = {
@@ -517,30 +517,10 @@ describe("setup repository reconciliation", () => {
     };
 
     expect(await serviceWith(fake).process(delivery())).toEqual([
-      { repository: "acme/widgets", status: "created", pull_request_number: 42 },
+      { repository: "acme/widgets", status: "held_setup_branch_conflict" },
     ]);
-    // The retired path is read exactly once, for the one-time import check,
-    // and never written: released v2 bytes carry no operator intent beyond
-    // the packaged defaults, so nothing is imported, and the existing
-    // canonical branch is adopted because its compare shows managed files
-    // only.
-    expect(
-      fake.requests.filter(
-        ({ method, path }) =>
-          method === "GET" && path.includes("/contents/.github/review-sensei/config.yml"),
-      ),
-    ).toHaveLength(1);
-    expect(
-      fake.requests.some(
-        ({ method, path }) =>
-          method !== "GET" && path.includes("/contents/.github/review-sensei/config.yml"),
-      ),
-    ).toBe(false);
-    const pullRequest = fake.requests.find(
-      ({ method, path }) => method === "POST" && path.endsWith("/pulls"),
-    );
-    expect(pullRequest?.body).toMatchObject({ head: SETUP_BRANCH, base: "main" });
-    expect(String(pullRequest?.body?.body)).not.toContain("carried these settings");
+    expect(fake.requests.filter(r => r.path.includes("/contents/.github/review-sensei/config.yml"))).toHaveLength(1);
+    expect(mutationRequests(fake)).toEqual([]);
   });
 
   it("does not overwrite a customer-owned deterministic branch", async () => {
@@ -554,20 +534,31 @@ describe("setup repository reconciliation", () => {
     expect(mutationRequests(fake)).toEqual([]);
   });
 
-  it("runs two concurrent deliveries and treats the GitHub 422 as done", async () => {
+  it("limits ordinary PR creation to the ref winner even if the PR immediately closes", async () => {
     const sharedRace = { refCreates: 0, pullCreates: 0, pullNumber: null, branchReady: false };
     const first = new FakeGitHub();
     const second = new FakeGitHub();
     first.sharedRace = sharedRace;
     second.sharedRace = sharedRace;
+    // Neither delivery sees an open PR. In particular the losing delivery
+    // must never POST even when the winner's proposal has already closed.
+    for (const fake of [first, second]) {
+      const request = fake.request.bind(fake);
+      fake.request = async (method, path, token, data) => {
+        const result = await request(method, path, token, data);
+        if (path.includes("state=all")) return { status: 200, data: [] };
+        if (method === "POST" && path.endsWith("/pulls")) sharedRace.pullNumber = null;
+        return result;
+      };
+    }
     const [left, right] = await Promise.all([
       serviceWith(first).process(delivery()),
       serviceWith(second).process(delivery()),
     ]);
     expect(sharedRace.refCreates).toBe(2);
-    expect(sharedRace.pullCreates).toBeGreaterThanOrEqual(1);
+    expect(sharedRace.pullCreates).toBe(1);
     const statuses = [left[0]?.status, right[0]?.status].sort();
-    expect(statuses).toEqual(["created", "skipped_pull_request_exists"]);
+    expect(statuses).toEqual(["created", "held_setup_branch_conflict"]);
   });
 
   it("serializes ordinary proposals when the default branch advances between deliveries", async () => {
@@ -1826,12 +1817,12 @@ describe("v6 onboarding for post-cutover installation events", () => {
     const oldImport = importLegacySetupConfiguration(legacy).content;
     const currentImport = importLegacySetupConfiguration(legacy, "v6").content;
     expect(config).toBe(currentImport);
-    // A matching interrupted branch still needs its pull request, reusing its tree.
+    // Recognize interrupted setup for recovery without issuing another POST.
     for (const [baseConfig, branchConfig, status] of [
-      [null, currentConfigFile("v6"), "created"],
-      [null, previous, "created"],
-      [legacy, currentImport, "created"],
-      [legacy, oldImport, "created"],
+      [null, currentConfigFile("v6"), "held_setup_branch_conflict"],
+      [null, previous, "held_setup_branch_conflict"],
+      [legacy, currentImport, "held_setup_branch_conflict"],
+      [legacy, oldImport, "held_setup_branch_conflict"],
       [legacy, previous, "skipped_branch_conflict"],
       [legacy, currentImport.replace("  mentions: false", "  mentions: true"), "skipped_branch_conflict"],
       [null, previous.replace("  writes: false", "  writes: true"), "skipped_branch_conflict"],
@@ -1842,7 +1833,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       retry.branchFiles = Object.fromEntries(buildV6SetupFiles("v6-stable").map(file => [file.path, file.content]));
       retry.branchFiles[CONFIG_PATH] = branchConfig;
       expect(await new GitHubSetupService(gaEnv, retry).process(delivery())).toMatchObject([{ status }]);
-      expect(retry.requests.some(r => r.path.endsWith("/git/trees"))).toBe(false);
+      expect(mutationRequests(retry)).toEqual([]);
     }
   });
 

@@ -48,6 +48,8 @@ runtime pin keeps receipts and v5 writer fences intact. Enrolled stable
 runs require `V6_STABLE_ENABLED=true` and the current stable pin. Ordinary
 installs use no receipt or release pin.
 
+Reserve PR creation for the delivery that created the ref in both ordinary
+setup and enrollment. Require operator recovery for an orphaned branch.
 Use one create-only stable enrollment branch per repository and installation
 across all default-branch revisions. Respect closed proposals on both channels.
 An orphaned legacy source ref cannot block the independent stable ref. A stale

@@ -684,7 +684,7 @@ export class GitHubSetupService {
         delivery,
         onboarding,
       );
-      if (result.status === "held_draft_creation_rejected" || result.status === "held_enrollment_branch_conflict") {
+      if (result.status.startsWith("held_")) {
         console.info("github_setup_held", { delivery_id: delivery.deliveryId, reason: result.status });
       }
       results.push(result);
@@ -856,7 +856,7 @@ export class GitHubSetupService {
       // A preceding deployment may already have proposed setup against
       // this default branch. Leave the original branch and PR to its owner.
       // Concurrent ordinary deliveries must contend for the same ref even
-      // when they observed different commits. Parent validation stays exact.
+      // when they observed different commits. An existing ref never authorizes a POST.
       branch = SETUP_BRANCH_PREFIX + "-install-" + delivery.installationId + "-" + V6_STABLE_TAG;
       const history = await this.earlierInstallationPullRequest(repository, installationToken, branch, baseBranch);
       if (history !== null) {
@@ -871,9 +871,9 @@ export class GitHubSetupService {
       installationToken,
       branch,
     );
-    // Only the enrollment delivery that creates the ref may POST a PR.
+    // Only the delivery that creates the ref may POST a PR.
     // Other deliveries can read its outcome, never acquire the writer by
-    // inspecting bytes. Interrupted enrollment requires operator recovery.
+    // inspecting bytes. Interrupted setup requires operator recovery.
     const created = !branchAlreadyExists && await this.createBranch(
       repository, installationToken, baseSha, branch, repositoryFiles,
     );
@@ -891,8 +891,9 @@ export class GitHubSetupService {
         pull_request_number: existingAfterBranch,
       };
     }
-    if (installationId !== undefined && !created) {
-      return { repository, status: "held_enrollment_branch_conflict" };
+    if (!created) {
+      return { repository, status: installationId === undefined
+        ? "held_setup_branch_conflict" : "held_enrollment_branch_conflict" };
     }
     // Always propose the same bundled caller. An explicit coordinator pin
     // can block its use, so flag that conflict before merge without disclosing

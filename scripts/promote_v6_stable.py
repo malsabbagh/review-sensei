@@ -765,14 +765,47 @@ def check_worker_deployment():
     return source
 
 
+def verify_public_upgrade(previous: bytes, candidate: bytes):
+    """Retain the callable surface of the signed source under the promotion lease."""
+    import yaml
+
+    try:
+        old, new = (
+            yaml.load(workflow, Loader=yaml.BaseLoader)["on"]["workflow_call"]
+            for workflow in (previous, candidate)
+        )
+    except yaml.YAMLError:
+        raise Hold("unreadable public stable workflow") from None
+    for section in ("inputs", "secrets", "outputs"):
+        before, after = old.get(section, {}), new.get(section, {})
+        for fields in (before, after):
+            if not isinstance(fields, dict) or any(
+                not isinstance(spec, dict) for spec in fields.values()
+            ):
+                raise Hold("invalid public stable interface")
+        if not before.keys() <= after.keys():
+            raise Hold("removed public stable parameter")
+        if section == "outputs":
+            continue
+        for key, spec in after.items():
+            prior = before.get(key, {})
+            if (
+                spec.get("required", "false").lower() == "true"
+                and prior.get("required", "false").lower() != "true"
+            ):
+                raise Hold("newly required public stable parameter")
+            if section == "inputs" and key in before and spec["type"] != prior["type"]:
+                raise Hold("changed public stable input type")
+
+
 def preflight(plan, directory):
     current_main(plan)
-    lease(plan)
+    prior = lease(plan)
     checkout = materialize_release(plan, directory)
-    verify_published_workflow(
-        (checkout / STABLE_CALLEE).read_bytes(),
-        (checkout / SETUP_CONTRACT).read_bytes(),
-    )
+    callee = (checkout / STABLE_CALLEE).read_bytes()
+    verify_published_workflow(callee, (checkout / SETUP_CONTRACT).read_bytes())
+    if prior is not None:
+        verify_public_upgrade(docs.release_file(prior, STABLE_CALLEE), callee)
     # These scripts run only in the read-only job, from the signed release.
     wheels = directory / "wheels"
     runtime = directory / "runtime"

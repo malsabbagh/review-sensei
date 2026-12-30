@@ -483,6 +483,34 @@ class StablePromotionTests(unittest.TestCase):
         self.assertEqual(self.process.call_count, 1)
         self.signer.assert_not_called()
 
+    def test_preflight_preserves_optional_field_only_on_signed_current_target(self):
+        previous = self.candidate.replace(
+            b"    inputs:",
+            b"    inputs:\n      public_option:\n        type: boolean",
+            1,
+        )
+        self.assertNotEqual(previous, self.candidate)
+        with patch.object(marshal.docs, "release_file", return_value=previous) as read:
+            self.command("preflight", 1)
+            read.assert_called_once_with(PRIOR, marshal.STABLE_CALLEE)
+        self.assertEqual(self.process.call_count, 1)
+        self.signer.assert_not_called()
+
+    def test_public_upgrade_allows_additions_but_retains_old_callers(self):
+        previous = b"on:\n  workflow_call:\n    inputs:\n      mode:\n        type: boolean\n    secrets:\n      KEY:\n        required: false\n    outputs:\n      url:\n        value: ok\n"
+        extended = previous.replace(
+            b"    inputs:", b"    inputs:\n      extra:\n        type: string"
+        )
+        marshal.verify_public_upgrade(previous, extended)
+        for updated in (
+            extended.replace(b"boolean", b"string"),
+            extended.replace(b"required: false", b"required: true"),
+            extended.replace(b"KEY:", b"OTHER:"),
+            extended.replace(b"url:", b"new_url:"),
+        ):
+            with self.assertRaises(marshal.Hold):
+                marshal.verify_public_upgrade(previous, updated)
+
     def test_worker_deployment_checks_exact_stable_and_detects_a_moving_tag(self):
         self.assertEqual(marshal.check_worker_deployment(), PRIOR)
         self.process.assert_not_called()

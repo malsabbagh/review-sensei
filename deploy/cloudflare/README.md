@@ -133,8 +133,8 @@ open a draft. Enable admission and mark the proposal ready manually.
 If GitHub rejects a draft, the Worker logs `held_draft_creation_rejected`
 with the delivery ID and keeps the setup branch for recovery. It never
 retries as a ready PR. Check [draft availability](https://docs.github.com/en/rest/pulls/pulls)
-and App permissions. For ordinary setup, redeliver after correcting access.
-Enrollment reserves PR creation for the delivery that created the ref.
+and App permissions. Both ordinary setup and enrollment reserve PR creation
+for the delivery that created the ref.
 Redelivery only reads the outcome if that ref already exists. For an orphan,
 follow the recovery steps below before redelivery.
 If drafts are unavailable, keep the branch unmerged. Verify the App author,
@@ -367,13 +367,13 @@ setup-v2 Worker/Python artifacts. Current-v3 recognition is byte-exact for any
 valid public workflow SHA so v3 clients can migrate. The Worker recognizes exact released
 legacy callers. A caller with a custom runner needs manual migration.
 Ordinary setup uses one create-only branch per repository and installation,
-`review-sensei/setup-v5-install-<installation>-v6-stable`. It is reusable
-only when its parent is the observed base, its author is the App, its
-exact generated content is current, and its comparison changes generated paths
-only. Any pre-existing or concurrent mismatch returns
-`skipped_branch_conflict`; setup never force-moves a ref. Reconcile an open proposal
-with its owner. For an orphaned branch on an older base, follow the same
-pause, verification and archive steps as for enrollment before redelivery.
+`review-sensei/setup-v5-install-<installation>-v6-stable`. Only the delivery
+that creates this ref may open a PR. An existing matching branch without
+a proposal logs `held_setup_branch_conflict`. A mismatch returns
+`skipped_branch_conflict`. Reconcile open proposals with their owners and
+respect closed proposals. For an orphan, follow the same pause, verification
+and archive steps as for enrollment before redelivery. Never move an
+unknown branch or retry while another delivery is still active.
 The legacy broker accepts its configured tag and migration channels `v4`
 and `v5` only on the canonical reusable workflow path.
 

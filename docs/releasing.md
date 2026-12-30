@@ -1255,9 +1255,11 @@ Open the clean and required-fix synthetic fixture PRs from the same base. Supply
 both PR and Actions run IDs when dispatching the qualification workflow to get
 `stable-canary-proof.json`. The read-only promotion preflight checks the pinned Worker caller against
 the signed release workflow inputs and secrets. Preserve each shipped
-interface in `SHIPPED_CALLERS` when the Worker fixture changes. Before
-forward promotion compare the candidate's public callable inputs, types,
-secrets and permissions with the current signed stable workflow. Record
+interface in `SHIPPED_CALLERS` when the Worker fixture changes. For
+every forward promotion, preflight reads the workflow at the signed source
+bound to the current tag lease. It rejects removed inputs, secrets and
+outputs, input type changes and new requirements. Initial publication has
+no predecessor. Review effective permission changes separately. Record
 the minimal and full public interfaces for manual and migration callers
 in the protected inventory before shipping changes. The v0.9.11 entries
 cover callers omitting every optional argument and callers supplying all
