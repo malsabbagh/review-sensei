@@ -32,8 +32,6 @@ export interface WorkerEnv {
   V6_WORKFLOW_REF?: string;
   /** Optional validated v6 reusable workflow tag. */
   V6_WORKFLOW_TAG?: string;
-  /** Allow ordinary v6-stable runs at the coordinator. */
-  V6_STABLE_ENABLED?: string;
   /** Qualify release tags and post-promotion stable PRs only in the fixed public canary. */
   V6_STABLE_QUALIFICATION_ENABLED?: string;
   /** Comma-separated owner/repo slugs blocked from new v6 lease acquisitions during rollback. */

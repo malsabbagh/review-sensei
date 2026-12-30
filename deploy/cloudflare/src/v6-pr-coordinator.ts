@@ -1,4 +1,4 @@
-import { V6_STABLE_TAG, STABLE_WORKFLOW_REF, explicitWorkflowRef, stableV6Enabled, stableV6CandidateTag, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
+import { STABLE_WORKFLOW_REF, explicitWorkflowRef, stableV6Enabled, stableV6CandidateTag, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
 import { DurableObject } from "cloudflare:workers";
 import { brokerDiagnostic } from "./broker-diagnostics";
 import type { BrokerDispatchControl } from "./broker-dispatch-control";
@@ -1769,7 +1769,7 @@ export class V6PrCoordinatorEngine {
     );
     const pr = body.pull_request ?? parseCanonicalSlotKey(body.slot_key)?.pullRequest;
     if (enrollment === null) {
-      this.verifyPinnedWorkflow(env, claims, isPositiveSafeInt(pr) ? pr : undefined);
+      this.verifyPinnedWorkflow(env, claims);
     }
 
     const installationId = await this.provider.installationFor(claims.repository);
@@ -1805,7 +1805,7 @@ export class V6PrCoordinatorEngine {
     };
   }
 
-  private verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims, pullRequest: number | undefined): void {
+  private verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims): void {
     // verifyOidcAssertion binds this run to its original workflow identity.
     // Tag promotion must not invalidate an already authenticated run.
     if (!SHA1_HEX40_PATTERN.test(claims.job_workflow_sha)) {
@@ -1814,13 +1814,6 @@ export class V6PrCoordinatorEngine {
     const pinnedRef = explicitWorkflowRef(env);
     const pinnedTag = env.V6_WORKFLOW_TAG?.trim() || env.V6_PILOT_WORKFLOW_TAG?.trim();
 
-    // Explicit stable refs must respect the operator hold too. Only the
-    // exact canary may qualify a stable run before general activation.
-    const candidateTag = stableV6CandidateTag(env, claims, pullRequest);
-    if (claims.job_workflow_ref.endsWith("@refs/tags/" + V6_STABLE_TAG) &&
-        env.V6_STABLE_ENABLED !== "true" && candidateTag !== V6_STABLE_TAG) {
-      throw new Error("v6_lease_unauthorized_tuple");
-    }
     if (pinnedRef) {
       if (claims.job_workflow_ref !== pinnedRef) {
         throw new Error("v6_lease_unauthorized_tuple");
@@ -1841,10 +1834,14 @@ export class V6PrCoordinatorEngine {
       return;
     }
 
-    if (claims.job_workflow_ref === STABLE_WORKFLOW_REF || candidateTag !== null) {
-      if (candidateTag === null && !stableV6Enabled(env)) {
+    if (claims.job_workflow_ref === STABLE_WORKFLOW_REF) {
+      if (!stableV6Enabled(env)) {
         throw new Error("v6_lease_unauthorized_tuple");
       }
+      return;
+    }
+
+    if (stableV6CandidateTag(env, claims) !== null) {
       return;
     }
 

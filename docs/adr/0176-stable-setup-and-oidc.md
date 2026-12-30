@@ -18,14 +18,13 @@ interrupt a run that started before promotion.
 The GitHub App renders `review-sensei-v6.yml@v6-stable` from a bundled
 template for new installations, including newly added repositories. Check
 for open predecessor proposals targeting the default branch, including
-setup-v3 and setup-v4, even after the branch advances. Disabled or unset
-stable admission and incompatible explicit coordinator pins require a
-draft until the operator aligns admission. The proposed workflow stays
-on stable. Ordinary setup never replaces an existing caller. A read-only
-starter does not establish that prior writers have drained. Require verified enrollment for managed v5
+setup-v3 and setup-v4, even after the branch advances. Incompatible
+explicit coordinator pins require a draft until the operator aligns
+them. The proposed workflow stays on stable. Ordinary setup never replaces
+an existing caller. A read-only starter does not establish that prior
+writers have drained. Require verified enrollment for managed v5
 replacement and a manual cutover for other legacy callers.
-Hold caller replacements while stable admission is disabled. In optional
-receipt mode, only a verified installation selection can propose setup.
+In optional receipt mode, only a verified installation selection can propose setup.
 The proposal stays in draft pending operator confirmation of the release pin.
 Keep existing source and stable callers installed. Leave custom callers and
 runner choices for manual migration. Release CI owns compatibility, signed
@@ -45,8 +44,10 @@ policy holds new enrollment until the operator supplies a `stable_release`
 object with `source_sha` and `tag_object`. The stable receipt authenticates
 the App, cutover time, installation, repository and channel. Rotating this
 runtime pin keeps receipts and v5 writer fences intact. Enrolled stable
-runs require `V6_STABLE_ENABLED=true` and the current stable pin. Ordinary
-installs use no receipt or release pin.
+runs require the current stable pin. The separate `V6_STABLE_ENABLED`
+switch has been removed so `@v6-stable` is always admitted in standard GA
+mode (`V6_WORKFLOW_TAG=v6` without pilot, pin, or enrollment overrides).
+Ordinary installs use no receipt or release pin.
 
 Reserve PR creation for the delivery that created the ref in both ordinary
 setup and enrollment. Require operator recovery for an orphaned branch.
@@ -59,10 +60,13 @@ An orphaned legacy source ref cannot block the independent stable ref. A stale
 stable ref stays held for operator recovery. Never move it automatically.
 
 This decision amends [ADR 0148](0148-v6-stable-release-channel.md) to allow
-draft staging after the first signed promotion and before general activation. Keep stable admission disabled and
-proposals in draft until both post-promotion canaries pass against the
-promoted revision. Only then enable admission and mark proposals ready.
-A successful deployment preflight alone does not authorize activation.
+draft staging after the first signed promotion and before general activation.
+Enrolled proposals stay in draft pending operator confirmation of the
+release pin, and ordinary installs open in draft whenever the coordinator
+configuration would reject `@v6-stable` for that repository (conflicting
+explicit workflow pins, unset or non-`v6` `V6_WORKFLOW_TAG`,
+`V6_PILOT_REPOSITORIES`, or `V6_ROLLBACK_REPOSITORIES` holds). A successful
+deployment preflight alone does not authorize activation.
 
 ## Consequences and alternatives
 
@@ -92,8 +96,17 @@ and concurrent workflow revisions on both channels.
 ## Rollout and rollback
 
 The first signed stable promotion must precede publication of this Worker,
-including draft-only operation. Draft staging begins after promotion and
-may precede general activation. An absent stable ref holds publication.
+including draft-only operation. Because removing `V6_STABLE_ENABLED` makes
+deployment in GA mode activate both ordinary and receipt-enrolled
+`@v6-stable` admission even if `V6_STABLE_ENABLED=false` was set, verify
+both exact-head post-promotion canaries on the prior Worker before
+deploying this release. Note that the remaining controls are not
+interchangeable: `V6_ROLLBACK_REPOSITORIES` blocks only new acquisitions
+for listed repositories (not future installs or settlement),
+`REVOKED_V6_WORKFLOW_SHAS` withdraws only listed revisions, and
+`BROKER_ADMISSION_MODE` is the global Worker hold. If you still need a
+blanket hold, verify `BROKER_ADMISSION_MODE` or defer deployment. An
+absent stable ref holds publication.
 Use the Worker package deployment command to check the bundled caller
 against the current signed stable workflow before publishing the Worker.
 Preserve production bindings and operator holds. Review historical v4 and
@@ -104,10 +117,11 @@ drain all affected leases through reconciliation under the original pin.
 See the [operator procedure](../../deploy/cloudflare/README.md). Verify a new setup PR
 and a review through the stable channel before broad rollout. For a
 [planned Worker rollback](../../deploy/cloudflare/README.md#planned-worker-rollback),
-block new acquisitions, drain existing writers, then explicitly set and
-verify `V6_STABLE_ENABLED=false` before and after restoring the prior Worker.
-Reconcile any new stable receipts before reverting to a version that only
-recognizes legacy receipts. A rollback does not undo setup PRs.
+block new acquisitions with `V6_ROLLBACK_REPOSITORIES`, drain existing
+writers, and verify the restored Worker and repository holds before
+reopening traffic. Reconcile any new stable receipts before reverting to
+a version that only recognizes legacy receipts. A rollback does not undo
+setup PRs.
 
 ## Follow-up
 

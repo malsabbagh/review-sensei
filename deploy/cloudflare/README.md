@@ -121,14 +121,24 @@ must exactly match the secret in the GitHub App webhook settings.
 non-secret Worker variable only for a GitHub-compatible API endpoint you
 operate.
 
-Set the dashboard variable `V6_STABLE_ENABLED=true` to admit stable runs
-after qualification. Missing or false holds ordinary stable admission.
-Wrangler's `keep_vars` preserves dashboard variables and the checked-in
-configuration deliberately omits this switch. Keep `V6_WORKFLOW_TAG=v6`
-for source callers and `PUBLIC_WORKFLOW_TAG=v5` for the legacy broker.
-A hold defers managed caller replacements. New repositories still receive a stable proposal.
-When stable admission is off or unset, both ordinary and enrolled setup
-open a draft. Enable admission and mark the proposal ready manually.
+Keep `V6_WORKFLOW_TAG=v6` for source callers and `PUBLIC_WORKFLOW_TAG=v5` for
+the legacy broker. `v6-stable` is always admitted in standard GA mode
+(`V6_WORKFLOW_TAG=v6` with no pilot, pin, or enrollment overrides). New
+ordinary repositories receive a ready `@v6-stable` proposal whenever the
+coordinator admits ordinary `@v6-stable` runs for that repository, and a
+draft otherwise (including conflicting explicit workflow pins, unset or
+non-`v6` `V6_WORKFLOW_TAG`, `V6_PILOT_REPOSITORIES`, or
+`V6_ROLLBACK_REPOSITORIES` holds). Verified enrollment proposals remain in
+draft pending operator confirmation of the release pin. Deploying this
+Worker immediately activates both ordinary and receipt-enrolled `@v6-stable`
+admission even if `V6_STABLE_ENABLED=false` was previously set: verify both
+post-promotion canaries on the prior Worker before upgrading. The remaining
+controls have distinct scopes (not interchangeable):
+`V6_ROLLBACK_REPOSITORIES` blocks only new acquisitions for listed
+repositories (not future installs or settlement), `REVOKED_V6_WORKFLOW_SHAS`
+withdraws only listed revisions, and `BROKER_ADMISSION_MODE` applies a
+global Worker hold. If you need a blanket hold, verify
+`BROKER_ADMISSION_MODE` or defer deployment.
 
 If GitHub rejects a draft, the Worker logs `held_draft_creation_rejected`
 with the delivery ID and keeps the setup branch for recovery. It never
@@ -216,12 +226,11 @@ affected repository with `V6_ROLLBACK_REPOSITORIES` and verify the hold.
 Keep the trusted original pins and admission in place until all writers
 have drained, pending writes are reconciled and tokens are revoked or
 expired. Do not proceed if the full affected set or drain cannot be verified.
-Then explicitly set `V6_STABLE_ENABLED=false` in the production environment
-and verify the deployed setting before restoring the Worker. Verify it again
-after redeployment. With `keep_vars: true`, omitting this variable preserves
-the prior dashboard value. Keep admission held until the restored release,
-caller compatibility and both canary results are verified. Reconcile any
-receipt changes before lifting the repository holds.
+Then verify the hold before restoring the Worker and again after
+redeployment. With `keep_vars: true`, existing dashboard variables are
+preserved across deployments. Keep repository holds in place until the
+restored release, caller compatibility and both canary results are
+verified. Reconcile any receipt changes before lifting the repository holds.
 
 ### Stable caller compatibility
 
