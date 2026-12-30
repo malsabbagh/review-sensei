@@ -854,11 +854,11 @@ export class GitHubSetupService {
       if (importedConfiguration?.carried.includes("github.writes")) {
         return { repository, status: "skipped_v6_enrollment_required" };
       }
-      // A preceding deployment may have already proposed setup at this
-      // immutable base. Leave the original branch and PR to its owner.
+      // A preceding deployment may already have proposed setup against
+      // this default branch. Leave the original branch and PR to its owner.
       const prefix = setupBranchPrefix(baseSha);
       branch = prefix + V6_STABLE_TAG;
-      const prior = await this.scanCompetingSetupPullRequests(repository, installationToken, branch, id, baseSha);
+      const prior = await this.scanCompetingSetupPullRequests(repository, installationToken, branch, id, baseBranch);
       if (typeof prior === "number") return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
       if (prior !== "none") return { repository, status: "skipped_open_pull_requests_incomplete" };
     }
@@ -913,9 +913,12 @@ export class GitHubSetupService {
     // the pin or resolving either release. Enrollment has its own policy.
     const pin = installationId === undefined ? explicitWorkflowRef(this.env) : undefined;
     const pinConflict = Boolean(pin && pin !== STABLE_WORKFLOW_REF);
-    const notice = pinConflict
-      ? "**Keep this PR in draft.** The App operator must clear or align the explicit workflow pin " +
-        "with the stable caller before marking this PR ready. Enabling stable alone will not admit this workflow.\n\n"
+    const holds: string[] = [];
+    if (this.env.V6_STABLE_ENABLED !== "true") holds.push("enable stable admission");
+    if (pinConflict) holds.push("clear or align the explicit workflow pin with the stable caller");
+    const notice = holds.length
+      ? "**Keep this PR in draft.** The App operator must " + holds.join(" and ") +
+        " before marking this PR ready.\n\n"
       : "";
     const response = await this.request(
       "POST",
@@ -923,11 +926,11 @@ export class GitHubSetupService {
       installationToken,
       {
         title: SETUP_PULL_REQUEST_TITLE,
-        ...(pinConflict ? { draft: true } : {}),
+        ...(holds.length ? { draft: true } : {}),
         head: branch,
         base: baseBranch,
         body: installationId !== undefined
-          ? "This setup proposes `review-sensei-v6.yml@v6-stable` for GitHub App installation " + installationId +
+          ? notice + "This setup proposes `review-sensei-v6.yml@v6-stable` for GitHub App installation " + installationId +
             " and repository " + repositoryId + ". Before merging, confirm the stable release identity " +
             "in the enrollment policy, settle outstanding writes, and complete the v5 writer fence and token drain."
           : notice + setupV6PullRequestBody(importedConfiguration?.carried ?? [], replaceCaller, V6_STABLE_TAG),
@@ -1213,7 +1216,7 @@ export class GitHubSetupService {
     token: string,
     branch: string,
     repositoryId: number | undefined,
-    baseSha?: string,
+    baseBranch?: string,
   ): Promise<"none" | "competing" | "incomplete" | number> {
     for (let page = 1; page <= MAX_OPEN_SETUP_SCAN_PAGES; page += 1) {
       const response = await this.request(
@@ -1232,16 +1235,18 @@ export class GitHubSetupService {
         if (!/^review-sensei\/setup(?:-|$)/.test(item.head.ref)) continue;
         // Receipt proposals are keyed by installation, not base. They can
         // outlive a policy change or reinstall and still target these files.
-        if (baseSha && !/^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref)) {
-          // v3 used a public SHA suffix. v4 and v5 use a channel suffix.
-          const priorBase = /^review-sensei\/setup-v[345]-([a-f0-9]{12})-/.exec(item.head.ref)?.[1];
-          if (priorBase !== baseSha.slice(0, 12)) continue;
+        if (baseBranch && !/^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref)) {
+          // The branch name records the original base commit. An open PR
+          // continues to target the default branch after that commit moves.
+          if (!/^review-sensei\/setup-v[345]-[a-f0-9]{12}-/.test(item.head.ref)) continue;
+          if (!isObject(item.base) || typeof item.base.ref !== "string" || !item.base.ref) return "incomplete";
+          if (item.base.ref !== baseBranch) continue;
         }
         if (repositoryId === undefined || !isObject(item.head.repo) || !positiveInteger(item.head.repo.id)) {
           return "incomplete";
         }
         if (item.head.repo.id === repositoryId && item.head.ref !== branch) {
-          if (baseSha) return pullRequestNumber(item) ?? "incomplete";
+          if (baseBranch) return pullRequestNumber(item) ?? "incomplete";
           return "competing";
         }
       }

@@ -17,12 +17,12 @@ interrupt a run that started before promotion.
 
 The GitHub App renders `review-sensei-v6.yml@v6-stable` from a bundled
 template for new installations, including newly added repositories. Check
-for open predecessor proposals at the same base, including setup-v3 and
-setup-v4. An incompatible explicit coordinator pin makes a fresh proposal
-a draft until the operator aligns admission. The proposed workflow stays
-on stable. Ordinary setup never
-replaces an existing caller. A read-only starter does not establish that
-prior writers have drained. Require verified enrollment for managed v5
+for open predecessor proposals targeting the default branch, including
+setup-v3 and setup-v4, even after the branch advances. Disabled or unset
+stable admission and incompatible explicit coordinator pins require a
+draft until the operator aligns admission. The proposed workflow stays
+on stable. Ordinary setup never replaces an existing caller. A read-only
+starter does not establish that prior writers have drained. Require verified enrollment for managed v5
 replacement and a manual cutover for other legacy callers.
 Hold caller replacements while stable admission is disabled. In optional
 receipt mode, only a verified installation selection can propose setup.

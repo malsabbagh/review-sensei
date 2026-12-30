@@ -948,15 +948,20 @@ describe("setup repository reconciliation", () => {
     ["v3", "abc123abc123"], ["v4", "v4"], ["v5", "v4"], ["v5", "v5"], ["v5", "v6"], ["v5", "legacy-custom"],
   ])("reuses an open setup-%s proposal for %s at the same base before any mutation", async (version, suffix) => {
     const fake = new FakeGitHub();
-    const proposal = (base: string, id = 101) => ({
-      number: 18, head: { ref: "review-sensei/setup-" + version + "-" + base + "-" + suffix, repo: { id } },
+    const proposal = (base: string, id = 101, target = "main") => ({
+      number: 18, base: { ref: target }, head: { ref: "review-sensei/setup-" + version + "-" + base + "-" + suffix, repo: { id } },
     });
     fake.setupHistory = [proposal(BASE_SHA.slice(0, 12))];
     expect(await serviceWith(fake).process(delivery())).toMatchObject([
       { status: "skipped_pull_request_exists", pull_request_number: 18 },
     ]);
     expect(mutationRequests(fake)).toEqual([]);
-    fake.setupHistory = [proposal("000000000000"), proposal(BASE_SHA.slice(0, 12), 102)];
+    fake.setupHistory = [proposal("000000000000")];
+    expect(await serviceWith(fake).process(delivery())).toMatchObject([
+      { status: "skipped_pull_request_exists", pull_request_number: 18 },
+    ]);
+    expect(mutationRequests(fake)).toEqual([]);
+    fake.setupHistory = [proposal("000000000000", 101, "other"), proposal(BASE_SHA.slice(0, 12), 102)];
     expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "created" }]);
   });
 
@@ -1172,6 +1177,20 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(mutationRequests(fake).filter(r => r.path.endsWith("/git/refs"))).toHaveLength(1);
     expect(mutationRequests(fake).filter(r => r.path.endsWith("/pulls"))).toHaveLength(1);
     expect(JSON.stringify(mutationRequests(fake))).toContain("ReviewSensei v6 enrollment receipt");
+  });
+
+  it.each([undefined, "false", "true"])("sets draft status for new ordinary and enrolled installs under stable flag %s", async flag => {
+    const { runtime, initial } = await verifiedSetup();
+    for (const [settings, event] of [[runtime, initial], [env(), delivery()]] as const) {
+      const fake = new FakeGitHub();
+      const service = new GitHubSetupService({ ...settings, V6_STABLE_ENABLED: flag }, fake);
+      expect(await service.process(event)).toMatchObject([{ status: "created" }]);
+      const pull = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
+      expect(pull?.body?.draft).toBe(flag === "true" ? undefined : true);
+      expect(String(pull?.body?.body).includes("enable stable admission")).toBe(flag !== "true");
+      expect(pull?.body?.body).toContain("review-sensei-v6.yml@v6-stable");
+      expect(fake.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
+    }
   });
 
   it.each([undefined, "false"])("defers managed upgrades during a stable hold (%s)", async flag => {

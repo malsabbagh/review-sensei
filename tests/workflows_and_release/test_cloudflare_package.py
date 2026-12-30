@@ -1,4 +1,10 @@
+import hashlib
 import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -39,6 +45,97 @@ class CloudflarePackageTests(unittest.TestCase):
         )
         lock = json.loads((CLOUDFLARE / "package-lock.json").read_text())
         self.assertNotIn("node_modules/@cloudflare/containers", lock["packages"])
+
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("npm"), "requires POSIX npm"
+    )
+    def test_deploy_entry_point_blocks_wrangler_on_incompatible_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "deploy/cloudflare"
+            tools = package / "node_modules/.bin"
+            tools.mkdir(parents=True)
+            shutil.copy(CLOUDFLARE / "package.json", package)
+            shutil.copytree(CLOUDFLARE / "fixtures", package / "fixtures")
+            scripts = root / "scripts"
+            scripts.mkdir()
+            for script in (ROOT / "scripts").glob("*.py"):
+                shutil.copy(script, scripts)
+            for name, body in {
+                "python3": 'exec "$TEST_PYTHON" "$@"',
+                "gh": """
+case "$2" in
+  */git/ref/tags/v6-stable) cat "$HOME/ref" ;;
+  */git/tags/*) cat "$HOME/tag" ;;
+  *) exit 1 ;;
+esac
+""",
+                "git": """
+case "$4" in
+  *:*/review-sensei-v6.yml) cat "$HOME/workflow" ;;
+  *:*/v6-setup-contract.json) cat "$HOME/contract" ;;
+  *) exit 1 ;;
+esac
+""",
+                "wrangler": 'echo "$@" >> "$HOME/invocations"',
+            }.items():
+                executable = tools / name
+                executable.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+                executable.chmod(0o755)
+
+            tag = {"type": "tag", "sha": "a" * 40}
+            (root / "ref").write_text(
+                json.dumps({"ref": "refs/tags/v6-stable", "object": tag})
+            )
+            (root / "tag").write_text(
+                json.dumps(
+                    {
+                        "tag": "v6-stable",
+                        "sha": tag["sha"],
+                        "object": {"type": "commit", "sha": "b" * 40},
+                        "verification": {"verified": True},
+                    }
+                )
+            )
+            path = ".github/workflows/review-sensei-v6.yml"
+            workflow = (ROOT / path).read_bytes()
+            incompatible = workflow.replace(
+                b"      repository_id:", b"      unsupported:", 1
+            )
+            self.assertNotEqual(workflow, incompatible)
+            marker = root / "invocations"
+            for candidate in (incompatible, workflow):
+                (root / "workflow").write_bytes(candidate)
+                (root / "contract").write_text(
+                    json.dumps(
+                        {
+                            "workflow_path": path,
+                            "stable_installation": "exact-published-python-pair/v1",
+                            "workflow_sha256": hashlib.sha256(candidate).hexdigest(),
+                        }
+                    )
+                )
+                result = subprocess.run(
+                    ["npm", "run", "deploy"],
+                    cwd=package,
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "TEST_PYTHON": sys.executable,
+                        "HOME": str(root),
+                        "npm_config_offline": "true",
+                        "npm_config_cache": str(root / "cache"),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+                if candidate == incompatible:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Worker deployment held", result.stderr)
+                    self.assertFalse(marker.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(marker.read_text().splitlines(), ["deploy"])
 
     def test_new_install_caller_matches_the_v6_callable_contract(self):
         import yaml

@@ -119,6 +119,8 @@ Wrangler's `keep_vars` preserves dashboard variables and the checked-in
 configuration deliberately omits this switch. Keep `V6_WORKFLOW_TAG=v6`
 for source callers and `PUBLIC_WORKFLOW_TAG=v5` for the legacy broker.
 A hold defers managed caller replacements. New repositories still receive a stable proposal.
+When stable admission is off or unset, both ordinary and enrolled setup
+open a draft. Enable admission and mark the proposal ready manually.
 
 Explicit `V6_WORKFLOW_REF` and `V6_PILOT_WORKFLOW_REF` values use the full
 workflow path followed by `@refs/tags/<tag>` or an exact 40-hex commit pin.
@@ -309,8 +311,10 @@ can propose a caller-only replacement for an exact managed v5 caller. It
 preserves configuration and cleanup workflows. For manual migration, block
 v5 writers, settle pending writes and drain outstanding tokens before
 enabling v6. Existing `@v6` and `@v6-stable` callers keep their channels.
-The App checks open setup-v3, setup-v4 and setup-v5 branches for the same base before
-proposing stable. Unknown callers are skipped without writes.
+Before proposing stable, the App checks for open setup-v3, setup-v4 and
+setup-v5 PRs targeting the default branch, even after it advances. Unknown
+callers are skipped without writes.
+
 The retired
 `.github/review-sensei/config.yml` path is not part of the managed set: the
 Worker reads it once, only when it is about to open a setup pull request, to

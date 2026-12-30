@@ -197,7 +197,9 @@ A Worker deployment does not replay historical deliveries.
 
 ## GitHub App setup lifecycle
 
-If the operator has explicitly pinned a different workflow ref, ordinary
+If stable admission is off or unset, new proposals are drafts. Enable
+stable admission before marking them ready. If the operator has explicitly
+pinned a different workflow ref, ordinary
 setup opens a draft and explains the conflict. The operator must align the
 pin with stable or remove the override before marking the proposal ready.
 
