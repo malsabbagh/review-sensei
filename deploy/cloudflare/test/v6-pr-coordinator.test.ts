@@ -3319,6 +3319,18 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(release.status).toBe(200);
   });
 
+  it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"])("applies the stable hold to %s", async key => {
+    const stable = WORKFLOW_REF.replace("v6-pilot", "v6-stable");
+    const { env, engine, provider } = createHarness({
+      V6_PILOT_WORKFLOW_REF: undefined, [key]: stable, V6_STABLE_QUALIFICATION_ENABLED: "true",
+    });
+    const oidc_token = provider.registerOidc("explicit", makeClaims({ job_workflow_ref: stable }));
+    for (const V6_STABLE_ENABLED of [undefined, "false", "true"]) {
+      const result = await engine.handleStatus({ ...env, V6_STABLE_ENABLED }, { oidc_token, pull_request: 42 });
+      expect(result.status).toBe(V6_STABLE_ENABLED === "true" ? 200 : 403);
+    }
+  });
+
   it("admits the promoted stable smoke test only for the exact canary PR before general activation", async () => {
     const repository = V6_STABLE_CANARY_REPOSITORY;
     const refSha = "e".repeat(40);
@@ -3659,8 +3671,8 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       tag_object: "e".repeat(40), source_sha: WORKFLOW_SHA, activations: [],
     };
     const stable_release = { tag_object: "9".repeat(40), source_sha: "8".repeat(40) };
-    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(policy);
-    const original = await generateOnboardingReceipt(env, readV6Onboarding(env)!, source, "v6");
+    // Generated with aeb8213c4's receipt implementation and SIGNING_KEY.
+    const original = "ELSW_lIctdr2vgRqbdw-y2MrE1XRmSp_cf4vBF2FFqc";
     env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...policy, stable_release });
     const added = await generateOnboardingReceipt(env, readV6Onboarding(env)!, stable, "v6-stable");
     env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({
@@ -3681,6 +3693,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
         job_workflow_sha: pin.source_sha,
       });
       const now = Date.parse("2026-11-02T02:00:00Z");
+      await expect(v6OnboardingFencesV5(env, identity.repositoryId)).resolves.toBe(true);
       await expect(requireV6Admission(env, claims, now)).resolves.toMatchObject({ installationId: identity.installationId });
       await expect(requireV6Admission(env, { ...claims, job_workflow_sha: other.source_sha }, now))
         .rejects.toThrow("v6_lease_unauthorized_tuple");
@@ -3698,6 +3711,56 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
         await expect(requireV6Admission(env, claims, now)).rejects.toThrow("v6_lease_unauthorized_tuple");
       }
     }
+  });
+
+  it("drains an enrolled writer before rotating the stable release and admits only the promoted SHA", async () => {
+    const { env, engine, provider, clock, store } = createHarness({
+      V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined, V6_STABLE_ENABLED: "true",
+    });
+    const identity = { installationId: 67890, repositoryId: 987654321, repository: PILOT_REPO };
+    const policy = {
+      app_id: 12345, start_at: "2026-11-01T00:00:00Z", tag_object: "e".repeat(40), source_sha: WORKFLOW_SHA,
+      stable_release: { tag_object: "9".repeat(40), source_sha: "8".repeat(40) },
+    };
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...policy, activations: [] });
+    const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity, "v6-stable");
+    const activations = [{
+      installation_id: identity.installationId, repository_id: identity.repositoryId,
+      repository: identity.repository, receipt, fenced_at: "2026-11-02T00:00:00Z",
+    }];
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...policy, activations });
+    clock.now = Date.parse("2026-11-02T01:02:00Z");
+    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, created_at: "2026-11-02T01:00:01Z" });
+    const claims = makeClaims({
+      workflow_ref: PILOT_REPO + "/.github/workflows/review-sensei-review.yml@refs/pull/42/merge",
+      job_workflow_ref: WORKFLOW_REF.replace("v6-pilot", "v6-stable"),
+      job_workflow_sha: policy.stable_release.source_sha,
+    });
+    const oidc_token = provider.registerOidc("enrolled", claims);
+    const request = { oidc_token, pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"] };
+    const acquired = await engine.handleAcquire(env, request);
+    expect(acquired.status).toBe(200);
+    const { slot_key, generation, lease_epoch, reservation_id } = acquired.body;
+    const drain = { ...env, V6_ROLLBACK_REPOSITORIES: PILOT_REPO };
+    expect((await engine.handleAcquire(drain, request)).status).toBe(403);
+    const release = { oidc_token, slot_key, generation, lease_epoch, reservation_id };
+    const stable_release = { tag_object: "6".repeat(40), source_sha: "7".repeat(40) };
+    const rotated = { ...env, V6_NEW_INSTALL_ONBOARDING: JSON.stringify({ ...policy, stable_release, activations }) };
+    // Premature rotation fails closed. Restore the original pin under the
+    // acquisition hold to settle the exact reservation before promotion.
+    expect((await engine.handleRelease(rotated, release)).status).toBe(403);
+    expect((await engine.handleRelease(drain, release)).status).toBe(200);
+    const settled = await engine.handleCompleteReconcile(drain, {
+      oidc_token, slot_key, generation, reconciliation_outcome: "clean_receipts",
+      reconciliation_evidence: { old_generation: generation, intent_resolutions: [] },
+    });
+    expect(settled.status).toBe(200);
+    expect((await store.getSlot(String(slot_key)))?.state).toBe("IDLE");
+    expect((await engine.handleAcquire(rotated, request)).status).toBe(403);
+    const successor = provider.registerOidc("promoted", {
+      ...claims, run_id: "50000", job_workflow_sha: stable_release.source_sha,
+    });
+    expect((await engine.handleAcquire(rotated, { ...request, oidc_token: successor })).status).toBe(200);
   });
 
   it("independently requires the activated enrollment, installation, and exact signed v6 ref", async () => {

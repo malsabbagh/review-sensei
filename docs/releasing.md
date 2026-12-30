@@ -1234,9 +1234,14 @@ The Worker flags are deliberately not enabled by this change.
 the fixed public canary. It also allows the same canary's PR workflow to test
 `@v6-stable` after promotion. For the first rollout, keep `V6_STABLE_ENABLED`
 off until both post-promotion cases pass. Only then set `V6_STABLE_ENABLED=true`
-to default fresh App installs to stable under the GA V6 configuration.
-This does not rewrite existing callers or replace any
-explicit pilot or enrollment binding. Only the protected release operator should
-enable flags or move a signed channel ref.
-The App validates stable workflow bytes against the published-only setup
-contract from the signed stable source, not the Worker build's current V6 hash.
+to admit ordinary stable runs. The App always proposes `@v6-stable` for
+new installations. Release qualification owns the stable workflow contract.
+Only the protected release operator should enable flags or move a signed
+channel ref.
+
+If using receipt-based enrollment, drain affected writers **before promotion**.
+Add their repositories to `V6_ROLLBACK_REPOSITORIES`, keep the active release
+pin and stable admission in place, and wait for all affected slots to reach
+`IDLE` after reconciliation. Update `stable_release` after promotion and
+remove the acquisition hold. See the [Worker runbook](../deploy/cloudflare/README.md)
+for recovery in case of premature rotation.

@@ -123,10 +123,19 @@ apply. See [ADR 0176](../../docs/adr/0176-stable-setup-and-oidc.md).
 For the optional `V6_NEW_INSTALL_ONBOARDING` policy, leave the top-level
 `tag_object` and `source_sha` intact for existing source receipts. Add
 `stable_release` with its own `tag_object` and `source_sha` to allow new
-enrollments. Update that pair at stable promotion. Stable receipts and v5
+enrollments. Drain writers before updating that pair. Stable receipts and v5
 writer fences survive rotation. Missing `stable_release` holds new enrollment
 and enrolled stable runs. A runtime hold also blocks enrolled stable runs.
 Ordinary installations need none of these pins.
+
+Before rotating or removing an enrollment pin, add each affected repository
+to `V6_ROLLBACK_REPOSITORIES` to block new acquisitions. Keep stable admission
+enabled and the original pin in place while existing writers release and
+reconcile. Verify all affected slots are idle before changing the pin, then
+remove those repositories from the rollback list. If the pin changed early,
+hold acquisitions and restore the original authorized pin for settlement.
+Keep the hold if the old release is no longer trusted. A global admission
+hold also stops settlement, so it cannot serve as a drain.
 
 After deployment, set the GitHub App webhook URL to:
 

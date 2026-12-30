@@ -1814,6 +1814,13 @@ export class V6PrCoordinatorEngine {
     const pinnedRef = env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim();
     const pinnedTag = env.V6_WORKFLOW_TAG?.trim() || env.V6_PILOT_WORKFLOW_TAG?.trim();
 
+    // Explicit stable refs must respect the operator hold too. Only the
+    // exact canary may qualify a stable run before general activation.
+    const candidateTag = stableV6CandidateTag(env, claims, pullRequest);
+    if (claims.job_workflow_ref.endsWith("@refs/tags/" + V6_STABLE_TAG) &&
+        env.V6_STABLE_ENABLED !== "true" && candidateTag !== V6_STABLE_TAG) {
+      throw new Error("v6_lease_unauthorized_tuple");
+    }
     if (pinnedRef) {
       if (claims.job_workflow_ref !== pinnedRef) {
         throw new Error("v6_lease_unauthorized_tuple");
@@ -1835,7 +1842,6 @@ export class V6PrCoordinatorEngine {
     }
 
     const stableRef = `${PUBLIC_REPOSITORY}/${V6_ONBOARDING_WORKFLOW}@refs/tags/${V6_STABLE_TAG}`;
-    const candidateTag = stableV6CandidateTag(env, claims, pullRequest);
     if (claims.job_workflow_ref === stableRef || candidateTag !== null) {
       if (candidateTag === null && !stableV6Enabled(env)) {
         throw new Error("v6_lease_unauthorized_tuple");

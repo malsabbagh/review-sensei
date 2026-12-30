@@ -58,7 +58,10 @@ and concurrent workflow revisions on both channels.
 
 ## Rollout and rollback
 
-Preserve production bindings and operator holds. Verify a new setup PR
+Preserve production bindings and operator holds. Before rotating an explicit
+enrollment pin, block new acquisitions with `V6_ROLLBACK_REPOSITORIES` and
+drain all affected leases through reconciliation under the original pin.
+See the [operator procedure](../../deploy/cloudflare/README.md). Verify a new setup PR
 and a review through the stable channel before broad rollout. If necessary,
 hold admission, account for outstanding writers and restore the prior Worker.
 Reconcile any new stable receipts before reverting to a version that only
