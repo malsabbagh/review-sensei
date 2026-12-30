@@ -676,7 +676,7 @@ def require_compatible_caller(contract, inputs, secrets):
         raise Hold("stable candidate changed a Worker input type")
 
 
-def verify_worker_contract(checkout):
+def verify_worker_contract(callee: bytes):
     """Compare the protected Worker fixture with the signed candidate's callable."""
     import yaml  # Only the read-only preflight installs this dependency.
 
@@ -685,9 +685,7 @@ def verify_worker_contract(checkout):
         raise Hold("unqualified Worker caller fixture")
     try:
         job = yaml.load(caller, Loader=yaml.BaseLoader)["jobs"]["review"]
-        candidate = yaml.load(
-            (checkout / STABLE_CALLEE).read_bytes(), Loader=yaml.BaseLoader
-        )
+        candidate = yaml.load(callee, Loader=yaml.BaseLoader)
         contract = candidate["on"]["workflow_call"]
         require_compatible_caller(contract, set(job["with"]), set(job["secrets"]))
         for inputs, secrets in SHIPPED_CALLERS.values():
@@ -696,11 +694,28 @@ def verify_worker_contract(checkout):
         raise Hold("unreadable stable callable contract") from None
 
 
+def check_worker_deployment():
+    """Read only the exact signed live callee. Never execute release code."""
+    identity = signed_identity(docs.api, TAG)
+    _, source = identity
+    callee = subprocess.run(
+        ["git", "--no-replace-objects", "show", f"{source}:{STABLE_CALLEE}"],
+        cwd=ROOT,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    ).stdout
+    verify_worker_contract(callee)
+    if signed_identity(docs.api, TAG) != identity:
+        raise Hold("stable changed during Worker qualification")
+    return source
+
+
 def preflight(plan, directory):
     current_main(plan)
     lease(plan)
     checkout = materialize_release(plan, directory)
-    verify_worker_contract(checkout)
+    verify_worker_contract((checkout / STABLE_CALLEE).read_bytes())
     # These scripts run only in the read-only job, from the signed release.
     wheels = directory / "wheels"
     runtime = directory / "runtime"

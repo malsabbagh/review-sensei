@@ -30,7 +30,13 @@ class CloudflarePackageTests(unittest.TestCase):
         package = json.loads((CLOUDFLARE / "package.json").read_text())
         self.assertTrue(package["private"])
         self.assertNotIn("@cloudflare/containers", package.get("dependencies", {}))
-        self.assertEqual(package["scripts"]["deploy"], "wrangler deploy")
+        self.assertEqual(
+            package["scripts"]["check:stable"],
+            "python3 -B ../../scripts/check_worker_stable.py",
+        )
+        self.assertEqual(
+            package["scripts"]["deploy"], "npm run check:stable && wrangler deploy"
+        )
         lock = json.loads((CLOUDFLARE / "package-lock.json").read_text())
         self.assertNotIn("node_modules/@cloudflare/containers", lock["packages"])
 

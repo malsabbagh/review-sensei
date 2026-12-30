@@ -460,6 +460,34 @@ class StablePromotionTests(unittest.TestCase):
         self.assertEqual(self.process.call_count, 1)
         self.signer.assert_not_called()
 
+    def test_worker_deployment_checks_exact_stable_and_detects_a_moving_tag(self):
+        self.process.side_effect = None
+        self.process.return_value = subprocess.CompletedProcess(
+            [], 0, stdout=self.candidate
+        )
+        self.assertEqual(marshal.check_worker_deployment(), PRIOR)
+        self.assertEqual(
+            self.process.call_args.args[0],
+            [
+                "git",
+                "--no-replace-objects",
+                "show",
+                f"{PRIOR}:{marshal.STABLE_CALLEE}",
+            ],
+        )
+        with patch.object(
+            marshal,
+            "signed_identity",
+            side_effect=[(PREVIOUS, PRIOR), (OBJECT, SOURCE)],
+        ):
+            with self.assertRaisesRegex(marshal.Hold, "stable changed"):
+                marshal.check_worker_deployment()
+        self.process.return_value.stdout = self.candidate.replace(
+            b"      repository_id:", b"      changed_id:", 1
+        )
+        with self.assertRaisesRegex(marshal.Hold, "incompatible"):
+            marshal.check_worker_deployment()
+
     def test_retained_caller_still_gates_a_changed_worker_fixture(self):
         import hashlib
 
@@ -483,9 +511,9 @@ class StablePromotionTests(unittest.TestCase):
             ),
         ):
             with self.assertRaisesRegex(marshal.Hold, "incompatible"):
-                marshal.verify_worker_contract(self.temp)
+                marshal.verify_worker_contract(path.read_bytes())
             with patch.object(marshal, "SHIPPED_CALLERS", {}):
-                marshal.verify_worker_contract(self.temp)
+                marshal.verify_worker_contract(path.read_bytes())
 
     def test_worker_caller_rejects_changed_input_types_and_secret_contracts(self):
         path = self.temp / marshal.STABLE_CALLEE
@@ -502,7 +530,7 @@ class StablePromotionTests(unittest.TestCase):
             with self.subTest(new=new):
                 path.write_bytes(self.candidate.replace(old, new, 1))
                 with self.assertRaises(marshal.Hold):
-                    marshal.verify_worker_contract(self.temp)
+                    marshal.verify_worker_contract(path.read_bytes())
 
     def test_incomplete_installed_suite_is_not_an_admission(self):
         self.bad_summary["excluded_suites"] = ["lifecycle"]

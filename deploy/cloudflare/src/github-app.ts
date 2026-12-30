@@ -781,20 +781,22 @@ export class GitHubSetupService {
         await this.earlierInstallationPullRequest(repository, installationToken, legacyBranch);
       if (prior !== null) return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
 
-      if (selection !== undefined) {
-        const competing = await this.scanCompetingSetupPullRequests(repository, installationToken, installBranch, id);
-        if (competing === "competing") {
-          return { repository, status: "skipped_unknown_setup" };
-        }
-        if (competing === "incomplete") {
-          return { repository, status: "skipped_open_pull_requests_incomplete" };
-        }
-        installationId = delivery.installationId;
-        repositoryId = id;
-        const receipt = await generateOnboardingReceipt(this.env, policy, { installationId, repositoryId, repository: slug }, V6_STABLE_TAG);
-        setupFiles = buildV6NewInstallSetupFiles(receipt, installationId, repositoryId);
-        branch = installBranch;
+      // In receipt mode only the attested installation selection may
+      // reserve the setup branch. An ordinary continuation cannot prove
+      // whether an installation delivery is concurrently creating it.
+      if (selection === undefined) return { repository, status: "skipped_v6_enrollment_required" };
+      const competing = await this.scanCompetingSetupPullRequests(repository, installationToken, installBranch, id);
+      if (competing === "competing") {
+        return { repository, status: "skipped_unknown_setup" };
       }
+      if (competing === "incomplete") {
+        return { repository, status: "skipped_open_pull_requests_incomplete" };
+      }
+      installationId = delivery.installationId;
+      repositoryId = id;
+      const receipt = await generateOnboardingReceipt(this.env, policy, { installationId, repositoryId, repository: slug }, V6_STABLE_TAG);
+      setupFiles = buildV6NewInstallSetupFiles(receipt, installationId, repositoryId);
+      branch = installBranch;
     }
 
     // Inspect the same immutable base used to create the proposed branch.
@@ -854,6 +856,12 @@ export class GitHubSetupService {
           }
         }
       }
+    }
+
+    // Do not replace a working legacy caller during a stable hold. A fresh
+    // repository still gets a stable proposal and never falls back to v6.
+    if (caller !== null && this.env.V6_STABLE_ENABLED !== "true") {
+      return { repository, status: "skipped_stable_admission_held" };
     }
 
     // Caller-only upgrades already have an operator-owned root configuration.

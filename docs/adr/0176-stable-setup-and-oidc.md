@@ -19,6 +19,8 @@ The GitHub App renders `review-sensei-v6.yml@v6-stable` from a bundled
 template for new installations, repository additions and managed read-only
 upgrades. Check for open predecessor proposals at the same base. Defer
 customized and write-enabled migrations to a fenced cutover.
+Hold caller replacements while stable admission is disabled. In optional
+receipt mode, only a verified installation selection can propose setup.
 Keep existing source and stable callers installed. Leave custom callers and
 runner choices for manual migration. Release CI owns compatibility, signed
 promotion and package qualification. The standalone migration CLI keeps its
@@ -62,6 +64,8 @@ and concurrent workflow revisions on both channels.
 
 ## Rollout and rollback
 
+Use the Worker package deployment command to check the bundled caller
+against the current signed stable workflow before publishing the Worker.
 Preserve production bindings and operator holds. Before rotating an explicit
 enrollment pin, block new acquisitions with `V6_ROLLBACK_REPOSITORIES` and
 drain all affected leases through reconciliation under the original pin.

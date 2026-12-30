@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "check:stable": "python3 -B ../../scripts/check_worker_stable.py",
+    "deploy": "npm run check:stable && wrangler deploy",
     "types": "wrangler types",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"

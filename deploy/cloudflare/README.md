@@ -72,11 +72,19 @@ setup always writes generated workflow files. Enable the `Installation` and
 If the App was already installed before `Workflows: write` was added, accept
 the updated permissions in the repository installation settings. GitHub then
 sends `installation.new_permissions_accepted`; that delivery is the retryable
-setup trigger and creates the missing setup pull request.
+setup trigger for ordinary installations. In optional receipt mode,
+redeliver the original signed installation event after granting permissions.
+Only its authenticated selection can create a proposal. Unselected additions
+and permissions updates can recognize a prior proposal but cannot reserve
+an unfenced setup branch.
 
 ## Configure and deploy
 
-From this directory:
+Use Python 3.11+ with PyYAML and the repository development dependencies,
+an authenticated GitHub CLI and a checkout containing the promoted commit.
+The package deploy command first checks the bundled caller against the
+signed stable workflow and rechecks its identity. If the commit is absent,
+fetch it with `git fetch origin refs/tags/v6-stable`. Run from this directory.
 
 ```bash
 npm ci
@@ -85,7 +93,7 @@ npx wrangler secret put GITHUB_APP_ID
 npx wrangler secret put GITHUB_APP_PRIVATE_KEY
 npx wrangler secret put GITHUB_APP_WEBHOOK_SECRET
 npx wrangler secret put REVIEWSENSEI_SIGNING_KEY
-npx wrangler deploy
+npm run deploy
 ```
 
 `REVIEWSENSEI_SIGNING_KEY` is the HMAC root for session grants and setup
@@ -110,7 +118,7 @@ after qualification. Missing or false holds ordinary stable admission.
 Wrangler's `keep_vars` preserves dashboard variables and the checked-in
 configuration deliberately omits this switch. Keep `V6_WORKFLOW_TAG=v6`
 for source callers and `PUBLIC_WORKFLOW_TAG=v5` for the legacy broker.
-A hold never redirects setup to a different channel.
+A hold defers managed caller replacements. New repositories still receive a stable proposal.
 
 The App renders `review-sensei-v6.yml@v6-stable` from the bundled caller for
 new installations, repository additions and managed upgrades. It reads no
