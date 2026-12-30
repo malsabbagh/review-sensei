@@ -49,6 +49,12 @@ export function stableV6Enabled(env: WorkerEnv): boolean {
 }
 
 export const V6_ONBOARDING_WORKFLOW = ".github/workflows/review-sensei-v6.yml";
+export const STABLE_WORKFLOW_REF = PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + V6_STABLE_TAG;
+
+export function explicitWorkflowRef(env: WorkerEnv): string | undefined {
+  return env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim();
+}
+
 export const V6_ONBOARDING_PAUSED_CODE = "v6_onboarding_paused";
 
 /** Return the configured v6 workflow tag if non-empty, else null. */

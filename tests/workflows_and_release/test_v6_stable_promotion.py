@@ -160,6 +160,7 @@ class StablePromotionTests(unittest.TestCase):
         self.ci = self.mocked(
             marshal.prep, "ci_once", return_value={"id": 4, "run_attempt": 2}
         )
+        self.live_api = marshal.docs.api
         self.mocked(marshal.docs, "api", side_effect=self.github)
         self.mocked(
             marshal.publication,
@@ -480,13 +481,40 @@ class StablePromotionTests(unittest.TestCase):
         self.process.side_effect = read_blob
         self.assertEqual(marshal.check_worker_deployment(), PRIOR)
         self.assertEqual(self.process.call_count, 2)
-        with patch.object(
-            marshal,
-            "signed_identity",
-            side_effect=[(PREVIOUS, PRIOR), (OBJECT, SOURCE)],
+        # Keep the production signed_identity and docs.api. Simulate a
+        # promotion at the gh subprocess boundary after the first tag read.
+        reads = []
+        prefix = f"repos/{marshal.docs.REPOSITORY}/"
+
+        def moving_release(args, **kwargs):
+            if args[0] == "git":
+                return read_blob(args, **kwargs)
+            self.assertEqual(args[:2], ["gh", "api"])
+            self.assertEqual(args[3:], ["--hostname", "github.com"])
+            self.assertTrue(args[2].startswith(prefix))
+            path = args[2][len(prefix) :]
+            reads.append(path)
+            response = self.github(path)
+            if path == "git/tags/" + PREVIOUS:
+                self.previous = (OBJECT, SOURCE)
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(response))
+
+        with (
+            patch.object(marshal.docs, "api", self.live_api),
+            patch.object(self.process, "side_effect", moving_release),
+            self.assertRaisesRegex(marshal.Hold, "stable changed"),
         ):
-            with self.assertRaisesRegex(marshal.Hold, "stable changed"):
-                marshal.check_worker_deployment()
+            marshal.check_worker_deployment()
+        self.assertEqual(
+            reads,
+            [
+                "git/ref/tags/v6-stable",
+                "git/tags/" + PREVIOUS,
+                "git/ref/tags/v6-stable",
+                "git/tags/" + OBJECT,
+            ],
+        )
+        self.previous = (PREVIOUS, PRIOR)
         for field, invalid in (
             ("stable_installation", "source-build"),
             ("workflow_sha256", "a" * 64),

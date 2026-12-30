@@ -944,10 +944,12 @@ describe("setup repository reconciliation", () => {
     }
   });
 
-  it.each(["v4", "v5", "v6", "legacy-custom"])("reuses an open ordinary %s proposal at the same base before any mutation", async tag => {
+  it.each([
+    ["v3", "abc123abc123"], ["v4", "v4"], ["v5", "v4"], ["v5", "v5"], ["v5", "v6"], ["v5", "legacy-custom"],
+  ])("reuses an open setup-%s proposal for %s at the same base before any mutation", async (version, suffix) => {
     const fake = new FakeGitHub();
     const proposal = (base: string, id = 101) => ({
-      number: 18, head: { ref: "review-sensei/setup-v5-" + base + "-" + tag, repo: { id } },
+      number: 18, head: { ref: "review-sensei/setup-" + version + "-" + base + "-" + suffix, repo: { id } },
     });
     fake.setupHistory = [proposal(BASE_SHA.slice(0, 12))];
     expect(await serviceWith(fake).process(delivery())).toMatchObject([
@@ -1704,6 +1706,33 @@ describe("v6 onboarding for post-cutover installation events", () => {
       .resolves.toMatchObject([{ status: "skipped_current" }]);
     expect(existing.publicWorkflowRuntimeShas).not.toHaveBeenCalledWith("v6-stable");
     expect(existing.requests.filter(r => r.method !== "GET")).toEqual([]);
+  });
+
+  it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"] as const)(
+    "proposes fresh stable setup in draft when %s conflicts with runtime admission", async key => {
+      const fake = new FakeGitHub();
+      const ref = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6";
+      const runtime = { ...env(), V6_STABLE_ENABLED: "true", [key]: ref };
+      expect(await new GitHubSetupService(runtime, fake).process(delivery())).toMatchObject([{ status: "created" }]);
+      const pull = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
+      expect(pull?.body?.draft).toBe(true);
+      expect(pull?.body?.body).toContain("clear or align the explicit workflow pin");
+      expect(pull?.body?.body).not.toContain(ref);
+      const tree = fake.requests.find(r => r.path.endsWith("/git/trees"))?.body?.tree;
+      expect(tree).toContainEqual(expect.objectContaining({ path: SETUP_FILE_PATHS[0], content: STABLE_CALLER }));
+      expect(fake.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
+      expect(fake.publicWorkflowSha).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a matching primary stable pin ready even with an older pilot pin", async () => {
+    const fake = new FakeGitHub();
+    const ref = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6";
+    const runtime = { ...env(), V6_WORKFLOW_REF: " " + ref + "-stable ", V6_PILOT_WORKFLOW_REF: ref };
+    expect(await new GitHubSetupService(runtime, fake).process(delivery())).toMatchObject([{ status: "created" }]);
+    const pull = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
+    expect(pull?.body?.draft).toBeUndefined();
+    expect(pull?.body?.body).not.toContain("explicit workflow pin");
   });
 
   it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"] as const)(

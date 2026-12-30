@@ -1,4 +1,4 @@
-import { V6_STABLE_TAG, V6_ONBOARDING_WORKFLOW, stableV6Enabled, stableV6CandidateTag, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
+import { V6_STABLE_TAG, STABLE_WORKFLOW_REF, explicitWorkflowRef, stableV6Enabled, stableV6CandidateTag, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
 import { DurableObject } from "cloudflare:workers";
 import { brokerDiagnostic } from "./broker-diagnostics";
 import type { BrokerDispatchControl } from "./broker-dispatch-control";
@@ -1811,7 +1811,7 @@ export class V6PrCoordinatorEngine {
     if (!SHA1_HEX40_PATTERN.test(claims.job_workflow_sha)) {
       throw new Error("v6_lease_unauthorized_tuple");
     }
-    const pinnedRef = env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim();
+    const pinnedRef = explicitWorkflowRef(env);
     const pinnedTag = env.V6_WORKFLOW_TAG?.trim() || env.V6_PILOT_WORKFLOW_TAG?.trim();
 
     // Explicit stable refs must respect the operator hold too. Only the
@@ -1841,8 +1841,7 @@ export class V6PrCoordinatorEngine {
       return;
     }
 
-    const stableRef = `${PUBLIC_REPOSITORY}/${V6_ONBOARDING_WORKFLOW}@refs/tags/${V6_STABLE_TAG}`;
-    if (claims.job_workflow_ref === stableRef || candidateTag !== null) {
+    if (claims.job_workflow_ref === STABLE_WORKFLOW_REF || candidateTag !== null) {
       if (candidateTag === null && !stableV6Enabled(env)) {
         throw new Error("v6_lease_unauthorized_tuple");
       }

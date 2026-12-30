@@ -123,7 +123,10 @@ A hold defers managed caller replacements. New repositories still receive a stab
 Explicit `V6_WORKFLOW_REF` and `V6_PILOT_WORKFLOW_REF` values use the full
 workflow path followed by `@refs/tags/<tag>` or an exact 40-hex commit pin.
 Branch refs such as `@refs/heads/main` are unsupported. Configure a trusted
-release tag or immutable commit instead.
+release tag or immutable commit instead. If an explicit runtime pin excludes
+the stable caller, fresh setup still proposes stable as a draft. Align or
+remove the explicit pin before marking the proposal ready. The primary
+setting takes precedence over the pilot setting. No pin value is published.
 
 The App renders `review-sensei-v6.yml@v6-stable` from the bundled caller for
 new installations, including newly added repositories. It reads no
@@ -306,7 +309,7 @@ can propose a caller-only replacement for an exact managed v5 caller. It
 preserves configuration and cleanup workflows. For manual migration, block
 v5 writers, settle pending writes and drain outstanding tokens before
 enabling v6. Existing `@v6` and `@v6-stable` callers keep their channels.
-The App checks open setup branches on any channel for the same base before
+The App checks open setup-v3, setup-v4 and setup-v5 branches for the same base before
 proposing stable. Unknown callers are skipped without writes.
 The retired
 `.github/review-sensei/config.yml` path is not part of the managed set: the

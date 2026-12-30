@@ -17,7 +17,10 @@ interrupt a run that started before promotion.
 
 The GitHub App renders `review-sensei-v6.yml@v6-stable` from a bundled
 template for new installations, including newly added repositories. Check
-for open predecessor proposals at the same base. Ordinary setup never
+for open predecessor proposals at the same base, including setup-v3 and
+setup-v4. An incompatible explicit coordinator pin makes a fresh proposal
+a draft until the operator aligns admission. The proposed workflow stays
+on stable. Ordinary setup never
 replaces an existing caller. A read-only starter does not establish that
 prior writers have drained. Require verified enrollment for managed v5
 replacement and a manual cutover for other legacy callers.

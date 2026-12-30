@@ -197,6 +197,10 @@ A Worker deployment does not replay historical deliveries.
 
 ## GitHub App setup lifecycle
 
+If the operator has explicitly pinned a different workflow ref, ordinary
+setup opens a draft and explains the conflict. The operator must align the
+pin with stable or remove the override before marking the proposal ready.
+
 The App generates a caller for `review-sensei-v6.yml@v6-stable` and keeps
 `.reviewsensei.yml` as the repository configuration. The caller requests
 `contents: read`, `pull-requests: read`, `issues: read`, `checks: read`,

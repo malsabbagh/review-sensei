@@ -1,6 +1,8 @@
 import {
   V6_ONBOARDING_PAUSED_CODE,
   V6_STABLE_TAG,
+  STABLE_WORKFLOW_REF,
+  explicitWorkflowRef,
   generateOnboardingReceipt,
   readV6Onboarding,
   setupSelectionStatus,
@@ -856,7 +858,7 @@ export class GitHubSetupService {
       // immutable base. Leave the original branch and PR to its owner.
       const prefix = setupBranchPrefix(baseSha);
       branch = prefix + V6_STABLE_TAG;
-      const prior = await this.scanCompetingSetupPullRequests(repository, installationToken, branch, id, prefix);
+      const prior = await this.scanCompetingSetupPullRequests(repository, installationToken, branch, id, baseSha);
       if (typeof prior === "number") return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
       if (prior !== "none") return { repository, status: "skipped_open_pull_requests_incomplete" };
     }
@@ -906,19 +908,29 @@ export class GitHubSetupService {
         pull_request_number: existingAfterBranch,
       };
     }
+    // Always propose the same bundled caller. An explicit coordinator pin
+    // can block its use, so flag that conflict before merge without disclosing
+    // the pin or resolving either release. Enrollment has its own policy.
+    const pin = installationId === undefined ? explicitWorkflowRef(this.env) : undefined;
+    const pinConflict = Boolean(pin && pin !== STABLE_WORKFLOW_REF);
+    const notice = pinConflict
+      ? "**Keep this PR in draft.** The App operator must clear or align the explicit workflow pin " +
+        "with the stable caller before marking this PR ready. Enabling stable alone will not admit this workflow.\n\n"
+      : "";
     const response = await this.request(
       "POST",
       `/repos/${repositoryPath(repository)}/pulls`,
       installationToken,
       {
         title: SETUP_PULL_REQUEST_TITLE,
+        ...(pinConflict ? { draft: true } : {}),
         head: branch,
         base: baseBranch,
         body: installationId !== undefined
           ? "This setup proposes `review-sensei-v6.yml@v6-stable` for GitHub App installation " + installationId +
             " and repository " + repositoryId + ". Before merging, confirm the stable release identity " +
             "in the enrollment policy, settle outstanding writes, and complete the v5 writer fence and token drain."
-          : setupV6PullRequestBody(importedConfiguration?.carried ?? [], replaceCaller, V6_STABLE_TAG),
+          : notice + setupV6PullRequestBody(importedConfiguration?.carried ?? [], replaceCaller, V6_STABLE_TAG),
       },
     );
     if (response.status === 422) {
@@ -1201,7 +1213,7 @@ export class GitHubSetupService {
     token: string,
     branch: string,
     repositoryId: number | undefined,
-    sameBasePrefix?: string,
+    baseSha?: string,
   ): Promise<"none" | "competing" | "incomplete" | number> {
     for (let page = 1; page <= MAX_OPEN_SETUP_SCAN_PAGES; page += 1) {
       const response = await this.request(
@@ -1220,13 +1232,16 @@ export class GitHubSetupService {
         if (!/^review-sensei\/setup(?:-|$)/.test(item.head.ref)) continue;
         // Receipt proposals are keyed by installation, not base. They can
         // outlive a policy change or reinstall and still target these files.
-        if (sameBasePrefix && !item.head.ref.startsWith(sameBasePrefix) &&
-            !/^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref)) continue;
+        if (baseSha && !/^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref)) {
+          // v3 used a public SHA suffix. v4 and v5 use a channel suffix.
+          const priorBase = /^review-sensei\/setup-v[345]-([a-f0-9]{12})-/.exec(item.head.ref)?.[1];
+          if (priorBase !== baseSha.slice(0, 12)) continue;
+        }
         if (repositoryId === undefined || !isObject(item.head.repo) || !positiveInteger(item.head.repo.id)) {
           return "incomplete";
         }
         if (item.head.repo.id === repositoryId && item.head.ref !== branch) {
-          if (sameBasePrefix) return pullRequestNumber(item) ?? "incomplete";
+          if (baseSha) return pullRequestNumber(item) ?? "incomplete";
           return "competing";
         }
       }
