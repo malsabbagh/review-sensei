@@ -2,14 +2,14 @@
 
 ## Unreleased
 
-- Recheck delivery evidence before reusing a hosted review on the same commit. A changed contract or CI result now holds the verdict without repeating the review ([#864](https://github.com/malsabbagh/review-sensei/issues/864)).
+**Before upgrading**, configure the provider and model explicitly for each live route. ReviewSensei no longer falls back to Ollama or an example model. Check the effective settings with `review-sensei config show --explain` and `review-sensei config validate`. See the [routing guide](https://github.com/malsabbagh/review-sensei/blob/dc0fb6efa06b9ccb6ea197859ebf1511c073439b/docs/explicit-llm-routing.md).
 
-- Keep legacy instance IDs and historical disposition matches visible without applying a live-head decision to another projection ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
-- Rebuild opted-in hosted review workspaces from PR evidence and check the exact native approval and check after lease release ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
-
-- Separate confirmed GitHub writes from current approval in hosted workspace projections and hold conflicting readbacks ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
-
-- Add the optional [architecture audit](docs/architecture-audit.md) with pinned Git evidence, scoped rules and incremental replay ([#879](https://github.com/malsabbagh/review-sensei/issues/879)).
+- Review stages can set generation limits, timeouts, calls and retries independently. Ordinary OpenAI-compatible, Gemini API and OpenRouter routes default to 32,768 output tokens. Ollama leaves the ordinary output field unset. V6 records provider usage by stage and identifies incomplete totals.
+- ReviewSensei now sanitizes model-bound content locally before dispatch. Optional [delivery checks](https://github.com/malsabbagh/review-sensei/issues/864) can withhold a reused verdict when CI or contract evidence changes, without repeating the review. The [architecture audit](https://github.com/malsabbagh/review-sensei/blob/dc0fb6efa06b9ccb6ea197859ebf1511c073439b/docs/architecture-audit.md) checks pinned Git snapshots and supports incremental replay.
+- Opt-in [hosted workspaces](https://github.com/malsabbagh/review-sensei/issues/867) reconstruct PR history, preserve legacy instance IDs and keep past dispositions separate from current approval. After lease release, they recheck the native review and check status and flag conflicting readbacks. Recovery preserves earlier dispositions, completed batches, command replies and check history across interrupted reviews and rescans.
+- The v6 Actions job can finish successfully after reporting changes requested or an open human-decision thread. Keep the **ReviewSensei** App check as the merge gate. Operational and verification failures still fail the job.
+- Standalone users can opt into Ollama CLI review, supported native Decision routes, pinned DeepSeek categorical decisions and POSIX Codex or Muse CLI review. Gemini CLI remains unavailable pending qualification. These options have separate provider and execution requirements. See the [native CLI limitations](https://github.com/malsabbagh/review-sensei/blob/dc0fb6efa06b9ccb6ea197859ebf1511c073439b/docs/native-cli-review.md).
+- The App setup changes target published `@v6-stable` installs. The Worker deployment and hosted Autofix activation require separate operator decisions. This package release does not deploy either.
 
 ## 0.9.11 - 2026-12-24
 
