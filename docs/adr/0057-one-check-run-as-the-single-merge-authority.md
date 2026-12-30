@@ -330,6 +330,18 @@ when all review obligations are satisfied. When a human decision or thread
 resolution clears the remaining obligations on the same head, the check is
 reconciled to match the updated persisted eligibility state.
 
+## Amendment 2026-12-30: v6 Actions job exits 0 for all verified reportable outcomes
+
+The `ReviewSensei` App check remains the single merge gate. Building on PR #929
+(`published_review_verdict` `0` clean, `1` `auto-approve` `CHANGES_REQUESTED`,
+and `2` verified reportable comment-bearing outcomes or accepted
+partial-coverage approvals), open inline human-decision threads
+(`approval_human_thread_open`) are also included as reportable verdict `2` with
+exit code `0` when paired with a non-success gate check (or `neutral` in
+`advisory` mode). Non-zero Actions exit remains reserved for operational,
+publication, or verification errors and safety-gate mismatches (such as an
+unresolved prior App thread on a `success` check).
+
 ## Links
 
 - [Epic #181](https://github.com/malsabbagh/review-sensei/issues/181)

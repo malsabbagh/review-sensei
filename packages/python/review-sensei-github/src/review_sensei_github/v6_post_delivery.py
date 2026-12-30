@@ -1563,6 +1563,7 @@ _REPORTABLE_WITHHOLDING_DIAGNOSTICS = frozenset(
         "required_fixes_open",
         "approval_blocking_thread_open",
         "human_adjudication_open",
+        "approval_human_thread_open",
         "review_incomplete",
         "review_threads_incomplete",
         "baseline_capacity_exceeded",

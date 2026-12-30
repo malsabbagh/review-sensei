@@ -138,7 +138,6 @@ def check(source, core, hosted):
             c.first,
             scenario,
             run_id=run_id,
-            expect_hold=True,
         )
         recorded = [
             item
