@@ -858,6 +858,10 @@ export class GitHubSetupService {
       // Concurrent ordinary deliveries must contend for the same ref even
       // when they observed different commits. Parent validation stays exact.
       branch = SETUP_BRANCH_PREFIX + "-install-" + delivery.installationId + "-" + V6_STABLE_TAG;
+      const history = await this.earlierInstallationPullRequest(repository, installationToken, branch, baseBranch);
+      if (history !== null) {
+        return { repository, status: "skipped_pull_request_exists", pull_request_number: history };
+      }
       const prior = await this.scanCompetingSetupPullRequests(repository, installationToken, branch, id, baseBranch);
       if (typeof prior === "number") return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
       if (prior !== "none") return { repository, status: "skipped_open_pull_requests_incomplete" };
@@ -879,9 +883,7 @@ export class GitHubSetupService {
       return { repository, status: "skipped_branch_conflict" };
     }
     // Recheck operator decisions after branch reservation as well as before.
-    const existingAfterBranch = installationId === undefined
-      ? await this.existingPullRequest(repository, installationToken, branch, baseBranch)
-      : await this.earlierInstallationPullRequest(repository, installationToken, branch, baseBranch);
+    const existingAfterBranch = await this.earlierInstallationPullRequest(repository, installationToken, branch, baseBranch);
     if (existingAfterBranch !== null) {
       return {
         repository,

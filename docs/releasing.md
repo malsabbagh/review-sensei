@@ -1271,6 +1271,32 @@ new installations. Release qualification owns the stable workflow contract.
 Only the protected release operator should enable flags or move a signed
 channel ref.
 
+#### Worker publication window
+
+The release owner must serialize Worker publication with stable promotion.
+The Actions concurrency group `marshal-v6-stable` does not cover a local
+Wrangler deployment. The release owner enforces this window manually.
+
+1. Before shipping a changed caller, merge its interface into
+   `SHIPPED_CALLERS` on protected main while retaining previous interfaces.
+   Retire prepared promotions that used the older inventory. Future promotions
+   must use the updated inventory.
+2. Record the current `V6_STABLE_AUTO_PROMOTION` value and set it to
+   `false`. Suspend manual dispatches, reruns and other stable tag moves,
+   including rollbacks. Wait for all queued, waiting and running promotions
+   to finish or be cancelled. Defer deployment unless exclusive access is
+   confirmed.
+3. Record the tag object with
+   `gh api repos/malsabbagh/review-sensei/git/ref/tags/v6-stable --jq .object.sha`.
+   From `deploy/cloudflare`, run `npm run deploy` under this hold. Keep
+   the hold through Wrangler publication and a fresh `npm run check:stable`.
+   Repeat the tag query and compare both the object and the source commit
+   printed by the checks with their pre-deployment values.
+   On failure or drift, keep promotions paused, reconcile the release or
+   restore the compatible Worker and repeat the check.
+4. After successful verification, restore the previous automation setting
+   and resume manual promotions using fresh preflight results.
+
 If using receipt-based enrollment, drain affected writers **before promotion**.
 Add their repositories to `V6_ROLLBACK_REPOSITORIES`, keep the active release
 pin and stable admission in place, and wait for all affected slots to reach

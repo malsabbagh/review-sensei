@@ -1004,6 +1004,25 @@ describe("setup repository reconciliation", () => {
     },
   );
 
+  it.each([true, false])("respects a closed ordinary draft on redelivery (branch retained: %s)", async retained => {
+    const fake = new FakeGitHub();
+    const service = new GitHubSetupService({ ...env(), V6_STABLE_ENABLED: "false" }, fake);
+    expect(await service.process(delivery())).toMatchObject([{ status: "created" }]);
+    const draft = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"))?.body;
+    expect(draft).toMatchObject({ draft: true });
+    fake.earlierInstallationPullRequest = 42;
+    fake.branchExists = retained;
+    for (const action of ["new_permissions_accepted", "created"]) {
+      fake.requests.length = 0;
+      expect(await service.process(delivery({ action }))).toMatchObject([
+        { status: "skipped_pull_request_exists", pull_request_number: 42 },
+      ]);
+      const history = fake.requests.find(r => r.path.includes("state=closed"));
+      expect(new URLSearchParams(history?.path.split("?")[1]).get("head")).toBe("acme:" + draft?.head);
+      expect(mutationRequests(fake)).toEqual([]);
+    }
+  });
+
   it("reuses an existing setup pull request after refreshing absent setup", async () => {
     const fake = new FakeGitHub();
     fake.existingPullRequest = 17;
@@ -1011,7 +1030,7 @@ describe("setup repository reconciliation", () => {
       { repository: "acme/widgets", status: "skipped_pull_request_exists", pull_request_number: 17 },
     ]);
     expect(fake.requests.some(({ path }) => path.includes("/contents/"))).toBe(true);
-    expect(mutationRequests(fake).some(({ path }) => path.endsWith("/git/trees"))).toBe(true);
+    expect(mutationRequests(fake)).toEqual([]);
   });
 });
 

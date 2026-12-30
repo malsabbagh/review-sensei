@@ -84,6 +84,10 @@ Use Python 3.11+ with PyYAML, the repository development dependencies and
 an authenticated GitHub CLI. The package deploy command reads the workflow
 and contract from GitHub at the signed stable commit, checks compatibility
 and rechecks the release identity. A shallow checkout is sufficient.
+Before deployment, follow the [exclusive release window](../../docs/releasing.md#worker-publication-window).
+The release owner must pause automatic and manual stable promotions and
+drain queued and running promotions. Keep the pause in effect through the
+post-deploy check. If exclusive access is unavailable, defer publication.
 Run from this directory.
 
 ```bash
@@ -94,6 +98,7 @@ npx wrangler secret put GITHUB_APP_PRIVATE_KEY
 npx wrangler secret put GITHUB_APP_WEBHOOK_SECRET
 npx wrangler secret put REVIEWSENSEI_SIGNING_KEY
 npm run deploy
+npm run check:stable
 ```
 
 `REVIEWSENSEI_SIGNING_KEY` is the HMAC root for session grants and setup
