@@ -105,11 +105,12 @@ def assert_packed_head(
             "wrong App or bot on a new comment",
         )
         body = c["body"]
-        if body.startswith("<!-- reviewsensei:usage-append:v1 "):
-            usage_intents.append((e, body))
+        first_line = body.partition("\n")[0]
+        if first_line.startswith("<!-- reviewsensei:usage-append:v1 "):
+            usage_intents.append((e, first_line))
             continue
-        if body.startswith(_USAGE_PREFIX):
-            detached_usage.append((e, _usage_part(case, body, head)))
+        if first_line.startswith(_USAGE_PREFIX):
+            detached_usage.append((e, _usage_part(case, first_line, head)))
             continue
         markers = extract_v6_record_markers(body)
         case.assertEqual(
@@ -165,10 +166,11 @@ def assert_packed_head(
             case.assertEqual(fresh[saved_at]["body"], format_v6_record_comment(saved))
             case.assertEqual(posted[-2], intent_event)
             case.assertEqual(posted[-1], event)
+            part_marker = fresh[-1]["body"].partition("\n")[0]
             case.assertEqual(
                 intent_body,
                 f"<!-- reviewsensei:usage-append:v1 repo={REPO_ID} pr={PR_NUMBER} head={head} "
-                f"source={doc['source']} part=0/1 sha256={canonical_sha256(fresh[-1]['body'])} -->",
+                f"source={doc['source']} part=0/1 sha256={canonical_sha256(part_marker)} -->",
             )
         dispatched = [
             row

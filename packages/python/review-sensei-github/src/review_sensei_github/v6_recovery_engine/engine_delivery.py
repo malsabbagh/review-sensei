@@ -32,8 +32,6 @@ from ..v6_pagination import (
     rest_scan_request_bound,
 )
 from ..v6_provider_usage import (
-    USAGE_APPEND_PREFIX,
-    USAGE_PREFIX,
     UsageJournal,
     UsageSubject,
     usage_journal,
@@ -44,6 +42,7 @@ from ..v6_reassessment_parts import (
 from ..v6_reassessment_parts import refused as refuse_part_recovery
 from ..v6_reassessment_progress import is_zero_call_deferral
 from ..v6_recovery_ledger import (
+    MAX_MARKER_ENCODED_BYTES,
     PREPLAN_HOLD_REASONS,
     VALID_NON_SUBMISSION_PROOF_KINDS,
     AdvisoryProgressHint,
@@ -903,16 +902,12 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
         def flush() -> Mapping[str, Any]:
             if not snapshots:
                 return summary()
-            comments = snapshots[0].usage_comments
-            for comment_id, body in comments:
-                journal.read_body(body, comment_id=comment_id)
             # The initial owned scan includes all heads on this PR. Bound its
             # retained supplemental inventory to one ordinary REST page.
-            retained = sum(
-                "\n" not in body
-                and body.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX))
-                for _, body in comments
-            )
+            retained = 0
+            for comment_id, body in snapshots[0].usage_comments:
+                if journal.read_body(body, comment_id=comment_id):
+                    retained += 1
             self._flush_usage_overflow(
                 request,
                 guard,
@@ -1110,16 +1105,20 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
             comment_count = scanned_comments + self.mutation_bound.writes_attempted + 2
             if not self._usage_scan_can_fit(comment_count, appends=2):
                 return
-            intent = journal.subject.append_intent(line)
-            if intent is None:
+            comments = journal.subject.append_comments(line)
+            if comments is None:
                 continue
+            intent_body, part_body = comments
+            if len(part_body.encode("utf-8")) > MAX_MARKER_ENCODED_BYTES:
+                continue
+            intent_marker = intent_body.partition("\n")[0]
             try:
-                if intent in journal.standalone:
+                if intent_marker in journal.standalone:
                     return
-                intent_id = append(intent)
+                intent_id = append(intent_body)
                 if intent_id is None:
                     return
-                journal.read_body(intent, comment_id=intent_id)
+                journal.read_body(intent_body, comment_id=intent_id)
                 comment_count = (
                     scanned_comments + self.mutation_bound.writes_attempted + 1
                 )
@@ -1127,13 +1126,13 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     comment_count, appends=1
                 ):
                     return
-                part_id = append(line)
+                part_id = append(part_body)
                 if part_id is None:
                     return
             except Exception:
                 # An unsettled reporting append leaves its source incomplete.
                 return
-            journal.read_body(line, comment_id=part_id)
+            journal.read_body(part_body, comment_id=part_id)
             retained += 2
 
     def _recover_and_publish(

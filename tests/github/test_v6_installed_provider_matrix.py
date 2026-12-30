@@ -1358,6 +1358,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             "intent_not_committed",
             "unbound_part",
             "capacity_exhausted",
+            "legacy_capacity_exhausted",
             "adaptive_read_budget_exhausted",
             "inline_growth_reserved",
         ):
@@ -1378,7 +1379,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                         transient_error_count=1,
                     )
                     h.pr.add_comment(format_v6_record_marker(hint), is_app=True)
-                if mode == "capacity_exhausted":
+                if mode in ("capacity_exhausted", "legacy_capacity_exhausted"):
                     prior = UsageSubject(REPO_ID, PR_NUMBER, HEAD_B)
                     (part,) = prior.parts(
                         "f" * 64,
@@ -1394,10 +1395,12 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                             ),
                         ),
                     )
-                    previous_intent = prior.append_intent(part)
-                    self.assertIsNotNone(previous_intent)
-                    h.pr.add_comment(previous_intent, is_app=True)
-                    h.pr.add_comment(part, is_app=True)
+                    previous_comments = prior.append_comments(part)
+                    self.assertIsNotNone(previous_comments)
+                    for body in previous_comments:
+                        if mode == "legacy_capacity_exhausted":
+                            body = body.partition("\n")[0]
+                        h.pr.add_comment(body, is_app=True)
                 original = h.pr.handle_app
                 original_read = h.pr.handle_wf
                 original_restore = NoProgressGuard.from_advisory_hint
@@ -1559,6 +1562,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 self.assertEqual(rc, 0, first)
                 admitted = mode not in (
                     "capacity_exhausted",
+                    "legacy_capacity_exhausted",
                     "adaptive_read_budget_exhausted",
                     "flush_failure",
                 )
@@ -1575,6 +1579,16 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     state_on_usage_write, [["COMMENTED", "APPROVED"]] * expected_posts
                 )
                 self.assertEqual(len(intent_attempts), expected_intents)
+                if intent_attempts:
+                    _, _, intent_summary = intent_attempts[0].partition("\n\n")
+                    self.assertIn("**ReviewSensei usage tracking**", intent_summary)
+                    self.assertIn(f"`{HEAD_A[:12]}` (part 1 of 1)", intent_summary)
+                if usage_attempts:
+                    _, _, part_summary = usage_attempts[0].partition("\n\n")
+                    self.assertIn("**ReviewSensei provider usage**", part_summary)
+                    self.assertIn(f"`{HEAD_A[:12]}` (part 1 of 1)", part_summary)
+                    self.assertIn("23 reported prompt tokens", part_summary)
+                    self.assertIn("7 reported completion tokens", part_summary)
                 if mode == "intent_not_committed":
                     self.assertTrue(intent_readbacks)
                     self.assertFalse(any(intent_readbacks))
