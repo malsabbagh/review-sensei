@@ -17,8 +17,8 @@ export const V6_STABLE_CANARY_REPOSITORY = "malsabbagh/review-sensei-stable-cana
 export const V6_STABLE_CANARY_ID = 1492927857;
 const STABLE_RELEASE_TAG = /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 
-/** Canary-only qualification, independent of enabling stable for new installs. */
-export function stableV6CandidateTag(env: WorkerEnv, claims: OidcClaims, pullRequest?: number): string | null {
+/** Canary-only qualification for immutable release tags. */
+export function stableV6CandidateTag(env: WorkerEnv, claims: OidcClaims): string | null {
   if (env.V6_STABLE_QUALIFICATION_ENABLED !== "true" ||
       env.V6_WORKFLOW_TAG?.trim() !== "v6" ||
       env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim() ||
@@ -28,21 +28,12 @@ export function stableV6CandidateTag(env: WorkerEnv, claims: OidcClaims, pullReq
   const prefix = `${PUBLIC_REPOSITORY}/${V6_ONBOARDING_WORKFLOW}@refs/tags/`;
   if (!claims.job_workflow_ref.startsWith(prefix)) return null;
   const tag = claims.job_workflow_ref.slice(prefix.length);
-  // After promotion both synthetic PRs must run via the public alias before GA.
-  if (tag === V6_STABLE_TAG) {
-    if (env.V6_PILOT_REPOSITORIES?.trim() || claims.event_name !== "pull_request" ||
-        pullRequest === undefined || !Number.isSafeInteger(pullRequest) || pullRequest < 1 ||
-        claims.ref !== `refs/pull/${pullRequest}/merge` ||
-        claims.workflow_ref !== `${V6_STABLE_CANARY_REPOSITORY}/${SETUP_WORKFLOW_PATH}@${claims.ref}`) return null;
-    return tag;
-  }
   return STABLE_RELEASE_TAG.test(tag) ? tag : null;
 }
 
-/** Stable can coexist with the GA v6 tag; do not broaden any explicit pilot pin. */
+/** Stable coexists with the GA v6 tag without broadening explicit pilot or pin overrides. */
 export function stableV6Enabled(env: WorkerEnv): boolean {
-  return env.V6_STABLE_ENABLED === "true" &&
-    env.V6_WORKFLOW_TAG?.trim() === "v6" &&
+  return env.V6_WORKFLOW_TAG?.trim() === "v6" &&
     !env.V6_WORKFLOW_REF?.trim() && !env.V6_PILOT_WORKFLOW_REF?.trim() &&
     env.V6_NEW_INSTALL_ONBOARDING === undefined &&
     !env.V6_PILOT_REPOSITORIES?.trim();
@@ -328,7 +319,7 @@ export async function requireV6Admission(
   if (policy !== null && activation !== undefined) {
     const channel = await verifyActivation(env, policy, activation);
     const pin = channel === V6_STABLE_TAG ? policy.stable : policy.source;
-    if (!pin || (channel === V6_STABLE_TAG && env.V6_STABLE_ENABLED !== "true") ||
+    if (!pin ||
         activation.repository !== slug || !["pull_request", "issue_comment", "pull_request_review_comment", "workflow_dispatch"].includes(claims.event_name) ||
         !claims.workflow_ref.toLowerCase().startsWith(slug + "/" + SETUP_WORKFLOW_PATH + "@") ||
         claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + channel ||

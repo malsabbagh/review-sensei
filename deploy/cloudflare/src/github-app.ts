@@ -846,12 +846,6 @@ export class GitHubSetupService {
       if (!empty) return { repository, status: "skipped_v6_enrollment_required" };
     }
 
-    // Do not replace a working legacy caller during a stable hold. A fresh
-    // repository still gets a stable proposal and never falls back to v6.
-    if (caller !== null && this.env.V6_STABLE_ENABLED !== "true") {
-      return { repository, status: "skipped_stable_admission_held" };
-    }
-
     const legacyConfig = replaceCaller ? null :
       await this.readLegacyConfiguration(repository, installationToken, baseSha);
     const importedConfiguration = legacyConfig === null ? null :
@@ -911,7 +905,6 @@ export class GitHubSetupService {
     const pinConflict = Boolean(pin && pin !== STABLE_WORKFLOW_REF);
     const holds: string[] = [];
     if (installationId !== undefined) holds.push("confirm the promoted release matches the enrollment pin");
-    if (this.env.V6_STABLE_ENABLED !== "true") holds.push("enable stable admission");
     if (pinConflict) holds.push("clear or align the explicit workflow pin with the stable caller");
     const notice = holds.length
       ? "**Keep this PR in draft.** The App operator must " + holds.join(" and ") +

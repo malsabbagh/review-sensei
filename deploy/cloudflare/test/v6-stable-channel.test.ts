@@ -16,10 +16,17 @@ const candidate = {
 } as OidcClaims;
 
 describe("stable channel rollout controls", () => {
-  it("isolates release-candidate admission from the install default", () => {
+  it("enables stable alongside the GA v6 tag and isolates release candidates", () => {
     expect(stableV6CandidateTag(mode, candidate)).toBe("v1.2.3");
-    expect(stableV6Enabled(mode)).toBe(false);
-    expect(stableV6Enabled({ ...mode, V6_STABLE_ENABLED: "true" })).toBe(true);
+    expect(stableV6CandidateTag(mode, { ...candidate, job_workflow_ref: prefix + "v6-stable" })).toBeNull();
+    expect(stableV6Enabled(mode)).toBe(true);
+    for (const override of [
+      { V6_WORKFLOW_TAG: "v6-pilot" },
+      { V6_WORKFLOW_REF: prefix + "v6" },
+      { V6_PILOT_WORKFLOW_REF: prefix + "v6" },
+      { V6_PILOT_REPOSITORIES: "acme/widgets" },
+      { V6_NEW_INSTALL_ONBOARDING: "{}" },
+    ]) expect(stableV6Enabled({ ...mode, ...override })).toBe(false);
   });
 
   it("rejects reused slugs, moved paths, non-release refs, and policy overrides", () => {

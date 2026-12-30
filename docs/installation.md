@@ -757,10 +757,9 @@ pass, and a fresh triggering event is the supported recovery. The Worker checks
 the run's signed identity, so a channel promotion alone does not interrupt
 a valid run or revoke a grant.
 
-- Setting V6_STABLE_ENABLED to false holds ordinary and receipt-enrolled
-  stable admission, including settlement. The narrowly scoped synthetic
-  qualification canary is separate. This switch leaves source v6, legacy
-  exchanges and legacy grant verification unchanged.
+- Use `V6_ROLLBACK_REPOSITORIES` to block new v6 lease acquisitions for
+  affected repositories while letting active writers settle, or
+  `BROKER_ADMISSION_MODE` for a global Worker admission hold.
 - REVOKED_LEGACY_WORKFLOW_SHAS blocks fresh legacy exchanges and verification
   of issued session grants for the listed workflow revisions.
   REVOKED_V6_WORKFLOW_SHAS blocks the listed revisions across v6 admission,

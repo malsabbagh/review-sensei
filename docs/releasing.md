@@ -1283,15 +1283,13 @@ workflow commit, identical verified package receipt, and the App's two verdicts.
 After moving the signed stable ref, repeat via `@v6-stable` and validate in
 promoted mode. An earlier successful preflight alone is not a live canary result.
 
-The Worker flags are deliberately not enabled by this change.
-`V6_STABLE_QUALIFICATION_ENABLED=true` admits immutable release candidates in
-the fixed public canary. It also allows the same canary's PR workflow to test
-`@v6-stable` after promotion. For the first rollout, keep `V6_STABLE_ENABLED`
-off until both post-promotion cases pass. Only then set `V6_STABLE_ENABLED=true`
-to admit ordinary stable runs. The App always proposes `@v6-stable` for
-new installations. Release qualification owns the stable workflow contract.
-Only the protected release operator should enable flags or move a signed
-channel ref.
+The Worker qualification flag is deliberately not enabled by this change.
+`V6_STABLE_QUALIFICATION_ENABLED=true` admits immutable `vX.Y.Z` release
+candidates in the fixed public canary. `@v6-stable` is always admitted in
+standard GA mode without a separate enable flag. The App always proposes
+`@v6-stable` for new installations. Release qualification owns the stable
+workflow contract. Only the protected release operator should enable flags
+or move a signed channel ref.
 
 #### Worker publication window
 

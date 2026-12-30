@@ -3308,7 +3308,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
   it.each(["v6", "v6-stable"])("keeps an in-flight %s lease usable after a promotion", async tag => {
     const { engine, env, provider } = createHarness({
       V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
-      V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true",
+      V6_WORKFLOW_TAG: "v6",
     });
     const claims = makeClaims({
       job_workflow_ref: WORKFLOW_REF.replace("v6-pilot", tag),
@@ -3330,7 +3330,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
   it.each(["v6", "v6-stable"])("blocks a withdrawn %s SHA and admits a healthy revision", async tag => {
     const { engine, env, provider } = createHarness({
       V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
-      V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true", REVOKED_V6_WORKFLOW_SHAS: WORKFLOW_SHA.toUpperCase(),
+      V6_WORKFLOW_TAG: "v6", REVOKED_V6_WORKFLOW_SHAS: WORKFLOW_SHA.toUpperCase(),
     });
     const claims = makeClaims({ job_workflow_ref: WORKFLOW_REF.replace("v6-pilot", tag) });
     const request = {
@@ -3343,23 +3343,22 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect((await engine.handleAcquire(env, { ...request, oidc_token })).status).toBe(200);
   });
 
-  it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"])("applies the stable hold to %s", async key => {
+  it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"])("admits an explicit stable %s without an extra flag", async key => {
     const stable = WORKFLOW_REF.replace("v6-pilot", "v6-stable");
     const { env, engine, provider } = createHarness({
-      V6_PILOT_WORKFLOW_REF: undefined, [key]: stable, V6_STABLE_QUALIFICATION_ENABLED: "true",
+      V6_PILOT_WORKFLOW_REF: undefined, [key]: stable,
     });
     const oidc_token = provider.registerOidc("explicit", makeClaims({ job_workflow_ref: stable }));
-    for (const V6_STABLE_ENABLED of [undefined, "false", "true"]) {
-      const result = await engine.handleStatus({ ...env, V6_STABLE_ENABLED }, { oidc_token, pull_request: 42 });
-      expect(result.status).toBe(V6_STABLE_ENABLED === "true" ? 200 : 403);
-    }
+    const result = await engine.handleStatus(env, { oidc_token, pull_request: 42 });
+    expect(result.status).toBe(200);
   });
 
-  it("admits the promoted stable smoke test only for the exact canary PR before general activation", async () => {
+  it("admits ordinary v6-stable runs and scopes immutable release qualification to the canary", async () => {
     const repository = V6_STABLE_CANARY_REPOSITORY;
     const refSha = "e".repeat(40);
     const caller = `${repository}/.github/workflows/review-sensei-review.yml@refs/pull/42/merge`;
     const stable = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable";
+    const release = stable.replace("v6-stable", "v1.2.3");
     const acquire = async (
       changes: Partial<OidcClaims> = {}, settings: Partial<WorkerEnv> = {},
     ) => {
@@ -3369,7 +3368,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       });
       const claims = makeClaims({
         repository, repository_id: V6_STABLE_CANARY_ID, repository_owner: "malsabbagh",
-        workflow_ref: caller, job_workflow_ref: stable, job_workflow_sha: refSha, ...changes,
+        workflow_ref: caller, job_workflow_ref: release, job_workflow_sha: refSha, ...changes,
       });
       provider.repoInfo = { id: claims.repository_id, fork: false, default_branch: "main" };
       provider.prBindings.set(42, {
@@ -3382,36 +3381,34 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       });
       if (result.status === 200) {
         // Later lease operations identify the PR by its slot, not pull_request.
-        const release = await engine.handleRelease(env, {
+        const releaseResult = await engine.handleRelease(env, {
           oidc_token: "canary", slot_key: result.body.slot_key, generation: result.body.generation,
           lease_epoch: result.body.lease_epoch, reservation_id: result.body.reservation_id,
         });
-        expect(release.status).toBe(200);
+        expect(releaseResult.status).toBe(200);
       } else {
         expect(provider.calls.mints).toBe(0);
       }
       return result.status;
     };
-    expect(await acquire()).toBe(200);
-    expect(await acquire({ job_workflow_sha: WORKFLOW_SHA })).toBe(200);
-    expect(await acquire({ job_workflow_sha: "f".repeat(40) })).toBe(200);
-    for (const flag of [undefined, "false", "TRUE", "1"]) {
-      expect(await acquire({}, { V6_STABLE_QUALIFICATION_ENABLED: flag })).toBe(403);
-    }
     const ordinary = {
       repository: "malsabbagh/ordinary", repository_id: 1234,
       workflow_ref: caller.replace(repository, "malsabbagh/ordinary"),
+      job_workflow_ref: stable,
     };
-    expect(await acquire(ordinary, { V6_STABLE_ENABLED: "true" })).toBe(200);
-    expect(await acquire({}, { V6_PILOT_REPOSITORIES: repository })).toBe(403);
+    expect(await acquire(ordinary, { V6_STABLE_QUALIFICATION_ENABLED: undefined })).toBe(200);
+    expect(await acquire(ordinary, { V6_PILOT_REPOSITORIES: ordinary.repository })).toBe(403);
+    expect(await acquire({ ...ordinary, job_workflow_sha: "invalid" })).toBe(403);
+    expect(await acquire()).toBe(200);
+    expect(await acquire({ job_workflow_sha: WORKFLOW_SHA })).toBe(200);
+    expect(await acquire({}, { REVOKED_V6_WORKFLOW_SHAS: refSha })).toBe(403);
+    for (const flag of [undefined, "false", "TRUE", "1"]) {
+      expect(await acquire({}, { V6_STABLE_QUALIFICATION_ENABLED: flag })).toBe(403);
+    }
     for (const changes of [
-      ordinary,
-      { ...ordinary, repository_id: V6_STABLE_CANARY_ID },
+      { ...ordinary, job_workflow_ref: release },
       { repository_id: V6_STABLE_CANARY_ID + 1 },
-      { event_name: "issue_comment" },
-      { workflow_ref: caller.replace("review-sensei-review", "other") },
-      { ref: "refs/pull/43/merge", workflow_ref: caller.replace("/42/", "/43/") },
-      { job_workflow_ref: stable.replace("refs/tags/", "refs/heads/") },
+      { job_workflow_ref: release.replace("refs/tags/", "refs/heads/") },
       { job_workflow_sha: "invalid" },
     ]) expect(await acquire(changes)).toBe(403);
   });
@@ -3687,7 +3684,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
 
 
   it("keeps legacy receipts valid when stable enrollment pins a different release", async () => {
-    const { env } = createHarness({ V6_STABLE_ENABLED: "true" });
+    const { env } = createHarness();
     const source = { installationId: 12, repositoryId: 101, repository: "acme/source" };
     const stable = { installationId: 34, repositoryId: 102, repository: "acme/stable" };
     const policy = {
@@ -3739,7 +3736,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
 
   it("drains an enrolled writer before rotating the stable release and admits only the promoted SHA", async () => {
     const { env, engine, provider, clock, store } = createHarness({
-      V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined, V6_STABLE_ENABLED: "true",
+      V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
     });
     const identity = { installationId: 67890, repositoryId: 987654321, repository: PILOT_REPO };
     const policy = {

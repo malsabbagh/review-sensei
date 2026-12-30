@@ -61,7 +61,6 @@ function env(): WorkerEnv {
     GITHUB_APP_PRIVATE_KEY: "unused-by-test-adapter",
     GITHUB_APP_WEBHOOK_SECRET: "unused",
     PUBLIC_WORKFLOW_TAG: TAG,
-    V6_STABLE_ENABLED: "true",
   } as WorkerEnv;
 }
 
@@ -425,10 +424,10 @@ describe("installation and migration events", () => {
     ["installation_repositories", "added"],
   ])("writes only the stable caller without release lookups on %s.%s", async (event, action) => {
     for (const settings of [
-      { V6_STABLE_ENABLED: undefined },
+      {},
       { PUBLIC_WORKFLOW_TAG: "bad.lock", V6_WORKFLOW_TAG: "v6" },
-      { V6_WORKFLOW_TAG: "v6", V6_STABLE_QUALIFICATION_ENABLED: "true", V6_STABLE_ENABLED: "false" },
-      { V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" },
+      { V6_WORKFLOW_TAG: "v6", V6_STABLE_QUALIFICATION_ENABLED: "true" },
+      { V6_WORKFLOW_TAG: "v6" },
     ]) {
       const fake = new FakeGitHub();
       fake.publicWorkflowSha.mockRejectedValue(new Error("offline"));
@@ -1007,7 +1006,10 @@ describe("setup repository reconciliation", () => {
 
   it.each([true, false])("respects a closed ordinary draft on redelivery (branch retained: %s)", async retained => {
     const fake = new FakeGitHub();
-    const service = new GitHubSetupService({ ...env(), V6_STABLE_ENABLED: "false" }, fake);
+    const service = new GitHubSetupService({
+      ...env(),
+      V6_WORKFLOW_REF: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
+    }, fake);
     expect(await service.process(delivery())).toMatchObject([{ status: "created" }]);
     const draft = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"))?.body;
     expect(draft).toMatchObject({ draft: true });
@@ -1065,7 +1067,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       repositories: [{ id: 101, full_name: "acme/widgets" }],
     };
     const installationBody = JSON.stringify(payload);
-    const runtime = { ...env(), REVIEWSENSEI_SIGNING_KEY: "fixture-signing-key", V6_STABLE_ENABLED: "true", V6_NEW_INSTALL_ONBOARDING: JSON.stringify({
+    const runtime = { ...env(), REVIEWSENSEI_SIGNING_KEY: "fixture-signing-key", V6_NEW_INSTALL_ONBOARDING: JSON.stringify({
       app_id: 12345, setup_enabled: true, start_at: "2026-11-28T11:00:00Z",
       tag_object: "c".repeat(40), source_sha: "d".repeat(40), activations: [],
       stable_release: { tag_object: "e".repeat(40), source_sha: "f".repeat(40) },
@@ -1311,32 +1313,33 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(JSON.stringify(mutationRequests(fake))).toContain("ReviewSensei v6 enrollment receipt");
   });
 
-  it.each([undefined, "false", "true"])("sets draft status for new ordinary and enrolled installs under stable flag %s", async flag => {
+  it("opens fresh ordinary installs ready and enrolled installs in draft", async () => {
     const { runtime, initial } = await verifiedSetup();
     for (const [settings, event] of [[runtime, initial], [env(), delivery()]] as const) {
       const fake = new FakeGitHub();
-      const service = new GitHubSetupService({ ...settings, V6_STABLE_ENABLED: flag }, fake);
+      const service = new GitHubSetupService(settings, fake);
       expect(await service.process(event)).toMatchObject([{ status: "created" }]);
       const pull = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
-      expect(pull?.body?.draft).toBe(flag === "true" && !event.onboarding ? undefined : true);
-      expect(String(pull?.body?.body).includes("enable stable admission")).toBe(flag !== "true");
+      expect(pull?.body?.draft).toBe(event.onboarding ? true : undefined);
       expect(pull?.body?.body).toContain("review-sensei-v6.yml@v6-stable");
       expect(fake.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
     }
   });
 
-  it.each([undefined, "false"])("defers managed upgrades during a stable hold (%s)", async flag => {
+  it("keeps ordinary setup off existing v5 callers while allowing verified enrollment drafts", async () => {
     const { runtime, initial } = await verifiedSetup();
-    for (const [settings, event, status] of [
-      [runtime, initial, "skipped_stable_admission_held"],
-      [env(), delivery(), "skipped_v6_enrollment_required"],
-    ] as const) {
-      const fake = new FakeGitHub();
-      fake.files = Object.fromEntries(buildSetupFiles("v5").map(file => [file.path, file.content]));
-      const service = new GitHubSetupService({ ...settings, V6_STABLE_ENABLED: flag }, fake);
-      expect(await service.process(event)).toMatchObject([{ status }]);
-      expect(mutationRequests(fake)).toEqual([]);
-    }
+    const ordinaryFake = new FakeGitHub();
+    ordinaryFake.files = Object.fromEntries(buildSetupFiles("v5").map(file => [file.path, file.content]));
+    expect(await new GitHubSetupService(env(), ordinaryFake).process(delivery()))
+      .toMatchObject([{ status: "skipped_v6_enrollment_required" }]);
+    expect(mutationRequests(ordinaryFake)).toEqual([]);
+
+    const enrolledFake = new FakeGitHub();
+    enrolledFake.files = Object.fromEntries(buildSetupFiles("v5").map(file => [file.path, file.content]));
+    expect(await new GitHubSetupService(runtime, enrolledFake).process(initial))
+      .toMatchObject([{ status: "created" }]);
+    const pull = enrolledFake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
+    expect(pull?.body?.draft).toBe(true);
   });
 
   it("reserves receipt-mode setup for the authenticated installation selection", async () => {
@@ -1826,11 +1829,6 @@ describe("v6 onboarding for post-cutover installation events", () => {
       }
       expect((await legacy(active, "review_status")).status).toBe(200);
       expect((await lease({ ...active, REVOKED_V6_WORKFLOW_SHAS: claims.job_workflow_sha })).status).toBe(403);
-      for (const V6_STABLE_ENABLED of [undefined, "false"]) {
-        const held = { ...active, V6_STABLE_ENABLED, V6_STABLE_QUALIFICATION_ENABLED: "true" };
-        expect((await lease(held)).status).toBe(403);
-        expect((await legacy(held)).status).toBe(403);
-      }
       expect(coordinator).not.toHaveBeenCalled();
       expect((await lease(active)).status).toBe(200);
       expect(coordinator).toHaveBeenCalledTimes(1);
@@ -1981,7 +1979,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
   });
 
   it("selects stable for fresh installs and leaves existing source callers in place", async () => {
-    const runtime = { ...env(), V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true" };
+    const runtime = { ...env(), V6_WORKFLOW_TAG: "v6" };
     const fresh = new FakeGitHub();
     await expect(new GitHubSetupService(runtime, fresh).process(delivery()))
       .resolves.toMatchObject([{ status: "created" }]);
@@ -2002,7 +2000,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     "proposes fresh stable setup in draft when %s conflicts with runtime admission", async key => {
       const fake = new FakeGitHub();
       const ref = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6";
-      const runtime = { ...env(), V6_STABLE_ENABLED: "true", [key]: ref };
+      const runtime = { ...env(), [key]: ref };
       expect(await new GitHubSetupService(runtime, fake).process(delivery())).toMatchObject([{ status: "created" }]);
       const pull = fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"));
       expect(pull?.body?.draft).toBe(true);
@@ -2027,7 +2025,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
 
   it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"] as const)(
     "preserves legacy callers with stable enabled and an incompatible %s", async key => {
-      const runtime = { ...env(), V6_STABLE_ENABLED: "true",
+      const runtime = { ...env(),
         [key]: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6" };
       const github = new FakeGitHub();
       github.files = Object.fromEntries(buildSetupFiles("v5").map(file => [file.path, file.content]));
