@@ -86,11 +86,16 @@ interface SetupActivation extends SetupInstallIdentity {
   fencedAt?: number;
 }
 
+interface ReleasePin {
+  tagObject: string;
+  sourceSha: string;
+}
+
 export interface V6Onboarding {
   setupEnabled: boolean;
   startAt: number;
-  tagObject: string;
-  sourceSha: string;
+  source: ReleasePin;
+  stable: ReleasePin;
   activations: ReadonlyMap<number, SetupActivation>;
 }
 
@@ -131,6 +136,13 @@ function parseActivation(value: unknown, startAt: number): SetupActivation {
   };
 }
 
+function releasePin(value: Record<string, unknown>): ReleasePin {
+  if (typeof value.tag_object !== "string" || !SHA1.test(value.tag_object) ||
+      typeof value.source_sha !== "string" || !SHA1.test(value.source_sha) ||
+      value.tag_object === value.source_sha) throw new Error("configuration_unavailable");
+  return { tagObject: value.tag_object, sourceSha: value.source_sha };
+}
+
 /** The policy enables proposals; each activation authorizes a verified writer cutover. */
 export function readV6Onboarding(env: WorkerEnv): V6Onboarding | null {
   const configured = env.V6_NEW_INSTALL_ONBOARDING;
@@ -146,14 +158,13 @@ export function readV6Onboarding(env: WorkerEnv): V6Onboarding | null {
   const startAt = timestamp(policy?.start_at);
   const setupEnabled = policy?.setup_enabled;
   const apiUrl = env.GITHUB_API_URL ?? "https://api.github.com";
-  if (policy === null || Object.keys(policy).length !== (setupEnabled === undefined ? 5 : 6) ||
+  const stable = policy?.stable_release === undefined ? undefined : object(policy.stable_release);
+  if (policy === null || stable === null || (stable && Object.keys(stable).length !== 2) ||
+      Object.keys(policy).length !== (setupEnabled === undefined ? 5 : 6) + (stable ? 1 : 0) ||
       (setupEnabled !== undefined && typeof setupEnabled !== "boolean") ||
       !positiveInteger(policy.app_id) || String(policy.app_id) !== env.GITHUB_APP_ID || env.PUBLIC_WORKFLOW_TAG !== "v5" ||
       (apiUrl !== "https://api.github.com" && apiUrl !== "https://api.github.com/") ||
-      !Number.isFinite(startAt) ||
-      typeof policy.tag_object !== "string" || !SHA1.test(policy.tag_object) ||
-      typeof policy.source_sha !== "string" || !SHA1.test(policy.source_sha) ||
-      policy.tag_object === policy.source_sha || !Array.isArray(policy.activations)) {
+      !Number.isFinite(startAt) || !Array.isArray(policy.activations)) {
     throw new Error("configuration_unavailable");
   }
   const activations = new Map<number, SetupActivation>();
@@ -169,14 +180,16 @@ export function readV6Onboarding(env: WorkerEnv): V6Onboarding | null {
   return {
     setupEnabled: setupEnabled === true,
     startAt,
-    tagObject: policy.tag_object,
-    sourceSha: policy.source_sha,
+    source: releasePin(policy),
+    // Single-pin configurations retain their original explicit constraint.
+    stable: releasePin(stable ?? policy),
     activations,
   };
 }
 
-function policyIdentity(policy: V6Onboarding): string {
-  return JSON.stringify([policy.startAt, policy.tagObject, policy.sourceSha]);
+function policyIdentity(policy: V6Onboarding, tag: EnrollmentTag = V6_STABLE_TAG): string {
+  const pin = tag === V6_STABLE_TAG ? policy.stable : policy.source;
+  return JSON.stringify([policy.startAt, pin.tagObject, pin.sourceSha]);
 }
 
 /** Called only on a GitHub webhook whose original body MAC has verified. */
@@ -247,7 +260,7 @@ export async function setupSelectionMatches(policy: V6Onboarding, selection: Set
 type EnrollmentTag = typeof V6_ONBOARDING_TAG | typeof V6_STABLE_TAG;
 
 function receiptMessage(env: WorkerEnv, policy: V6Onboarding, identity: SetupInstallIdentity, tag: EnrollmentTag): string {
-  const fields = [env.GITHUB_APP_ID, policyIdentity(policy),
+  const fields = [env.GITHUB_APP_ID, policyIdentity(policy, tag),
     identity.installationId, identity.repositoryId, identity.repository];
   if (tag === V6_STABLE_TAG) fields.push(tag);
   return JSON.stringify(fields);
@@ -301,10 +314,11 @@ export async function requireV6Admission(
   const slug = claims.repository.toLowerCase();
   if (policy !== null && activation !== undefined) {
     const channel = await verifyActivation(env, policy, activation);
+    const pin = channel === V6_STABLE_TAG ? policy.stable : policy.source;
     if (activation.repository !== slug || !["pull_request", "issue_comment", "pull_request_review_comment", "workflow_dispatch"].includes(claims.event_name) ||
         !claims.workflow_ref.toLowerCase().startsWith(slug + "/" + SETUP_WORKFLOW_PATH + "@") ||
         claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + channel ||
-        (claims.job_workflow_sha !== policy.sourceSha && claims.job_workflow_sha !== policy.tagObject)) {
+        (claims.job_workflow_sha !== pin.sourceSha && claims.job_workflow_sha !== pin.tagObject)) {
       throw new Error("v6_lease_unauthorized_tuple");
     }
     const firstPrAfter = (activation.fencedAt ?? Infinity) + LEGACY_TOKEN_DRAIN_MS;

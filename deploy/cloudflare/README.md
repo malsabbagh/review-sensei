@@ -105,11 +105,12 @@ must exactly match the secret in the GitHub App webhook settings.
 non-secret Worker variable only for a GitHub-compatible API endpoint you
 operate.
 
-The checked-in configuration enables `V6_STABLE_ENABLED=true` for stable
-runtime admission. Keep `V6_WORKFLOW_TAG=v6` for existing source callers and
-`PUBLIC_WORKFLOW_TAG=v5` for the legacy broker. Preserve operator overrides
-when deploying. An explicit runtime hold never redirects setup to a different
-channel.
+Set the dashboard variable `V6_STABLE_ENABLED=true` to admit stable runs
+after qualification. Missing or false holds ordinary stable admission.
+Wrangler's `keep_vars` preserves dashboard variables and the checked-in
+configuration deliberately omits this switch. Keep `V6_WORKFLOW_TAG=v6`
+for source callers and `PUBLIC_WORKFLOW_TAG=v5` for the legacy broker.
+A hold never redirects setup to a different channel.
 
 The App renders `review-sensei-v6.yml@v6-stable` from the bundled caller for
 new installations, repository additions and managed upgrades. It reads no

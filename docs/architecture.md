@@ -920,11 +920,10 @@ customer setup-v4 caller (operator-managed @v5 tag; all five opt-ins false)
           -> temporary eyes reaction around each authorized provider turn
 ```
 
-The generated setup PR is limited to the workflow caller, uninstall workflow,
-and config file. New installations use `@v6-stable`. Existing source callers
-remain on `@v6`. The broker checks the canonical ref and run SHA in the verified
-GitHub Actions assertion. It never resolves tag targets during authorization.
-Setup handles provider credentials by name only. See [ADR 0176](adr/0176-stable-setup-and-oidc.md).
+The App proposes only the stable caller, cleanup workflow and configuration.
+The broker verifies GitHub's signed workflow ref and SHA. It never resolves live tags.
+Setup uses provider secrets by name only and never reads their values.
+Existing source callers keep `@v6`. See [ADR 0176](adr/0176-stable-setup-and-oidc.md).
 
 The generated caller is invocation-only: backend, model, endpoint, credential, and every `github.*` policy resolve from `.reviewsensei.yml` on the trusted policy commit, with REVIEWSENSEI_PROVIDER and REVIEWSENSEI_MODEL as the only product overrides. Local, cloud, and OpenRouter runtime jobs expose the
 same operation matrix—automatic/manual review, review and learning publication,

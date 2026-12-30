@@ -116,6 +116,7 @@ class CloudflarePackageTests(unittest.TestCase):
                 "new_sqlite_classes": ["V6PrCoordinator"],
             },
         )
+        self.assertIs(config["keep_vars"], True)
         self.assertEqual(
             config["vars"],
             {

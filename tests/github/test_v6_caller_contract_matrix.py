@@ -1184,7 +1184,8 @@ class V6WorkerCompatibilityAndManagedUpgradeTests(_MatrixTestBase):
 
         github_app_ts = (WORKER_DIR / "src/github-app.ts").read_text(encoding="utf-8")
         self.assertIn("review-sensei/setup-v6-", github_app_ts)
-        self.assertEqual(wrangler["vars"]["V6_STABLE_ENABLED"], "true")
+        self.assertNotIn("V6_STABLE_ENABLED", wrangler["vars"])
+        self.assertIs(wrangler["keep_vars"], True)
         self.assertIn("buildV6SetupFiles(V6_STABLE_TAG)", github_app_ts)
         for module in (
             "github-app",

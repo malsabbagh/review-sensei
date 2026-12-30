@@ -4,7 +4,7 @@
 - Date: 2026-12-30
 - Reviewers: ReviewSensei maintainers
 - Related issue: [#64](https://github.com/malsabbagh/review-sensei/issues/64) (original Worker setup)
-- PR: pending
+- PR: [#943](https://github.com/malsabbagh/review-sensei/pull/943)
 
 ## Context
 
@@ -30,9 +30,14 @@ and grant expiry. Verify session grants against the original authenticated
 attestation. Neither the installer nor runtime resolves a live release tag.
 
 Old receipt-gated activations retain their exact `v6` message and pinned
-identity. New receipts additionally bind `v6-stable`. Operators using this
-optional policy must supply the stable release identity before enrollment.
-Ordinary installs use no receipt.
+identity. New receipts additionally bind `v6-stable`. The optional enrollment
+policy accepts a separate `stable_release` object with `source_sha` and
+`tag_object`. Without it, the existing pin applies to both channels. Set it
+before enrolling a different stable release. Ordinary installs use no receipt.
+
+Check PR history for both installation branches. If the earlier Worker
+stopped after creating the branch, leave it untouched and propose stable
+on a separate branch ending in `-stable`.
 
 ## Consequences and alternatives
 

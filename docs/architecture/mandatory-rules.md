@@ -105,7 +105,9 @@ Optional OIDC brokers stay outside review logic. oidc.py verifies Actions identi
         -> audit (non-secret metadata only)
 adds a distinct version-2 session grant. The Worker transiently reloads complete human sources to verify numeric actors, exact snapshot and selection digests; credentials and ledger records retain metadata and hashes. It does not receive
 Setup-v4 separates the customer caller, public execution workflow, and issuance-only Worker:
-The broker verifies GitHub’s signed workflow ref and SHA at capability exchange without resolving tags (ADR 0176). The workflow may receive the existing customer-owned OLLAMA_API_KEY only through a literal name-only secret mapping. The setup App does not access that value. The Worker does not receive source, diffs, prompts, review output, reply content, provider credentials, or installation-token values for persistence; its ledger retains only hashed identities and bounded counters. Current, custom, malformed, and
+The App proposes only the stable caller, cleanup workflow and configuration.
+The broker verifies GitHub's signed workflow ref and SHA. It never resolves live tags.
+Setup uses provider secrets by name only and never reads their values.
 The generated caller is invocation-only: backend, model, endpoint, credential, and every `github.*` policy resolve from `.reviewsensei.yml` on the trusted policy commit, with REVIEWSENSEI_PROVIDER and REVIEWSENSEI_MODEL as the only product overrides. Local, cloud, and OpenRouter runtime jobs expose the
 through hosted_runner (ADR 0062), including read-only bootstrap. Local Ollama retains its existing label array. Backend, model and policy still
 This job makes no live PR request and exports only the PR number; success does not authenticate title, draft state, current base/head or repository ownership.

@@ -1088,7 +1088,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       expect(workflow).toContain("malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6");
       expect(workflow).toContain("# ReviewSensei v6 installation ID: " + installationId);
       expect(fake.requests.find(({ path, method }) => method === "POST" && path.endsWith("/pulls"))?.body)
-        .toMatchObject({ head: "review-sensei/setup-v6-" + installationId });
+        .toMatchObject({ head: "review-sensei/setup-v6-" + installationId + "-stable" });
     }
   });
 
@@ -1257,6 +1257,34 @@ describe("v6 onboarding for post-cutover installation events", () => {
     ]);
     expect(mutationRequests(fake)).toEqual([]);
     expect(fake.requests[1]?.path).toContain("state=all");
+  });
+
+  it("retries past a legacy branch without overwriting it and respects prior legacy PRs", async () => {
+    const { runtime, initial } = await verifiedSetup();
+    const legacy = "review-sensei/setup-v6-2468";
+    for (const hasPriorPr of [false, true]) {
+      const fake = new FakeGitHub();
+      const request = fake.request.bind(fake);
+      fake.branchFiles[SETUP_FILE_PATHS[0]] = buildV6SetupFiles("v6")[0].content;
+      fake.request = async (method, path, token, data) => {
+        fake.branchExists = path.endsWith("/branches/" + encodeURIComponent(legacy));
+        if (path.includes("state=all")) {
+          fake.earlierInstallationPullRequest = hasPriorPr &&
+            new URL(path, "https://api.github.com").searchParams.get("head") === "acme:" + legacy ? 29 : null;
+        }
+        return request(method, path, token, data);
+      };
+      const result = await new GitHubSetupService(runtime, fake).process(initial);
+      if (hasPriorPr) {
+        expect(result).toMatchObject([{ status: "skipped_pull_request_exists", pull_request_number: 29 }]);
+        expect(mutationRequests(fake)).toEqual([]);
+      } else {
+        expect(result).toMatchObject([{ status: "created" }]);
+        expect(fake.requests.find(r => r.path.endsWith("/git/refs"))?.body?.ref).toBe("refs/heads/" + legacy + "-stable");
+        expect(fake.requests.find(r => r.path.endsWith("/pulls"))?.body?.head).toBe(legacy + "-stable");
+        expect(JSON.stringify(mutationRequests(fake))).toContain("review-sensei-v6.yml@v6-stable");
+      }
+    }
   });
 
   it("uses stable without resolving an enrollment tag during setup", async () => {
@@ -1593,21 +1621,19 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
 
     const race = new FakeGitHub();
-    race.files[SETUP_FILE_PATHS[0]] = buildSetupFiles("v5")[0].content;
+    const pinned = { ...race.files, [SETUP_FILE_PATHS[0]]: buildSetupFiles("v5")[0].content };
+    const moving = { ...race.files, [SETUP_FILE_PATHS[0]]: buildV6SetupFiles("v6")[0].content };
     const origRequest = race.request.bind(race);
-    let flipped = false;
     race.request = async (method, path, token, body) => {
-      const response = await origRequest(method, path, token, body);
-      if (!flipped && method === "GET" && path.endsWith("/git/ref/heads/main")) {
-        flipped = true;
-        race.files[SETUP_FILE_PATHS[0]] = buildV6SetupFiles("v6")[0].content;
-      }
-      return response;
+      race.files = path.endsWith("?ref=" + BASE_SHA) ? pinned : moving;
+      return origRequest(method, path, token, body);
     };
     const raceService = new GitHubSetupService(envV6, race);
-    await expect(raceService.process(delivery())).resolves.toMatchObject([{ status: "skipped_current" }]);
-    expect(flipped).toBe(true);
-    expect(race.requests.filter(request => request.method !== "GET")).toEqual([]);
+    await expect(raceService.process(delivery())).resolves.toMatchObject([{ status: "created" }]);
+    const reads = race.requests.filter(r => r.path.includes("/contents/"));
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.every(r => r.path.endsWith("?ref=" + BASE_SHA))).toBe(true);
+    expect(race.requests.find(r => r.path.endsWith("/git/commits"))?.body?.parents).toEqual([BASE_SHA]);
   });
 
   it("leaves runner-specific callers and their policy untouched rather than choosing a new runner", async () => {

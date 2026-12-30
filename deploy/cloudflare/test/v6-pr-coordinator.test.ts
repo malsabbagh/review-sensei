@@ -1,5 +1,5 @@
 import {
-  generateOnboardingReceipt, readV6Onboarding, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
+  generateOnboardingReceipt, readV6Onboarding, requireV6Admission, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
 } from "../src/v6-onboarding";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -3649,6 +3649,43 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     }
   });
 
+
+  it("keeps legacy receipts valid when stable enrollment pins a different release", async () => {
+    const { env } = createHarness();
+    const source = { installationId: 12, repositoryId: 101, repository: "acme/source" };
+    const stable = { installationId: 34, repositoryId: 102, repository: "acme/stable" };
+    const policy = {
+      app_id: 12345, start_at: "2026-11-01T00:00:00Z",
+      tag_object: "e".repeat(40), source_sha: WORKFLOW_SHA, activations: [],
+    };
+    const stable_release = { tag_object: "9".repeat(40), source_sha: "8".repeat(40) };
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(policy);
+    const original = await generateOnboardingReceipt(env, readV6Onboarding(env)!, source, "v6");
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...policy, stable_release });
+    const added = await generateOnboardingReceipt(env, readV6Onboarding(env)!, stable, "v6-stable");
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({
+      ...policy, stable_release,
+      activations: [source, stable].map(({ installationId, repositoryId, repository }, i) => ({
+        installation_id: installationId, repository_id: repositoryId, repository,
+        receipt: [original, added][i], fenced_at: "2026-11-02T00:00:00Z",
+      })),
+    });
+    for (const [identity, tag, pin, other] of [
+      [source, "v6", policy, stable_release],
+      [stable, "v6-stable", stable_release, policy],
+    ] as const) {
+      const claims = makeClaims({
+        repository: identity.repository, repository_id: identity.repositoryId,
+        workflow_ref: identity.repository + "/.github/workflows/review-sensei-review.yml@refs/pull/42/merge",
+        job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/" + tag,
+        job_workflow_sha: pin.source_sha,
+      });
+      const now = Date.parse("2026-11-02T02:00:00Z");
+      await expect(requireV6Admission(env, claims, now)).resolves.toMatchObject({ installationId: identity.installationId });
+      await expect(requireV6Admission(env, { ...claims, job_workflow_sha: other.source_sha }, now))
+        .rejects.toThrow("v6_lease_unauthorized_tuple");
+    }
+  });
 
   it("independently requires the activated enrollment, installation, and exact signed v6 ref", async () => {
     const { env, clock, engine, provider } = createHarness({

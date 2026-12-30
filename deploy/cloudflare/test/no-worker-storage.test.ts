@@ -53,6 +53,7 @@ describe("worker storage and v6 coordinator boundary", () => {
   it("permits only V6PrCoordinator in wrangler.jsonc and keeps v5 pinned", () => {
     const text = readFileSync(join(ROOT.pathname, "wrangler.jsonc"), "utf8");
     const parsed = JSON.parse(text) as {
+      keep_vars: boolean;
       vars: Record<string, unknown>;
       durable_objects?: { bindings?: Array<{ name: string; class_name: string }> };
       migrations?: Array<{ tag: string; new_sqlite_classes?: string[]; deleted_classes?: string[] }>;
@@ -60,10 +61,10 @@ describe("worker storage and v6 coordinator boundary", () => {
     for (const token of FORBIDDEN_BINDINGS) {
       expect(text).not.toContain(token);
     }
+    expect(parsed.keep_vars).toBe(true);
     expect(parsed.vars).toEqual({
       PUBLIC_WORKFLOW_TAG: "v5",
       V6_WORKFLOW_TAG: "v6",
-      V6_STABLE_ENABLED: "true",
     });
     expect(parsed.durable_objects?.bindings).toEqual([
       { name: "V6_PR_COORDINATOR", class_name: "V6PrCoordinator" },

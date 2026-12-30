@@ -764,7 +764,8 @@ export class GitHubSetupService {
         selection === undefined || activation.installationId !== delivery.installationId || activation.repository !== slug
       ))) return { repository, status: "skipped_v6_enrollment_required" };
 
-      const installBranch = "review-sensei/setup-v6-" + delivery.installationId;
+      const legacyBranch = "review-sensei/setup-v6-" + delivery.installationId;
+      const installBranch = legacyBranch + "-stable";
       if (selection !== undefined) {
         // A continuation can list repositories added since the original event.
         // Only stable IDs present in the authenticated initial selection can migrate.
@@ -773,7 +774,10 @@ export class GitHubSetupService {
           return { repository, status: "skipped_v6_enrollment_required" };
         }
       }
-      const prior = await this.earlierInstallationPullRequest(repository, installationToken, installBranch);
+      // Respect open and closed proposals on either channel. A legacy branch
+      // left behind before PR creation can stay untouched during stable setup.
+      const prior = await this.earlierInstallationPullRequest(repository, installationToken, installBranch) ??
+        await this.earlierInstallationPullRequest(repository, installationToken, legacyBranch);
       if (prior !== null) return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
 
       if (selection !== undefined) {
