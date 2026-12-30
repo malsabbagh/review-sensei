@@ -1,4 +1,4 @@
-import type { WorkerEnv } from "./env";
+import { workflowRevisionRevoked, type WorkerEnv } from "./env";
 import type { VerifiedDelivery } from "./github-app";
 import type { OidcClaims } from "./oidc";
 import {
@@ -313,6 +313,9 @@ export async function requireV6Admission(
   claims: OidcClaims,
   now = Date.now(),
 ): Promise<V6EnrollmentAuthorization | null> {
+  if (workflowRevisionRevoked(env.REVOKED_V6_WORKFLOW_SHAS, claims.job_workflow_sha)) {
+    throw new Error("v6_lease_unauthorized_tuple");
+  }
   const policy = readV6Onboarding(env);
   const activation = policy?.activations.get(claims.repository_id);
   const slug = claims.repository.toLowerCase();

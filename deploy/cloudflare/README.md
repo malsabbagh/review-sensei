@@ -128,6 +128,13 @@ listed revisions. Missing or empty disables this list. Malformed entries
 hold all legacy exchanges and grant checks. This does not revoke previously
 issued GitHub tokens. Account for those tokens separately.
 
+Use `REVOKED_V6_WORKFLOW_SHAS` in the same format for all v6 channels,
+including pilot, qualification and enrolled repositories. The Worker and
+coordinator both enforce it. Withdrawal blocks all requests by that revision,
+including settlement. Drain trusted writers before planned withdrawal.
+For an emergency withdrawal keep the hold in place and reconcile outstanding
+authority separately.
+
 For the optional `V6_NEW_INSTALL_ONBOARDING` policy, leave the top-level
 `tag_object` and `source_sha` intact for existing source receipts. Add
 `stable_release` with its own `tag_object` and `source_sha` to allow new
@@ -150,8 +157,11 @@ The Worker bundles the caller from signed stable release v0.9.11
 digest from that release's setup contract and the rendered stable caller.
 When changing the caller, qualify and promote a compatible release first.
 The read-only promotion preflight checks the pinned caller against the
-signed candidate's inputs and secrets. Refresh the preflight and test
-digests from the qualified release and run both suites before deployment.
+signed candidate's inputs and secrets. It also checks retained caller
+interfaces independently of the current fixture. Record each shipped
+contract in `SHIPPED_CALLERS`, refresh the fixture digests from the
+qualified release and run both suites before deployment. Preserve earlier
+interfaces until their callers have explicitly retired.
 
 After deployment, set the GitHub App webhook URL to:
 

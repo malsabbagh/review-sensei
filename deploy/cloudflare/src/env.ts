@@ -13,6 +13,8 @@ export interface WorkerEnv {
   PUBLIC_WORKFLOW_TAG: string;
   /** Optional comma-separated exact GitHub workflow SHAs withdrawn from legacy broker use. */
   REVOKED_LEGACY_WORKFLOW_SHAS?: string;
+  /** Optional comma-separated workflow SHAs withdrawn across all v6 channels. */
+  REVOKED_V6_WORKFLOW_SHAS?: string;
   /** Optional read token for public workflow tag resolution when anonymous REST quota is exhausted. */
   PUBLIC_WORKFLOW_READ_TOKEN?: string;
   /** Operator admission gate. Absent/open permits; held or invalid values refuse all protected entry. */
@@ -50,4 +52,12 @@ export interface WorkerEnv {
 
 declare global {
   interface Env extends WorkerEnv {}
+}
+
+/** No GitHub requests. Reject malformed withdrawal lists before issuing authority. */
+export function workflowRevisionRevoked(raw: string | undefined, sha: string): boolean {
+  if (raw === undefined || raw === "") return false;
+  const withdrawn = raw.split(",").map(value => value.trim().toLowerCase());
+  if (withdrawn.some(value => !/^[a-f0-9]{40}$/.test(value))) throw new Error("configuration_unavailable");
+  return withdrawn.includes(sha.toLowerCase());
 }

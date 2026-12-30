@@ -2,7 +2,7 @@ import { parseCurrentObservation } from "./current-observation";
 import type { BrokerObservation } from "./broker-observation";
 import { BrokerLifetime } from "./broker-lifetime";
 import { BrokerDispatchControl, type BrokerControlReceipt } from "./broker-dispatch-control";
-import type { WorkerEnv } from "./env";
+import { workflowRevisionRevoked, type WorkerEnv } from "./env";
 import { GitHubApi } from "./github-api";
 import { type OidcClaims, verifyOidcAssertion } from "./oidc";
 import { issueSessionGrant, sessionGrantAuthentic } from "./signed-mac";
@@ -166,11 +166,7 @@ function authorizeObservedWorkflowTag(
 }
 
 function requireAllowedRevision(env: WorkerEnv, sha: string): void {
-  const raw = env.REVOKED_LEGACY_WORKFLOW_SHAS;
-  if (raw === undefined || raw === "") return;
-  const withdrawn = raw.split(",").map(value => value.trim().toLowerCase());
-  if (withdrawn.some(value => !SHA_PATTERN.test(value))) throw new Error("configuration_unavailable");
-  if (withdrawn.includes(sha.toLowerCase())) throw new Error("broker_workflow_rejected");
+  if (workflowRevisionRevoked(env.REVOKED_LEGACY_WORKFLOW_SHAS, sha)) throw new Error("broker_workflow_rejected");
 }
 
 async function enrollSession(

@@ -460,6 +460,33 @@ class StablePromotionTests(unittest.TestCase):
         self.assertEqual(self.process.call_count, 1)
         self.signer.assert_not_called()
 
+    def test_retained_caller_still_gates_a_changed_worker_fixture(self):
+        import hashlib
+
+        path = self.temp / marshal.STABLE_CALLEE
+        path.parent.mkdir(parents=True)
+        path.write_bytes(
+            self.candidate.replace(b"OPENAI_API_KEY:", b"REPLACEMENT_KEY:", 1)
+        )
+        caller = self.temp / marshal.WORKER_CALLER
+        caller.parent.mkdir(parents=True)
+        updated = (
+            (ROOT / marshal.WORKER_CALLER)
+            .read_bytes()
+            .replace(b"OPENAI_API_KEY", b"REPLACEMENT_KEY")
+        )
+        caller.write_bytes(updated)
+        with (
+            patch.object(marshal, "ROOT", self.temp),
+            patch.object(
+                marshal, "WORKER_CALLER_SHA256", hashlib.sha256(updated).hexdigest()
+            ),
+        ):
+            with self.assertRaisesRegex(marshal.Hold, "incompatible"):
+                marshal.verify_worker_contract(self.temp)
+            with patch.object(marshal, "SHIPPED_CALLERS", {}):
+                marshal.verify_worker_contract(self.temp)
+
     def test_worker_caller_rejects_changed_input_types_and_secret_contracts(self):
         path = self.temp / marshal.STABLE_CALLEE
         path.parent.mkdir(parents=True)

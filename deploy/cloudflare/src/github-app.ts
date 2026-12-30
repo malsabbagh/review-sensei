@@ -1233,7 +1233,10 @@ export class GitHubSetupService {
           return "incomplete";
         }
         if (!/^review-sensei\/setup(?:-|$)/.test(item.head.ref)) continue;
-        if (sameBasePrefix && !item.head.ref.startsWith(sameBasePrefix)) continue;
+        // Receipt proposals are keyed by installation, not base. They can
+        // outlive a policy change or reinstall and still target these files.
+        if (sameBasePrefix && !item.head.ref.startsWith(sameBasePrefix) &&
+            !/^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref)) continue;
         if (repositoryId === undefined || !isObject(item.head.repo) || !positiveInteger(item.head.repo.id)) {
           return "incomplete";
         }

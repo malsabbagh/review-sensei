@@ -642,6 +642,40 @@ WORKER_CALLER_SHA256 = (
 )
 
 
+# Keep the interfaces of installed callers even after the bundled caller
+# changes. Retire one only through an explicit supported-channel decision.
+SHIPPED_CALLERS = {
+    # Signed stable v0.9.11, 59cf44a6f81f4acc7562854a38fc4ac82219684d.
+    "v0.9.11": (
+        frozenset(
+            {
+                "repository",
+                "repository_id",
+                "pull_request_number",
+                "head_sha",
+                "head_repository",
+                "event",
+            }
+        ),
+        frozenset({"OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"}),
+    ),
+}
+
+
+def require_compatible_caller(contract, inputs, secrets):
+    for section, supplied in (("inputs", inputs), ("secrets", secrets)):
+        declared = contract[section]
+        required = {
+            key
+            for key, spec in declared.items()
+            if spec.get("required", "").lower() == "true"
+        }
+        if not required <= supplied <= declared.keys():
+            raise Hold("stable candidate incompatible with Worker caller")
+    if any(contract["inputs"][key]["type"] != "string" for key in inputs):
+        raise Hold("stable candidate changed a Worker input type")
+
+
 def verify_worker_contract(checkout):
     """Compare the protected Worker fixture with the signed candidate's callable."""
     import yaml  # Only the read-only preflight installs this dependency.
@@ -655,17 +689,9 @@ def verify_worker_contract(checkout):
             (checkout / STABLE_CALLEE).read_bytes(), Loader=yaml.BaseLoader
         )
         contract = candidate["on"]["workflow_call"]
-        for section, supplied in (("inputs", job["with"]), ("secrets", job["secrets"])):
-            declared = contract[section]
-            required = {
-                key
-                for key, spec in declared.items()
-                if spec.get("required", "").lower() == "true"
-            }
-            if not required <= supplied.keys() <= declared.keys():
-                raise Hold("stable candidate incompatible with Worker caller")
-        if any(contract["inputs"][key]["type"] != "string" for key in job["with"]):
-            raise Hold("stable candidate changed a Worker input type")
+        require_compatible_caller(contract, set(job["with"]), set(job["secrets"]))
+        for inputs, secrets in SHIPPED_CALLERS.values():
+            require_compatible_caller(contract, inputs, secrets)
     except yaml.YAMLError:
         raise Hold("unreadable stable callable contract") from None
 

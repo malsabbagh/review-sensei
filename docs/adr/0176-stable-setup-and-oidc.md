@@ -49,7 +49,8 @@ on a separate branch ending in `-stable`.
 A tag move alone cannot revoke a previously issued grant or exclude a rerun
 using an earlier workflow revision with fresh signed claims. Keep release tags
 protected. Operators can withdraw individual legacy workflow SHAs from
-exchanges and grant verification with `REVOKED_LEGACY_WORKFLOW_SHAS`. Use the admission hold and existing rollback controls to stop work.
+exchanges and grant verification with `REVOKED_LEGACY_WORKFLOW_SHAS`.
+Use `REVOKED_V6_WORKFLOW_SHAS` across v6 admission paths. Use the admission hold and existing rollback controls to stop work.
 A local workflow checksum would couple deployments to releases again.
 Resolving only the chosen tag would still interrupt in-flight runs.
 

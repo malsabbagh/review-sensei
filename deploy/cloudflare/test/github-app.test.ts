@@ -1276,6 +1276,31 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
   });
 
+  it.each(["", "-stable"])("respects an open receipt proposal on permission updates (%s)", async suffix => {
+    const { runtime, initial } = await verifiedSetup();
+    const fake = new FakeGitHub();
+    const service = new GitHubSetupService(runtime, fake);
+    expect(await service.process(initial)).toMatchObject([{ status: "created" }]);
+    const branch = "review-sensei/setup-v6-2468" + suffix;
+    const request = fake.request.bind(fake);
+    fake.request = async (method, path, token, data) => {
+      if (path.includes("state=all")) {
+        fake.earlierInstallationPullRequest =
+          new URL(path, "https://api.github.com").searchParams.get("head") === "acme:" + branch ? 42 : null;
+      }
+      return request(method, path, token, data);
+    };
+    fake.setupHistory = [{ number: 42, head: { ref: branch, repo: { id: 101 } } }];
+    const update = { ...initial, action: "new_permissions_accepted", onboarding: undefined };
+    for (const config of [runtime, env()]) {
+      fake.requests.length = 0;
+      expect(await new GitHubSetupService(config, fake).process(update)).toMatchObject([
+        { status: "skipped_pull_request_exists", pull_request_number: 42 },
+      ]);
+      expect(mutationRequests(fake)).toEqual([]);
+    }
+  });
+
   it("reuses a prior proposal on original redelivery even with all files and branches removed", async () => {
     const { runtime, initial } = await verifiedSetup();
     const fake = new FakeGitHub();
@@ -1581,6 +1606,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
         expect(await refused.json()).toMatchObject({ diagnostic: { code: "broker_v6_pilot_v5_writer_disabled" } });
       }
       expect((await legacy(active, "review_status")).status).toBe(200);
+      expect((await lease({ ...active, REVOKED_V6_WORKFLOW_SHAS: claims.job_workflow_sha })).status).toBe(403);
       for (const V6_STABLE_ENABLED of [undefined, "false"]) {
         const held = { ...active, V6_STABLE_ENABLED, V6_STABLE_QUALIFICATION_ENABLED: "true" };
         expect((await lease(held)).status).toBe(403);

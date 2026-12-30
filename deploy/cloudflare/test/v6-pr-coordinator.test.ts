@@ -3319,6 +3319,22 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(release.status).toBe(200);
   });
 
+  it.each(["v6", "v6-stable"])("blocks a withdrawn %s SHA and admits a healthy revision", async tag => {
+    const { engine, env, provider } = createHarness({
+      V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
+      V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true", REVOKED_V6_WORKFLOW_SHAS: WORKFLOW_SHA.toUpperCase(),
+    });
+    const claims = makeClaims({ job_workflow_ref: WORKFLOW_REF.replace("v6-pilot", tag) });
+    const request = {
+      oidc_token: provider.registerOidc("withdrawn", claims),
+      pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+    };
+    expect((await engine.handleAcquire(env, request)).status).toBe(403);
+    expect(provider.calls.mints).toBe(0);
+    const oidc_token = provider.registerOidc("healthy", { ...claims, run_id: "50000", job_workflow_sha: "8".repeat(40) });
+    expect((await engine.handleAcquire(env, { ...request, oidc_token })).status).toBe(200);
+  });
+
   it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"])("applies the stable hold to %s", async key => {
     const stable = WORKFLOW_REF.replace("v6-pilot", "v6-stable");
     const { env, engine, provider } = createHarness({
