@@ -185,7 +185,7 @@ jobs:
       - name: Install the protected-main gate dependency without caching
         run: >-
           python -m pip --isolated install --disable-pip-version-check --no-cache-dir
-          --only-binary=:all: jsonschema==4.26.0 PyYAML==6.0.4
+          --only-binary=:all: jsonschema==4.26.0 PyYAML==6.0.5
       - name: Verify exact published pair, installed behavior and both native verdicts
         id: gate
         env:

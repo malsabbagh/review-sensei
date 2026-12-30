@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -150,6 +151,7 @@ class StablePromotionTests(unittest.TestCase):
         self.data = fixtures()
         self.bad_summary = {}
         self.candidate = (ROOT / marshal.STABLE_CALLEE).read_bytes()
+        self.contract = json.loads((ROOT / marshal.SETUP_CONTRACT).read_bytes())
         self.mismatch = False
         self.pushed = []
         self.mocked(marshal, "git", side_effect=self.git)
@@ -271,6 +273,9 @@ class StablePromotionTests(unittest.TestCase):
             workflow = Path(args[-2]) / marshal.STABLE_CALLEE
             workflow.parent.mkdir(parents=True, exist_ok=True)
             workflow.write_bytes(self.candidate)
+            contract = Path(args[-2]) / marshal.SETUP_CONTRACT
+            contract.parent.mkdir(parents=True, exist_ok=True)
+            contract.write_text(json.dumps(self.contract))
         elif args[:2] == ["git", "init"]:
             self.assertEqual(args[2:4], ["--bare", "--template="])
         elif args[0] == "git" and "fetch" in args:
@@ -456,25 +461,25 @@ class StablePromotionTests(unittest.TestCase):
         self.candidate = self.candidate.replace(
             b"      repository_id:", b"      changed_id:", 1
         )
+        self.contract["workflow_sha256"] = hashlib.sha256(self.candidate).hexdigest()
         self.command("preflight", 1)
         self.assertEqual(self.process.call_count, 1)
         self.signer.assert_not_called()
 
     def test_worker_deployment_checks_exact_stable_and_detects_a_moving_tag(self):
-        self.process.side_effect = None
-        self.process.return_value = subprocess.CompletedProcess(
-            [], 0, stdout=self.candidate
-        )
+        def read_blob(args, **kwargs):
+            self.assertEqual(
+                args[:4], ["git", "--no-replace-objects", "cat-file", "blob"]
+            )
+            data = {
+                f"{PRIOR}:{marshal.STABLE_CALLEE}": self.candidate,
+                f"{PRIOR}:{marshal.SETUP_CONTRACT}": json.dumps(self.contract).encode(),
+            }[args[-1]]
+            return subprocess.CompletedProcess(args, 0, stdout=data)
+
+        self.process.side_effect = read_blob
         self.assertEqual(marshal.check_worker_deployment(), PRIOR)
-        self.assertEqual(
-            self.process.call_args.args[0],
-            [
-                "git",
-                "--no-replace-objects",
-                "show",
-                f"{PRIOR}:{marshal.STABLE_CALLEE}",
-            ],
-        )
+        self.assertEqual(self.process.call_count, 2)
         with patch.object(
             marshal,
             "signed_identity",
@@ -482,15 +487,47 @@ class StablePromotionTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(marshal.Hold, "stable changed"):
                 marshal.check_worker_deployment()
-        self.process.return_value.stdout = self.candidate.replace(
+        for field, invalid in (
+            ("stable_installation", "source-build"),
+            ("workflow_sha256", "a" * 64),
+            ("workflow_path", "other.yml"),
+        ):
+            with self.subTest(field=field), patch.dict(self.contract, {field: invalid}):
+                with self.assertRaisesRegex(marshal.Hold, "published workflow"):
+                    marshal.check_worker_deployment()
+        self.candidate = self.candidate.replace(
             b"      repository_id:", b"      changed_id:", 1
         )
+        self.contract["workflow_sha256"] = hashlib.sha256(self.candidate).hexdigest()
         with self.assertRaisesRegex(marshal.Hold, "incompatible"):
             marshal.check_worker_deployment()
 
-    def test_retained_caller_still_gates_a_changed_worker_fixture(self):
-        import hashlib
+    def test_job_permissions_cannot_exceed_installed_caller(self):
+        elevated = self.candidate.replace(
+            b"      checks: read", b"      checks: write", 1
+        )
+        with self.assertRaisesRegex(marshal.Hold, "permissions"):
+            marshal.verify_worker_contract(elevated)
+        caller = self.temp / marshal.WORKER_CALLER
+        caller.parent.mkdir(parents=True)
+        updated = (
+            (ROOT / marshal.WORKER_CALLER)
+            .read_bytes()
+            .replace(b"checks: read", b"checks: write")
+        )
+        caller.write_bytes(updated)
+        with (
+            patch.object(marshal, "ROOT", self.temp),
+            patch.object(
+                marshal, "WORKER_CALLER_SHA256", hashlib.sha256(updated).hexdigest()
+            ),
+        ):
+            with self.assertRaisesRegex(marshal.Hold, "permissions"):
+                marshal.verify_worker_contract(elevated)
+            with patch.object(marshal, "SHIPPED_CALLERS", {}):
+                marshal.verify_worker_contract(elevated)
 
+    def test_retained_caller_still_gates_a_changed_worker_fixture(self):
         path = self.temp / marshal.STABLE_CALLEE
         path.parent.mkdir(parents=True)
         path.write_bytes(
@@ -1067,7 +1104,7 @@ class StablePromotionTests(unittest.TestCase):
         self.assertEqual(sign.count("uses: actions/checkout@"), 1)
         self.assertIn("ref: ${{ github.sha }}", sign)
         self.assertIn("--no-cache-dir", preflight)
-        self.assertIn("PyYAML==6.0.4", preflight)
+        self.assertIn("PyYAML==6.0.5", preflight)
         self.assertNotIn("PyYAML", sign)
         self.assertNotIn("actions/cache", text)
         self.assertNotIn("download-artifact", sign)

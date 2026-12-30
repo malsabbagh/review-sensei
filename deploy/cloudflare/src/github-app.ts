@@ -864,9 +864,13 @@ export class GitHubSetupService {
       return { repository, status: "skipped_stable_admission_held" };
     }
 
-    // Caller-only upgrades already have an operator-owned root configuration.
-    const legacyConfig = replaceCaller ? null :
+    // A starter root policy does not prove an older writer was drained.
+    // Read both at the same commit, but never import over a root policy.
+    const legacyConfig = replaceCaller && installationId !== undefined ? null :
       await this.readLegacyConfiguration(repository, installationToken, baseSha);
+    if (caller !== null && installationId === undefined && legacyConfig !== null) {
+      return { repository, status: "skipped_v6_enrollment_required" };
+    }
     const importedConfiguration = legacyConfig === null ? null :
       importLegacySetupConfiguration(legacyConfig, "v6");
     const repositoryFiles = importedConfiguration === null ? setupFiles : setupFiles.map((file) =>

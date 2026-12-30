@@ -635,6 +635,7 @@ def materialize_release(plan, directory):
 
 WORKER_CALLER = "deploy/cloudflare/fixtures/v6-new-install-caller.yml"
 STABLE_CALLEE = ".github/workflows/review-sensei-v6.yml"
+SETUP_CONTRACT = "packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json"
 # The signed v0.9.11 caller shipped by the Worker. Refresh this only after
 # qualifying a replacement against both deployed and proposed contracts.
 WORKER_CALLER_SHA256 = (
@@ -658,11 +659,28 @@ SHIPPED_CALLERS = {
             }
         ),
         frozenset({"OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"}),
+        {
+            "contents": "read",
+            "pull-requests": "read",
+            "issues": "read",
+            "checks": "read",
+            "actions": "read",
+            "id-token": "write",
+        },
     ),
 }
 
 
-def require_compatible_caller(contract, inputs, secrets):
+def require_compatible_caller(candidate, inputs, secrets, permissions):
+    contract = candidate["on"]["workflow_call"]
+    levels = {"none": 0, "read": 1, "write": 2}
+    for job in candidate["jobs"].values():
+        requested = job.get("permissions", candidate.get("permissions"))
+        if not isinstance(requested, dict) or any(
+            levels[level] > levels[permissions.get(scope, "none")]
+            for scope, level in requested.items()
+        ):
+            raise Hold("stable candidate exceeds Worker caller permissions")
     for section, supplied in (("inputs", inputs), ("secrets", secrets)):
         declared = contract[section]
         required = {
@@ -684,28 +702,47 @@ def verify_worker_contract(callee: bytes):
     if hashlib.sha256(caller).hexdigest() != WORKER_CALLER_SHA256:
         raise Hold("unqualified Worker caller fixture")
     try:
-        job = yaml.load(caller, Loader=yaml.BaseLoader)["jobs"]["review"]
+        workflow = yaml.load(caller, Loader=yaml.BaseLoader)
+        job = workflow["jobs"]["review"]
         candidate = yaml.load(callee, Loader=yaml.BaseLoader)
-        contract = candidate["on"]["workflow_call"]
-        require_compatible_caller(contract, set(job["with"]), set(job["secrets"]))
-        for inputs, secrets in SHIPPED_CALLERS.values():
-            require_compatible_caller(contract, inputs, secrets)
+        require_compatible_caller(
+            candidate,
+            set(job["with"]),
+            set(job["secrets"]),
+            job.get("permissions", workflow["permissions"]),
+        )
+        for interface in SHIPPED_CALLERS.values():
+            require_compatible_caller(candidate, *interface)
     except yaml.YAMLError:
         raise Hold("unreadable stable callable contract") from None
+
+
+def verify_published_workflow(callee, metadata):
+    contract = json.loads(metadata)
+    if (
+        contract.get("workflow_path") != STABLE_CALLEE
+        or contract.get("stable_installation") != "exact-published-python-pair/v1"
+        or contract.get("workflow_sha256") != hashlib.sha256(callee).hexdigest()
+    ):
+        raise Hold("stable published workflow contract mismatch")
+    verify_worker_contract(callee)
 
 
 def check_worker_deployment():
     """Read only the exact signed live callee. Never execute release code."""
     identity = signed_identity(docs.api, TAG)
     _, source = identity
-    callee = subprocess.run(
-        ["git", "--no-replace-objects", "show", f"{source}:{STABLE_CALLEE}"],
-        cwd=ROOT,
-        capture_output=True,
-        check=True,
-        timeout=30,
-    ).stdout
-    verify_worker_contract(callee)
+
+    def blob(path):
+        return subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", "blob", f"{source}:{path}"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        ).stdout
+
+    verify_published_workflow(blob(STABLE_CALLEE), blob(SETUP_CONTRACT))
     if signed_identity(docs.api, TAG) != identity:
         raise Hold("stable changed during Worker qualification")
     return source
@@ -715,7 +752,10 @@ def preflight(plan, directory):
     current_main(plan)
     lease(plan)
     checkout = materialize_release(plan, directory)
-    verify_worker_contract((checkout / STABLE_CALLEE).read_bytes())
+    verify_published_workflow(
+        (checkout / STABLE_CALLEE).read_bytes(),
+        (checkout / SETUP_CONTRACT).read_bytes(),
+    )
     # These scripts run only in the read-only job, from the signed release.
     wheels = directory / "wheels"
     runtime = directory / "runtime"

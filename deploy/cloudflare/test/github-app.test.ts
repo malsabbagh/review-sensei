@@ -1670,6 +1670,15 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
   });
 
+  it("checks retired writer policy alongside an exact read-only root starter", async () => {
+    const fake = new FakeGitHub();
+    fake.files = Object.fromEntries(buildSetupFiles("v5").map(file => [file.path, file.content]));
+    fake.files[LEGACY_CONFIG_PATH] = "github_writes: true\n";
+    expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "skipped_v6_enrollment_required" }]);
+    expect(fake.requests.some(r => r.path.endsWith(LEGACY_CONFIG_PATH + "?ref=" + BASE_SHA))).toBe(true);
+    expect(mutationRequests(fake)).toEqual([]);
+  });
+
   it("holds a retired write preference even after the legacy caller was removed", async () => {
     const fake = new FakeGitHub();
     fake.files[LEGACY_CONFIG_PATH] = "github_writes: true\n";

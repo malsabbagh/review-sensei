@@ -165,7 +165,10 @@ The Worker bundles the caller from signed stable release v0.9.11
 digest from that release's setup contract and the rendered stable caller.
 When changing the caller, qualify and promote a compatible release first.
 The read-only promotion preflight checks the pinned caller against the
-signed candidate's inputs and secrets. It also checks retained caller
+signed candidate's inputs, secrets and job permissions. Both preflight and
+the Worker deployment check require the signed commit's setup contract to
+identify the exact published Python pair and match the workflow digest.
+The promotion check also verifies retained caller
 interfaces independently of the current fixture. Record each shipped
 contract in `SHIPPED_CALLERS`, refresh the fixture digests from the
 qualified release and run both suites before deployment. Preserve earlier
@@ -295,7 +298,9 @@ to 128 KiB each. A recognized legacy caller can receive a migration PR.
 Existing `@v6` and `@v6-stable` callers keep their channels. The App
 preserves the operator's configuration and existing cleanup workflow on
 caller-only upgrades. Ordinary upgrades require a recognized read-only
-starter policy or a new read-only configuration. A customized root policy
+starter policy or a new read-only configuration. The App checks for an
+older retired policy at the same base even when a root starter is present.
+A customized root policy
 or explicit legacy write setting requires manual cutover. Block v5 writers,
 settle pending writes and drain outstanding tokens before enabling v6.
 The App checks open setup branches on any channel for the same base before
