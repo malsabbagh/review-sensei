@@ -633,10 +633,48 @@ def materialize_release(plan, directory):
     return checkout
 
 
+WORKER_CALLER = "deploy/cloudflare/fixtures/v6-new-install-caller.yml"
+STABLE_CALLEE = ".github/workflows/review-sensei-v6.yml"
+# The signed v0.9.11 caller shipped by the Worker. Refresh this only after
+# qualifying a replacement against both deployed and proposed contracts.
+WORKER_CALLER_SHA256 = (
+    "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499"
+)
+
+
+def verify_worker_contract(checkout):
+    """Compare the protected Worker fixture with the signed candidate's callable."""
+    import yaml  # Only the read-only preflight installs this dependency.
+
+    caller = (ROOT / WORKER_CALLER).read_bytes()
+    if hashlib.sha256(caller).hexdigest() != WORKER_CALLER_SHA256:
+        raise Hold("unqualified Worker caller fixture")
+    try:
+        job = yaml.load(caller, Loader=yaml.BaseLoader)["jobs"]["review"]
+        candidate = yaml.load(
+            (checkout / STABLE_CALLEE).read_bytes(), Loader=yaml.BaseLoader
+        )
+        contract = candidate["on"]["workflow_call"]
+        for section, supplied in (("inputs", job["with"]), ("secrets", job["secrets"])):
+            declared = contract[section]
+            required = {
+                key
+                for key, spec in declared.items()
+                if spec.get("required", "").lower() == "true"
+            }
+            if not required <= supplied.keys() <= declared.keys():
+                raise Hold("stable candidate incompatible with Worker caller")
+        if any(contract["inputs"][key]["type"] != "string" for key in job["with"]):
+            raise Hold("stable candidate changed a Worker input type")
+    except yaml.YAMLError:
+        raise Hold("unreadable stable callable contract") from None
+
+
 def preflight(plan, directory):
     current_main(plan)
     lease(plan)
     checkout = materialize_release(plan, directory)
+    verify_worker_contract(checkout)
     # These scripts run only in the read-only job, from the signed release.
     wheels = directory / "wheels"
     runtime = directory / "runtime"

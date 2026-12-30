@@ -76,11 +76,11 @@ const PUBLIC_WORKFLOW_SHA_REFERENCE =
 const PUBLIC_WORKFLOW_TAG_REFERENCE =
   /malsabbagh\/review-sensei\/\.github\/workflows\/review-sensei-run\.yml@([A-Za-z0-9][A-Za-z0-9._-]{0,127})/g;
 
-function setupBranch(baseSha: string, channel: "v5" | "v6" | typeof V6_STABLE_TAG = V6_STABLE_TAG): string {
+function setupBranchPrefix(baseSha: string): string {
   if (!/^[a-f0-9]{40}$/.test(baseSha)) {
     throw new GitHubSetupError("Setup branch inputs were invalid");
   }
-  return `${SETUP_BRANCH_PREFIX}-${baseSha.slice(0, 12)}-${channel}`;
+  return `${SETUP_BRANCH_PREFIX}-${baseSha.slice(0, 12)}-`;
 }
 
 export class WebhookPayloadError extends Error {
@@ -864,16 +864,16 @@ export class GitHubSetupService {
     const repositoryFiles = importedConfiguration === null ? setupFiles : setupFiles.map((file) =>
       file.path === CONFIG_PATH ? { ...file, content: importedConfiguration.content } : file);
     if (branch === undefined) {
-      if (caller !== null && importedConfiguration?.carried.includes("github.writes")) {
+      if (importedConfiguration?.carried.includes("github.writes")) {
         return { repository, status: "skipped_v6_enrollment_required" };
       }
       // A preceding deployment may have already proposed setup at this
       // immutable base. Leave the original branch and PR to its owner.
-      for (const channel of ["v5", "v6"] as const) {
-        const prior = await this.existingPullRequest(repository, installationToken, setupBranch(baseSha, channel));
-        if (prior !== null) return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
-      }
-      branch = setupBranch(baseSha);
+      const prefix = setupBranchPrefix(baseSha);
+      branch = prefix + V6_STABLE_TAG;
+      const prior = await this.scanCompetingSetupPullRequests(repository, installationToken, branch, id, prefix);
+      if (typeof prior === "number") return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
+      if (prior !== "none") return { repository, status: "skipped_open_pull_requests_incomplete" };
     }
     const branchAlreadyExists = await this.branchExists(
       repository,
@@ -1215,8 +1215,9 @@ export class GitHubSetupService {
     repository: string,
     token: string,
     branch: string,
-    repositoryId: number,
-  ): Promise<"none" | "competing" | "incomplete"> {
+    repositoryId: number | undefined,
+    sameBasePrefix?: string,
+  ): Promise<"none" | "competing" | "incomplete" | number> {
     for (let page = 1; page <= MAX_OPEN_SETUP_SCAN_PAGES; page += 1) {
       const response = await this.request(
         "GET",
@@ -1232,10 +1233,12 @@ export class GitHubSetupService {
           return "incomplete";
         }
         if (!/^review-sensei\/setup(?:-|$)/.test(item.head.ref)) continue;
-        if (!isObject(item.head.repo) || !positiveInteger(item.head.repo.id)) {
+        if (sameBasePrefix && !item.head.ref.startsWith(sameBasePrefix)) continue;
+        if (repositoryId === undefined || !isObject(item.head.repo) || !positiveInteger(item.head.repo.id)) {
           return "incomplete";
         }
         if (item.head.repo.id === repositoryId && item.head.ref !== branch) {
+          if (sameBasePrefix) return pullRequestNumber(item) ?? "incomplete";
           return "competing";
         }
       }

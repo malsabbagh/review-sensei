@@ -165,6 +165,14 @@ function authorizeObservedWorkflowTag(
   return observedTag;
 }
 
+function requireAllowedRevision(env: WorkerEnv, sha: string): void {
+  const raw = env.REVOKED_LEGACY_WORKFLOW_SHAS;
+  if (raw === undefined || raw === "") return;
+  const withdrawn = raw.split(",").map(value => value.trim().toLowerCase());
+  if (withdrawn.some(value => !SHA_PATTERN.test(value))) throw new Error("configuration_unavailable");
+  if (withdrawn.includes(sha.toLowerCase())) throw new Error("broker_workflow_rejected");
+}
+
 async function enrollSession(
   github: GitHubApi,
   repository: string,
@@ -351,6 +359,7 @@ export class TokenBroker {
       claims.job_workflow_ref,
     );
     this.authorizeClaims(claims, observedTag);
+    requireAllowedRevision(this.env, claims.job_workflow_sha);
     const installationObservation = requestedAuthority.version === 4
       ? await github.installationObservationFor(claims.repository) : undefined;
     const installationId = requestedAuthority.version === 4
@@ -481,6 +490,7 @@ export class TokenBroker {
     if (!authentic) {
       throw new Error("broker_session_grant_invalid");
     }
+    requireAllowedRevision(this.env, parsed.job_workflow_sha);
     if (await v6OnboardingFencesV5(this.env, parsed.repository_id)) {
       throw new Error("broker_v6_pilot_v5_writer_disabled");
     }

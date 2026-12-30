@@ -149,6 +149,7 @@ class StablePromotionTests(unittest.TestCase):
         }
         self.data = fixtures()
         self.bad_summary = {}
+        self.candidate = (ROOT / marshal.STABLE_CALLEE).read_bytes()
         self.mismatch = False
         self.pushed = []
         self.mocked(marshal, "git", side_effect=self.git)
@@ -267,6 +268,9 @@ class StablePromotionTests(unittest.TestCase):
             )
             self.assertEqual(args[-1], SOURCE)
             self.assertEqual(Path(args[-2]).name, "release-source")
+            workflow = Path(args[-2]) / marshal.STABLE_CALLEE
+            workflow.parent.mkdir(parents=True, exist_ok=True)
+            workflow.write_bytes(self.candidate)
         elif args[:2] == ["git", "init"]:
             self.assertEqual(args[2:4], ["--bare", "--template="])
         elif args[0] == "git" and "fetch" in args:
@@ -447,6 +451,31 @@ class StablePromotionTests(unittest.TestCase):
                 self.plan, self.temp, binding, token="write-only", signing={}
             )
         self.signer.assert_not_called()
+
+    def test_preflight_rejects_incompatible_signed_candidate_before_install(self):
+        self.candidate = self.candidate.replace(
+            b"      repository_id:", b"      changed_id:", 1
+        )
+        self.command("preflight", 1)
+        self.assertEqual(self.process.call_count, 1)
+        self.signer.assert_not_called()
+
+    def test_worker_caller_rejects_changed_input_types_and_secret_contracts(self):
+        path = self.temp / marshal.STABLE_CALLEE
+        path.parent.mkdir(parents=True)
+        for old, new in (
+            (b"type: string", b"type: number"),
+            (b"OLLAMA_API_KEY:", b"OTHER_KEY:"),
+            (b"    secrets:", b"    secrets:\n      EXTRA:\n        required: true"),
+            (
+                b"    inputs:",
+                b"    inputs:\n      extra:\n        type: string\n        required: true",
+            ),
+        ):
+            with self.subTest(new=new):
+                path.write_bytes(self.candidate.replace(old, new, 1))
+                with self.assertRaises(marshal.Hold):
+                    marshal.verify_worker_contract(self.temp)
 
     def test_incomplete_installed_suite_is_not_an_admission(self):
         self.bad_summary["excluded_suites"] = ["lifecycle"]
@@ -983,6 +1012,8 @@ class StablePromotionTests(unittest.TestCase):
         self.assertEqual(sign.count("uses: actions/checkout@"), 1)
         self.assertIn("ref: ${{ github.sha }}", sign)
         self.assertIn("--no-cache-dir", preflight)
+        self.assertIn("PyYAML==6.0.4", preflight)
+        self.assertNotIn("PyYAML", sign)
         self.assertNotIn("actions/cache", text)
         self.assertNotIn("download-artifact", sign)
         self.assertNotIn("pip install", sign)

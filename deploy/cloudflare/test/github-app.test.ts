@@ -133,7 +133,6 @@ class FakeGitHub {
   refCollision = false;
   collisionObserved = false;
   existingPullRequest: number | null = null;
-  priorProposals = new Map<string, number>();
   sharedRace: {
     refCreates: number;
     pullCreates: number;
@@ -207,10 +206,7 @@ class FakeGitHub {
       return { status: 200, data: number === null ? [] : [{ number }] };
     }
     if (method === "GET" && path.includes("/pulls?")) {
-      const head = new URL(path, "https://api.github.com").searchParams.get("head") ?? "";
-      const number = this.priorProposals.get(head) ??
-        (head === "acme:" + SETUP_BRANCH || head.endsWith("-stable")
-          ? this.existingPullRequest ?? this.sharedRace?.pullNumber ?? null : null);
+      const number = this.existingPullRequest ?? this.sharedRace?.pullNumber ?? null;
       return {
         status: 200,
         data: number === null ? [] : [{ number }],
@@ -1056,15 +1052,17 @@ describe("setup repository reconciliation", () => {
     }
   });
 
-  it.each(["v5", "v6"])("reuses an open ordinary %s proposal at the same base before any mutation", async tag => {
+  it.each(["v4", "v5", "v6", "legacy-custom"])("reuses an open ordinary %s proposal at the same base before any mutation", async tag => {
     const fake = new FakeGitHub();
-    fake.priorProposals.set("acme:review-sensei/setup-v5-" + BASE_SHA.slice(0, 12) + "-" + tag, 18);
+    const proposal = (base: string, id = 101) => ({
+      number: 18, head: { ref: "review-sensei/setup-v5-" + base + "-" + tag, repo: { id } },
+    });
+    fake.setupHistory = [proposal(BASE_SHA.slice(0, 12))];
     expect(await serviceWith(fake).process(delivery())).toMatchObject([
       { status: "skipped_pull_request_exists", pull_request_number: 18 },
     ]);
     expect(mutationRequests(fake)).toEqual([]);
-    fake.priorProposals.clear();
-    fake.priorProposals.set("acme:review-sensei/setup-v5-000000000000-" + tag, 19);
+    fake.setupHistory = [proposal("000000000000"), proposal(BASE_SHA.slice(0, 12), 102)];
     expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "created" }]);
   });
 
@@ -1613,15 +1611,22 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
   });
 
+  it("holds a retired write preference even after the legacy caller was removed", async () => {
+    const fake = new FakeGitHub();
+    fake.files[LEGACY_CONFIG_PATH] = "github_writes: true\n";
+    expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "skipped_v6_enrollment_required" }]);
+    expect(mutationRequests(fake)).toEqual([]);
+  });
+
   it("preserves imported policies in v6 setup and recognizes exact pre-update setup branches", async () => {
     const gaEnv = { ...env(), V6_WORKFLOW_TAG: "v6" };
-    const legacy = "github_writes: true\nmention_replies: false\n";
+    const legacy = "mention_replies: false\n";
     const fresh = new FakeGitHub();
     fresh.files[LEGACY_CONFIG_PATH] = legacy;
     expect(await new GitHubSetupService(gaEnv, fresh).process(delivery())).toMatchObject([{ status: "created" }]);
     const tree = fresh.requests.find(r => r.path.endsWith("/git/trees"))?.body?.tree as Array<{path: string; content: string}>;
     const config = tree.find(file => file.path === CONFIG_PATH)?.content;
-    expect(config).toContain("  writes: true\n");
+    expect(config).toContain("  writes: false\n");
     expect(config).toContain("  mentions: false\n");
     expect(config).not.toContain("operation_entry");
 

@@ -120,6 +120,14 @@ and SHA for the run. A promoted tag can point to a newer commit while an
 older run finishes. Explicit commit pins and enrollment restrictions still
 apply. See [ADR 0176](../../docs/adr/0176-stable-setup-and-oidc.md).
 
+To withdraw specific legacy workflow revisions, set the dashboard variable
+`REVOKED_LEGACY_WORKFLOW_SHAS` to comma-separated full 40-hex workflow SHAs.
+Include every signed SHA to withdraw, including tag objects where applicable.
+The legacy broker rejects new exchanges and existing session grants for
+listed revisions. Missing or empty disables this list. Malformed entries
+hold all legacy exchanges and grant checks. This does not revoke previously
+issued GitHub tokens. Account for those tokens separately.
+
 For the optional `V6_NEW_INSTALL_ONBOARDING` policy, leave the top-level
 `tag_object` and `source_sha` intact for existing source receipts. Add
 `stable_release` with its own `tag_object` and `source_sha` to allow new
@@ -141,8 +149,9 @@ The Worker bundles the caller from signed stable release v0.9.11
 (`59cf44a6f81f4acc7562854a38fc4ac82219684d`). CI checks its original
 digest from that release's setup contract and the rendered stable caller.
 When changing the caller, qualify and promote a compatible release first.
-Refresh both test digests from the signed release and run the Worker and
-caller compatibility tests before deployment.
+The read-only promotion preflight checks the pinned caller against the
+signed candidate's inputs and secrets. Refresh the preflight and test
+digests from the qualified release and run both suites before deployment.
 
 After deployment, set the GitHub App webhook URL to:
 
@@ -271,7 +280,7 @@ caller-only upgrades. Ordinary upgrades require a recognized read-only
 starter policy or a new read-only configuration. A customized root policy
 or explicit legacy write setting requires manual cutover. Block v5 writers,
 settle pending writes and drain outstanding tokens before enabling v6.
-The App checks open v5 and v6 setup branches for the same base before
+The App checks open setup branches on any channel for the same base before
 proposing stable. Unknown callers are skipped without writes.
 The retired
 `.github/review-sensei/config.yml` path is not part of the managed set: the

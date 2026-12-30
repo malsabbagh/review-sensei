@@ -1224,7 +1224,8 @@ review cases in [the public stable canary](https://github.com/malsabbagh/review-
 Use the signed core release tag in the canary caller for pre-promotion runs.
 Open the clean and required-fix synthetic fixture PRs from the same base. Supply
 both PR and Actions run IDs when dispatching the qualification workflow to get
-`stable-canary-proof.json`. The proof binds the current heads, exact reusable
+`stable-canary-proof.json`. The read-only promotion preflight checks the pinned Worker caller against
+the signed release workflow inputs and secrets. The proof binds the current heads, exact reusable
 workflow commit, identical verified package receipt, and the App's two verdicts.
 After moving the signed stable ref, repeat via `@v6-stable` and validate in
 promoted mode. An earlier successful preflight alone is not a live canary result.
