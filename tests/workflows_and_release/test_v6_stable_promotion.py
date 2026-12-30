@@ -580,6 +580,18 @@ class StablePromotionTests(unittest.TestCase):
                 else:
                     marshal.verify_worker_contract(self.candidate)
 
+    def test_callee_may_inherit_but_not_malformed_permissions(self):
+        import yaml
+
+        candidate = yaml.load(self.candidate, Loader=yaml.BaseLoader)
+        candidate.pop("permissions", None)
+        for job in candidate["jobs"].values():
+            job.pop("permissions", None)
+        marshal.verify_worker_contract(yaml.safe_dump(candidate).encode())
+        candidate["jobs"]["v6"]["permissions"] = None
+        with self.assertRaisesRegex(marshal.Hold, "permissions"):
+            marshal.verify_worker_contract(yaml.safe_dump(candidate).encode())
+
     def test_job_permissions_cannot_exceed_installed_caller(self):
         elevated = self.candidate.replace(
             b"      checks: read", b"      checks: write", 1

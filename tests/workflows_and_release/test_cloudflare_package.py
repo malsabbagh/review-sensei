@@ -47,6 +47,27 @@ class CloudflarePackageTests(unittest.TestCase):
         lock = json.loads((CLOUDFLARE / "package-lock.json").read_text())
         self.assertNotIn("node_modules/@cloudflare/containers", lock["packages"])
 
+    def test_missing_yaml_holds_deployment_before_release_access(self):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                "import runpy, sys; sys.path.insert(0, '../../scripts'); "
+                "runpy.run_path('../../scripts/check_worker_stable.py', run_name='__main__')",
+            ],
+            cwd=CLOUDFLARE,
+            env={"PATH": ""},
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Install PyYAML", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     @unittest.skipUnless(
         os.name == "posix" and shutil.which("npm"), "requires POSIX npm"
     )

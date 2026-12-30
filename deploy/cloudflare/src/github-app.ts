@@ -789,6 +789,7 @@ export class GitHubSetupService {
       // whether an installation delivery is concurrently creating it.
       if (selection === undefined) return { repository, status: "skipped_v6_enrollment_required" };
       const competing = await this.scanCompetingSetupPullRequests(repository, installationToken, installBranch, id, baseBranch, true);
+      if (typeof competing === "number") return { repository, status: "skipped_pull_request_exists", pull_request_number: competing };
       if (competing === "competing") {
         return { repository, status: "skipped_unknown_setup" };
       }
@@ -804,6 +805,13 @@ export class GitHubSetupService {
 
     // Inspect the same immutable base used to create the proposed branch.
     const baseSha = await this.defaultHeadSha(repository, installationToken, baseBranch);
+    // Reserve an independent ref for this immutable base. A draft rejected
+    // on an earlier base (or a PR against a former default) can retain its ref.
+    if (branch !== undefined) {
+      branch += "-" + baseSha;
+      const prior = await this.earlierInstallationPullRequest(repository, installationToken, branch, baseBranch);
+      if (prior !== null) return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
+    }
     const files = await this.readSetupFiles(repository, installationToken, baseSha);
     const caller = files[SETUP_WORKFLOW_PATH];
     const v6Caller = setupFiles[0];
@@ -1247,7 +1255,7 @@ export class GitHubSetupService {
         if (!enrollment) {
           // PRs follow their target branch as it advances. Receipt branches
           // encode the installation, so check their actual target as well.
-          const receipt = /^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref);
+          const receipt = /^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable(?:-[a-f0-9]{40})?)?$/.test(item.head.ref);
           if (!receipt && !/^review-sensei\/setup-v[345]-[a-f0-9]{12}-/.test(item.head.ref)) continue;
         }
         if (!isObject(item.base) || typeof item.base.ref !== "string" || !item.base.ref) return "incomplete";
@@ -1256,7 +1264,7 @@ export class GitHubSetupService {
           return "incomplete";
         }
         if (item.head.repo.id === repositoryId && item.head.ref !== branch) {
-          if (!enrollment) return pullRequestNumber(item) ?? "incomplete";
+          if (!enrollment || item.head.ref.startsWith(branch + "-")) return pullRequestNumber(item) ?? "incomplete";
           return "competing";
         }
       }

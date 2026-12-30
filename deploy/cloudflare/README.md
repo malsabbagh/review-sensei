@@ -132,6 +132,10 @@ For enrollment, also confirm the promoted release, activate the receipt,
 fence the legacy writer, settle outstanding writes and wait for token drain.
 Only then may a maintainer manually open a PR from that verified branch.
 If the parent or generated files have changed, stop for manual reconciliation.
+After a default-branch advance, redelivery reserves a separate enrollment
+branch named `review-sensei/setup-v6-<installation>-stable-<base-sha>`.
+It never force-moves an old ref. Open proposals targeting the current
+default branch still prevent duplicate setup.
 
 Explicit `V6_WORKFLOW_REF` and `V6_PILOT_WORKFLOW_REF` values use the full
 workflow path followed by `@refs/tags/<tag>` or an exact 40-hex commit pin.

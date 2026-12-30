@@ -675,6 +675,10 @@ def require_compatible_caller(candidate, inputs, secrets, permissions):
     contract = candidate["on"]["workflow_call"]
     levels = {"none": 0, "read": 1, "write": 2}
     for job in candidate["jobs"].values():
+        # Omission inherits the caller token. Explicit null or malformed
+        # permissions are not equivalent to an omitted declaration.
+        if "permissions" not in job and "permissions" not in candidate:
+            continue
         requested = job.get("permissions", candidate.get("permissions"))
         if not isinstance(requested, dict) or any(
             levels[level] > levels[permissions.get(scope, "none")]

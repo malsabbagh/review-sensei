@@ -50,7 +50,8 @@ installs use no receipt or release pin.
 
 Check PR history for both installation branches. If the earlier Worker
 stopped after creating the branch, leave it untouched and propose stable
-on a separate branch ending in `-stable`.
+on a separate branch ending in `-stable-<base-sha>`. The full base commit
+keeps retries deterministic without moving an earlier branch.
 
 ## Consequences and alternatives
 

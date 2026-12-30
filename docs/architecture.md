@@ -923,6 +923,8 @@ customer setup-v4 caller (operator-managed @v5 tag; all five opt-ins false)
 The App proposes only the stable caller, cleanup workflow and configuration.
 The broker verifies GitHub's signed workflow ref and SHA. It never resolves live tags.
 Setup uses provider secrets by name only and never reads their values.
+The Worker must never persist source, diffs, prompts, review output, reply content, provider credentials, or installation-token values.
+The broker ledger retains only hashed identities and bounded counters.
 Existing source callers keep `@v6`. See [ADR 0176](adr/0176-stable-setup-and-oidc.md).
 
 The generated caller is invocation-only: backend, model, endpoint, credential, and every `github.*` policy resolve from `.reviewsensei.yml` on the trusted policy commit, with REVIEWSENSEI_PROVIDER and REVIEWSENSEI_MODEL as the only product overrides. Local, cloud, and OpenRouter runtime jobs expose the
@@ -934,8 +936,7 @@ uses the hosted OpenRouter lane for allowlisted models. Hosted reusable jobs
 default to GitHub; an operator may select one validated trusted Linux label
 through hosted_runner (ADR 0062), including read-only bootstrap. Local Ollama retains its existing label array. Backend, model and policy still
 resolve from trusted configuration, not this infrastructure input.
-Older setup-v4 callers remain recognized as managed content and migrate through
-the existing reviewable setup PR path.
+Ordinary setup recognizes older setup-v4 callers and leaves them in place for manual migration.
 
 Independent retained TrustedOpenRouterQualification evidence gates OpenRouter approval. Evaluation/runtime digests differ; profile/caller/old not-required proves nothing. Facts v2 keep provider provenance/bounded exact-head/result receipts. All finalizers require matching App-owned eligibility readback and configured authority rechecks. Legacy facts parse without exemption; other providers' new reviews retain policy.
 Default CLI/hosted composition withholds until a trusted host explicitly wires
