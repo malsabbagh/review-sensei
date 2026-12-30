@@ -2,8 +2,8 @@
 
 | Caller or reference | Channel |
 | --- | --- |
-| New production App setup, once stable is activated | `review-sensei-v6.yml@v6-stable` |
-| A managed pre-V6 caller upgrade after stable activation | `review-sensei-v6.yml@v6-stable` |
+| New GitHub App setup and repository additions | `review-sensei-v6.yml@v6-stable` |
+| A managed pre-V6 caller upgrade | `review-sensei-v6.yml@v6-stable` |
 | Manual production setup or the hosted migration skill | `review-sensei-v6.yml@v6-stable` |
 | This repository's source-review workflow | `review-sensei-v6.yml@v6`, to exercise the source channel |
 | Existing installed bare V6 workflows | Remain on `@v6` unless the owner explicitly migrates |

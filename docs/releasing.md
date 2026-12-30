@@ -662,7 +662,7 @@ the leased push in the same fail-closed operation:
 Read back the new signed object and peeled source. The [post-move validator](major-tag-validation.md)
 runs independently. A package release grants no approval for this owner operation.
 
-The customer setup contract follows the separate `v5` tag in the public
+The legacy setup-v5 contract follows the separate `v5` tag in the public
 `malsabbagh/review-sensei` repository. This tag is not a package-version tag:
 it identifies the reviewed reusable workflow snapshot and may be moved only by
 the release owner as part of an approved public cutoff. Do not move it from an
@@ -675,7 +675,7 @@ Keep these names distinct:
   not a tag: it currently matches the workflow tag below only because the
   cutover promoted both, and a later tag move must not renumber the caller
   format.
-- **`v5`** is the movable public workflow channel. Generated callers use
+- **`v5`** is the legacy public workflow channel. Existing v5 callers use
   `@v5`. Configure the Worker with `PUBLIC_WORKFLOW_TAG=v5`.
 - **`0.6.14` / `v0.6.14`** is the immutable Python and npm package cutoff.
   `release.yml` publishes PyPI from `v*.*.*` tags. Do not create a package tag
@@ -683,14 +683,49 @@ Keep these names distinct:
   confuse the workflow channel with a library version.
 
 The broker still accepts both the `v4` and `v5` workflow tags during
-migration. New generated callers pin the `v5` workflow tag.
+migration. New App proposals always use `@v6-stable`. The release owner
+qualifies the target before promotion. The Worker authenticates GitHub's
+signed workflow ref and SHA without fetching the current tag target.
+Before restoring a previous stable target, verify its recorded signed
+commit and published pair. Run the following from the current trusted
+checkout with the full current commit in `CURRENT_SOURCE` and the full
+prior commit in `ROLLBACK_SOURCE`. Use the current shipped caller
+inventory, including callers installed after that release. This command
+checks the rollback target against the bundled caller, the interfaces
+recorded in `SHIPPED_CALLERS`, and the current promoted workflow's
+public interface (inputs, secrets, outputs, requiredness, types, and
+effective defaults including implicit defaults for omitted optional
+inputs). It cannot discover deployed callers or compare output value
+semantics. Before restoration, reconcile release records with active
+installations. For every installed caller, including those matching an
+inventory entry, verify that consumed workflow outputs retain their
+expected values against the exact rollback target. Keep admission held
+for any missing, changed or unverified output or default. Separately
+verify every unlisted or customized caller against the exact rollback
+workflow, including all supplied inputs, secrets and effective
+permissions. Record the inventory and results with the rollback
+decision. If an installation or interface cannot be verified, keep
+admission held.
 
-After the audited public snapshot is published, configure the Cloudflare
-Worker with `PUBLIC_WORKFLOW_TAG=v5` and deploy it. Move `v5` to the reviewed
-public snapshot, then trigger a fresh App installation/permission event to
-reconcile repositories. The broker resolves the tag at capability exchange
-time and checks the runtime workflow SHA against that resolution. The reusable
-workflow installs its source fallback from the executing workflow SHA directly.
+```sh
+python3 -B - "$CURRENT_SOURCE" "$ROLLBACK_SOURCE" <<'PYTHON'
+import sys
+sys.path.insert(0, "scripts")
+import promote_v6_stable as gate
+current, rollback = sys.argv[1], sys.argv[2]
+gate.verify_published_rollback(
+    gate.docs.release_file(current, gate.STABLE_CALLEE),
+    gate.docs.release_file(rollback, gate.STABLE_CALLEE),
+    gate.docs.release_file(rollback, gate.SETUP_CONTRACT),
+)
+PYTHON
+```
+
+Block restoration on any error, missing installed interface or unverified
+target identity. Keep admission held and promote a compatible correction
+if the prior target cannot accept every installed caller. Verify both
+post-promotion canaries before reopening admission. See
+[ADR 0176](adr/0176-stable-setup-and-oidc.md) for rollback implications.
 
 A Python/PyPI release still uses an immutable `vX.Y.Z` tag and the `Release`
 workflow above. Publishing an npm package or deploying the Worker does not move
@@ -917,9 +952,10 @@ published but not all five; finish the remaining lanes (for example the npm
 launcher after platform packages per ADR 0031) before retrying promotion with
 the same manifest. A `failed` state means every lane is still unpublished and
 also blocks promotion until a fresh manifest is built from new artifact bytes.
-Rollback uses the previous immutable channel target and records both SHAs. If
-the write-channel tag moves during a run, the default is fail-closed retry; bounded grace exists
-only as an explicit in-memory authorized record for that run.
+Rollback uses the previous immutable channel target and records both SHAs.
+The legacy release-manifest helper requires an explicit per-run exception
+when its channel moves. The Worker independently authorizes signed run
+identities as described in [ADR 0176](adr/0176-stable-setup-and-oidc.md).
 
 Implemented by this change: the manifest schema, digest builder, identity
 proof APIs, canary-binding record, and promotion/rollback records. Operator-only:
@@ -1227,7 +1263,22 @@ review cases in [the public stable canary](https://github.com/malsabbagh/review-
 Use the signed core release tag in the canary caller for pre-promotion runs.
 Open the clean and required-fix synthetic fixture PRs from the same base. Supply
 both PR and Actions run IDs when dispatching the qualification workflow to get
-`stable-canary-proof.json`. The proof binds the current heads, exact reusable
+`stable-canary-proof.json`. The read-only promotion preflight checks the pinned Worker caller against
+the signed release workflow inputs and secrets. Preserve each shipped
+interface in `SHIPPED_CALLERS` when the Worker fixture changes. For
+every forward promotion, preflight reads the workflow at the signed source
+bound to the current tag lease. It rejects removed inputs, secrets and
+outputs, changes to inherited optional input defaults or types, and new
+requirements. Migrate callers and record a compatibility decision before
+changing a default on this channel. Initial publication has
+no predecessor. Review effective permission changes separately. Record
+the minimal and full public interfaces for manual and migration callers
+in the protected inventory before shipping changes. The v0.9.11 entries
+cover callers omitting every optional argument and callers supplying all
+of them. Require explicit migration before retiring any entry. Hold
+promotion for unverified differences or unlisted supported callers.
+The proof
+binds the current heads, exact reusable
 workflow commit, identical verified package receipt, and the App's two verdicts.
 After moving the signed stable ref, repeat via `@v6-stable` and validate in
 promoted mode. An earlier successful preflight alone is not a live canary result.
@@ -1237,9 +1288,40 @@ The Worker flags are deliberately not enabled by this change.
 the fixed public canary. It also allows the same canary's PR workflow to test
 `@v6-stable` after promotion. For the first rollout, keep `V6_STABLE_ENABLED`
 off until both post-promotion cases pass. Only then set `V6_STABLE_ENABLED=true`
-to default fresh App installs to stable under the GA V6 configuration.
-This does not rewrite existing callers or replace any
-explicit pilot or enrollment binding. Only the protected release operator should
-enable flags or move a signed channel ref.
-The App validates stable workflow bytes against the published-only setup
-contract from the signed stable source, not the Worker build's current V6 hash.
+to admit ordinary stable runs. The App always proposes `@v6-stable` for
+new installations. Release qualification owns the stable workflow contract.
+Only the protected release operator should enable flags or move a signed
+channel ref.
+
+#### Worker publication window
+
+The release owner must serialize Worker publication with stable promotion.
+The Actions concurrency group `marshal-v6-stable` does not cover a local
+Wrangler deployment. The release owner enforces this window manually.
+
+1. Before shipping a changed caller, merge its interface into
+   `SHIPPED_CALLERS` on protected main while retaining previous interfaces.
+   Retire prepared promotions that used the older inventory. Future promotions
+   must use the updated inventory.
+2. Record the current `V6_STABLE_AUTO_PROMOTION` value and set it to
+   `false`. Suspend manual dispatches, reruns and other stable tag moves,
+   including rollbacks. Wait for all queued, waiting and running promotions
+   to finish or be cancelled. Defer deployment unless exclusive access is
+   confirmed.
+3. Record the tag object with
+   `gh api repos/malsabbagh/review-sensei/git/ref/tags/v6-stable --jq .object.sha`.
+   From `deploy/cloudflare`, run `npm run deploy` under this hold. Keep
+   the hold through Wrangler publication and a fresh `npm run check:stable`.
+   Repeat the tag query and compare both the object and the source commit
+   printed by the checks with their pre-deployment values.
+   On failure or drift, keep promotions paused, reconcile the release or
+   restore the compatible Worker and repeat the check.
+4. After successful verification, restore the previous automation setting
+   and resume manual promotions using fresh preflight results.
+
+If using receipt-based enrollment, drain affected writers **before promotion**.
+Add their repositories to `V6_ROLLBACK_REPOSITORIES`, keep the active release
+pin and stable admission in place, and wait for all affected slots to reach
+`IDLE` after reconciliation. Update `stable_release` after promotion and
+remove the acquisition hold. See the [Worker runbook](../deploy/cloudflare/README.md)
+for recovery in case of premature rotation.

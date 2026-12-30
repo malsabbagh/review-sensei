@@ -633,10 +633,216 @@ def materialize_release(plan, directory):
     return checkout
 
 
+WORKER_CALLER = "deploy/cloudflare/fixtures/v6-new-install-caller.yml"
+STABLE_CALLEE = ".github/workflows/review-sensei-v6.yml"
+SETUP_CONTRACT = "packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json"
+# The signed v0.9.11 caller shipped by the Worker. Refresh this only after
+# qualifying a replacement against both deployed and proposed contracts.
+WORKER_CALLER_SHA256 = (
+    "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499"
+)
+
+
+# Keep the interfaces of installed callers even after the bundled caller
+# changes. Retire one only through an explicit supported-channel decision.
+SHIPPED_CALLERS = {
+    # Signed stable v0.9.11, 59cf44a6f81f4acc7562854a38fc4ac82219684d.
+    "v0.9.11": (
+        frozenset(
+            {
+                "repository",
+                "repository_id",
+                "pull_request_number",
+                "head_sha",
+                "head_repository",
+                "event",
+            }
+        ),
+        frozenset({"OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"}),
+        {
+            "contents": "read",
+            "pull-requests": "read",
+            "issues": "read",
+            "checks": "read",
+            "actions": "read",
+            "id-token": "write",
+        },
+    ),
+}
+
+# Public callers can omit every optional argument or supply the entire
+# signed surface. Check both ends so optional fields cannot become required
+# or disappear when they happen to be unused by the Worker fixture.
+_v0911_inputs, _v0911_secrets, _v0911_permissions = SHIPPED_CALLERS["v0.9.11"]
+SHIPPED_CALLERS["v0.9.11-public-minimal"] = (
+    frozenset({"repository", "repository_id", "pull_request_number", "head_sha"}),
+    frozenset(),
+    _v0911_permissions,
+)
+SHIPPED_CALLERS["v0.9.11-public-full"] = (
+    _v0911_inputs | {"operation_id", "effect_kind", "hosted_runner"},
+    _v0911_secrets,
+    _v0911_permissions,
+)
+
+
+def require_compatible_caller(candidate, inputs, secrets, permissions):
+    contract = candidate["on"]["workflow_call"]
+    levels = {"none": 0, "read": 1, "write": 2}
+    for job in candidate["jobs"].values():
+        # Omission inherits the caller token. Explicit null or malformed
+        # permissions are not equivalent to an omitted declaration.
+        if "permissions" not in job and "permissions" not in candidate:
+            continue
+        requested = job.get("permissions", candidate.get("permissions"))
+        if not isinstance(requested, dict) or any(
+            levels[level] > levels[permissions.get(scope, "none")]
+            for scope, level in requested.items()
+        ):
+            raise Hold("stable candidate exceeds Worker caller permissions")
+    for section, supplied in (("inputs", inputs), ("secrets", secrets)):
+        declared = contract.get(section, {})
+        if not isinstance(declared, dict) or any(
+            not isinstance(spec, dict) for spec in declared.values()
+        ):
+            raise Hold("invalid stable workflow_call declaration")
+        required = {
+            key
+            for key, spec in declared.items()
+            if spec.get("required", "").lower() == "true"
+        }
+        if not required <= supplied <= declared.keys():
+            raise Hold("stable candidate incompatible with Worker caller")
+    if any(contract["inputs"][key]["type"] != "string" for key in inputs):
+        raise Hold("stable candidate changed a Worker input type")
+
+
+def verify_worker_contract(callee: bytes):
+    """Compare the protected Worker fixture with the signed candidate's callable."""
+    import yaml  # Only the read-only preflight installs this dependency.
+
+    caller = (ROOT / WORKER_CALLER).read_bytes()
+    if hashlib.sha256(caller).hexdigest() != WORKER_CALLER_SHA256:
+        raise Hold("unqualified Worker caller fixture")
+    try:
+        workflow = yaml.load(caller, Loader=yaml.BaseLoader)
+        job = workflow["jobs"]["review"]
+        candidate = yaml.load(callee, Loader=yaml.BaseLoader)
+        require_compatible_caller(
+            candidate,
+            set(job["with"]),
+            set(job["secrets"]),
+            job.get("permissions", workflow.get("permissions", {})),
+        )
+        for interface in SHIPPED_CALLERS.values():
+            require_compatible_caller(candidate, *interface)
+    except yaml.YAMLError:
+        raise Hold("unreadable stable callable contract") from None
+
+
+def verify_published_workflow(callee, metadata):
+    contract = json.loads(metadata)
+    if (
+        contract.get("workflow_path") != STABLE_CALLEE
+        or contract.get("stable_installation") != "exact-published-python-pair/v1"
+        or contract.get("workflow_sha256") != hashlib.sha256(callee).hexdigest()
+    ):
+        raise Hold("stable published workflow contract mismatch")
+    verify_worker_contract(callee)
+
+
+def check_worker_deployment():
+    """Read only the exact signed live callee. Never execute release code."""
+    identity = signed_identity(docs.api, TAG)
+    _, source = identity
+
+    verify_published_workflow(
+        docs.release_file(source, STABLE_CALLEE),
+        docs.release_file(source, SETUP_CONTRACT),
+    )
+    if signed_identity(docs.api, TAG) != identity:
+        raise Hold("stable changed during Worker qualification")
+    return source
+
+
+def effective_default(spec):
+    # GitHub workflow_call inputs have typed defaults even when omitted.
+    implicit = {"string": "", "boolean": "false", "number": "0"}
+    kind = spec["type"]
+    value = spec.get("default", implicit[kind])
+    if not isinstance(value, str):
+        raise Hold("invalid public stable default")
+    if kind == "boolean":
+        return value.lower()
+    if kind == "number":
+        from decimal import Decimal, InvalidOperation
+
+        try:
+            result = Decimal(value)
+        except InvalidOperation:
+            raise Hold("invalid public stable numeric default") from None
+        if not result.is_finite():
+            raise Hold("invalid public stable numeric default")
+        return result
+    return value
+
+
+def verify_public_upgrade(previous: bytes, candidate: bytes):
+    """Retain the callable surface of the signed source under the promotion lease."""
+    import yaml
+
+    try:
+        old, new = (
+            yaml.load(workflow, Loader=yaml.BaseLoader)["on"]["workflow_call"]
+            for workflow in (previous, candidate)
+        )
+    except yaml.YAMLError:
+        raise Hold("unreadable public stable workflow") from None
+    for section in ("inputs", "secrets", "outputs"):
+        before, after = old.get(section, {}), new.get(section, {})
+        for fields in (before, after):
+            if not isinstance(fields, dict) or any(
+                not isinstance(spec, dict) for spec in fields.values()
+            ):
+                raise Hold("invalid public stable interface")
+        if not before.keys() <= after.keys():
+            raise Hold("removed public stable parameter")
+        if section == "outputs":
+            continue
+        for key, spec in after.items():
+            prior = before.get(key, {})
+            if (
+                spec.get("required", "false").lower() == "true"
+                and prior.get("required", "false").lower() != "true"
+            ):
+                raise Hold("newly required public stable parameter")
+            if section == "inputs" and key in before and spec["type"] != prior["type"]:
+                raise Hold("changed public stable input type")
+            if (
+                section == "inputs"
+                and key in before
+                and prior.get("required", "false").lower() != "true"
+                and effective_default(prior) != effective_default(spec)
+            ):
+                raise Hold("changed public stable input default")
+
+
+def verify_published_rollback(
+    current_callee: bytes, rollback_callee: bytes, rollback_metadata: bytes
+):
+    """Verify rollback contract and preserve current callers' public interface."""
+    verify_published_workflow(rollback_callee, rollback_metadata)
+    verify_public_upgrade(current_callee, rollback_callee)
+
+
 def preflight(plan, directory):
     current_main(plan)
-    lease(plan)
+    prior = lease(plan)
     checkout = materialize_release(plan, directory)
+    callee = (checkout / STABLE_CALLEE).read_bytes()
+    verify_published_workflow(callee, (checkout / SETUP_CONTRACT).read_bytes())
+    if prior is not None:
+        verify_public_upgrade(docs.release_file(prior, STABLE_CALLEE), callee)
     # These scripts run only in the read-only job, from the signed release.
     wheels = directory / "wheels"
     runtime = directory / "runtime"

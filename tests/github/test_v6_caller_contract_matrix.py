@@ -1184,17 +1184,35 @@ class V6WorkerCompatibilityAndManagedUpgradeTests(_MatrixTestBase):
 
         github_app_ts = (WORKER_DIR / "src/github-app.ts").read_text(encoding="utf-8")
         self.assertIn("review-sensei/setup-v6-", github_app_ts)
-        self.assertIn(
-            "# ReviewSensei v6 installation ID: [1-9][0-9]*\\n"
-            "# ReviewSensei v6 repository ID: [1-9][0-9]*\\n"
-            "# ReviewSensei v6 enrollment receipt: [A-Za-z0-9_-]{43}\\n",
-            github_app_ts,
-        )
-        self.assertIn("v6_setup_caller_contract_mismatch", github_app_ts)
-        self.assertIn("v6_setup_runner_contract_mismatch", github_app_ts)
+        self.assertNotIn("V6_STABLE_ENABLED", wrangler["vars"])
+        self.assertIs(wrangler["keep_vars"], True)
+        self.assertIn("buildV6SetupFiles(V6_STABLE_TAG)", github_app_ts)
+        for module in (
+            "github-app",
+            "token-broker",
+            "v6-pr-coordinator",
+            "v6-onboarding",
+        ):
+            source = (WORKER_DIR / f"src/{module}.ts").read_text(encoding="utf-8")
+            for resolver in (
+                "publicWorkflowRuntimeShas(",
+                "publicWorkflowSha(",
+                "workflowRuntimeShas(",
+            ):
+                self.assertNotIn(resolver, source, module)
         self.assertEqual(
             (WORKER_FIXTURES / "v6-new-install-caller.yml").read_bytes(),
             (PACKAGE_FIXTURES / "v6-caller.yml").read_bytes(),
+        )
+
+    def test_bundled_caller_matches_independent_stable_release(self):
+        # Signed v6-stable v0.9.11, commit 59cf44a6f81f4acc7562854a38fc4ac82219684d.
+        # Use the caller_sha256 from that release's v6-setup-contract.json,
+        # independent of the rolling caller and contract in this checkout.
+        caller = (WORKER_FIXTURES / "v6-new-install-caller.yml").read_bytes()
+        self.assertEqual(
+            hashlib.sha256(caller).hexdigest(),
+            "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499",
         )
 
     def test_idempotent_managed_upgrades_across_predecessors_and_receipt_callers(self):
@@ -2583,7 +2601,7 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
         )
         self.assertIn('env.V6_WORKFLOW_TAG?.trim() === "v6"', onboarding_ts)
         self.assertIn(
-            'claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + V6_ONBOARDING_TAG',
+            'claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + channel',
             onboarding_ts,
         )
 

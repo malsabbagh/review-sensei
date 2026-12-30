@@ -2,8 +2,8 @@ import { parseCurrentObservation } from "./current-observation";
 import type { BrokerObservation } from "./broker-observation";
 import { BrokerLifetime } from "./broker-lifetime";
 import { BrokerDispatchControl, type BrokerControlReceipt } from "./broker-dispatch-control";
-import type { WorkerEnv } from "./env";
-import { GitHubApi, type PublicWorkflowRuntimeShas } from "./github-api";
+import { workflowRevisionRevoked, type WorkerEnv } from "./env";
+import { GitHubApi } from "./github-api";
 import { type OidcClaims, verifyOidcAssertion } from "./oidc";
 import { issueSessionGrant, sessionGrantAuthentic } from "./signed-mac";
 import { RUN_AUTHORITY_AUDIENCE, authorizeRunCapability, authorizeRunSource, bindRunAuthority, canonicalRunAuthority, parseRunAuthority, type RunAuthority } from "./run-authority";
@@ -165,13 +165,8 @@ function authorizeObservedWorkflowTag(
   return observedTag;
 }
 
-function authorizeWorkflowRuntimeSha(
-  jobWorkflowSha: string,
-  runtime: PublicWorkflowRuntimeShas,
-): void {
-  if (jobWorkflowSha !== runtime.commitSha && jobWorkflowSha !== runtime.refSha) {
-    throw new Error("broker_workflow_rejected");
-  }
+function requireAllowedRevision(env: WorkerEnv, sha: string): void {
+  if (workflowRevisionRevoked(env.REVOKED_LEGACY_WORKFLOW_SHAS, sha)) throw new Error("broker_workflow_rejected");
 }
 
 async function enrollSession(
@@ -359,8 +354,8 @@ export class TokenBroker {
       configuredTag,
       claims.job_workflow_ref,
     );
-    const runtime = await github.publicWorkflowRuntimeShas(observedTag);
-    this.authorizeClaims(claims, observedTag, runtime);
+    this.authorizeClaims(claims, observedTag);
+    requireAllowedRevision(this.env, claims.job_workflow_sha);
     const installationObservation = requestedAuthority.version === 4
       ? await github.installationObservationFor(claims.repository) : undefined;
     const installationId = requestedAuthority.version === 4
@@ -477,12 +472,11 @@ export class TokenBroker {
       throw new Error("broker_session_grant_invalid");
     }
     const parsed = parseRunAuthority(attestation, true);
-    const github = this.github.withRequestLifetime(lifetime, control);
+    lifetime.check();
     const scope = sessionScope(parsed, parsed.repository_id);
-    const configuredTag = validatePublicWorkflowTag(this.env.PUBLIC_WORKFLOW_TAG ?? "");
-    const observedTag = authorizeObservedWorkflowTag(configuredTag, parsed.job_workflow_ref);
-    const runtime = await github.publicWorkflowRuntimeShas(observedTag);
-    authorizeWorkflowRuntimeSha(parsed.job_workflow_sha, runtime);
+    // The grant authenticates the original signed workflow ref and SHA. A
+    // subsequent channel promotion does not change the identity of this run.
+    authorizeObservedWorkflowTag(validatePublicWorkflowTag(this.env.PUBLIC_WORKFLOW_TAG ?? ""), parsed.job_workflow_ref);
     const authentic = await sessionGrantAuthentic(signingKey(this.env), grant, {
       scope: `${scope.repository_id}:${scope.pull_request}:${scope.head_sha}`,
       attestationDigest: await digest(canonicalRunAuthority(parsed)),
@@ -492,6 +486,7 @@ export class TokenBroker {
     if (!authentic) {
       throw new Error("broker_session_grant_invalid");
     }
+    requireAllowedRevision(this.env, parsed.job_workflow_sha);
     if (await v6OnboardingFencesV5(this.env, parsed.repository_id)) {
       throw new Error("broker_v6_pilot_v5_writer_disabled");
     }
@@ -509,9 +504,9 @@ export class TokenBroker {
     const parsed = parseRunAuthority(attestation, true);
     const original = parsed.current_observation;
     if (parsed.version !== 4 || original?.schema_version !== "current-observation-v2") throw new Error("broker_original_actor_role_unavailable");
-    // Three worst-case workflow reads + installation + scoped token + repository
-    // + head + numeric actor permission, and one action-source read. No census.
-    const required = parsed.purpose === "review" ? 8 : 9;
+    // Installation, scoped token, repository, head, actor permission and
+    // (for commands and replies) the original comment.
+    const required = parsed.purpose === "review" ? 5 : 6;
     if (control && control.request.max_dispatches - control.receipt().dispatched < required) throw new Error("broker_control_budget_exhausted");
     const lifetime = new BrokerLifetime(deadlineUnixMs, this.observation);
     lifetime.constrain(control);
@@ -556,19 +551,15 @@ export class TokenBroker {
   private authorizeClaims(
     claims: OidcClaims,
     publicWorkflowTag: string,
-    runtime: PublicWorkflowRuntimeShas,
   ): void {
     if (!REPOSITORY_PATTERN.test(claims.repository)) {
       throw new Error("broker_repository_rejected");
     }
-    // Resolve the observed public tag above, then require both the canonical
-    // tag ref and a runtime SHA bound to that tag. GitHub Actions emits the
-    // peeled commit for lightweight tags and the tag object SHA for annotated
-    // tags; accept either when it matches the resolved tag.
+    // GitHub signed the reusable workflow ref and SHA. bindRunAuthority
+    // already required both fields to match the submitted run exactly.
     if (claims.job_workflow_ref !== workflowRef(PUBLIC_REPOSITORY, publicWorkflowTag)) {
       throw new Error("broker_workflow_rejected");
     }
-    authorizeWorkflowRuntimeSha(claims.job_workflow_sha, runtime);
     if (
       !["pull_request", "workflow_dispatch", "issue_comment", "pull_request_review_comment"].includes(
         claims.event_name,

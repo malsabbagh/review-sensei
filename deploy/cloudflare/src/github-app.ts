@@ -1,15 +1,11 @@
-import v6Contract from "../../../packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json";
 import {
   V6_ONBOARDING_PAUSED_CODE,
-  V6_ONBOARDING_TAG,
   V6_STABLE_TAG,
-  stableV6Enabled,
-  configuredV6WorkflowTag,
+  STABLE_WORKFLOW_REF,
+  explicitWorkflowRef,
   generateOnboardingReceipt,
-  onboardingRuntimeMatches,
   readV6Onboarding,
   setupSelectionStatus,
-  v6EnabledRepositories,
   type V6Onboarding,
 } from "./v6-onboarding";
 import type { WorkerEnv } from "./env";
@@ -18,21 +14,17 @@ import {
   GitHubApi,
   type GitHubApiResponse,
   type InstallationToken,
-  type PublicWorkflowRuntimeShas,
   type JsonObject,
 } from "./github-api";
 import {
   CONFIG_PATH,
   DEFAULT_PUBLIC_WORKFLOW_TAG,
   LEGACY_CONFIG_PATH,
-  PUBLIC_REPOSITORY,
   SETUP_FILE_PATHS,
   SETUP_PULL_REQUEST_TITLE,
   SETUP_UNINSTALL_WORKFLOW_PATH,
-  SETUP_VERSION,
   SETUP_WORKFLOW_PATH,
   importLegacySetupConfiguration,
-  setupPullRequestBody,
   setupV6PullRequestBody,
   buildCurrentV3SetupFiles,
   buildHistoricalV3SetupFiles,
@@ -55,12 +47,9 @@ import {
   providerParityWorkflowTemplate,
   releasedRunnerSwitchV4WorkflowTemplate,
   buildPinnedV4SetupFiles,
-  buildSetupFiles,
   buildV6NewInstallSetupFiles,
   buildV6SetupFiles,
   previousMinimalV5Config,
-  validatePublicWorkflowSha,
-  validatePublicWorkflowTag,
 } from "./setup-content";
 
 // App JWT signing remains in the shared adapter and uses Web Crypto
@@ -83,24 +72,10 @@ const REQUIRED_SETUP_PERMISSIONS = [
   "workflows",
 ] as const;
 const SUPPORTED_EVENTS = new Set(["installation", "installation_repositories"]);
-const SETUP_VERSION_PATTERN = /^[ \t]*#[ \t]*ReviewSensei setup version:[ \t]*(\d+)[ \t]*$/m;
-const SETUP_VERSION_PREFIX = "ReviewSensei setup version:";
 const PUBLIC_WORKFLOW_SHA_REFERENCE =
   /malsabbagh\/review-sensei\/\.github\/workflows\/review-sensei-run\.yml@([a-f0-9]{40})/g;
 const PUBLIC_WORKFLOW_TAG_REFERENCE =
   /malsabbagh\/review-sensei\/\.github\/workflows\/review-sensei-run\.yml@([A-Za-z0-9][A-Za-z0-9._-]{0,127})/g;
-
-type SetupInspectionState = "absent" | "migration" | "current" | "unknown";
-
-function setupBranch(
-  baseSha: string,
-  publicWorkflowTag: string,
-): string {
-  if (!/^[a-f0-9]{40}$/.test(baseSha)) {
-    throw new GitHubSetupError("Setup branch inputs were invalid");
-  }
-  return `${SETUP_BRANCH_PREFIX}-${baseSha.slice(0, 12)}-${validatePublicWorkflowTag(publicWorkflowTag)}`;
-}
 
 export class WebhookPayloadError extends Error {
   constructor(message: string) {
@@ -215,15 +190,6 @@ function repositoryPath(repository: string): string {
   return `${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
 }
 
-function setupMarkerVersion(content: string): number | null {
-  const match = content.match(SETUP_VERSION_PATTERN);
-  if (!match) {
-    return null;
-  }
-  const version = Number(match[1]);
-  return Number.isSafeInteger(version) ? version : null;
-}
-
 // Both channels previously wrote these exact root configs on fresh installs.
 const PREVIOUS_FULL_CONFIG_SHA256 = "51475979c1354e5f6c5b0c4aad6350345d63d12023ed2f8b364ed6b4ee689bc6";
 export const PREVIOUS_FULL_CONFIG_SHA256S = new Set([
@@ -267,18 +233,6 @@ async function looksLikeLegacySetup(path: string, content: string): Promise<bool
     return false;
   }
   return expected.includes(await sha256Hex(content));
-}
-
-async function looksLikeCurrentSetup(
-  path: string,
-  content: string,
-  publicWorkflowTag: string,
-): Promise<boolean> {
-  const canonical = buildSetupFiles(publicWorkflowTag).find(
-    (file) => file.path === path,
-  );
-  return canonical?.content === content ||
-    (path === CONFIG_PATH && PREVIOUS_FULL_CONFIG_SHA256S.has(await sha256Hex(content)));
 }
 
 function looksLikeManagedV3Setup(path: string, content: string): boolean {
@@ -448,72 +402,6 @@ async function isRecognizedManagedSetupFile(
     looksLikeManagedV3Setup(path, content) ||
     (await looksLikeLegacySetup(path, content))
   );
-}
-
-async function classifySetupFiles(
-  files: Record<string, string | null>,
-  publicWorkflowTag: string,
-): Promise<SetupInspectionState> {
-  const present = Object.entries(files).filter(
-    (entry): entry is [string, string] => entry[1] !== null,
-  );
-  if (present.length === 0) {
-    return "absent";
-  }
-
-  let hasManaged = false;
-  let hasCurrent = false;
-  for (const [path, content] of present) {
-    const marker = setupMarkerVersion(content);
-    if (content.includes(SETUP_VERSION_PREFIX) && marker === null) {
-      return "unknown";
-    }
-    if (marker !== null) {
-      if (marker > SETUP_VERSION) {
-        return "unknown";
-      }
-      if (marker === SETUP_VERSION) {
-        if (await looksLikeCurrentSetup(path, content, publicWorkflowTag)) {
-          hasCurrent = true;
-        } else if (looksLikeManagedV5Setup(path, content)) {
-          hasManaged = true;
-        } else if (looksLikeManagedV4Setup(path, content)) {
-          hasManaged = true;
-        } else {
-          return "unknown";
-        }
-      } else if (marker === 4) {
-        if (!looksLikeManagedV4Setup(path, content)) {
-          return "unknown";
-        }
-        hasManaged = true;
-      } else if (marker === 3) {
-        if (!looksLikeManagedV3Setup(path, content)) {
-          return "unknown";
-        }
-        hasManaged = true;
-      } else {
-        if (!(await looksLikeLegacySetup(path, content))) {
-          return "unknown";
-        }
-        hasManaged = true;
-      }
-      continue;
-    }
-    if (await looksLikeLegacySetup(path, content)) {
-      hasManaged = true;
-      continue;
-    }
-    return "unknown";
-  }
-
-  if (present.length === SETUP_FILE_PATHS.length && hasCurrent && !hasManaged) {
-    return "current";
-  }
-  if (hasManaged || hasCurrent) {
-    return "migration";
-  }
-  return "unknown";
 }
 
 function decodeJsonBody(body: ArrayBuffer): unknown {
@@ -692,14 +580,14 @@ function pullRequestNumber(value: unknown): number | null {
 export class GitHubSetupService {
   private readonly github: Pick<
     GitHubApi,
-    "request" | "installationToken" | "installationRepositories" | "publicWorkflowSha" | "publicWorkflowRuntimeShas" | "installationGenerationMatches"
+    "request" | "installationToken" | "installationRepositories" | "installationGenerationMatches"
   >;
 
   constructor(
     private readonly env: WorkerEnv,
     github?: Pick<
       GitHubApi,
-      "request" | "installationToken" | "installationRepositories" | "publicWorkflowSha" | "publicWorkflowRuntimeShas" | "installationGenerationMatches"
+      "request" | "installationToken" | "installationRepositories" | "installationGenerationMatches"
     >,
   ) {
     try {
@@ -771,27 +659,9 @@ export class GitHubSetupService {
       if (selectionState === "paused") throw new GitHubSetupError(V6_ONBOARDING_PAUSED_CODE);
       if (selectionState !== "matched") throw new GitHubSetupError("configuration_unavailable");
     }
-    const publicWorkflowTag = validatePublicWorkflowTag(
-      this.env.PUBLIC_WORKFLOW_TAG ?? "",
-    );
-    const configuredV6Tag = configuredV6WorkflowTag(this.env);
-    const defaultV6Tag =
-      onboarding === null && v6EnabledRepositories(this.env).size === 0 && configuredV6Tag !== null
-        ? validatePublicWorkflowTag(configuredV6Tag)
-        : undefined;
-    if (defaultV6Tag === undefined && publicWorkflowTag === "v6") {
-      throw new GitHubSetupError("v6_setup_caller_contract_mismatch");
-    }
-    const setupFiles =
-      defaultV6Tag !== undefined
-        ? buildV6SetupFiles(defaultV6Tag)
-        : buildSetupFiles(publicWorkflowTag);
-    if (defaultV6Tag !== undefined) {
-      const runtime = await this.github.publicWorkflowRuntimeShas(defaultV6Tag);
-      await this.requireV6CallerContract(defaultV6Tag, setupFiles[0].content, runtime);
-    } else {
-      await this.resolvePublicWorkflowSha(publicWorkflowTag);
-    }
+    // App proposals always target stable. Release qualification runs
+    // independently of webhook delivery and of the moving source channel.
+    const setupFiles = buildV6SetupFiles(V6_STABLE_TAG);
     const results: SetupResult[] = [];
     const requestedPermissions: Record<string, string> = {
       contents: "write",
@@ -807,17 +677,17 @@ export class GitHubSetupService {
       if (!hasSetupPermissions(token.permissions)) {
         throw new GitHubSetupError("GitHub App installation lacks setup permissions");
       }
-      results.push(
-        await this.ensureSetupPullRequest(
-          repository,
-          token.token,
-          setupFiles,
-          publicWorkflowTag,
-          onboarding === null ? undefined : { policy: onboarding, delivery },
-          defaultV6Tag,
-          stableV6Enabled(this.env),
-        ),
+      const result = await this.ensureSetupPullRequest(
+        repository,
+        token.token,
+        setupFiles,
+        delivery,
+        onboarding,
       );
+      if (result.status.startsWith("held_")) {
+        console.info("github_setup_held", { delivery_id: delivery.deliveryId, reason: result.status });
+      }
+      results.push(result);
     }
     return results;
   }
@@ -870,88 +740,31 @@ export class GitHubSetupService {
     }
   }
 
-  private async resolvePublicWorkflowSha(publicWorkflowTag: string): Promise<string> {
-    try {
-      return validatePublicWorkflowSha(
-        await this.github.publicWorkflowSha(publicWorkflowTag),
-      );
-    } catch (error) {
-      throw new GitHubSetupError(
-        error instanceof Error
-          ? error.message
-          : "Public ReviewSensei workflow tag could not be resolved",
-      );
-    }
-  }
-
-  private async requireV6CallerContract(tag: string, caller: string, runtime: PublicWorkflowRuntimeShas): Promise<void> {
-    const source = validatePublicWorkflowSha(runtime.commitSha);
-    const tagObject = validatePublicWorkflowSha(runtime.refSha);
-    const uses = `    uses: ${PUBLIC_REPOSITORY}/${v6Contract.workflow_path}@`;
-    const binding = uses + tag + "\n";
-    // The receipt variant adds exactly three comment lines to the same callable.
-    const invocation = caller.replace(/^# ReviewSensei v6 installation ID: [1-9][0-9]*\n# ReviewSensei v6 repository ID: [1-9][0-9]*\n# ReviewSensei v6 enrollment receipt: [A-Za-z0-9_-]{43}\n/, "");
-    if (!invocation.includes(binding) || await sha256Hex(invocation.replace(binding, uses + "v6\n")) !== v6Contract.caller_sha256) {
-      throw new GitHubSetupError("v6_setup_caller_contract_mismatch");
-    }
-    if (tagObject === source) throw new GitHubSetupError("v6_setup_runner_identity_unverified");
-    // Read public release data with the public-read credential only. The downstream
-    // installation's setup token has no role in identifying the called source.
-    const token = this.env.PUBLIC_WORKFLOW_READ_TOKEN?.trim() || undefined;
-    const repo = `/repos/${PUBLIC_REPOSITORY}`;
-    const record = requireSuccessful(await this.request("GET", `${repo}/git/tags/${tagObject}`, token));
-    if (!isObject(record) || record.sha !== tagObject || record.tag !== tag ||
-        !isObject(record.object) || record.object.type !== "commit" || record.object.sha !== source ||
-        !isObject(record.verification) || record.verification.verified !== true) {
-      throw new GitHubSetupError("v6_setup_runner_identity_unverified");
-    }
-    const response = await this.request("GET", `${repo}/contents/${v6Contract.workflow_path}?ref=${source}`, token);
-    const workflow = decodeRepositoryFile(requireSuccessful(response));
-    const workflowHash = await sha256Hex(workflow);
-    if (tag === V6_STABLE_TAG) {
-      // Stable moves with its independently signed package source, not with the
-      // Worker checkout or the current source-only v6 channel.
-      // Other contract fields describe legacy migration, not stable execution.
-      const path = "packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json";
-      const published = await this.request("GET", `${repo}/contents/${path}?ref=${source}`, token);
-      let contract: unknown;
-      try {
-        const bytes = decodeRepositoryFile(requireSuccessful(published));
-        if (bytes.length > 16_384) throw new Error("oversized stable contract");
-        contract = JSON.parse(bytes);
-      } catch {
-        throw new GitHubSetupError("v6_setup_runner_contract_mismatch");
-      }
-      if (!isObject(contract) || contract.workflow_path !== v6Contract.workflow_path ||
-          contract.caller_sha256 !== v6Contract.caller_sha256 ||
-          contract.stable_installation !== "exact-published-python-pair/v1" ||
-          contract.workflow_sha256 !== workflowHash) {
-        throw new GitHubSetupError("v6_setup_runner_contract_mismatch");
-      }
-    } else if (workflowHash !== v6Contract.workflow_sha256 &&
-               workflowHash !== v6Contract.source_only_workflow_sha256) {
-      throw new GitHubSetupError("v6_setup_runner_contract_mismatch");
-    }
-  }
-
   private async ensureSetupPullRequest(
     repository: string,
     installationToken: string,
     setupFiles: readonly { path: string; content: string }[],
-    publicWorkflowTag: string,
-    onboarding?: { policy: V6Onboarding; delivery: VerifiedDelivery },
-    defaultV6Tag?: string,
-    preferStable = false,
+    delivery: VerifiedDelivery,
+    policy: V6Onboarding | null,
   ): Promise<SetupResult> {
     const { branch: baseBranch, id, fork } = await this.defaultRepository(repository, installationToken);
-    const selection = onboarding?.delivery.onboarding;
+    const selection = delivery.onboarding;
     let installationId: number | undefined;
     let repositoryId: number | undefined;
-    let v6Caller: { path: string; content: string } | undefined;
-    let baseSha: string | undefined;
     let branch: string | undefined;
-    if (onboarding !== undefined) {
-      const { policy, delivery } = onboarding;
+    const legacyBranch = "review-sensei/setup-v6-" + delivery.installationId;
+    const setupBranch = legacyBranch + "-stable";
+    const formerOrdinaryBranch = SETUP_BRANCH_PREFIX + "-install-" + delivery.installationId + "-" + V6_STABLE_TAG;
+    // Both setup modes share one create-only reservation ref per installation
+    // and repository, while still honoring closed proposals on prior refs.
+    const proposalHistory = async () => {
+      for (const head of [setupBranch, legacyBranch, formerOrdinaryBranch]) {
+        const number = await this.earlierInstallationPullRequest(repository, installationToken, head, baseBranch);
+        if (number !== null) return number;
+      }
+      return null;
+    };
+    if (policy !== null) {
       const slug = repository.toLowerCase();
       if (id === undefined || fork === undefined) throw new GitHubSetupError("github_repository_response_invalid");
       const activation = policy.activations.get(id);
@@ -961,7 +774,6 @@ export class GitHubSetupService {
         selection === undefined || activation.installationId !== delivery.installationId || activation.repository !== slug
       ))) return { repository, status: "skipped_v6_enrollment_required" };
 
-      const installBranch = "review-sensei/setup-v6-" + delivery.installationId;
       if (selection !== undefined) {
         // A continuation can list repositories added since the original event.
         // Only stable IDs present in the authenticated initial selection can migrate.
@@ -970,37 +782,39 @@ export class GitHubSetupService {
           return { repository, status: "skipped_v6_enrollment_required" };
         }
       }
-      const prior = await this.earlierInstallationPullRequest(repository, installationToken, installBranch);
+      // Respect open and closed proposals on either channel. A legacy branch
+      // left behind before PR creation can stay untouched during stable setup.
+      const prior = await proposalHistory();
       if (prior !== null) return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
 
-      if (selection !== undefined) {
-        const competing = await this.scanCompetingSetupPullRequests(repository, installationToken, installBranch, id);
-        if (competing === "competing") {
-          return { repository, status: "skipped_unknown_setup" };
-        }
-        if (competing === "incomplete") {
-          return { repository, status: "skipped_open_pull_requests_incomplete" };
-        }
-        const runtime = await this.github.publicWorkflowRuntimeShas(V6_ONBOARDING_TAG);
-        if (!onboardingRuntimeMatches(policy, runtime)) throw new GitHubSetupError("public_workflow_ref_invalid");
-
-        installationId = delivery.installationId;
-        repositoryId = id;
-        const receipt = await generateOnboardingReceipt(this.env, policy, { installationId, repositoryId, repository: slug });
-        setupFiles = buildV6NewInstallSetupFiles(receipt, installationId, repositoryId);
-        v6Caller = setupFiles[0];
-        await this.requireV6CallerContract(V6_ONBOARDING_TAG, v6Caller.content, runtime);
-        publicWorkflowTag = V6_ONBOARDING_TAG;
-        branch = installBranch;
-        // Pin both inspection and the proposed change to one default-branch commit.
-        baseSha = await this.defaultHeadSha(repository, installationToken, baseBranch);
+      // In receipt mode only the attested installation selection may
+      // reserve the setup branch. An ordinary continuation cannot prove
+      // whether an installation delivery is concurrently creating it.
+      if (selection === undefined) return { repository, status: "skipped_v6_enrollment_required" };
+      const competing = await this.scanCompetingSetupPullRequests(repository, installationToken, setupBranch, id, baseBranch, true);
+      if (typeof competing === "number") return { repository, status: "skipped_pull_request_exists", pull_request_number: competing };
+      if (competing === "competing") {
+        return { repository, status: "skipped_unknown_setup" };
       }
+      if (competing === "incomplete") {
+        return { repository, status: "skipped_open_pull_requests_incomplete" };
+      }
+      installationId = delivery.installationId;
+      repositoryId = id;
+      const receipt = await generateOnboardingReceipt(this.env, policy, { installationId, repositoryId, repository: slug }, V6_STABLE_TAG);
+      setupFiles = buildV6NewInstallSetupFiles(receipt, installationId, repositoryId);
+      branch = setupBranch;
     }
 
+    // Inspect the same immutable base used to create the proposed branch.
+    const baseSha = await this.defaultHeadSha(repository, installationToken, baseBranch);
+    // The installation ref is the create-only reservation across base changes.
+    // Never mint a second ref when an earlier delivery won the race.
+    const files = await this.readSetupFiles(repository, installationToken, baseSha);
+    const caller = files[SETUP_WORKFLOW_PATH];
+    const v6Caller = setupFiles[0];
     let replaceCaller = false;
-    if (v6Caller !== undefined) {
-      const files = await this.readSetupFiles(repository, installationToken, baseSha!);
-      const caller = files[SETUP_WORKFLOW_PATH];
+    if (installationId !== undefined) {
       if (caller === v6Caller.content) return { repository, status: "skipped_current" };
       if (!Object.values(files).every(content => content === null)) {
         const tag = caller == null ? undefined : [...caller.matchAll(PUBLIC_WORKFLOW_TAG_REFERENCE)][0]?.[1];
@@ -1013,15 +827,9 @@ export class GitHubSetupService {
         replaceCaller = true;
         setupFiles = [v6Caller];
       }
-    } else if (defaultV6Tag !== undefined) {
-      let v6SetupFiles = setupFiles;
-      v6Caller = v6SetupFiles[0];
-      publicWorkflowTag = defaultV6Tag;
-      baseSha = await this.defaultHeadSha(repository, installationToken, baseBranch);
-      const files = await this.readSetupFiles(repository, installationToken, baseSha);
-      const caller = files[SETUP_WORKFLOW_PATH];
-      const stableFiles = buildV6SetupFiles(V6_STABLE_TAG);
-      if (caller === v6Caller.content || caller === stableFiles[0].content) {
+    } else {
+      // Already installed source callers keep their chosen channel.
+      if (caller === v6Caller.content || caller === buildV6SetupFiles("v6")[0].content) {
         return { repository, status: "skipped_current" };
       }
       // The legacy runner switch applied only to trigger resolution. Do not
@@ -1033,90 +841,58 @@ export class GitHubSetupService {
       if (!empty && (caller === null || !(await isRecognizedManagedSetupFile(SETUP_WORKFLOW_PATH, caller)))) {
         return { repository, status: "skipped_unknown_setup" };
       }
-      if (preferStable) {
-        const runtime = await this.github.publicWorkflowRuntimeShas(V6_STABLE_TAG);
-        await this.requireV6CallerContract(V6_STABLE_TAG, stableFiles[0].content, runtime);
-        publicWorkflowTag = V6_STABLE_TAG;
-        v6SetupFiles = stableFiles;
-        v6Caller = stableFiles[0];
-      }
-      if (!empty) {
-        if (files[CONFIG_PATH] !== null) {
-          replaceCaller = true;
-          setupFiles =
-            files[SETUP_UNINSTALL_WORKFLOW_PATH] === null
-              ? [v6Caller, v6SetupFiles[1]]
-              : [v6Caller];
-        } else {
-          const uninstall = files[SETUP_UNINSTALL_WORKFLOW_PATH];
-          if (
-            uninstall !== null &&
-            !(await isRecognizedManagedSetupFile(SETUP_UNINSTALL_WORKFLOW_PATH, uninstall))
-          ) {
-            return { repository, status: "skipped_unknown_setup" };
-          }
-          setupFiles = v6SetupFiles;
-        }
-      } else {
-        setupFiles = v6SetupFiles;
-      }
-    } else {
-      const setupState = await this.inspectRepositorySetup(repository, installationToken, baseBranch, publicWorkflowTag);
-      if (setupState === "current") return { repository, status: "skipped_current" };
-      if (setupState === "unknown") return { repository, status: "skipped_unknown_setup" };
+      // Even a read-only starter cannot establish that earlier writers have
+      // drained. Only the verified enrollment path may replace a caller.
+      if (!empty) return { repository, status: "skipped_v6_enrollment_required" };
     }
 
-    // Caller-only upgrades already have an operator-owned root configuration.
+    // Do not replace a working legacy caller during a stable hold. A fresh
+    // repository still gets a stable proposal and never falls back to v6.
+    if (caller !== null && this.env.V6_STABLE_ENABLED !== "true") {
+      return { repository, status: "skipped_stable_admission_held" };
+    }
+
     const legacyConfig = replaceCaller ? null :
-      await this.readLegacyConfiguration(repository, installationToken, baseSha ?? baseBranch);
+      await this.readLegacyConfiguration(repository, installationToken, baseSha);
     const importedConfiguration = legacyConfig === null ? null :
-      importLegacySetupConfiguration(legacyConfig, v6Caller === undefined ? "v5" : "v6");
+      importLegacySetupConfiguration(legacyConfig, "v6");
     const repositoryFiles = importedConfiguration === null ? setupFiles : setupFiles.map((file) =>
       file.path === CONFIG_PATH ? { ...file, content: importedConfiguration.content } : file);
-    const v6Files = v6Caller === undefined ? undefined : repositoryFiles;
-    baseSha ??= await this.defaultHeadSha(repository, installationToken, baseBranch);
-    branch ??= setupBranch(baseSha, publicWorkflowTag);
+    if (branch === undefined) {
+      if (importedConfiguration?.carried.includes("github.writes")) {
+        return { repository, status: "skipped_v6_enrollment_required" };
+      }
+      // A preceding deployment may already have proposed setup against
+      // this default branch. Leave the original branch and PR to its owner.
+      // Ordinary and enrolled deliveries contend for the same ref even
+      // across mode switches or base advances. An existing ref never authorizes a POST.
+      branch = setupBranch;
+      const history = await proposalHistory();
+      if (history !== null) {
+        return { repository, status: "skipped_pull_request_exists", pull_request_number: history };
+      }
+      const prior = await this.scanCompetingSetupPullRequests(repository, installationToken, branch, id, baseBranch);
+      if (typeof prior === "number") return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
+      if (prior !== "none") return { repository, status: "skipped_open_pull_requests_incomplete" };
+    }
     const branchAlreadyExists = await this.branchExists(
       repository,
       installationToken,
       branch,
     );
-    if (branchAlreadyExists && !(await this.isManagedSetupBranch(
-      repository,
-      installationToken,
-      branch,
-      baseSha,
-      publicWorkflowTag,
-      v6Files,
-      legacyConfig,
+    // Only the delivery that creates the ref may POST a PR.
+    // Other deliveries can read its outcome, never acquire the writer by
+    // inspecting bytes. Interrupted setup requires operator recovery.
+    const created = !branchAlreadyExists && await this.createBranch(
+      repository, installationToken, baseSha, branch, repositoryFiles,
+    );
+    if (!created && installationId === undefined && !(await this.isManagedSetupBranch(
+      repository, installationToken, branch, baseSha, repositoryFiles, legacyConfig,
     ))) {
       return { repository, status: "skipped_branch_conflict" };
     }
-    if (!branchAlreadyExists) {
-      const created = await this.createBranch(
-        repository,
-        installationToken,
-        baseSha,
-        branch,
-        repositoryFiles,
-      );
-      if (!created && !(await this.isManagedSetupBranch(
-        repository,
-        installationToken,
-        branch,
-        baseSha,
-        publicWorkflowTag,
-        v6Files,
-        legacyConfig,
-      ))) {
-        return { repository, status: "skipped_branch_conflict" };
-      }
-    }
-    const existingAfterBranch = await this.existingPullRequest(
-      repository,
-      installationToken,
-      branch,
-    );
+    // Recheck operator decisions after branch reservation as well as before.
+    const existingAfterBranch = await proposalHistory();
     if (existingAfterBranch !== null) {
       return {
         repository,
@@ -1124,34 +900,47 @@ export class GitHubSetupService {
         pull_request_number: existingAfterBranch,
       };
     }
+    if (!created) {
+      return { repository, status: installationId === undefined
+        ? "held_setup_branch_conflict" : "held_enrollment_branch_conflict" };
+    }
+    // Always propose the same bundled caller. An explicit coordinator pin
+    // can block its use, so flag that conflict before merge without disclosing
+    // the pin or resolving either release. Enrollment has its own policy.
+    const pin = installationId === undefined ? explicitWorkflowRef(this.env) : undefined;
+    const pinConflict = Boolean(pin && pin !== STABLE_WORKFLOW_REF);
+    const holds: string[] = [];
+    if (installationId !== undefined) holds.push("confirm the promoted release matches the enrollment pin");
+    if (this.env.V6_STABLE_ENABLED !== "true") holds.push("enable stable admission");
+    if (pinConflict) holds.push("clear or align the explicit workflow pin with the stable caller");
+    const notice = holds.length
+      ? "**Keep this PR in draft.** The App operator must " + holds.join(" and ") +
+        " before marking this PR ready.\n\n"
+      : "";
     const response = await this.request(
       "POST",
       `/repos/${repositoryPath(repository)}/pulls`,
       installationToken,
       {
         title: SETUP_PULL_REQUEST_TITLE,
+        ...(holds.length ? { draft: true } : {}),
         head: branch,
         base: baseBranch,
         body: installationId !== undefined
-          ? "This setup proposes the ReviewSensei v6 caller for GitHub App installation " + installationId +
-            " and repository " + repositoryId + ". The caller routes same-repository, non-draft automatic reviews, " +
-            "manual dispatch, and authorized top-level and inline mentions; manual dispatch and authorized mention paths " +
-            "are implemented and pending hosted Actions qualification on the signed release. Fork review, bounded " +
-            "review-remaining, maintainer commands, automatic thread resolution, and the native App check remain " +
-            "unsupported migration exceptions. Before merging, verify the signed v6 workflow, settle prior ReviewSensei " +
-            "write obligations, and complete the v5 writer fence and token drain. Review the proposed files together on this branch."
-          : defaultV6Tag !== undefined
-            ? setupV6PullRequestBody(importedConfiguration?.carried ?? [], replaceCaller, publicWorkflowTag)
-            : setupPullRequestBody(importedConfiguration?.carried ?? []),
+          ? notice + "This setup proposes `review-sensei-v6.yml@v6-stable` for GitHub App installation " + installationId +
+            " and repository " + repositoryId + ". Before merging, settle outstanding writes " +
+            "and complete the v5 writer fence and token drain."
+          : notice + setupV6PullRequestBody(importedConfiguration?.carried ?? [], replaceCaller, V6_STABLE_TAG),
       },
     );
     if (response.status === 422) {
       // GitHub rejects a second open PR for the same head/base. Re-read the
-      // open PR list so that concurrent deliveries remain idempotent.
-      const existingAfterCreate = await this.existingPullRequest(
+      // proposal history so that concurrent deliveries remain idempotent.
+      const existingAfterCreate = await this.earlierInstallationPullRequest(
         repository,
         installationToken,
         branch,
+        baseBranch,
       );
       if (existingAfterCreate !== null) {
         return {
@@ -1160,6 +949,11 @@ export class GitHubSetupService {
           pull_request_number: existingAfterCreate,
         };
       }
+    }
+    // A plan or policy can reject draft creation. Never silently publish
+    // a ready PR. Leave the verified branch available for operator recovery.
+    if (holds.length && [400, 403, 422].includes(response.status)) {
+      return { repository, status: "held_draft_creation_rejected" };
     }
     const pullRequest = jsonObject(
       requireSuccessful(response),
@@ -1174,15 +968,6 @@ export class GitHubSetupService {
       status: "created",
       pull_request_number: number,
     };
-  }
-
-  private async inspectRepositorySetup(
-    repository: string,
-    token: string,
-    baseBranch: string,
-    publicWorkflowTag: string,
-  ): Promise<SetupInspectionState> {
-    return classifySetupFiles(await this.readSetupFiles(repository, token, baseBranch), publicWorkflowTag);
   }
 
   private async readSetupFiles(
@@ -1296,8 +1081,7 @@ export class GitHubSetupService {
     token: string,
     branch: string,
     baseSha: string,
-    publicWorkflowTag: string,
-    v6Files?: readonly { path: string; content: string }[],
+    v6Files: readonly { path: string; content: string }[],
     legacyConfig: string | null = null,
   ): Promise<boolean> {
     const response = await this.request(
@@ -1344,7 +1128,7 @@ export class GitHubSetupService {
     if (!Array.isArray(comparison.files) || comparison.files.length === 0) {
       return false;
     }
-    const allowedPaths = v6Files?.map(file => file.path) ?? SETUP_FILE_PATHS;
+    const allowedPaths = v6Files.map(file => file.path);
     const generatedOnly = comparison.files.every(
       (file) =>
         isObject(file) &&
@@ -1355,22 +1139,19 @@ export class GitHubSetupService {
             allowedPaths.includes(file.previous_filename))),
     );
     if (!generatedOnly) return false;
-    if (v6Files !== undefined) {
-      const files = await this.readSetupFiles(repository, token, branch, allowedPaths);
-      for (const file of v6Files) {
-        const actual = files[file.path];
-        if (actual === file.content) continue;
-        if (file.path !== CONFIG_PATH || typeof actual !== "string") return false;
-        // Current bytes matched above. Before this update both channels used
-        // the v5 renderer for retired imports and the same full starter config.
-        const previousMatches = legacyConfig === null
-          ? PREVIOUS_FULL_CONFIG_SHA256S.has(await sha256Hex(actual))
-          : actual === importLegacySetupConfiguration(legacyConfig, "v5").content;
-        if (!previousMatches) return false;
-      }
-      return true;
+    const files = await this.readSetupFiles(repository, token, branch, allowedPaths);
+    for (const file of v6Files) {
+      const actual = files[file.path];
+      if (actual === file.content) continue;
+      if (file.path !== CONFIG_PATH || typeof actual !== "string") return false;
+      // Current bytes matched above. Before this update both channels used
+      // the v5 renderer for retired imports and the same full starter config.
+      const previousMatches = legacyConfig === null
+        ? PREVIOUS_FULL_CONFIG_SHA256S.has(await sha256Hex(actual))
+        : actual === importLegacySetupConfiguration(legacyConfig, "v5").content;
+      if (!previousMatches) return false;
     }
-    return (await this.inspectRepositorySetup(repository, token, branch, publicWorkflowTag)) === "current";
+    return true;
   }
 
   private async createBranch(
@@ -1437,12 +1218,14 @@ export class GitHubSetupService {
     repository: string,
     token: string,
     branch: string,
-    repositoryId: number,
-  ): Promise<"none" | "competing" | "incomplete"> {
+    repositoryId: number | undefined,
+    baseBranch: string,
+    enrollment = false,
+  ): Promise<"none" | "competing" | "incomplete" | number> {
     for (let page = 1; page <= MAX_OPEN_SETUP_SCAN_PAGES; page += 1) {
       const response = await this.request(
         "GET",
-        `/repos/${repositoryPath(repository)}/pulls?state=open&per_page=${OPEN_SETUP_SCAN_PAGE_SIZE}&page=${page}`,
+        `/repos/${repositoryPath(repository)}/pulls?state=open&per_page=${OPEN_SETUP_SCAN_PAGE_SIZE}&page=${page}&base=${encodeURIComponent(baseBranch)}`,
         token,
       );
       const data = requireSuccessful(response);
@@ -1454,10 +1237,20 @@ export class GitHubSetupService {
           return "incomplete";
         }
         if (!/^review-sensei\/setup(?:-|$)/.test(item.head.ref)) continue;
-        if (!isObject(item.head.repo) || !positiveInteger(item.head.repo.id)) {
+        if (!enrollment) {
+          // PRs follow their target branch as it advances. Receipt branches
+          // encode the installation, so check their actual target as well.
+          const receipt = /^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref);
+          const ordinary = /^review-sensei\/setup-v5-install-[1-9][0-9]*-v6-stable$/.test(item.head.ref);
+          if (!receipt && !ordinary && !/^review-sensei\/setup-v[345]-[a-f0-9]{12}-/.test(item.head.ref)) continue;
+        }
+        if (!isObject(item.base) || typeof item.base.ref !== "string" || !item.base.ref) return "incomplete";
+        if (item.base.ref !== baseBranch) continue;
+        if (repositoryId === undefined || !isObject(item.head.repo) || !positiveInteger(item.head.repo.id)) {
           return "incomplete";
         }
-        if (item.head.repo.id === repositoryId && item.head.ref !== branch) {
+        if (item.head.repo.id === repositoryId) {
+          if (!enrollment || item.head.ref === branch) return pullRequestNumber(item) ?? "incomplete";
           return "competing";
         }
       }
@@ -1475,42 +1268,36 @@ export class GitHubSetupService {
     repository: string,
     token: string,
     branch: string,
+    baseBranch: string,
   ): Promise<number | null> {
-    const query = new URLSearchParams({ head: repository.split("/", 1)[0] + ":" + branch, state: "all", per_page: "1" });
-    const data = requireSuccessful(await this.request(
-      "GET", `/repos/${repositoryPath(repository)}/pulls?${query.toString()}`, token,
-    ));
-    if (!Array.isArray(data)) throw new GitHubSetupError("github_setup_history_unavailable");
-    if (data.length === 0) return null;
-    const number = pullRequestNumber(data[0]);
-    if (number === null) throw new GitHubSetupError("github_setup_history_unavailable");
-    return number;
-  }
-
-  private async existingPullRequest(
-    repository: string,
-    token: string,
-    branch: string,
-  ): Promise<number | null> {
-    const owner = repository.split("/", 1)[0];
+    // A proposal can close during redelivery. Read both states together so
+    // it cannot disappear between a closed lookup and a later open lookup.
     const query = new URLSearchParams({
-      head: `${owner}:${branch}`,
-      state: "open",
+      head: repository.split("/", 1)[0] + ":" + branch, state: "all", per_page: String(OPEN_SETUP_SCAN_PAGE_SIZE),
     });
     const response = await this.request(
-      "GET",
-      `/repos/${repositoryPath(repository)}/pulls?${query.toString()}`,
-      token,
+      "GET", "/repos/" + repositoryPath(repository) + "/pulls?" + query.toString(), token,
     );
     const data = requireSuccessful(response);
-    if (!Array.isArray(data)) {
-      throw new GitHubSetupError("GitHub setup response did not include a pull request list");
-    }
+    if (!Array.isArray(data)) throw new GitHubSetupError("github_setup_history_unavailable");
     for (const item of data) {
-      const number = pullRequestNumber(item);
-      if (number !== null) {
-        return number;
+      if (!isObject(item) || (item.state !== "open" && item.state !== "closed")) {
+        throw new GitHubSetupError("github_setup_history_unavailable");
       }
+      if (item.state === "open") {
+        if (!isObject(item.base) || typeof item.base.ref !== "string" || !item.base.ref) {
+          throw new GitHubSetupError("github_setup_history_unavailable");
+        }
+        if (item.base.ref !== baseBranch) continue;
+      }
+      const number = pullRequestNumber(item);
+      if (number === null) throw new GitHubSetupError("github_setup_history_unavailable");
+      return number;
+    }
+    // A single installation-scoped head should have very few proposals.
+    // Never infer absence from an incomplete history.
+    if (response.hasNextPage || data.length >= OPEN_SETUP_SCAN_PAGE_SIZE) {
+      throw new GitHubSetupError("github_setup_history_unavailable");
     }
     return null;
   }

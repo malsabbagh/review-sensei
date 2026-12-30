@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import json
 import os
@@ -149,6 +151,8 @@ class StablePromotionTests(unittest.TestCase):
         }
         self.data = fixtures()
         self.bad_summary = {}
+        self.candidate = (ROOT / marshal.STABLE_CALLEE).read_bytes()
+        self.contract = json.loads((ROOT / marshal.SETUP_CONTRACT).read_bytes())
         self.mismatch = False
         self.pushed = []
         self.mocked(marshal, "git", side_effect=self.git)
@@ -157,6 +161,7 @@ class StablePromotionTests(unittest.TestCase):
         self.ci = self.mocked(
             marshal.prep, "ci_once", return_value={"id": 4, "run_attempt": 2}
         )
+        self.live_api = marshal.docs.api
         self.mocked(marshal.docs, "api", side_effect=self.github)
         self.mocked(
             marshal.publication,
@@ -228,6 +233,21 @@ class StablePromotionTests(unittest.TestCase):
         return self.data[path]
 
     def github(self, path):
+        if path.startswith("contents/"):
+            name, ref = path.removeprefix("contents/").split("?ref=")
+            self.assertEqual(ref, PRIOR)
+            blob = {
+                marshal.STABLE_CALLEE: self.candidate,
+                marshal.SETUP_CONTRACT: json.dumps(self.contract).encode(),
+            }[name]
+            return {
+                "type": "file",
+                "path": name,
+                "size": len(blob),
+                "sha": hashlib.sha1(f"blob {len(blob)}\0".encode() + blob).hexdigest(),
+                "content": base64.b64encode(blob).decode(),
+                "encoding": "base64",
+            }
         if path == "branches/main":
             return {"protected": True, "commit": {"sha": self.main}}
         if path.startswith("actions/runs/"):
@@ -267,6 +287,12 @@ class StablePromotionTests(unittest.TestCase):
             )
             self.assertEqual(args[-1], SOURCE)
             self.assertEqual(Path(args[-2]).name, "release-source")
+            workflow = Path(args[-2]) / marshal.STABLE_CALLEE
+            workflow.parent.mkdir(parents=True, exist_ok=True)
+            workflow.write_bytes(self.candidate)
+            contract = Path(args[-2]) / marshal.SETUP_CONTRACT
+            contract.parent.mkdir(parents=True, exist_ok=True)
+            contract.write_text(json.dumps(self.contract))
         elif args[:2] == ["git", "init"]:
             self.assertEqual(args[2:4], ["--bare", "--template="])
         elif args[0] == "git" and "fetch" in args:
@@ -447,6 +473,326 @@ class StablePromotionTests(unittest.TestCase):
                 self.plan, self.temp, binding, token="write-only", signing={}
             )
         self.signer.assert_not_called()
+
+    def test_preflight_rejects_incompatible_signed_candidate_before_install(self):
+        self.candidate = self.candidate.replace(
+            b"      repository_id:", b"      changed_id:", 1
+        )
+        self.contract["workflow_sha256"] = hashlib.sha256(self.candidate).hexdigest()
+        self.command("preflight", 1)
+        self.assertEqual(self.process.call_count, 1)
+        self.signer.assert_not_called()
+
+    def test_preflight_preserves_optional_field_only_on_signed_current_target(self):
+        previous = self.candidate.replace(
+            b"    inputs:",
+            b"    inputs:\n      public_option:\n        type: boolean",
+            1,
+        )
+        self.assertNotEqual(previous, self.candidate)
+        with patch.object(marshal.docs, "release_file", return_value=previous) as read:
+            self.command("preflight", 1)
+            read.assert_called_once_with(PRIOR, marshal.STABLE_CALLEE)
+        self.assertEqual(self.process.call_count, 1)
+        self.signer.assert_not_called()
+
+    def test_public_upgrade_compares_effective_optional_defaults(self):
+        for kind, implicit, changed in (
+            ("string", "''", "different"),
+            ("number", "0.0", "1"),
+            ("boolean", "false", "true"),
+        ):
+            with self.subTest(kind=kind):
+                old = f"on:\n  workflow_call:\n    inputs:\n      option:\n        type: {kind}\n".encode()
+                equivalent = old + f"        default: {implicit}\n".encode()
+                other = old + f"        default: {changed}\n".encode()
+                marshal.verify_public_upgrade(old, equivalent)
+                marshal.verify_public_upgrade(equivalent, old)
+                for before, after in ((old, other), (other, old), (other, equivalent)):
+                    with self.assertRaisesRegex(marshal.Hold, "default"):
+                        marshal.verify_public_upgrade(before, after)
+
+    def test_published_rollback_compares_omitted_defaults_and_outputs_against_current(
+        self,
+    ):
+        rollback = self.candidate
+        metadata = json.dumps(self.contract).encode()
+        marshal.verify_published_rollback(rollback, rollback, metadata)
+
+        # Equivalent explicit default on an optional input passes rollback verification.
+        with_implicit = self.candidate.replace(
+            b"    inputs:\n",
+            b"    inputs:\n      optional_flag:\n        type: boolean\n",
+            1,
+        )
+        with_explicit = with_implicit.replace(
+            b"        type: boolean\n",
+            b"        type: boolean\n        default: false\n",
+            1,
+        )
+        with_changed = with_implicit.replace(
+            b"        type: boolean\n",
+            b"        type: boolean\n        default: true\n",
+            1,
+        )
+        self.assertNotEqual(with_implicit, self.candidate)
+        for current, target in (
+            (with_implicit, with_explicit),
+            (with_explicit, with_implicit),
+        ):
+            target_meta = json.dumps(
+                {**self.contract, "workflow_sha256": hashlib.sha256(target).hexdigest()}
+            ).encode()
+            marshal.verify_published_rollback(current, target, target_meta)
+        for current, target in (
+            (with_implicit, with_changed),
+            (with_changed, with_implicit),
+            (with_changed, with_explicit),
+        ):
+            target_meta = json.dumps(
+                {**self.contract, "workflow_sha256": hashlib.sha256(target).hexdigest()}
+            ).encode()
+            with self.assertRaisesRegex(marshal.Hold, "default"):
+                marshal.verify_published_rollback(current, target, target_meta)
+
+        # Dropping an output or optional input present on current holds rollback.
+        with_extra_input = self.candidate.replace(
+            b"    inputs:\n",
+            b"    inputs:\n      extra_input:\n        type: string\n",
+            1,
+        )
+        with self.assertRaisesRegex(marshal.Hold, "removed public stable parameter"):
+            marshal.verify_published_rollback(with_extra_input, rollback, metadata)
+
+        with_extra_output = self.candidate.replace(
+            b"\npermissions:\n",
+            b"\n    outputs:\n      extra_output:\n        value: ok\n\npermissions:\n",
+            1,
+        )
+        self.assertNotEqual(with_extra_output, self.candidate)
+        with self.assertRaisesRegex(marshal.Hold, "removed public stable parameter"):
+            marshal.verify_published_rollback(with_extra_output, rollback, metadata)
+
+        # Contract mismatch still holds rollback.
+        bad_metadata = json.dumps(
+            {**self.contract, "workflow_sha256": "0" * 64}
+        ).encode()
+        with self.assertRaisesRegex(marshal.Hold, "contract mismatch"):
+            marshal.verify_published_rollback(rollback, rollback, bad_metadata)
+
+    def test_public_upgrade_allows_additions_but_retains_old_callers(self):
+        previous = b"on:\n  workflow_call:\n    inputs:\n      mode:\n        type: boolean\n    secrets:\n      KEY:\n        required: false\n    outputs:\n      url:\n        value: ok\n"
+        extended = previous.replace(
+            b"    inputs:", b"    inputs:\n      extra:\n        type: string"
+        )
+        marshal.verify_public_upgrade(previous, extended)
+        for updated in (
+            extended.replace(b"boolean", b"string"),
+            extended.replace(b"required: false", b"required: true"),
+            extended.replace(b"KEY:", b"OTHER:"),
+            extended.replace(b"url:", b"new_url:"),
+        ):
+            with self.assertRaises(marshal.Hold):
+                marshal.verify_public_upgrade(previous, updated)
+
+    def test_worker_deployment_checks_exact_stable_and_detects_a_moving_tag(self):
+        self.assertEqual(marshal.check_worker_deployment(), PRIOR)
+        self.process.assert_not_called()
+        # Keep the production signed_identity and docs.api. Simulate a
+        # promotion at the gh subprocess boundary after the first tag read.
+        reads = []
+        prefix = f"repos/{marshal.docs.REPOSITORY}/"
+
+        def moving_release(args, **kwargs):
+            self.assertEqual(args[:2], ["gh", "api"])
+            self.assertEqual(args[3:], ["--hostname", "github.com"])
+            self.assertTrue(args[2].startswith(prefix))
+            path = args[2][len(prefix) :]
+            reads.append(path)
+            response = self.github(path)
+            if path == "git/tags/" + PREVIOUS:
+                self.previous = (OBJECT, SOURCE)
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(response))
+
+        with (
+            patch.object(marshal.docs, "api", self.live_api),
+            patch.object(self.process, "side_effect", moving_release),
+            self.assertRaisesRegex(marshal.Hold, "stable changed"),
+        ):
+            marshal.check_worker_deployment()
+        self.assertEqual(
+            reads,
+            [
+                "git/ref/tags/v6-stable",
+                "git/tags/" + PREVIOUS,
+                f"contents/{marshal.STABLE_CALLEE}?ref={PRIOR}",
+                f"contents/{marshal.SETUP_CONTRACT}?ref={PRIOR}",
+                "git/ref/tags/v6-stable",
+                "git/tags/" + OBJECT,
+            ],
+        )
+        self.previous = (PREVIOUS, PRIOR)
+        for field, invalid in (
+            ("stable_installation", "source-build"),
+            ("workflow_sha256", "a" * 64),
+            ("workflow_path", "other.yml"),
+        ):
+            with self.subTest(field=field), patch.dict(self.contract, {field: invalid}):
+                with self.assertRaisesRegex(marshal.Hold, "published workflow"):
+                    marshal.check_worker_deployment()
+        self.candidate = self.candidate.replace(
+            b"      repository_id:", b"      changed_id:", 1
+        )
+        self.contract["workflow_sha256"] = hashlib.sha256(self.candidate).hexdigest()
+        with self.assertRaisesRegex(marshal.Hold, "incompatible"):
+            marshal.check_worker_deployment()
+
+    def test_missing_or_malformed_callable_sections_hold_promotion(self):
+        import yaml
+
+        for section in ("inputs", "secrets"):
+            for invalid in (None, [], "invalid", {"example": "invalid"}):
+                with self.subTest(section=section, invalid=invalid):
+                    candidate = yaml.load(self.candidate, Loader=yaml.BaseLoader)
+                    contract = candidate["on"]["workflow_call"]
+                    if invalid is None:
+                        del contract[section]
+                    else:
+                        contract[section] = invalid
+                    with self.assertRaises(marshal.Hold):
+                        marshal.verify_worker_contract(
+                            yaml.safe_dump(candidate).encode()
+                        )
+
+    def test_job_permissions_override_or_replace_caller_defaults(self):
+        import yaml
+
+        caller = self.temp / marshal.WORKER_CALLER
+        caller.parent.mkdir(parents=True)
+        workflow = yaml.load(
+            (ROOT / marshal.WORKER_CALLER).read_bytes(), Loader=yaml.BaseLoader
+        )
+        permissions = workflow.pop("permissions")
+        job = workflow["jobs"]["review"]
+        for empty in (False, True):
+            if empty:
+                workflow["permissions"] = permissions
+            job["permissions"] = {} if empty else permissions
+            data = yaml.safe_dump(workflow).encode()
+            caller.write_bytes(data)
+            with (
+                patch.object(marshal, "ROOT", self.temp),
+                patch.object(
+                    marshal, "WORKER_CALLER_SHA256", hashlib.sha256(data).hexdigest()
+                ),
+            ):
+                if empty:
+                    with self.assertRaisesRegex(marshal.Hold, "permissions"):
+                        marshal.verify_worker_contract(self.candidate)
+                else:
+                    marshal.verify_worker_contract(self.candidate)
+
+    def test_callee_may_inherit_but_not_malformed_permissions(self):
+        import yaml
+
+        candidate = yaml.load(self.candidate, Loader=yaml.BaseLoader)
+        candidate.pop("permissions", None)
+        for job in candidate["jobs"].values():
+            job.pop("permissions", None)
+        marshal.verify_worker_contract(yaml.safe_dump(candidate).encode())
+        candidate["jobs"]["v6"]["permissions"] = None
+        with self.assertRaisesRegex(marshal.Hold, "permissions"):
+            marshal.verify_worker_contract(yaml.safe_dump(candidate).encode())
+
+    def test_job_permissions_cannot_exceed_installed_caller(self):
+        elevated = self.candidate.replace(
+            b"      checks: read", b"      checks: write", 1
+        )
+        with self.assertRaisesRegex(marshal.Hold, "permissions"):
+            marshal.verify_worker_contract(elevated)
+        caller = self.temp / marshal.WORKER_CALLER
+        caller.parent.mkdir(parents=True)
+        updated = (
+            (ROOT / marshal.WORKER_CALLER)
+            .read_bytes()
+            .replace(b"checks: read", b"checks: write")
+        )
+        caller.write_bytes(updated)
+        with (
+            patch.object(marshal, "ROOT", self.temp),
+            patch.object(
+                marshal, "WORKER_CALLER_SHA256", hashlib.sha256(updated).hexdigest()
+            ),
+        ):
+            with self.assertRaisesRegex(marshal.Hold, "permissions"):
+                marshal.verify_worker_contract(elevated)
+            with patch.object(marshal, "SHIPPED_CALLERS", {}):
+                marshal.verify_worker_contract(elevated)
+
+    def test_retained_caller_still_gates_a_changed_worker_fixture(self):
+        path = self.temp / marshal.STABLE_CALLEE
+        path.parent.mkdir(parents=True)
+        path.write_bytes(
+            self.candidate.replace(b"OPENAI_API_KEY:", b"REPLACEMENT_KEY:", 1)
+        )
+        caller = self.temp / marshal.WORKER_CALLER
+        caller.parent.mkdir(parents=True)
+        updated = (
+            (ROOT / marshal.WORKER_CALLER)
+            .read_bytes()
+            .replace(b"OPENAI_API_KEY", b"REPLACEMENT_KEY")
+        )
+        caller.write_bytes(updated)
+        with (
+            patch.object(marshal, "ROOT", self.temp),
+            patch.object(
+                marshal, "WORKER_CALLER_SHA256", hashlib.sha256(updated).hexdigest()
+            ),
+        ):
+            with self.assertRaisesRegex(marshal.Hold, "incompatible"):
+                marshal.verify_worker_contract(path.read_bytes())
+            with patch.object(marshal, "SHIPPED_CALLERS", {}):
+                marshal.verify_worker_contract(path.read_bytes())
+
+    def test_public_stable_callers_keep_optional_inputs_and_secrets(self):
+        import yaml
+
+        for section, key, change in (
+            ("inputs", "operation_id", "remove"),
+            ("inputs", "effect_kind", "remove"),
+            ("inputs", "hosted_runner", "remove"),
+            ("inputs", "hosted_runner", "type"),
+            ("inputs", "event", "require"),
+            ("secrets", "OPENAI_API_KEY", "require"),
+        ):
+            with self.subTest(key=key, change=change):
+                candidate = yaml.load(self.candidate, Loader=yaml.BaseLoader)
+                fields = candidate["on"]["workflow_call"][section]
+                if change == "remove":
+                    del fields[key]
+                elif change == "type":
+                    fields[key]["type"] = "number"
+                else:
+                    fields[key]["required"] = "true"
+                with self.assertRaises(marshal.Hold):
+                    marshal.verify_worker_contract(yaml.safe_dump(candidate).encode())
+
+    def test_worker_caller_rejects_changed_input_types_and_secret_contracts(self):
+        path = self.temp / marshal.STABLE_CALLEE
+        path.parent.mkdir(parents=True)
+        for old, new in (
+            (b"type: string", b"type: number"),
+            (b"OLLAMA_API_KEY:", b"OTHER_KEY:"),
+            (b"    secrets:", b"    secrets:\n      EXTRA:\n        required: true"),
+            (
+                b"    inputs:",
+                b"    inputs:\n      extra:\n        type: string\n        required: true",
+            ),
+        ):
+            with self.subTest(new=new):
+                path.write_bytes(self.candidate.replace(old, new, 1))
+                with self.assertRaises(marshal.Hold):
+                    marshal.verify_worker_contract(path.read_bytes())
 
     def test_incomplete_installed_suite_is_not_an_admission(self):
         self.bad_summary["excluded_suites"] = ["lifecycle"]
@@ -983,6 +1329,8 @@ class StablePromotionTests(unittest.TestCase):
         self.assertEqual(sign.count("uses: actions/checkout@"), 1)
         self.assertIn("ref: ${{ github.sha }}", sign)
         self.assertIn("--no-cache-dir", preflight)
+        self.assertIn("PyYAML==6.0.5", preflight)
+        self.assertNotIn("PyYAML", sign)
         self.assertNotIn("actions/cache", text)
         self.assertNotIn("download-artifact", sign)
         self.assertNotIn("pip install", sign)

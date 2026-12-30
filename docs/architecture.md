@@ -913,21 +913,19 @@ customer setup-v4 caller (operator-managed @v5 tag; all five opt-ins false)
        -> typed result/reply validation
        -> Actions OIDC assertion
           -> Cloudflare POST /github/token
-             -> exact @v5 ref + tag-resolved runtime SHA + installation resolution + metadata-scoped repository/fork checks
+             -> exact @v5 ref + OIDC workflow SHA + installation resolution + metadata-scoped repository/fork checks
              -> hashed replay/rate Durable Object claim
              -> one least-privileged capability token
        -> App-authored exact-head review (COMMENT or eligible APPROVE), learning PR, or authorized reply
           -> temporary eyes reaction around each authorized provider turn
 ```
 
-The generated setup PR is limited to the workflow caller, uninstall workflow,
-and config file. The operator-managed v5 tag is validated during
-installation/reconciliation and remains in the generated caller; the broker
-resolves the tag at capability exchange time and checks the runtime SHA. The workflow may receive the existing customer-owned OLLAMA_API_KEY only through a literal name-only secret mapping. The setup App does not access that value. The Worker does not receive source, diffs, prompts, review output, reply content, provider credentials, or installation-token values for persistence; its ledger retains only hashed identities and bounded counters. Current, custom, malformed, and
-future clients are no-write cases. A byte-exact managed v3 workflow or managed
-v4 workflow following another valid public tag is stale and is migrated; absent
-and legacy/v2 clients are also reconciled through at most one reviewable
-setup-v5 PR per selected repository.
+The App proposes only the stable caller, cleanup workflow and configuration.
+The broker verifies GitHub's signed workflow ref and SHA. It never resolves live tags.
+Setup uses provider secrets by name only and never reads their values.
+The Worker must never persist source, diffs, prompts, review output, reply content, provider credentials, or installation-token values.
+The broker ledger retains only hashed identities and bounded counters.
+Existing source callers keep `@v6`. See [ADR 0176](adr/0176-stable-setup-and-oidc.md).
 
 The generated caller is invocation-only: backend, model, endpoint, credential, and every `github.*` policy resolve from `.reviewsensei.yml` on the trusted policy commit, with REVIEWSENSEI_PROVIDER and REVIEWSENSEI_MODEL as the only product overrides. Local, cloud, and OpenRouter runtime jobs expose the
 same operation matrix—automatic/manual review, review and learning publication,
@@ -938,8 +936,7 @@ uses the hosted OpenRouter lane for allowlisted models. Hosted reusable jobs
 default to GitHub; an operator may select one validated trusted Linux label
 through hosted_runner (ADR 0062), including read-only bootstrap. Local Ollama retains its existing label array. Backend, model and policy still
 resolve from trusted configuration, not this infrastructure input.
-Older setup-v4 callers remain recognized as managed content and migrate through
-the existing reviewable setup PR path.
+Ordinary setup recognizes older setup-v4 callers and leaves them in place for manual migration.
 
 Independent retained TrustedOpenRouterQualification evidence gates OpenRouter approval. Evaluation/runtime digests differ; profile/caller/old not-required proves nothing. Facts v2 keep provider provenance/bounded exact-head/result receipts. All finalizers require matching App-owned eligibility readback and configured authority rechecks. Legacy facts parse without exemption; other providers' new reviews retain policy.
 Default CLI/hosted composition withholds until a trusted host explicitly wires

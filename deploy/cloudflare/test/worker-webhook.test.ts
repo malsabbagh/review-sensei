@@ -75,6 +75,7 @@ async function webhook(repositories: string[], options: { signingKey?: string; s
           start_at: options.cutoff ?? "2026-11-28T11:00:00Z",
           tag_object: "e".repeat(40),
           source_sha: "f".repeat(40),
+          stable_release: { tag_object: "e".repeat(40), source_sha: "f".repeat(40) },
           activations: [],
         })
       : undefined;

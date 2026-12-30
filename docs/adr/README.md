@@ -1,7 +1,7 @@
 # Architecture Decision Records
 
 Project: ReviewSensei
-Last updated: 2026-12-27
+Last updated: 2026-12-30
 
 ADRs capture durable architecture decisions for this repository. Active and foundational ADRs live directly under `docs/adr/NNNN-short-title.md`; superseded and historical single-PR ADRs are archived under `docs/adr/archive/`.
 
@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0176](0176-stable-setup-and-oidc.md) | Proposed | Stable App setup and signed run identity | [#64](https://github.com/malsabbagh/review-sensei/issues/64) | Replaces live tag checks in the Worker |
 | [0175](0175-standalone-native-cli-review.md) | Proposed | Bounded standalone native CLI review transport | [#930](https://github.com/malsabbagh/review-sensei/issues/930) | Preserve review validation, receipts and unsupported hosted boundaries |
 | [0172](0172-v6-provider-usage.md) | Proposed | Retain per-dispatch usage in the V6 PR ledger | [#927](https://github.com/malsabbagh/review-sensei/issues/927) | Exact-head reporting and optional offline prices. |
 | [0174](0174-configurable-ollama-cli-routing.md) | Proposed | Configurable Ollama CLI review and native decisions | [#931](https://github.com/malsabbagh/review-sensei/issues/931) | Independent review and Decision model selection. |

@@ -72,11 +72,26 @@ setup always writes generated workflow files. Enable the `Installation` and
 If the App was already installed before `Workflows: write` was added, accept
 the updated permissions in the repository installation settings. GitHub then
 sends `installation.new_permissions_accepted`; that delivery is the retryable
-setup trigger and creates the missing setup pull request.
+setup trigger for ordinary installations. In optional receipt mode,
+redeliver the original signed installation event after granting permissions.
+Only its authenticated selection can create a proposal. Unselected additions
+and permissions updates can recognize a prior proposal but cannot reserve
+an unfenced setup branch.
 
 ## Configure and deploy
 
-From this directory:
+Use Python 3.11+ with PyYAML, the repository development dependencies and
+an authenticated GitHub CLI. The package deploy command reads the workflow
+and contract from GitHub at the signed stable commit, checks compatibility
+and rechecks the release identity. A shallow checkout is sufficient.
+The first signed stable promotion must precede Worker publication, even
+when stable admission is disabled. Draft staging can begin after that
+promotion and before general activation.
+Before deployment, follow the [exclusive release window](../../docs/releasing.md#worker-publication-window).
+The release owner must pause automatic and manual stable promotions and
+drain queued and running promotions. Keep the pause in effect through the
+post-deploy check. If exclusive access is unavailable, defer publication.
+Run from this directory.
 
 ```bash
 npm ci
@@ -85,7 +100,8 @@ npx wrangler secret put GITHUB_APP_ID
 npx wrangler secret put GITHUB_APP_PRIVATE_KEY
 npx wrangler secret put GITHUB_APP_WEBHOOK_SECRET
 npx wrangler secret put REVIEWSENSEI_SIGNING_KEY
-npx wrangler deploy
+npm run deploy
+npm run check:stable
 ```
 
 `REVIEWSENSEI_SIGNING_KEY` is the HMAC root for session grants and setup
@@ -105,24 +121,123 @@ must exactly match the secret in the GitHub App webhook settings.
 non-secret Worker variable only for a GitHub-compatible API endpoint you
 operate.
 
-Before the first production deploy, replace the workflow placeholder in
-`wrangler.jsonc` (or set equivalent dashboard variables):
+Set the dashboard variable `V6_STABLE_ENABLED=true` to admit stable runs
+after qualification. Missing or false holds ordinary stable admission.
+Wrangler's `keep_vars` preserves dashboard variables and the checked-in
+configuration deliberately omits this switch. Keep `V6_WORKFLOW_TAG=v6`
+for source callers and `PUBLIC_WORKFLOW_TAG=v5` for the legacy broker.
+A hold defers managed caller replacements. New repositories still receive a stable proposal.
+When stable admission is off or unset, both ordinary and enrolled setup
+open a draft. Enable admission and mark the proposal ready manually.
 
-```text
-PUBLIC_WORKFLOW_TAG=v5
-```
+If GitHub rejects a draft, the Worker logs `held_draft_creation_rejected`
+with the delivery ID and keeps the setup branch for recovery. It never
+retries as a ready PR. Check [draft availability](https://docs.github.com/en/rest/pulls/pulls)
+and App permissions. Both ordinary setup and enrollment reserve PR creation
+for the delivery that created the ref.
+Redelivery only reads the outcome if that ref already exists. For an orphan,
+follow the recovery steps below before redelivery.
+If drafts are unavailable, keep the branch unmerged. Verify the App author,
+unchanged default-branch parent, generated files and stable admission.
+For enrollment, also confirm the promoted release, activate the receipt,
+fence the legacy writer, settle outstanding writes and wait for token drain.
+Only then may a maintainer manually open a PR from that verified branch.
+If the parent or generated files have changed, stop for manual reconciliation.
+Enrollment uses one create-only branch per installation and repository,
+`review-sensei/setup-v6-<installation>-stable`. A reserved ref without
+a matching proposal logs `held_enrollment_branch_conflict`. Pause setup
+and wait for in-flight deliveries to finish. If the branch backs an open
+proposal, reconcile that PR with its owner. A closed proposal blocks
+redelivery even after the default branch advances. For a verified App-owned
+orphan with no PR, a maintainer can archive the branch under a different
+name, resume setup and redeliver the original signed event. Never move an
+unknown or customer-owned branch. The Worker never replaces an existing ref.
 
-`PUBLIC_WORKFLOW_TAG` is the v5 update channel. During setup the Worker
-resolves the tag through GitHub's public Git ref advertisement before writing
-generated callers; it retains the REST ref lookup as a fallback. This avoids
-GitHub's low anonymous REST quota while preserving the tag-to-commit check.
-The OIDC broker resolves the observed public tag from the OIDC
-`job_workflow_ref` at capability exchange time and requires the runtime workflow
-SHA to match that resolution. During channel migrations the broker accepts both
-`v4` and `v5` while `PUBLIC_WORKFLOW_TAG` remains the write channel for new
-setup output. Moving the tag is therefore an operator-controlled release
-action; protect the tag and publish the reviewed snapshot before moving it. A
-Worker deploy does not create or move the public tag.
+Explicit `V6_WORKFLOW_REF` and `V6_PILOT_WORKFLOW_REF` values use the full
+workflow path followed by `@refs/tags/<tag>` or an exact 40-hex commit pin.
+Branch refs such as `@refs/heads/main` are unsupported. Configure a trusted
+release tag or immutable commit instead. If an explicit runtime pin excludes
+the stable caller, fresh setup still proposes stable as a draft. Align or
+remove the explicit pin before marking the proposal ready. The primary
+setting takes precedence over the pilot setting. No pin value is published.
+
+The App renders `review-sensei-v6.yml@v6-stable` from the bundled caller for
+new installations, including newly added repositories. It reads no
+release tags, public workflow files or remote contracts during setup.
+The broker and coordinator use the verified GitHub Actions OIDC workflow ref
+and SHA for the run. A promoted tag can point to a newer commit while an
+older run finishes. Explicit commit pins and enrollment restrictions still
+apply. See [ADR 0176](../../docs/adr/0176-stable-setup-and-oidc.md).
+
+Before deploying this policy, review the release history for both accepted
+legacy channels. A rerun of an older v4 or v5 job can obtain fresh signed
+claims even if the channel has moved. Identify any revisions no longer
+trusted for fresh exchanges and configure their withdrawal before rollout.
+If the history is incomplete or the retirement decision is pending, hold
+deployment. Repeat this review before retiring a release. Tag movement
+alone never withdraws authority.
+
+To withdraw specific legacy workflow revisions, set the dashboard variable
+`REVOKED_LEGACY_WORKFLOW_SHAS` to comma-separated full 40-hex workflow SHAs.
+Include every signed SHA to withdraw, including tag objects where applicable.
+The legacy broker rejects new exchanges and existing session grants for
+listed revisions. Missing or empty disables this list. Malformed entries
+hold all legacy exchanges and grant checks. This does not revoke previously
+issued GitHub tokens. Account for those tokens separately.
+
+Use `REVOKED_V6_WORKFLOW_SHAS` in the same format for all v6 channels,
+including pilot, qualification and enrolled repositories. The Worker and
+coordinator both enforce it. Withdrawal blocks all requests by that revision,
+including settlement. Drain trusted writers before planned withdrawal.
+For an emergency withdrawal keep the hold in place and reconcile outstanding
+authority separately.
+
+For the optional `V6_NEW_INSTALL_ONBOARDING` policy, leave the top-level
+`tag_object` and `source_sha` intact for existing source receipts. Add
+`stable_release` with its own `tag_object` and `source_sha` to allow new
+enrollments. Drain writers before updating that pair. Stable receipts and v5
+writer fences survive rotation. Missing `stable_release` holds new enrollment
+and enrolled stable runs. A runtime hold also blocks enrolled stable runs.
+Ordinary installations need none of these pins.
+
+Before rotating or removing an enrollment pin, add each affected repository
+to `V6_ROLLBACK_REPOSITORIES` to block new acquisitions. Keep stable admission
+enabled and the original pin in place while existing writers release and
+reconcile. Verify all affected slots are idle before changing the pin, then
+remove those repositories from the rollback list. If the pin changed early,
+hold acquisitions and restore the original authorized pin for settlement.
+Keep the hold if the old release is no longer trusted. A global admission
+hold also stops settlement, so it cannot serve as a drain.
+
+### Planned Worker rollback
+
+Pause setup and enrollment changes. Block new acquisitions for every
+affected repository with `V6_ROLLBACK_REPOSITORIES` and verify the hold.
+Keep the trusted original pins and admission in place until all writers
+have drained, pending writes are reconciled and tokens are revoked or
+expired. Do not proceed if the full affected set or drain cannot be verified.
+Then explicitly set `V6_STABLE_ENABLED=false` in the production environment
+and verify the deployed setting before restoring the Worker. Verify it again
+after redeployment. With `keep_vars: true`, omitting this variable preserves
+the prior dashboard value. Keep admission held until the restored release,
+caller compatibility and both canary results are verified. Reconcile any
+receipt changes before lifting the repository holds.
+
+### Stable caller compatibility
+
+The Worker bundles the caller from signed stable release v0.9.11
+(`59cf44a6f81f4acc7562854a38fc4ac82219684d`). CI checks its original
+digest from that release's setup contract and the rendered stable caller.
+When changing the caller, qualify and promote a compatible release first.
+The read-only promotion preflight checks the pinned caller against the
+signed candidate's inputs, secrets and job permissions. Both preflight and
+the Worker deployment check require the signed commit's setup contract to
+identify the exact published Python pair and match the workflow digest.
+The promotion check also verifies retained caller
+interfaces independently of the current fixture. Record each shipped
+contract in `SHIPPED_CALLERS`, refresh the fixture digests from the
+qualified release and run both suites before deployment. Preserve earlier
+interfaces until their callers have explicitly retired.
 
 After deployment, set the GitHub App webhook URL to:
 
@@ -242,17 +357,20 @@ explicit operator cleanup.
 
 ### Existing installations and setup migrations
 
-Generated files are marked `ReviewSensei setup version: 5`. On a new setup
-delivery, the Worker reads only the three generated paths from the repository's
-default branch, bounded to 128 KiB each. An older ReviewSensei setup (including
-the original unmarked workflow/configuration) causes the existing setup branch
-to be refreshed and a migration PR to be opened. A current setup is a no-op.
-The setup-v5 caller follows `malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml`
-at the configured `PUBLIC_WORKFLOW_TAG` (default `v5`); invalid values or an
-unavailable tag fail closed before any setup write.
-If a known path contains custom content, a malformed marker, or a future setup
-version, the Worker skips it without overwriting the file and reports the
-`skipped_unknown_setup` outcome in its internal result. The retired
+Generated files are marked `ReviewSensei setup version: 5`. The Worker
+inspects the three generated paths at one default-branch commit, bounded
+to 128 KiB each. Ordinary deliveries leave all existing callers unchanged,
+including managed legacy callers with a read-only starter. A current config
+cannot prove that earlier writers have drained. Only verified enrollment
+can propose a caller-only replacement for an exact managed v5 caller. It
+preserves configuration and cleanup workflows. For manual migration, block
+v5 writers, settle pending writes and drain outstanding tokens before
+enabling v6. Existing `@v6` and `@v6-stable` callers keep their channels.
+Before proposing stable, the App checks for open setup-v3, setup-v4 and
+setup-v5 PRs targeting the default branch, even after it advances. Unknown
+callers are skipped without writes.
+
+The retired
 `.github/review-sensei/config.yml` path is not part of the managed set: the
 Worker reads it once, only when it is about to open a setup pull request, to
 translate recognized operator settings into the generated `.reviewsensei.yml`
@@ -262,26 +380,39 @@ workflow is what retires it.
 
 The legacy catalog contains the union of byte-exact released pre-marker and
 setup-v2 Worker/Python artifacts. Current-v3 recognition is byte-exact for any
-valid public workflow SHA so v3 clients can migrate. Current-v5 recognition is
-byte-exact for the configured tag; a caller that follows another valid tag is
-managed stale content and is migrated. Edited or inconsistent content remains
-unknown. Migration uses a create-only branch named
-`review-sensei/setup-v5-<base12>-<tag>`. An existing branch is reusable only
-when its parent is the named base SHA, its author is the ReviewSensei App, its
-exact generated content is current, and its comparison changes generated paths
-only. Any pre-existing or concurrent mismatch returns
-`skipped_branch_conflict`; setup never force-moves a ref.
-The broker accepts the configured write-channel tag (`v5` by default) and,
-during migration, also accepts `v4`. The runtime SHA must match the resolved
-tag, so a stale caller must merge its tag-following migration PR before it can
-obtain a new cloud capability.
+valid public workflow SHA so v3 clients can migrate. The Worker recognizes exact released
+legacy callers. A caller with a custom runner needs manual migration.
+Pause setup and wait for pending deliveries to finish before switching
+enrollment modes. Both modes respect closed proposals across the ordinary,
+source enrollment and stable enrollment heads for the same installation.
 
-Deploying the Worker does not replay old webhook deliveries. After deployment,
-trigger a fresh `installation.new_permissions_accepted` delivery by accepting
-the App permission update, or remove and re-add the repository to the App. The
-resulting migration PR is the only repository write; merge it after review.
-No uninstall or manual deletion is required, and repository learnings and
-existing variable/secret values are preserved.
+Setup checks up to five pages of 100 open PRs targeting the default branch.
+If `skipped_open_pull_requests_incomplete` persists, pause setup and check
+the full proposal history with a maintainer. Reconcile prior proposals
+and confirm there is no existing caller or outstanding writer before using
+[manual stable setup](../../docs/installation.md#manual-setup-for-a-complex-v6-caller).
+Do not bypass verified enrollment for an existing installation.
+
+Ordinary setup and verified stable enrollment share one create-only branch
+per repository and installation, `review-sensei/setup-v6-<installation>-stable`.
+Only the delivery that creates this ref may open a PR, preventing overlapping
+deliveries across a mode switch from opening two proposals. An existing
+matching branch without a proposal logs `held_setup_branch_conflict` (or
+`held_enrollment_branch_conflict` in receipt mode). A mismatch returns
+`skipped_branch_conflict`. Reconcile open proposals with their owners and
+respect closed proposals. For an orphan, follow the same pause, verification
+and archive steps as for enrollment before redelivery. Never move an
+unknown branch or retry while another delivery is still active.
+The legacy broker accepts its configured tag and migration channels `v4`
+and `v5` only on the canonical reusable workflow path.
+
+Deployment does not replay old deliveries. Ordinary setup can retry a
+fresh install on permission acceptance or repository addition. In receipt
+mode, grant the required permissions and redeliver the original signed
+installation event with the authenticated selection. Only that selection
+can propose setup. Enrolled proposals always open in draft. Verify the
+promoted release matches the enrollment pin and complete the writer
+cutover before marking the PR ready.
 
 ### Setup-v5 execution and broker boundary
 
@@ -303,9 +434,8 @@ retrieves, logs, persists, or reveals any of those values.
 
 The isolated `POST /github/token` route accepts a bounded OIDC exchange for
 `review_publish`, `review_status`, `inline_reply`, `issue_reply`, or
-`learning_write`. It
-resolves the configured workflow tag, verifies its tag ref and runtime SHA,
-and checks repository identity; it rejects
+`learning_write`. It checks the signed workflow identity against the allowed
+refs and binds the run attestation to both ref and SHA. It rejects
 forks and unsupported runner environments/events, resolves the installation server-side,
 and refuses an OIDC `iat` older than five minutes. There is no replay set
 and no worker rate counter. Public JWKS reads are cached for five minutes with
@@ -315,8 +445,8 @@ operation record already exists; otherwise it is `enrolled`. A session grant
 is an HMAC over the scope, attestation digest, audience, run id hash, and
 expiry, with a 10-minute TTL. The Worker does not record one-use; the
 repository records the consumed grant digest. The route is no-store and has no
-CORS contract. `PUBLIC_WORKFLOW_TAG` is the only workflow-channel Worker
-variable and must be set before deployment.
+CORS contract. Grant verification authenticates the original scope and run
+identity locally, without contacting GitHub for the current tag target.
 
 For a failed exchange, stream the Worker logs while reproducing the workflow:
 

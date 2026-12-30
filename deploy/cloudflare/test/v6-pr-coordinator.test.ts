@@ -1,5 +1,5 @@
 import {
-  generateOnboardingReceipt, readV6Onboarding, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
+  generateOnboardingReceipt, readV6Onboarding, requireV6Admission, v6OnboardingFencesV5, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
 } from "../src/v6-onboarding";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -15,7 +15,6 @@ import {
   type LivePullRequestReview,
   type LivePullRequestReviewComment,
   type PullRequestBinding,
-  type PublicWorkflowRuntimeShas,
   type RevocationResult,
   type WorkflowRunAttemptInfo,
 } from "../src/github-api";
@@ -141,10 +140,6 @@ class FakeV6Provider implements V6ProviderAdapter {
   };
 
   claimsByToken = new Map<string, OidcClaims>();
-  runtimeShas: PublicWorkflowRuntimeShas = {
-    commitSha: WORKFLOW_SHA,
-    refSha: WORKFLOW_SHA,
-  };
   installationId: number | null = 67890;
   repoInfo: { id: number; fork: boolean; default_branch?: string } | null = { id: 987654321, fork: false, default_branch: "main" };
   prBindings = new Map<number, PullRequestBinding | null>();
@@ -199,10 +194,6 @@ class FakeV6Provider implements V6ProviderAdapter {
       throw new Error("oidc_signature_invalid");
     }
     return found;
-  }
-
-  async workflowRuntimeShas(): Promise<PublicWorkflowRuntimeShas> {
-    return this.runtimeShas;
   }
 
   async appBotLogin(): Promise<string> {
@@ -3296,13 +3287,81 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     }
   });
 
+  it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"])("continues to reject branch refs in %s", async key => {
+    const ref = WORKFLOW_REF.split("@")[0] + "@refs/heads/main";
+    const { engine, env, provider } = createHarness({ V6_PILOT_WORKFLOW_REF: undefined, [key]: ref });
+    const oidc_token = provider.registerOidc("branch", makeClaims({ job_workflow_ref: ref }));
+    expect((await engine.handleStatus(env, { oidc_token, pull_request: 42 })).status).toBe(403);
+    expect(provider.calls.mints).toBe(0);
+  });
+
+  it("keeps explicit workflow commit pins exact even when a signed SHA has valid syntax", async () => {
+    const ref = WORKFLOW_REF.split("@")[0] + "@" + WORKFLOW_SHA;
+    const { engine, env, provider } = createHarness({ V6_PILOT_WORKFLOW_REF: ref });
+    for (const [sha, status] of [["d".repeat(40), 403], [WORKFLOW_SHA, 200]] as const) {
+      const oidc_token = provider.registerOidc(sha, makeClaims({ job_workflow_ref: ref, job_workflow_sha: sha }));
+      const result = await engine.handleStatus(env, { oidc_token, pull_request: 42 });
+      expect(result.status).toBe(status);
+    }
+  });
+
+  it.each(["v6", "v6-stable"])("keeps an in-flight %s lease usable after a promotion", async tag => {
+    const { engine, env, provider } = createHarness({
+      V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
+      V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true",
+    });
+    const claims = makeClaims({
+      job_workflow_ref: WORKFLOW_REF.replace("v6-pilot", tag),
+      job_workflow_sha: "7".repeat(40),
+    });
+    const oidc_token = provider.registerOidc("original", claims);
+    const acquired = await engine.handleAcquire(env, {
+      oidc_token, pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+    });
+    expect(acquired.status).toBe(200);
+    // Another run can already be using a different commit at this exact ref.
+    const successor = provider.registerOidc("new", { ...claims, run_id: "50000", job_workflow_sha: "8".repeat(40) });
+    expect((await engine.handleStatus(env, { oidc_token: successor, pull_request: 42 })).status).toBe(200);
+    const { slot_key, generation, lease_epoch, reservation_id } = acquired.body;
+    const release = await engine.handleRelease(env, { oidc_token, slot_key, generation, lease_epoch, reservation_id });
+    expect(release.status).toBe(200);
+  });
+
+  it.each(["v6", "v6-stable"])("blocks a withdrawn %s SHA and admits a healthy revision", async tag => {
+    const { engine, env, provider } = createHarness({
+      V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
+      V6_WORKFLOW_TAG: "v6", V6_STABLE_ENABLED: "true", REVOKED_V6_WORKFLOW_SHAS: WORKFLOW_SHA.toUpperCase(),
+    });
+    const claims = makeClaims({ job_workflow_ref: WORKFLOW_REF.replace("v6-pilot", tag) });
+    const request = {
+      oidc_token: provider.registerOidc("withdrawn", claims),
+      pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+    };
+    expect((await engine.handleAcquire(env, request)).status).toBe(403);
+    expect(provider.calls.mints).toBe(0);
+    const oidc_token = provider.registerOidc("healthy", { ...claims, run_id: "50000", job_workflow_sha: "8".repeat(40) });
+    expect((await engine.handleAcquire(env, { ...request, oidc_token })).status).toBe(200);
+  });
+
+  it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"])("applies the stable hold to %s", async key => {
+    const stable = WORKFLOW_REF.replace("v6-pilot", "v6-stable");
+    const { env, engine, provider } = createHarness({
+      V6_PILOT_WORKFLOW_REF: undefined, [key]: stable, V6_STABLE_QUALIFICATION_ENABLED: "true",
+    });
+    const oidc_token = provider.registerOidc("explicit", makeClaims({ job_workflow_ref: stable }));
+    for (const V6_STABLE_ENABLED of [undefined, "false", "true"]) {
+      const result = await engine.handleStatus({ ...env, V6_STABLE_ENABLED }, { oidc_token, pull_request: 42 });
+      expect(result.status).toBe(V6_STABLE_ENABLED === "true" ? 200 : 403);
+    }
+  });
+
   it("admits the promoted stable smoke test only for the exact canary PR before general activation", async () => {
     const repository = V6_STABLE_CANARY_REPOSITORY;
     const refSha = "e".repeat(40);
     const caller = `${repository}/.github/workflows/review-sensei-review.yml@refs/pull/42/merge`;
     const stable = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable";
     const acquire = async (
-      changes: Partial<OidcClaims> = {}, settings: Partial<WorkerEnv> = {}, tagObject = refSha,
+      changes: Partial<OidcClaims> = {}, settings: Partial<WorkerEnv> = {},
     ) => {
       const { engine, env, provider } = createHarness({
         V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
@@ -3317,7 +3376,6 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
         head_sha: HEAD_SHA_1, base_repo_id: claims.repository_id, state: "open",
         head_repo_id: claims.repository_id, is_fork_pr: false,
       });
-      provider.runtimeShas = { commitSha: WORKFLOW_SHA, refSha: tagObject };
       const result = await engine.handleAcquire(env, {
         oidc_token: provider.registerOidc("canary", claims),
         pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
@@ -3336,7 +3394,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     };
     expect(await acquire()).toBe(200);
     expect(await acquire({ job_workflow_sha: WORKFLOW_SHA })).toBe(200);
-    expect(await acquire({ job_workflow_sha: WORKFLOW_SHA }, {}, WORKFLOW_SHA)).toBe(403);
+    expect(await acquire({ job_workflow_sha: "f".repeat(40) })).toBe(200);
     for (const flag of [undefined, "false", "TRUE", "1"]) {
       expect(await acquire({}, { V6_STABLE_QUALIFICATION_ENABLED: flag })).toBe(403);
     }
@@ -3354,21 +3412,17 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       { workflow_ref: caller.replace("review-sensei-review", "other") },
       { ref: "refs/pull/43/merge", workflow_ref: caller.replace("/42/", "/43/") },
       { job_workflow_ref: stable.replace("refs/tags/", "refs/heads/") },
-      { job_workflow_sha: "f".repeat(40) },
+      { job_workflow_sha: "invalid" },
     ]) expect(await acquire(changes)).toBe(403);
   });
 
-  it("accepts review-sensei-v6-pilot.yml@refs/tags/<tag> under V6_PILOT_WORKFLOW_TAG when runtime SHA matches", async () => {
+  it("accepts review-sensei-v6-pilot.yml@refs/tags/<tag> under V6_PILOT_WORKFLOW_TAG from verified claims", async () => {
     const tag = "v6-pilot-rc1";
     const pilotWorkflowRef = `malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@refs/tags/${tag}`;
     const { env, engine, provider } = createHarness({
       V6_PILOT_WORKFLOW_REF: undefined,
       V6_PILOT_WORKFLOW_TAG: tag,
     });
-    provider.runtimeShas = {
-      commitSha: WORKFLOW_SHA,
-      refSha: WORKFLOW_SHA,
-    };
     provider.registerOidc(
       "oidc-pilot-tag",
       makeClaims({
@@ -3388,14 +3442,14 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(acq.status).toBe(200);
     expect(acq.body.state).toBe("ACTIVE");
 
-    // Mismatched runtime SHA must still be rejected.
+    // Malformed workflow identity must still be rejected.
     provider.registerOidc(
       "oidc-pilot-bad-sha",
       makeClaims({
         run_id: "20002",
         run_attempt: "1",
         job_workflow_ref: pilotWorkflowRef,
-        job_workflow_sha: "f".repeat(40),
+        job_workflow_sha: "malformed",
       }),
     );
     const badSha = await engine.handleStatus(env, {
@@ -3494,7 +3548,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
         repository: NON_PILOT_REPO,
         repository_owner: "acme",
         job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
-        job_workflow_sha: "f".repeat(40),
+        job_workflow_sha: "malformed",
       }),
     );
     expect(
@@ -3632,6 +3686,107 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
   });
 
 
+  it("keeps legacy receipts valid when stable enrollment pins a different release", async () => {
+    const { env } = createHarness({ V6_STABLE_ENABLED: "true" });
+    const source = { installationId: 12, repositoryId: 101, repository: "acme/source" };
+    const stable = { installationId: 34, repositoryId: 102, repository: "acme/stable" };
+    const policy = {
+      app_id: 12345, start_at: "2026-11-01T00:00:00Z",
+      tag_object: "e".repeat(40), source_sha: WORKFLOW_SHA, activations: [],
+    };
+    const stable_release = { tag_object: "9".repeat(40), source_sha: "8".repeat(40) };
+    // Generated with aeb8213c4's receipt implementation and SIGNING_KEY.
+    const original = "ELSW_lIctdr2vgRqbdw-y2MrE1XRmSp_cf4vBF2FFqc";
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...policy, stable_release });
+    const added = await generateOnboardingReceipt(env, readV6Onboarding(env)!, stable, "v6-stable");
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({
+      ...policy, stable_release,
+      activations: [source, stable].map(({ installationId, repositoryId, repository }, i) => ({
+        installation_id: installationId, repository_id: repositoryId, repository,
+        receipt: [original, added][i], fenced_at: "2026-11-02T00:00:00Z",
+      })),
+    });
+    for (const [identity, tag, pin, other] of [
+      [source, "v6", policy, stable_release],
+      [stable, "v6-stable", stable_release, policy],
+    ] as const) {
+      const claims = makeClaims({
+        repository: identity.repository, repository_id: identity.repositoryId,
+        workflow_ref: identity.repository + "/.github/workflows/review-sensei-review.yml@refs/pull/42/merge",
+        job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/" + tag,
+        job_workflow_sha: pin.source_sha,
+      });
+      const now = Date.parse("2026-11-02T02:00:00Z");
+      await expect(v6OnboardingFencesV5(env, identity.repositoryId)).resolves.toBe(true);
+      await expect(requireV6Admission(env, claims, now)).resolves.toMatchObject({ installationId: identity.installationId });
+      await expect(requireV6Admission(env, { ...claims, job_workflow_sha: other.source_sha }, now))
+        .rejects.toThrow("v6_lease_unauthorized_tuple");
+      if (tag === "v6-stable") {
+        const rotated = { tag_object: "5".repeat(40), source_sha: "6".repeat(40) };
+        const config = JSON.parse(env.V6_NEW_INSTALL_ONBOARDING!);
+        env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...config, stable_release: rotated });
+        await expect(v6OnboardingFencesV5(env, identity.repositoryId)).resolves.toBe(true);
+        await expect(requireV6Admission(env, claims, now)).rejects.toThrow("v6_lease_unauthorized_tuple");
+        await expect(requireV6Admission(env, { ...claims, job_workflow_sha: rotated.source_sha }, now))
+          .resolves.toMatchObject({ installationId: identity.installationId });
+        delete config.stable_release;
+        env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(config);
+        await expect(v6OnboardingFencesV5(env, identity.repositoryId)).resolves.toBe(true);
+        await expect(requireV6Admission(env, claims, now)).rejects.toThrow("v6_lease_unauthorized_tuple");
+      }
+    }
+  });
+
+  it("drains an enrolled writer before rotating the stable release and admits only the promoted SHA", async () => {
+    const { env, engine, provider, clock, store } = createHarness({
+      V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined, V6_STABLE_ENABLED: "true",
+    });
+    const identity = { installationId: 67890, repositoryId: 987654321, repository: PILOT_REPO };
+    const policy = {
+      app_id: 12345, start_at: "2026-11-01T00:00:00Z", tag_object: "e".repeat(40), source_sha: WORKFLOW_SHA,
+      stable_release: { tag_object: "9".repeat(40), source_sha: "8".repeat(40) },
+    };
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...policy, activations: [] });
+    const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity, "v6-stable");
+    const activations = [{
+      installation_id: identity.installationId, repository_id: identity.repositoryId,
+      repository: identity.repository, receipt, fenced_at: "2026-11-02T00:00:00Z",
+    }];
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...policy, activations });
+    clock.now = Date.parse("2026-11-02T01:02:00Z");
+    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, created_at: "2026-11-02T01:00:01Z" });
+    const claims = makeClaims({
+      workflow_ref: PILOT_REPO + "/.github/workflows/review-sensei-review.yml@refs/pull/42/merge",
+      job_workflow_ref: WORKFLOW_REF.replace("v6-pilot", "v6-stable"),
+      job_workflow_sha: policy.stable_release.source_sha,
+    });
+    const oidc_token = provider.registerOidc("enrolled", claims);
+    const request = { oidc_token, pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"] };
+    const acquired = await engine.handleAcquire(env, request);
+    expect(acquired.status).toBe(200);
+    const { slot_key, generation, lease_epoch, reservation_id } = acquired.body;
+    const drain = { ...env, V6_ROLLBACK_REPOSITORIES: PILOT_REPO };
+    expect((await engine.handleAcquire(drain, request)).status).toBe(403);
+    const release = { oidc_token, slot_key, generation, lease_epoch, reservation_id };
+    const stable_release = { tag_object: "6".repeat(40), source_sha: "7".repeat(40) };
+    const rotated = { ...env, V6_NEW_INSTALL_ONBOARDING: JSON.stringify({ ...policy, stable_release, activations }) };
+    // Premature rotation fails closed. Restore the original pin under the
+    // acquisition hold to settle the exact reservation before promotion.
+    expect((await engine.handleRelease(rotated, release)).status).toBe(403);
+    expect((await engine.handleRelease(drain, release)).status).toBe(200);
+    const settled = await engine.handleCompleteReconcile(drain, {
+      oidc_token, slot_key, generation, reconciliation_outcome: "clean_receipts",
+      reconciliation_evidence: { old_generation: generation, intent_resolutions: [] },
+    });
+    expect(settled.status).toBe(200);
+    expect((await store.getSlot(String(slot_key)))?.state).toBe("IDLE");
+    expect((await engine.handleAcquire(rotated, request)).status).toBe(403);
+    const successor = provider.registerOidc("promoted", {
+      ...claims, run_id: "50000", job_workflow_sha: stable_release.source_sha,
+    });
+    expect((await engine.handleAcquire(rotated, { ...request, oidc_token: successor })).status).toBe(200);
+  });
+
   it("independently requires the activated enrollment, installation, and exact signed v6 ref", async () => {
     const { env, clock, engine, provider } = createHarness({
       V6_PILOT_REPOSITORIES: undefined,
@@ -3646,7 +3801,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     };
     const identity = { installationId: 67890, repositoryId: 987654321, repository: PILOT_REPO };
     env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(approvedConfiguration);
-    const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity);
+    const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity, "v6");
     env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({
       ...approvedConfiguration,
       activations: [{
@@ -3662,10 +3817,12 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const request = {
       oidc_token: "onboarded-workflow", pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
     };
-    // Same peeled commit with a different object is a different release identity.
-    provider.runtimeShas = { commitSha: WORKFLOW_SHA, refSha: "d".repeat(40) };
-    expect((await engine.handleAcquire(env, request)).status).toBe(403);
-    provider.runtimeShas.refSha = "e".repeat(40);
+    provider.registerOidc("wrong-enrollment-sha", makeClaims({
+      workflow_ref: PILOT_REPO + "/.github/workflows/review-sensei-review.yml@refs/pull/42/merge",
+      job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
+      job_workflow_sha: "d".repeat(40),
+    }));
+    expect((await engine.handleAcquire(env, { ...request, oidc_token: "wrong-enrollment-sha" })).status).toBe(403);
     provider.installationId = 67891;
     expect((await engine.handleAcquire(env, request)).status).toBe(403);
     provider.installationId = 67890;
@@ -6944,7 +7101,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       };
       const identity = { installationId: 67890, repositoryId: 987654321, repository: PILOT_REPO };
       env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(approvedConfiguration);
-      const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity);
+      const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity, "v6");
       env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({
         ...approvedConfiguration,
         activations: [
@@ -6958,7 +7115,6 @@ describe("v6 resumable Gate 2 reconciliation", () => {
         ],
       });
       clock.now = Date.parse("2026-11-02T01:02:00Z");
-      provider.runtimeShas = { commitSha: WORKFLOW_SHA, refSha: "e".repeat(40) };
       provider.prBindings.set(42, {
         ...provider.prBindings.get(42)!,
         created_at: "2026-11-02T01:00:01Z",

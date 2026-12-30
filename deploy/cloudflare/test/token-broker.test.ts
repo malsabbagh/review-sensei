@@ -106,7 +106,6 @@ describe("current token broker authorization", () => {
   it.each([
     ["wrong workflow", { job_workflow_ref: "attacker/repo/.github/workflows/review-sensei-run.yml@refs/tags/v5" }, "broker_workflow_rejected"],
     ["unqualified workflow ref", { job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@v5" }, "broker_workflow_rejected"],
-    ["wrong runtime", { job_workflow_sha: "c".repeat(40) }, "broker_workflow_rejected"],
     ["wrong runner", { runner_environment: "private-cloud" }, "broker_runner_rejected"],
     ["wrong event", { event_name: "push" }, "broker_event_rejected"],
     ["wrong owner", { repository_owner: "attacker" }, "broker_repository_rejected"],
@@ -116,13 +115,17 @@ describe("current token broker authorization", () => {
     await expect(broker.exchange({ oidc_token: "signed", session_attestation: request("review", {}, identity) })).rejects.toThrow(error);
     expect(github.capabilityToken).not.toHaveBeenCalled();
   });
-  it("accepts an annotated tag object only while it matches resolved runtime", async () => {
-    const identity = claims({ job_workflow_sha: TAG_OBJECT_SHA }); oidc.verify.mockResolvedValue(identity);
+  it("binds the signed SHA to the run without looking up the current tag", async () => {
+    const identity = claims({ job_workflow_sha: TAG_OBJECT_SHA });
+    oidc.verify.mockResolvedValue(identity);
     const { broker, github } = harness();
-    github.publicWorkflowRuntimeShas.mockResolvedValue({ commitSha: SHA, refSha: TAG_OBJECT_SHA });
-    await expect(broker.exchange({ oidc_token: "signed", session_attestation: request("review", {}, identity) })).resolves.toMatchObject({ capability: "review_publish" });
-    github.publicWorkflowRuntimeShas.mockResolvedValue({ commitSha: "c".repeat(40), refSha: "d".repeat(40) });
-    await expect(broker.exchange({ oidc_token: "signed", session_attestation: request("review", {}, identity) })).rejects.toThrow("broker_workflow_rejected");
+    github.publicWorkflowRuntimeShas.mockRejectedValue(new Error("offline"));
+    await expect(broker.exchange({ oidc_token: "signed", session_attestation: request("review", {}, identity) }))
+      .resolves.toMatchObject({ capability: "review_publish" });
+    await expect(broker.exchange({ oidc_token: "signed", session_attestation: request("review", { job_workflow_sha: SHA }, identity) }))
+      .rejects.toThrow("broker_session_attestation_invalid");
+    expect(github.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
+    expect(github.capabilityToken).toHaveBeenCalledTimes(1);
   });
   it("rejects public tags outside the configured migration window before installation lookup", async () => {
     const identity = claims({ job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-run.yml@refs/tags/v3" });
@@ -199,10 +202,36 @@ describe("current token broker authorization", () => {
     const first = await broker.exchange(sessionBody());
     for (let index = 0; index < 11; index++) expect(await broker.verifySessionGrant(first.session_grant, first.session_attestation)).toEqual(first.session_attestation);
   });
-  it("revalidates current runtime on grant verification and preserves opaque grant secrecy", async () => {
-    const { broker, github } = harness(); const result = await broker.exchange(sessionBody());
-    github.publicWorkflowRuntimeShas.mockResolvedValue({ commitSha: "c".repeat(40), refSha: "c".repeat(40) });
-    await expect(broker.verifySessionGrant(result.session_grant, result.session_attestation)).rejects.toThrow("broker_workflow_rejected");
+  it.each(["v4", "v5"])("withdraws only named %s workflow SHAs for exchanges and existing grants", async tag => {
+    const { broker, github, env } = harness();
+    const identity = claims({ job_workflow_ref: WORKFLOW.replace("/v5", "/" + tag) });
+    oidc.verify.mockResolvedValue(identity);
+    const body = sessionBody(request("review", {}, identity));
+    const result = await broker.exchange(body);
+    env.REVOKED_LEGACY_WORKFLOW_SHAS = "d".repeat(40) + ", " + SHA.toUpperCase();
+    github.installationFor.mockClear();
+    await expect(broker.exchange(body)).rejects.toThrow("broker_workflow_rejected");
+    await expect(broker.verifySessionGrant(result.session_grant, result.session_attestation))
+      .rejects.toThrow("broker_workflow_rejected");
+    expect(github.installationFor).not.toHaveBeenCalled();
+    env.REVOKED_LEGACY_WORKFLOW_SHAS = "malformed";
+    await expect(broker.exchange(body)).rejects.toThrow("configuration_unavailable");
+    await expect(broker.verifySessionGrant(result.session_grant, result.session_attestation))
+      .rejects.toThrow("configuration_unavailable");
+    env.REVOKED_LEGACY_WORKFLOW_SHAS = TAG_OBJECT_SHA;
+    await expect(broker.verifySessionGrant(result.session_grant, result.session_attestation)).resolves.toEqual(result.session_attestation);
+    await expect(broker.exchange(body)).resolves.toMatchObject({ capability: "review_session" });
+    expect(github.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
+  });
+
+  it("keeps an authenticated grant valid across promotion and rejects a substituted SHA", async () => {
+    const { broker, github } = harness();
+    const result = await broker.exchange(sessionBody());
+    github.publicWorkflowRuntimeShas.mockRejectedValue(new Error("offline"));
+    await expect(broker.verifySessionGrant(result.session_grant, result.session_attestation)).resolves.toEqual(result.session_attestation);
+    await expect(broker.verifySessionGrant(result.session_grant, { ...result.session_attestation, job_workflow_sha: "c".repeat(40) }))
+      .rejects.toThrow("broker_session_grant_invalid");
+    expect(github.publicWorkflowRuntimeShas).not.toHaveBeenCalled();
   });
 });
 

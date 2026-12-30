@@ -1,10 +1,6 @@
 /**
- * Generated customer setup-v5 files.
- *
- * The Worker receives the public reusable-workflow git tag as the update
- * channel and validates that it resolves before generating these files. The
- * customer-owned OLLAMA_API_KEY is referenced by name in the caller and passed
- * to the workflow; this module never handles its value.
+ * Render the bundled App caller locally. Older templates remain available
+ * for byte-exact migration checks. Credentials are referenced by name only.
  */
 
 import v6NewInstallCaller from "../fixtures/v6-new-install-caller.yml";
@@ -2038,10 +2034,11 @@ export function buildV6NewInstallSetupFiles(
   installationId: number,
   repositoryId: number,
 ): readonly [SetupFile, ...SetupFile[]] {
+  const [stable, ...files] = buildV6SetupFiles("v6-stable");
   const caller = "# ReviewSensei v6 installation ID: " + installationId +
     "\n# ReviewSensei v6 repository ID: " + repositoryId +
-    "\n# ReviewSensei v6 enrollment receipt: " + receipt + "\n" + v6NewInstallCaller;
-  return currentSetupFiles(caller, "v6");
+    "\n# ReviewSensei v6 enrollment receipt: " + receipt + "\n" + stable.content;
+  return [{ ...stable, content: caller }, ...files];
 }
 
 export function buildV6SetupFiles(
