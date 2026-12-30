@@ -358,12 +358,14 @@ The legacy catalog contains the union of byte-exact released pre-marker and
 setup-v2 Worker/Python artifacts. Current-v3 recognition is byte-exact for any
 valid public workflow SHA so v3 clients can migrate. The Worker recognizes exact released
 legacy callers. A caller with a custom runner needs manual migration.
-Migration uses a create-only branch named
-`review-sensei/setup-v5-<base12>-<tag>`. An existing branch is reusable only
-when its parent is the named base SHA, its author is the ReviewSensei App, its
+Ordinary setup uses one create-only branch per repository and installation,
+`review-sensei/setup-v5-install-<installation>-v6-stable`. It is reusable
+only when its parent is the observed base, its author is the App, its
 exact generated content is current, and its comparison changes generated paths
 only. Any pre-existing or concurrent mismatch returns
-`skipped_branch_conflict`; setup never force-moves a ref.
+`skipped_branch_conflict`; setup never force-moves a ref. Reconcile an open proposal
+with its owner. For an orphaned branch on an older base, follow the same
+pause, verification and archive steps as for enrollment before redelivery.
 The legacy broker accepts its configured tag and migration channels `v4`
 and `v5` only on the canonical reusable workflow path.
 

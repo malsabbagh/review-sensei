@@ -690,6 +690,13 @@ Before restoring a previous stable target, verify its recorded signed
 commit and published pair. Run the following from the current trusted
 checkout with the full prior commit in ROLLBACK_SOURCE. Use the current
 shipped caller inventory, including callers installed after that release.
+This command checks only the bundled caller and the interfaces recorded in
+SHIPPED_CALLERS. It cannot discover deployed callers. Before restoration,
+reconcile release records with active installations. Separately verify
+every unlisted or customized caller against the exact rollback workflow,
+including all supplied inputs, secrets and effective permissions. Record
+the inventory and results with the rollback decision. If an installation
+or interface cannot be verified, keep admission held.
 
 ```sh
 python3 -B - "$ROLLBACK_SOURCE" <<'PYTHON'

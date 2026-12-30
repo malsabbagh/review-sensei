@@ -77,13 +77,6 @@ const PUBLIC_WORKFLOW_SHA_REFERENCE =
 const PUBLIC_WORKFLOW_TAG_REFERENCE =
   /malsabbagh\/review-sensei\/\.github\/workflows\/review-sensei-run\.yml@([A-Za-z0-9][A-Za-z0-9._-]{0,127})/g;
 
-function setupBranchPrefix(baseSha: string): string {
-  if (!/^[a-f0-9]{40}$/.test(baseSha)) {
-    throw new GitHubSetupError("Setup branch inputs were invalid");
-  }
-  return `${SETUP_BRANCH_PREFIX}-${baseSha.slice(0, 12)}-`;
-}
-
 export class WebhookPayloadError extends Error {
   constructor(message: string) {
     super(message);
@@ -688,7 +681,8 @@ export class GitHubSetupService {
         repository,
         token.token,
         setupFiles,
-        onboarding === null ? undefined : { policy: onboarding, delivery },
+        delivery,
+        onboarding,
       );
       if (result.status === "held_draft_creation_rejected" || result.status === "held_enrollment_branch_conflict") {
         console.info("github_setup_held", { delivery_id: delivery.deliveryId, reason: result.status });
@@ -750,15 +744,15 @@ export class GitHubSetupService {
     repository: string,
     installationToken: string,
     setupFiles: readonly { path: string; content: string }[],
-    onboarding?: { policy: V6Onboarding; delivery: VerifiedDelivery },
+    delivery: VerifiedDelivery,
+    policy: V6Onboarding | null,
   ): Promise<SetupResult> {
     const { branch: baseBranch, id, fork } = await this.defaultRepository(repository, installationToken);
-    const selection = onboarding?.delivery.onboarding;
+    const selection = delivery.onboarding;
     let installationId: number | undefined;
     let repositoryId: number | undefined;
     let branch: string | undefined;
-    if (onboarding !== undefined) {
-      const { policy, delivery } = onboarding;
+    if (policy !== null) {
       const slug = repository.toLowerCase();
       if (id === undefined || fork === undefined) throw new GitHubSetupError("github_repository_response_invalid");
       const activation = policy.activations.get(id);
@@ -861,8 +855,9 @@ export class GitHubSetupService {
       }
       // A preceding deployment may already have proposed setup against
       // this default branch. Leave the original branch and PR to its owner.
-      const prefix = setupBranchPrefix(baseSha);
-      branch = prefix + V6_STABLE_TAG;
+      // Concurrent ordinary deliveries must contend for the same ref even
+      // when they observed different commits. Parent validation stays exact.
+      branch = SETUP_BRANCH_PREFIX + "-install-" + delivery.installationId + "-" + V6_STABLE_TAG;
       const prior = await this.scanCompetingSetupPullRequests(repository, installationToken, branch, id, baseBranch);
       if (typeof prior === "number") return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
       if (prior !== "none") return { repository, status: "skipped_open_pull_requests_incomplete" };
@@ -1234,15 +1229,16 @@ export class GitHubSetupService {
           // PRs follow their target branch as it advances. Receipt branches
           // encode the installation, so check their actual target as well.
           const receipt = /^review-sensei\/setup-v6-[1-9][0-9]*(?:-stable)?$/.test(item.head.ref);
-          if (!receipt && !/^review-sensei\/setup-v[345]-[a-f0-9]{12}-/.test(item.head.ref)) continue;
+          const ordinary = /^review-sensei\/setup-v5-install-[1-9][0-9]*-v6-stable$/.test(item.head.ref);
+          if (!receipt && !ordinary && !/^review-sensei\/setup-v[345]-[a-f0-9]{12}-/.test(item.head.ref)) continue;
         }
         if (!isObject(item.base) || typeof item.base.ref !== "string" || !item.base.ref) return "incomplete";
         if (item.base.ref !== baseBranch) continue;
         if (repositoryId === undefined || !isObject(item.head.repo) || !positiveInteger(item.head.repo.id)) {
           return "incomplete";
         }
-        if (item.head.repo.id === repositoryId && item.head.ref !== branch) {
-          if (!enrollment) return pullRequestNumber(item) ?? "incomplete";
+        if (item.head.repo.id === repositoryId) {
+          if (!enrollment || item.head.ref === branch) return pullRequestNumber(item) ?? "incomplete";
           return "competing";
         }
       }

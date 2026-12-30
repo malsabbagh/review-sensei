@@ -65,7 +65,16 @@ A tag move alone cannot revoke a previously issued grant or exclude a rerun
 using an earlier workflow revision with fresh signed claims. Keep release tags
 protected. Operators can withdraw individual legacy workflow SHAs from
 exchanges and grant verification with `REVOKED_LEGACY_WORKFLOW_SHAS`.
-Use `REVOKED_V6_WORKFLOW_SHAS` across v6 admission paths. Use the admission hold and existing rollback controls to stop work.
+Use `REVOKED_V6_WORKFLOW_SHAS` across v6 admission paths. A stable
+admission hold blocks ordinary and enrolled stable requests, including
+settlement, but leaves legacy and source exchanges unchanged. For a
+planned rollback, block new acquisitions per repository first. Keep the
+original workflow authorized for release and reconciliation until every
+lease is idle and all pending writes have a confirmed outcome. Neither
+a hold nor SHA withdrawal revokes issued installation tokens. Require
+revocation or expiry evidence before treating writers as stopped. If
+emergency withdrawal blocks settlement, keep the hold and reconcile
+outstanding writes independently.
 A local workflow checksum would couple deployments to releases again.
 Resolving only the chosen tag would still interrupt in-flight runs.
 

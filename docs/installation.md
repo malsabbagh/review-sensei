@@ -946,7 +946,7 @@ recognized as managed stale content, while retained markers do not make edited
 content migratable. The current setup-v5 workflow contains exactly one valid
 tagged reusable-workflow reference; the byte-exact previously released two-job
 v4 caller remains recognizable for manual migration. Ordinary setup branches are
-create-only and bind the base and update channel. Ordinary branch reuse
+create-only and shared across base changes for one installation. Ordinary branch reuse
 requires exact App-author, parent, content and generated-path checks.
 Only the creator of an enrollment ref can open its draft. See the
 [orphan recovery procedure](../deploy/cloudflare/README.md) for interrupted

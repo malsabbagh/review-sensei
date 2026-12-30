@@ -43,7 +43,7 @@ const STABLE_CALLER = readFileSync(new URL("../fixtures/v6-new-install-caller.ym
   .replace("review-sensei-v6.yml@v6\n", "review-sensei-v6.yml@v6-stable\n");
 const TAG = "v5";
 const BASE_SHA = "b".repeat(40);
-const SETUP_BRANCH = `review-sensei/setup-v5-${BASE_SHA.slice(0, 12)}-v6-stable`;
+const SETUP_BRANCH = "review-sensei/setup-v5-install-2468-v6-stable";
 // GitHub keeps reporting the retired variables permission for installations
 // that accepted it before the cutover. Setup neither requests it nor requires
 // it, and a delivery that still carries it parses exactly like one that does
@@ -570,6 +570,34 @@ describe("setup repository reconciliation", () => {
     expect(sharedRace.pullCreates).toBeGreaterThanOrEqual(1);
     const statuses = [left[0]?.status, right[0]?.status].sort();
     expect(statuses).toEqual(["created", "skipped_pull_request_exists"]);
+  });
+
+  it("serializes ordinary proposals when the default branch advances between deliveries", async () => {
+    const fake = new FakeGitHub();
+    const request = fake.request.bind(fake);
+    let advanced = false;
+    fake.request = async (method, path, token, data) => {
+      if (advanced && path.endsWith("/git/ref/heads/main")) {
+        return { status: 200, data: { object: { sha: "e".repeat(40) } } };
+      }
+      if (method === "POST" && path.endsWith("/git/refs") && !advanced) {
+        const response = await request(method, path, token, data);
+        advanced = true;
+        // Model only the winning ref as present. A second base-specific
+        // name would be free and could otherwise open a duplicate PR.
+        expect(await serviceWith(fake).process(delivery({ deliveryId: "next" })))
+          .toMatchObject([{ status: "skipped_branch_conflict" }]);
+        return response;
+      }
+      if (advanced && path.includes("/branches/")) {
+        fake.branchExists = path.endsWith("/branches/" + encodeURIComponent(SETUP_BRANCH));
+      }
+      return request(method, path, token, data);
+    };
+    expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "created" }]);
+    expect(advanced).toBe(true);
+    expect(mutationRequests(fake).filter(r => r.path.endsWith("/git/refs"))).toHaveLength(1);
+    expect(mutationRequests(fake).filter(r => r.path.endsWith("/pulls"))).toHaveLength(1);
   });
 
   it("does not overwrite a branch created during the create-only ref race", async () => {
@@ -1308,7 +1336,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     }
   });
 
-  it.each(["", "-stable"])("enrollment ignores an open proposal against a former default branch (%s)", async suffix => {
+  it.each(["", "-stable"])("enrollment respects the reserved ref on a former default branch (%s)", async suffix => {
     const { runtime, initial } = await verifiedSetup();
     const fake = new FakeGitHub();
     const branch = "review-sensei/setup-v6-2468" + suffix;
@@ -1316,13 +1344,20 @@ describe("v6 onboarding for post-cutover installation events", () => {
     fake.setupHistory = [prior];
     const request = fake.request.bind(fake);
     fake.request = async (method, path, token, data) => {
+      if (path.includes("/branches/")) fake.branchExists = path.endsWith("/branches/" + encodeURIComponent(branch));
       const query = new URL(path, "https://api.github.com").searchParams;
       if (query.get("head") === "acme:" + branch && query.get("state") !== "closed") {
         return { status: 200, data: query.get("base") === "main" ? [] : [prior] };
       }
       return request(method, path, token, data);
     };
-    expect(await new GitHubSetupService(runtime, fake).process(initial)).toMatchObject([{ status: "created" }]);
+    const result = await new GitHubSetupService(runtime, fake).process(initial);
+    if (suffix === "-stable") {
+      expect(result).toMatchObject([{ status: "held_enrollment_branch_conflict" }]);
+      expect(mutationRequests(fake)).toEqual([]);
+      return;
+    }
+    expect(result).toMatchObject([{ status: "created" }]);
     expect(fake.requests.find(r => r.method === "POST" && r.path.endsWith("/pulls"))?.body)
       .toMatchObject({ base: "main", draft: true });
   });
