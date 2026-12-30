@@ -99,8 +99,10 @@ the trusted revision history is incomplete. Before rotating an explicit
 enrollment pin, block new acquisitions with `V6_ROLLBACK_REPOSITORIES` and
 drain all affected leases through reconciliation under the original pin.
 See the [operator procedure](../../deploy/cloudflare/README.md). Verify a new setup PR
-and a review through the stable channel before broad rollout. If necessary,
-hold admission, account for outstanding writers and restore the prior Worker.
+and a review through the stable channel before broad rollout. For a
+[planned Worker rollback](../../deploy/cloudflare/README.md#planned-worker-rollback),
+block new acquisitions, drain existing writers, then explicitly set and
+verify `V6_STABLE_ENABLED=false` before and after restoring the prior Worker.
 Reconcile any new stable receipts before reverting to a version that only
 recognizes legacy receipts. A rollback does not undo setup PRs.
 

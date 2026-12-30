@@ -1075,6 +1075,28 @@ describe("v6 onboarding for post-cutover installation events", () => {
     return { runtime, initial: { ...initial, onboarding }, installationBody };
   }
 
+  it.each([SETUP_BRANCH, "review-sensei/setup-v6-2468-stable", "review-sensei/setup-v6-2468"])(
+    "preserves a closed proposal on %s after switching enrollment mode", async formerHead => {
+      const { runtime, initial } = await verifiedSetup();
+      const fake = new FakeGitHub();
+      const request = fake.request.bind(fake);
+      fake.request = async (method, path, token, data) => {
+        const query = new URL(path, "https://api.github.com").searchParams;
+        if (query.get("state") === "all" && query.get("head") === "acme:" + formerHead) {
+          return { status: 200, data: [{ number: 47, state: "closed", base: { ref: "old-main" } }] };
+        }
+        return request(method, path, token, data);
+      };
+      const enrolling = formerHead === SETUP_BRANCH;
+      const service = new GitHubSetupService(enrolling ? runtime : env(), fake);
+      const event = enrolling ? initial : delivery({ action: "new_permissions_accepted" });
+      expect(await service.process(event)).toMatchObject([
+        { status: "skipped_pull_request_exists", pull_request_number: 47 },
+      ]);
+      expect(mutationRequests(fake)).toEqual([]);
+    },
+  );
+
   it("generates a v6 proposal for a fresh install and a cleaned-up reinstall", async () => {
     for (const installationId of [2468, 2469]) {
       const { runtime, initial } = await verifiedSetup(installationId);

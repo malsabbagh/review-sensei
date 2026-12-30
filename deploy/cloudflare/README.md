@@ -209,6 +209,22 @@ hold acquisitions and restore the original authorized pin for settlement.
 Keep the hold if the old release is no longer trusted. A global admission
 hold also stops settlement, so it cannot serve as a drain.
 
+### Planned Worker rollback
+
+Pause setup and enrollment changes. Block new acquisitions for every
+affected repository with `V6_ROLLBACK_REPOSITORIES` and verify the hold.
+Keep the trusted original pins and admission in place until all writers
+have drained, pending writes are reconciled and tokens are revoked or
+expired. Do not proceed if the full affected set or drain cannot be verified.
+Then explicitly set `V6_STABLE_ENABLED=false` in the production environment
+and verify the deployed setting before restoring the Worker. Verify it again
+after redeployment. With `keep_vars: true`, omitting this variable preserves
+the prior dashboard value. Keep admission held until the restored release,
+caller compatibility and both canary results are verified. Reconcile any
+receipt changes before lifting the repository holds.
+
+### Stable caller compatibility
+
 The Worker bundles the caller from signed stable release v0.9.11
 (`59cf44a6f81f4acc7562854a38fc4ac82219684d`). CI checks its original
 digest from that release's setup contract and the rendered stable caller.
@@ -366,6 +382,10 @@ The legacy catalog contains the union of byte-exact released pre-marker and
 setup-v2 Worker/Python artifacts. Current-v3 recognition is byte-exact for any
 valid public workflow SHA so v3 clients can migrate. The Worker recognizes exact released
 legacy callers. A caller with a custom runner needs manual migration.
+Pause setup and wait for pending deliveries to finish before switching
+enrollment modes. Both modes respect closed proposals across the ordinary,
+source enrollment and stable enrollment heads for the same installation.
+
 Setup checks up to five pages of 100 open PRs targeting the default branch.
 If `skipped_open_pull_requests_incomplete` persists, pause setup and check
 the full proposal history with a maintainer. Reconcile prior proposals

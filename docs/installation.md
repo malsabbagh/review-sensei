@@ -946,9 +946,11 @@ recognized as managed stale content, while retained markers do not make edited
 content migratable. The current setup-v5 workflow contains exactly one valid
 tagged reusable-workflow reference; the byte-exact previously released two-job
 v4 caller remains recognizable for manual migration. Ordinary setup branches are
-create-only and shared across base changes for one installation. Ordinary branch reuse
-requires exact App-author, parent, content and generated-path checks.
-Only the creator of an enrollment ref can open its draft. See the
+create-only and shared across base changes for one installation. Only the delivery that creates
+the ref can open a PR in either ordinary setup or verified enrollment.
+Redelivery recognizes an existing proposal and respects a closed one
+across setup modes. A ref without a proposal requires operator recovery,
+even when the author, parent and generated files all match. See the
 [orphan recovery procedure](../deploy/cloudflare/README.md) for interrupted
 setup. The App never force-moves a ref.
 The Worker never resolves release tags during setup or capability exchange.

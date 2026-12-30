@@ -752,6 +752,20 @@ export class GitHubSetupService {
     let installationId: number | undefined;
     let repositoryId: number | undefined;
     let branch: string | undefined;
+    const legacyBranch = "review-sensei/setup-v6-" + delivery.installationId;
+    const installBranch = legacyBranch + "-stable";
+    const ordinaryBranch = SETUP_BRANCH_PREFIX + "-install-" + delivery.installationId + "-" + V6_STABLE_TAG;
+    // Mode changes must not reset a maintainer's decision on this installation.
+    const proposalHistory = async () => {
+      const heads = policy === null
+        ? [ordinaryBranch, installBranch, legacyBranch]
+        : [installBranch, legacyBranch, ordinaryBranch];
+      for (const head of heads) {
+        const number = await this.earlierInstallationPullRequest(repository, installationToken, head, baseBranch);
+        if (number !== null) return number;
+      }
+      return null;
+    };
     if (policy !== null) {
       const slug = repository.toLowerCase();
       if (id === undefined || fork === undefined) throw new GitHubSetupError("github_repository_response_invalid");
@@ -762,8 +776,6 @@ export class GitHubSetupService {
         selection === undefined || activation.installationId !== delivery.installationId || activation.repository !== slug
       ))) return { repository, status: "skipped_v6_enrollment_required" };
 
-      const legacyBranch = "review-sensei/setup-v6-" + delivery.installationId;
-      const installBranch = legacyBranch + "-stable";
       if (selection !== undefined) {
         // A continuation can list repositories added since the original event.
         // Only stable IDs present in the authenticated initial selection can migrate.
@@ -774,8 +786,7 @@ export class GitHubSetupService {
       }
       // Respect open and closed proposals on either channel. A legacy branch
       // left behind before PR creation can stay untouched during stable setup.
-      const prior = await this.earlierInstallationPullRequest(repository, installationToken, installBranch, baseBranch) ??
-        await this.earlierInstallationPullRequest(repository, installationToken, legacyBranch, baseBranch);
+      const prior = await proposalHistory();
       if (prior !== null) return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
 
       // In receipt mode only the attested installation selection may
@@ -857,8 +868,8 @@ export class GitHubSetupService {
       // this default branch. Leave the original branch and PR to its owner.
       // Concurrent ordinary deliveries must contend for the same ref even
       // when they observed different commits. An existing ref never authorizes a POST.
-      branch = SETUP_BRANCH_PREFIX + "-install-" + delivery.installationId + "-" + V6_STABLE_TAG;
-      const history = await this.earlierInstallationPullRequest(repository, installationToken, branch, baseBranch);
+      branch = ordinaryBranch;
+      const history = await proposalHistory();
       if (history !== null) {
         return { repository, status: "skipped_pull_request_exists", pull_request_number: history };
       }
@@ -883,7 +894,7 @@ export class GitHubSetupService {
       return { repository, status: "skipped_branch_conflict" };
     }
     // Recheck operator decisions after branch reservation as well as before.
-    const existingAfterBranch = await this.earlierInstallationPullRequest(repository, installationToken, branch, baseBranch);
+    const existingAfterBranch = await proposalHistory();
     if (existingAfterBranch !== null) {
       return {
         repository,
