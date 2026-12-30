@@ -670,6 +670,21 @@ SHIPPED_CALLERS = {
     ),
 }
 
+# Public callers can omit every optional argument or supply the entire
+# signed surface. Check both ends so optional fields cannot become required
+# or disappear when they happen to be unused by the Worker fixture.
+_v0911_inputs, _v0911_secrets, _v0911_permissions = SHIPPED_CALLERS["v0.9.11"]
+SHIPPED_CALLERS["v0.9.11-public-minimal"] = (
+    frozenset({"repository", "repository_id", "pull_request_number", "head_sha"}),
+    frozenset(),
+    _v0911_permissions,
+)
+SHIPPED_CALLERS["v0.9.11-public-full"] = (
+    _v0911_inputs | {"operation_id", "effect_kind", "hosted_runner"},
+    _v0911_secrets,
+    _v0911_permissions,
+)
+
 
 def require_compatible_caller(candidate, inputs, secrets, permissions):
     contract = candidate["on"]["workflow_call"]

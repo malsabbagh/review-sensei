@@ -86,6 +86,9 @@ and concurrent workflow revisions on both channels.
 
 ## Rollout and rollback
 
+The first signed stable promotion must precede publication of this Worker,
+including draft-only operation. Draft staging begins after promotion and
+may precede general activation. An absent stable ref holds publication.
 Use the Worker package deployment command to check the bundled caller
 against the current signed stable workflow before publishing the Worker.
 Preserve production bindings and operator holds. Review historical v4 and

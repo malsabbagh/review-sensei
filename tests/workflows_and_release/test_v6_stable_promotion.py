@@ -642,6 +642,29 @@ class StablePromotionTests(unittest.TestCase):
             with patch.object(marshal, "SHIPPED_CALLERS", {}):
                 marshal.verify_worker_contract(path.read_bytes())
 
+    def test_public_stable_callers_keep_optional_inputs_and_secrets(self):
+        import yaml
+
+        for section, key, change in (
+            ("inputs", "operation_id", "remove"),
+            ("inputs", "effect_kind", "remove"),
+            ("inputs", "hosted_runner", "remove"),
+            ("inputs", "hosted_runner", "type"),
+            ("inputs", "event", "require"),
+            ("secrets", "OPENAI_API_KEY", "require"),
+        ):
+            with self.subTest(key=key, change=change):
+                candidate = yaml.load(self.candidate, Loader=yaml.BaseLoader)
+                fields = candidate["on"]["workflow_call"][section]
+                if change == "remove":
+                    del fields[key]
+                elif change == "type":
+                    fields[key]["type"] = "number"
+                else:
+                    fields[key]["required"] = "true"
+                with self.assertRaises(marshal.Hold):
+                    marshal.verify_worker_contract(yaml.safe_dump(candidate).encode())
+
     def test_worker_caller_rejects_changed_input_types_and_secret_contracts(self):
         path = self.temp / marshal.STABLE_CALLEE
         path.parent.mkdir(parents=True)

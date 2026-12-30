@@ -1255,7 +1255,15 @@ Open the clean and required-fix synthetic fixture PRs from the same base. Supply
 both PR and Actions run IDs when dispatching the qualification workflow to get
 `stable-canary-proof.json`. The read-only promotion preflight checks the pinned Worker caller against
 the signed release workflow inputs and secrets. Preserve each shipped
-interface in `SHIPPED_CALLERS` when the Worker fixture changes. The proof
+interface in `SHIPPED_CALLERS` when the Worker fixture changes. Before
+forward promotion compare the candidate's public callable inputs, types,
+secrets and permissions with the current signed stable workflow. Record
+the minimal and full public interfaces for manual and migration callers
+in the protected inventory before shipping changes. The v0.9.11 entries
+cover callers omitting every optional argument and callers supplying all
+of them. Require explicit migration before retiring any entry. Hold
+promotion for unverified differences or unlisted supported callers.
+The proof
 binds the current heads, exact reusable
 workflow commit, identical verified package receipt, and the App's two verdicts.
 After moving the signed stable ref, repeat via `@v6-stable` and validate in

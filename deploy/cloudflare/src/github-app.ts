@@ -925,8 +925,8 @@ export class GitHubSetupService {
     );
     if (response.status === 422) {
       // GitHub rejects a second open PR for the same head/base. Re-read the
-      // open PR list so that concurrent deliveries remain idempotent.
-      const existingAfterCreate = await this.existingPullRequest(
+      // proposal history so that concurrent deliveries remain idempotent.
+      const existingAfterCreate = await this.earlierInstallationPullRequest(
         repository,
         installationToken,
         branch,
@@ -1260,45 +1260,34 @@ export class GitHubSetupService {
     branch: string,
     baseBranch: string,
   ): Promise<number | null> {
-    // A closed proposal records operator intent across default branch changes.
-    // Open proposals must target the current default branch.
-    const query = new URLSearchParams({ head: repository.split("/", 1)[0] + ":" + branch, state: "closed", per_page: "1" });
-    const data = requireSuccessful(await this.request(
-      "GET", `/repos/${repositoryPath(repository)}/pulls?${query.toString()}`, token,
-    ));
-    if (!Array.isArray(data)) throw new GitHubSetupError("github_setup_history_unavailable");
-    if (data.length === 0) return this.existingPullRequest(repository, token, branch, baseBranch);
-    const number = pullRequestNumber(data[0]);
-    if (number === null) throw new GitHubSetupError("github_setup_history_unavailable");
-    return number;
-  }
-
-  private async existingPullRequest(
-    repository: string,
-    token: string,
-    branch: string,
-    baseBranch: string,
-  ): Promise<number | null> {
-    const owner = repository.split("/", 1)[0];
+    // A proposal can close during redelivery. Read both states together so
+    // it cannot disappear between a closed lookup and a later open lookup.
     const query = new URLSearchParams({
-      head: `${owner}:${branch}`,
-      base: baseBranch,
-      state: "open",
+      head: repository.split("/", 1)[0] + ":" + branch, state: "all", per_page: String(OPEN_SETUP_SCAN_PAGE_SIZE),
     });
     const response = await this.request(
-      "GET",
-      `/repos/${repositoryPath(repository)}/pulls?${query.toString()}`,
-      token,
+      "GET", "/repos/" + repositoryPath(repository) + "/pulls?" + query.toString(), token,
     );
     const data = requireSuccessful(response);
-    if (!Array.isArray(data)) {
-      throw new GitHubSetupError("GitHub setup response did not include a pull request list");
-    }
+    if (!Array.isArray(data)) throw new GitHubSetupError("github_setup_history_unavailable");
     for (const item of data) {
-      const number = pullRequestNumber(item);
-      if (number !== null) {
-        return number;
+      if (!isObject(item) || (item.state !== "open" && item.state !== "closed")) {
+        throw new GitHubSetupError("github_setup_history_unavailable");
       }
+      if (item.state === "open") {
+        if (!isObject(item.base) || typeof item.base.ref !== "string" || !item.base.ref) {
+          throw new GitHubSetupError("github_setup_history_unavailable");
+        }
+        if (item.base.ref !== baseBranch) continue;
+      }
+      const number = pullRequestNumber(item);
+      if (number === null) throw new GitHubSetupError("github_setup_history_unavailable");
+      return number;
+    }
+    // A single installation-scoped head should have very few proposals.
+    // Never infer absence from an incomplete history.
+    if (response.hasNextPage || data.length >= OPEN_SETUP_SCAN_PAGE_SIZE) {
+      throw new GitHubSetupError("github_setup_history_unavailable");
     }
     return null;
   }

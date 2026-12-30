@@ -84,6 +84,9 @@ Use Python 3.11+ with PyYAML, the repository development dependencies and
 an authenticated GitHub CLI. The package deploy command reads the workflow
 and contract from GitHub at the signed stable commit, checks compatibility
 and rechecks the release identity. A shallow checkout is sufficient.
+The first signed stable promotion must precede Worker publication, even
+when stable admission is disabled. Draft staging can begin after that
+promotion and before general activation.
 Before deployment, follow the [exclusive release window](../../docs/releasing.md#worker-publication-window).
 The release owner must pause automatic and manual stable promotions and
 drain queued and running promotions. Keep the pause in effect through the

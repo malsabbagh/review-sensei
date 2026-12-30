@@ -202,15 +202,13 @@ class FakeGitHub {
         hasNextPage: this.setupHistoryTruncated,
       };
     }
-    if (method === "GET" && path.includes("state=closed&per_page=1")) {
-      const number = this.earlierInstallationPullRequest;
-      return { status: 200, data: number === null ? [] : [{ number }] };
-    }
-    if (method === "GET" && path.includes("/pulls?")) {
+    if (method === "GET" && path.includes("state=all&per_page=100")) {
+      const closed = this.earlierInstallationPullRequest;
+      if (closed !== null) return { status: 200, data: [{ number: closed, state: "closed" }] };
       const number = this.existingPullRequest ?? this.sharedRace?.pullNumber ?? null;
       return {
         status: 200,
-        data: number === null ? [] : [{ number }],
+        data: number === null ? [] : [{ number, state: "open", base: { ref: "main" } }],
       };
     }
     if (method === "GET" && path.includes("/contents/")) {
@@ -1017,10 +1015,32 @@ describe("setup repository reconciliation", () => {
       expect(await service.process(delivery({ action }))).toMatchObject([
         { status: "skipped_pull_request_exists", pull_request_number: 42 },
       ]);
-      const history = fake.requests.find(r => r.path.includes("state=closed"));
+      const history = fake.requests.find(r => r.path.includes("state=all"));
       expect(new URLSearchParams(history?.path.split("?")[1]).get("head")).toBe("acme:" + draft?.head);
       expect(mutationRequests(fake)).toEqual([]);
     }
+  });
+
+  it("honors a proposal closed during redelivery using a single history snapshot", async () => {
+    const fake = new FakeGitHub();
+    fake.branchExists = true;
+    fake.existingPullRequest = 42;
+    const request = fake.request.bind(fake);
+    fake.request = async (method, path, token, data) => {
+      const result = await request(method, path, token, data);
+      if (path.includes("/pulls?head=")) {
+        fake.existingPullRequest = null;
+        fake.earlierInstallationPullRequest = 42;
+      }
+      return result;
+    };
+    expect(await serviceWith(fake).process(delivery())).toMatchObject([
+      { status: "skipped_pull_request_exists", pull_request_number: 42 },
+    ]);
+    const reads = fake.requests.filter(r => r.path.includes("/pulls?head="));
+    expect(reads).toHaveLength(1);
+    expect(reads[0].path).toContain("state=all");
+    expect(mutationRequests(fake)).toEqual([]);
   });
 
   it("reuses an existing setup pull request after refreshing absent setup", async () => {
@@ -1284,9 +1304,9 @@ describe("v6 onboarding for post-cutover installation events", () => {
     let observedOpen = false;
     fake.request = async (method, path, token, data) => {
       const query = new URL(path, "https://api.github.com").searchParams;
-      if (query.get("head") === "acme:" + branch && query.get("state") === "open" && query.get("base") === "main") {
+      if (query.get("head") === "acme:" + branch && query.get("state") === "all" && !query.has("base")) {
         observedOpen = true;
-        return { status: 200, data: [{ number: 42 }] };
+        return { status: 200, data: [{ number: 42, state: "open", base: { ref: "main" } }] };
       }
       return request(method, path, token, data);
     };
@@ -1324,7 +1344,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       { repository: "acme/widgets", status: "skipped_pull_request_exists", pull_request_number: 42 },
     ]);
     expect(mutationRequests(fake)).toEqual([]);
-    expect(fake.requests[1]?.path).toContain("state=closed");
+    expect(fake.requests[1]?.path).toContain("state=all");
   });
 
   it("retries past a legacy branch without overwriting it and respects prior legacy PRs", async () => {
@@ -1336,7 +1356,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       fake.branchFiles[SETUP_FILE_PATHS[0]] = buildV6SetupFiles("v6")[0].content;
       fake.request = async (method, path, token, data) => {
         fake.branchExists = path.endsWith("/branches/" + encodeURIComponent(legacy));
-        if (path.includes("state=closed")) {
+        if (path.includes("state=all")) {
           fake.earlierInstallationPullRequest = hasPriorPr &&
             new URL(path, "https://api.github.com").searchParams.get("head") === "acme:" + legacy ? 29 : null;
         }
@@ -1410,7 +1430,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     fake.earlierInstallationPullRequest = 42;
     expect(await service.process(initial)).toMatchObject([{ status: "skipped_pull_request_exists", pull_request_number: 42 }]);
     expect(mutationRequests(fake)).toEqual([]);
-    expect(fake.requests.some(r => r.path.includes("setup-v6-2468-stable&state=closed"))).toBe(true);
+    expect(fake.requests.some(r => r.path.includes("setup-v6-2468-stable&state=all"))).toBe(true);
   });
 
   it.each([false, true])("does not acquire enrollment PR ownership from identical bytes, ref collision=%s", async collision => {
