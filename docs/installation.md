@@ -673,9 +673,10 @@ remove the generated files manually. Deploy the updated Worker, then accept a
 pending App permission update or remove and re-add the repository to generate a
 fresh setup delivery. The bootstrap identifies older generated files, including
 a byte-exact managed v3 workflow (including its older SHA pin), and opens a
-migration PR that updates only those files to setup-v5. It also migrates a
-managed v4/v5 caller that follows an older tag. It skips custom or future
-versions for manual review, preserves learnings and repository secrets, and
+migration PR to the stable caller for recognized read-only setups.
+For a customized policy or explicit legacy write setting, use a manual
+cutover. Fence v5 writers, settle pending writes and drain outstanding
+tokens before enabling stable. The App preserves learnings and repository secrets and
 never creates, reads, or rewrites a repository variable.
 
 ## Session state: upgrade, rollback, and in-flight runs

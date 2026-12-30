@@ -223,7 +223,7 @@ setup PR. Add the secret manually when enabling cloud mode.
 
 | Delivery | Reconciliation | Write rule |
 | --- | --- | --- |
-| `installation.created` | Inspect every selected repository, including reinstall | Propose stable for new and managed legacy setups. Preserve current `@v6` and `@v6-stable` callers. |
+| `installation.created` | Inspect every selected repository, including reinstall | Propose stable for new and managed read-only setups. Leave custom write policies for manual cutover. Preserve current `@v6` and `@v6-stable` callers. |
 | `installation.new_permissions_accepted` | Repeat the same selected-repository inspection | Reuse one open setup PR; custom/malformed/future -> zero writes |
 | `installation_repositories.added` | Inspect only added repositories | At most one deterministic stable setup PR per repository |
 | removed/deleted/suspended/unsupported | Do not reconcile setup | No setup write |

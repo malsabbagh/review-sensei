@@ -47,6 +47,7 @@ import {
   buildPinnedV4SetupFiles,
   buildV6NewInstallSetupFiles,
   buildV6SetupFiles,
+  currentConfigFile,
   previousMinimalV5Config,
 } from "./setup-content";
 
@@ -75,11 +76,11 @@ const PUBLIC_WORKFLOW_SHA_REFERENCE =
 const PUBLIC_WORKFLOW_TAG_REFERENCE =
   /malsabbagh\/review-sensei\/\.github\/workflows\/review-sensei-run\.yml@([A-Za-z0-9][A-Za-z0-9._-]{0,127})/g;
 
-function setupBranch(baseSha: string): string {
+function setupBranch(baseSha: string, channel: "v5" | "v6" | typeof V6_STABLE_TAG = V6_STABLE_TAG): string {
   if (!/^[a-f0-9]{40}$/.test(baseSha)) {
     throw new GitHubSetupError("Setup branch inputs were invalid");
   }
-  return `${SETUP_BRANCH_PREFIX}-${baseSha.slice(0, 12)}-${V6_STABLE_TAG}`;
+  return `${SETUP_BRANCH_PREFIX}-${baseSha.slice(0, 12)}-${channel}`;
 }
 
 export class WebhookPayloadError extends Error {
@@ -830,7 +831,14 @@ export class GitHubSetupService {
         return { repository, status: "skipped_unknown_setup" };
       }
       if (!empty) {
-        if (files[CONFIG_PATH] !== null) {
+        const config = files[CONFIG_PATH];
+        if (config !== null) {
+          // Only byte-exact read-only starters are safe to migrate without
+          // a writer fence. Never infer publication policy from arbitrary YAML.
+          if (config !== currentConfigFile("v5") && config !== currentConfigFile("v6") &&
+              config !== previousMinimalV5Config() && !PREVIOUS_FULL_CONFIG_SHA256S.has(await sha256Hex(config))) {
+            return { repository, status: "skipped_v6_enrollment_required" };
+          }
           replaceCaller = true;
           setupFiles =
             files[SETUP_UNINSTALL_WORKFLOW_PATH] === null
@@ -855,7 +863,18 @@ export class GitHubSetupService {
       importLegacySetupConfiguration(legacyConfig, "v6");
     const repositoryFiles = importedConfiguration === null ? setupFiles : setupFiles.map((file) =>
       file.path === CONFIG_PATH ? { ...file, content: importedConfiguration.content } : file);
-    branch ??= setupBranch(baseSha);
+    if (branch === undefined) {
+      if (caller !== null && importedConfiguration?.carried.includes("github.writes")) {
+        return { repository, status: "skipped_v6_enrollment_required" };
+      }
+      // A preceding deployment may have already proposed setup at this
+      // immutable base. Leave the original branch and PR to its owner.
+      for (const channel of ["v5", "v6"] as const) {
+        const prior = await this.existingPullRequest(repository, installationToken, setupBranch(baseSha, channel));
+        if (prior !== null) return { repository, status: "skipped_pull_request_exists", pull_request_number: prior };
+      }
+      branch = setupBranch(baseSha);
+    }
     const branchAlreadyExists = await this.branchExists(
       repository,
       installationToken,

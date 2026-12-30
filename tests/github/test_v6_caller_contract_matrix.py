@@ -1205,6 +1205,16 @@ class V6WorkerCompatibilityAndManagedUpgradeTests(_MatrixTestBase):
             (PACKAGE_FIXTURES / "v6-caller.yml").read_bytes(),
         )
 
+    def test_bundled_caller_matches_independent_stable_release(self):
+        # Signed v6-stable v0.9.11, commit 59cf44a6f81f4acc7562854a38fc4ac82219684d.
+        # Use the caller_sha256 from that release's v6-setup-contract.json,
+        # independent of the rolling caller and contract in this checkout.
+        caller = (WORKER_FIXTURES / "v6-new-install-caller.yml").read_bytes()
+        self.assertEqual(
+            hashlib.sha256(caller).hexdigest(),
+            "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499",
+        )
+
     def test_idempotent_managed_upgrades_across_predecessors_and_receipt_callers(self):
         contract = json.loads(
             (PACKAGE_FIXTURES / "v6-setup-contract.json").read_bytes()

@@ -133,6 +133,7 @@ class FakeGitHub {
   refCollision = false;
   collisionObserved = false;
   existingPullRequest: number | null = null;
+  priorProposals = new Map<string, number>();
   sharedRace: {
     refCreates: number;
     pullCreates: number;
@@ -206,7 +207,10 @@ class FakeGitHub {
       return { status: 200, data: number === null ? [] : [{ number }] };
     }
     if (method === "GET" && path.includes("/pulls?")) {
-      const number = this.existingPullRequest ?? this.sharedRace?.pullNumber ?? null;
+      const head = new URL(path, "https://api.github.com").searchParams.get("head") ?? "";
+      const number = this.priorProposals.get(head) ??
+        (head === "acme:" + SETUP_BRANCH || head.endsWith("-stable")
+          ? this.existingPullRequest ?? this.sharedRace?.pullNumber ?? null : null);
       return {
         status: 200,
         data: number === null ? [] : [{ number }],
@@ -769,6 +773,11 @@ describe("setup repository reconciliation", () => {
       const path = SETUP_FILE_PATHS[index]!;
       files[path] = `${files[path]!}\n# customer note\n`;
       fake.files = files;
+      if (path === CONFIG_PATH) {
+        expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "skipped_v6_enrollment_required" }]);
+        expect(mutationRequests(fake)).toEqual([]);
+        continue;
+      }
       expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "created" }]);
       const tree = mutationRequests(fake).find(r => r.path.endsWith("/git/trees"))?.body?.tree;
       expect(tree).toEqual([expect.objectContaining({ path: SETUP_FILE_PATHS[0], content: STABLE_CALLER })]);
@@ -1046,6 +1055,29 @@ describe("setup repository reconciliation", () => {
       expect(mutationRequests(fake)).toEqual([]);
     }
   });
+
+  it.each(["v5", "v6"])("reuses an open ordinary %s proposal at the same base before any mutation", async tag => {
+    const fake = new FakeGitHub();
+    fake.priorProposals.set("acme:review-sensei/setup-v5-" + BASE_SHA.slice(0, 12) + "-" + tag, 18);
+    expect(await serviceWith(fake).process(delivery())).toMatchObject([
+      { status: "skipped_pull_request_exists", pull_request_number: 18 },
+    ]);
+    expect(mutationRequests(fake)).toEqual([]);
+    fake.priorProposals.clear();
+    fake.priorProposals.set("acme:review-sensei/setup-v5-000000000000-" + tag, 19);
+    expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "created" }]);
+  });
+
+  it.each(["github:\n  writes: true\n", "github: {writes: true}\n", "operator: custom\n", null])(
+    "leaves potential legacy writers for fenced cutover (%s)", async config => {
+      const fake = new FakeGitHub();
+      fake.files[SETUP_FILE_PATHS[0]] = buildSetupFiles("v5")[0].content;
+      fake.files[CONFIG_PATH] = config;
+      fake.files[LEGACY_CONFIG_PATH] = "github_writes: true\n";
+      expect(await serviceWith(fake).process(delivery())).toMatchObject([{ status: "skipped_v6_enrollment_required" }]);
+      expect(mutationRequests(fake)).toEqual([]);
+    },
+  );
 
   it("reuses an existing setup pull request after refreshing absent setup", async () => {
     const fake = new FakeGitHub();
@@ -1629,10 +1661,14 @@ describe("v6 onboarding for post-cutover installation events", () => {
       const policy = readFileSync(new URL("../../../tests/fixtures/setup-v6/operator-policy.yml", import.meta.url), "utf8");
       fake.files[CONFIG_PATH] = policy;
       const service = new GitHubSetupService(envV6, fake);
+      expect(await service.process(delivery()), name).toMatchObject([{ status: "skipped_v6_enrollment_required" }]);
+      expect(mutationRequests(fake)).toEqual([]);
+      expect(fake.files[CONFIG_PATH]).toBe(policy);
+      fake.files[CONFIG_PATH] = currentConfigFile("v5");
       expect(await service.process(delivery()), name).toMatchObject([{ status: "created" }]);
       const tree = fake.requests.find(request => request.path.endsWith("/git/trees"))?.body?.tree as Array<{ path: string; content: string }>;
       expect(tree.map(file => file.path)).toEqual([SETUP_FILE_PATHS[0]]);
-      expect(fake.files[CONFIG_PATH]).toBe(policy);
+      expect(fake.files[CONFIG_PATH]).toBe(currentConfigFile("v5"));
       expect(tree[0].content).toBe(STABLE_CALLER);
       fake.files[SETUP_FILE_PATHS[0]] = tree[0].content;
       fake.requests.length = 0;
@@ -1683,6 +1719,9 @@ describe("v6 onboarding for post-cutover installation events", () => {
     const normalized = STABLE_CALLER.replace("review-sensei-v6.yml@v6-stable\n", "review-sensei-v6.yml@v6\n");
     expect(createHash("sha256").update(normalized).digest("hex")).toBe(v6Contract.caller_sha256);
     expect(buildV6SetupFiles("v6-stable")[0].content).toBe(STABLE_CALLER);
+    // Rendered from the independently promoted v0.9.11 caller, changing only the uses ref.
+    expect(createHash("sha256").update(STABLE_CALLER).digest("hex"))
+      .toBe("2ee07acd520678bf795e7678a6096a82716ab376bae707a426db1e2e2187b3d7");
   });
 
   it("selects stable for fresh installs and leaves existing source callers in place", async () => {
@@ -1708,7 +1747,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     const github = new FakeGitHub();
     github.files[SETUP_FILE_PATHS[0]] = buildSetupFiles("v5")[0].content;
     github.files[SETUP_FILE_PATHS[1]] = "# operator cleanup\n";
-    github.files[CONFIG_PATH] = "schema: 1\ngithub:\n  writes: false\n";
+    github.files[CONFIG_PATH] = currentConfigFile("v5");
     await expect(new GitHubSetupService(runtime, github).process(delivery()))
       .resolves.toMatchObject([{ status: "created" }]);
     const tree = github.requests.find(r => r.method === "POST" && r.path.endsWith("/git/trees"));
@@ -1751,7 +1790,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(freshTreeEntries[0]?.content).not.toContain("enrollment receipt");
     expect(freshTreeEntries.find(file => file.path === CONFIG_PATH)?.content).toBe(currentConfigFile("v6"));
 
-    // 2. Reinstall on an existing managed v5 repo with customized .reviewsensei.yml replaces only the workflow caller.
+    // 2. A customized policy requires a fenced cutover.
     const customConfig = "schema: 1\ngithub:\n  reviews: advisory\n  operation_entry: disabled\n";
     const v5Caller = buildSetupFiles("v5")[0].content;
     const v5Uninstall = buildSetupFiles("v5")[1].content;
@@ -1764,24 +1803,9 @@ describe("v6 onboarding for post-cutover installation events", () => {
     };
     const upgradeService = new GitHubSetupService(gaEnv, upgradeGithub as unknown as GitHubApi);
     const upgradeResults = await upgradeService.process(delivery());
-    expect(upgradeResults).toEqual([
-      {
-        repository: "acme/widgets",
-        status: "created",
-        pull_request_number: 42,
-      },
-    ]);
-    const upgradeTree = upgradeGithub.requests.find((r) => r.method === "POST" && r.path.endsWith("/git/trees"));
-    expect(upgradeGithub.requests.some(r => r.path.includes(LEGACY_CONFIG_PATH))).toBe(false);
-    const upgradeEntries = (upgradeTree?.body?.tree as Array<{ path: string; content: string }>) ?? [];
-    expect(upgradeEntries).toEqual([
-      {
-        path: ".github/workflows/review-sensei-review.yml",
-        mode: "100644",
-        type: "blob",
-        content: expectedV6Caller,
-      },
-    ]);
+    expect(upgradeResults).toMatchObject([{ status: "skipped_v6_enrollment_required" }]);
+    expect(mutationRequests(upgradeGithub)).toEqual([]);
+    expect(upgradeGithub.files[CONFIG_PATH]).toBe(customConfig);
 
     // 3. Reinstall on a repo already using the current v6 caller returns skipped_current.
     const currentGithub = new FakeGitHub();

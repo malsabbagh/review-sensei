@@ -16,7 +16,9 @@ interrupt a run that started before promotion.
 ## Decision and scope
 
 The GitHub App renders `review-sensei-v6.yml@v6-stable` from a bundled
-template for new installations, repository additions and managed upgrades.
+template for new installations, repository additions and managed read-only
+upgrades. Check for open predecessor proposals at the same base. Defer
+customized and write-enabled migrations to a fenced cutover.
 Keep existing source and stable callers installed. Leave custom callers and
 runner choices for manual migration. Release CI owns compatibility, signed
 promotion and package qualification. The standalone migration CLI keeps its

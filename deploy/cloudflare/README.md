@@ -137,6 +137,13 @@ hold acquisitions and restore the original authorized pin for settlement.
 Keep the hold if the old release is no longer trusted. A global admission
 hold also stops settlement, so it cannot serve as a drain.
 
+The Worker bundles the caller from signed stable release v0.9.11
+(`59cf44a6f81f4acc7562854a38fc4ac82219684d`). CI checks its original
+digest from that release's setup contract and the rendered stable caller.
+When changing the caller, qualify and promote a compatible release first.
+Refresh both test digests from the signed release and run the Worker and
+caller compatibility tests before deployment.
+
 After deployment, set the GitHub App webhook URL to:
 
 ```text
@@ -260,7 +267,12 @@ inspects the three generated paths at one default-branch commit, bounded
 to 128 KiB each. A recognized legacy caller can receive a migration PR.
 Existing `@v6` and `@v6-stable` callers keep their channels. The App
 preserves the operator's configuration and existing cleanup workflow on
-caller-only upgrades. Unknown callers are skipped without writes.
+caller-only upgrades. Ordinary upgrades require a recognized read-only
+starter policy or a new read-only configuration. A customized root policy
+or explicit legacy write setting requires manual cutover. Block v5 writers,
+settle pending writes and drain outstanding tokens before enabling v6.
+The App checks open v5 and v6 setup branches for the same base before
+proposing stable. Unknown callers are skipped without writes.
 The retired
 `.github/review-sensei/config.yml` path is not part of the managed set: the
 Worker reads it once, only when it is about to open a setup pull request, to
