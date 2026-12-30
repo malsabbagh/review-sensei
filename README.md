@@ -214,21 +214,26 @@ and the exit codes are unchanged by the selected output format. Hosts and
 launchers that select a lane from the historical 0/1 contract pass
 `--exit-semantics operational`.
 
-The v6 GitHub Actions review job succeeds (`0`) once ReviewSensei verifies
-exact-head publication for any reportable review outcome: `0` for clean, `1`
-for `auto-approve` required fixes with a submitted native `REQUEST_CHANGES`
-review and failing `ReviewSensei` check, and `2` for verified reportable
-comment-bearing outcomes (such as human decisions including open inline human
-threads, `blocking`/`advisory` required fixes, withheld approvals, or published
-partial coverage) paired with the policy-appropriate `ReviewSensei` check
-(`failure`, `action_required`, `neutral`, or `success` for withheld-approval /
-accepted partial-coverage outcomes). Operational, publication, or verification
-errors (such as provider or credential errors, denied writes, a changed head, or
-an unconfirmed write/readback) leave `published_review_verdict` unset and fail
-the Actions job so fixing the cause and restarting the job can succeed. A replay
-verifies the recorded review and check on GitHub. If a previous workflow already
-posted a comment-only review for required fixes, an authorized
-`@reviewsensei rescan` starts a fresh review operation.
+The v6 GitHub Actions review job exits `0` once ReviewSensei verifies
+exact-head publication for any reportable review outcome. Its recorded
+`published_review_verdict` is `0` for clean, `1` for `auto-approve` required
+fixes with a submitted native `REQUEST_CHANGES` review and failing
+`ReviewSensei` check, and `2` for verified reportable comment-bearing outcomes
+(all three verified verdicts exit `0`). Verdict `2` covers both outcomes paired
+with a non-success gate check (`action_required` or `failure`, or `neutral` in
+`advisory` mode) — such as human decisions including open inline human-decision
+threads (`approval_human_thread_open`), `blocking`/`advisory` required fixes,
+and published partial coverage — and outcomes that can legitimately accompany a
+`success` check: policy-withheld approvals (`app_authored`,
+`qualification_unverified`, `auto_approval_disabled`) or partial coverage with
+accepted uncertainty / mixed coverage. Open human-decision threads paired with a
+`success` check do not qualify and fail closed. Operational, publication, or
+verification errors (such as provider or credential errors, denied writes, a
+changed head, or an unconfirmed write/readback) leave `published_review_verdict`
+unset and fail the Actions job so fixing the cause and restarting the job can
+succeed. A replay verifies the recorded review and check on GitHub. If a
+previous workflow already posted a comment-only review for required fixes, an
+authorized `@reviewsensei rescan` starts a fresh review operation.
 
 A local review is a bounded one-shot and needs no GitHub identity, OIDC token,
 broker, or hosted state. `--local-session` is the one explicit

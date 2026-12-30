@@ -675,7 +675,7 @@ class BootstrapContracts(unittest.TestCase):
     def test_current_operation_receipts_require_the_declared_inventory(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "results.json"
-            for name, count in (("operations", 62), ("operation_state", 137)):
+            for name, count in (("operations", 62), ("operation_state", 138)):
                 ids = operation_inventory(name)
                 self.assertEqual(len(ids), count)
                 if name == "operations":

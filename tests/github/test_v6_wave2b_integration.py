@@ -6338,6 +6338,23 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
 
+    def test_open_human_thread_with_success_check_stays_fail_closed(self) -> None:
+        from review_sensei_github import v6_post_delivery
+
+        context = self._fresh_context()
+        with patch.object(
+            v6_post_delivery,
+            "_evaluate_open_app_blocking_threads",
+            return_value="approval_human_thread_open",
+        ):
+            rc, out = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["status"], "hold")
+        self.assertEqual(out["check_conclusion"], "success")
+        self.assertNotIn("published_review_verdict", out)
+        self.assertIn("approval_human_thread_open", out["post_delivery_diagnostics"])
+        self.assertFalse(any(r.get("state") == "APPROVED" for r in self.pr.reviews))
+
     def _run_blocking_verdict(self) -> tuple[int, dict[str, Any]]:
         context = self._fresh_context()
         context.service.review.return_value = replace(
