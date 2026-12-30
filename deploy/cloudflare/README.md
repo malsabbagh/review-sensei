@@ -125,7 +125,10 @@ open a draft. Enable admission and mark the proposal ready manually.
 If GitHub rejects a draft, the Worker logs `held_draft_creation_rejected`
 with the delivery ID and keeps the setup branch for recovery. It never
 retries as a ready PR. Check [draft availability](https://docs.github.com/en/rest/pulls/pulls)
-and App permissions. After correcting access, redeliver the original event.
+and App permissions. For ordinary setup, redeliver after correcting access.
+Enrollment reserves PR creation for the delivery that created the ref.
+Redelivery only reads the outcome if that ref already exists. For an orphan,
+follow the recovery steps below before redelivery.
 If drafts are unavailable, keep the branch unmerged. Verify the App author,
 unchanged default-branch parent, generated files and stable admission.
 For enrollment, also confirm the promoted release, activate the receipt,
@@ -133,8 +136,8 @@ fence the legacy writer, settle outstanding writes and wait for token drain.
 Only then may a maintainer manually open a PR from that verified branch.
 If the parent or generated files have changed, stop for manual reconciliation.
 Enrollment uses one create-only branch per installation and repository,
-`review-sensei/setup-v6-<installation>-stable`. A parent mismatch or
-unrecognized branch logs `held_enrollment_branch_conflict`. Pause setup
+`review-sensei/setup-v6-<installation>-stable`. A reserved ref without
+a matching proposal logs `held_enrollment_branch_conflict`. Pause setup
 and wait for in-flight deliveries to finish. If the branch backs an open
 proposal, reconcile that PR with its owner. A closed proposal blocks
 redelivery even after the default branch advances. For a verified App-owned

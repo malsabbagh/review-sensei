@@ -872,34 +872,16 @@ export class GitHubSetupService {
       installationToken,
       branch,
     );
-    if (branchAlreadyExists && !(await this.isManagedSetupBranch(
-      repository,
-      installationToken,
-      branch,
-      baseSha,
-      repositoryFiles,
-      legacyConfig,
+    // Only the enrollment delivery that creates the ref may POST a PR.
+    // Other deliveries can read its outcome, never acquire the writer by
+    // inspecting bytes. Interrupted enrollment requires operator recovery.
+    const created = !branchAlreadyExists && await this.createBranch(
+      repository, installationToken, baseSha, branch, repositoryFiles,
+    );
+    if (!created && installationId === undefined && !(await this.isManagedSetupBranch(
+      repository, installationToken, branch, baseSha, repositoryFiles, legacyConfig,
     ))) {
-      return { repository, status: installationId === undefined ? "skipped_branch_conflict" : "held_enrollment_branch_conflict" };
-    }
-    if (!branchAlreadyExists) {
-      const created = await this.createBranch(
-        repository,
-        installationToken,
-        baseSha,
-        branch,
-        repositoryFiles,
-      );
-      if (!created && !(await this.isManagedSetupBranch(
-        repository,
-        installationToken,
-        branch,
-        baseSha,
-        repositoryFiles,
-        legacyConfig,
-      ))) {
-        return { repository, status: installationId === undefined ? "skipped_branch_conflict" : "held_enrollment_branch_conflict" };
-      }
+      return { repository, status: "skipped_branch_conflict" };
     }
     // Recheck operator decisions after branch reservation as well as before.
     const existingAfterBranch = installationId === undefined
@@ -911,6 +893,9 @@ export class GitHubSetupService {
         status: "skipped_pull_request_exists",
         pull_request_number: existingAfterBranch,
       };
+    }
+    if (installationId !== undefined && !created) {
+      return { repository, status: "held_enrollment_branch_conflict" };
     }
     // Always propose the same bundled caller. An explicit coordinator pin
     // can block its use, so flag that conflict before merge without disclosing

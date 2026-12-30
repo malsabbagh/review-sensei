@@ -686,7 +686,29 @@ The broker still accepts both the `v4` and `v5` workflow tags during
 migration. New App proposals always use `@v6-stable`. The release owner
 qualifies the target before promotion. The Worker authenticates GitHub's
 signed workflow ref and SHA without fetching the current tag target.
-See [ADR 0176](adr/0176-stable-setup-and-oidc.md) for rollback implications.
+Before restoring a previous stable target, verify its recorded signed
+commit and published pair. Run the following from the current trusted
+checkout with the full prior commit in ROLLBACK_SOURCE. Use the current
+shipped caller inventory, including callers installed after that release.
+
+```sh
+python3 -B - "$ROLLBACK_SOURCE" <<'PYTHON'
+import sys
+sys.path.insert(0, "scripts")
+import promote_v6_stable as gate
+source = sys.argv[1]
+gate.verify_published_workflow(
+    gate.docs.release_file(source, gate.STABLE_CALLEE),
+    gate.docs.release_file(source, gate.SETUP_CONTRACT),
+)
+PYTHON
+```
+
+Block restoration on any error, missing installed interface or unverified
+target identity. Keep admission held and promote a compatible correction
+if the prior target cannot accept every installed caller. Verify both
+post-promotion canaries before reopening admission. See
+[ADR 0176](adr/0176-stable-setup-and-oidc.md) for rollback implications.
 
 A Python/PyPI release still uses an immutable `vX.Y.Z` tag and the `Release`
 workflow above. Publishing an npm package or deploying the Worker does not move

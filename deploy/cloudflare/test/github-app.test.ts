@@ -1234,10 +1234,12 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(await service.process(initial)).toMatchObject([{ status: "created" }]);
     const branch = "review-sensei/setup-v6-2468" + suffix;
     const request = fake.request.bind(fake);
+    let observedOpen = false;
     fake.request = async (method, path, token, data) => {
-      if (path.includes("state=closed")) {
-        fake.earlierInstallationPullRequest =
-          new URL(path, "https://api.github.com").searchParams.get("head") === "acme:" + branch ? 42 : null;
+      const query = new URL(path, "https://api.github.com").searchParams;
+      if (query.get("head") === "acme:" + branch && query.get("state") === "open" && query.get("base") === "main") {
+        observedOpen = true;
+        return { status: 200, data: [{ number: 42 }] };
       }
       return request(method, path, token, data);
     };
@@ -1248,6 +1250,7 @@ describe("v6 onboarding for post-cutover installation events", () => {
       expect(await new GitHubSetupService(config, fake).process(update)).toMatchObject([
         { status: "skipped_pull_request_exists", pull_request_number: 42 },
       ]);
+      if (config === runtime) expect(observedOpen).toBe(true);
       expect(mutationRequests(fake)).toEqual([]);
     }
   });
@@ -1354,6 +1357,31 @@ describe("v6 onboarding for post-cutover installation events", () => {
     expect(await service.process(initial)).toMatchObject([{ status: "skipped_pull_request_exists", pull_request_number: 42 }]);
     expect(mutationRequests(fake)).toEqual([]);
     expect(fake.requests.some(r => r.path.includes("setup-v6-2468-stable&state=closed"))).toBe(true);
+  });
+
+  it.each([false, true])("does not acquire enrollment PR ownership from identical bytes, ref collision=%s", async collision => {
+    const { runtime, initial } = await verifiedSetup();
+    const owner = new FakeGitHub();
+    const peer = new FakeGitHub();
+    const request = owner.request.bind(owner);
+    const service = new GitHubSetupService(runtime, peer);
+    let interleaved = false;
+    owner.request = async (method, path, token, data) => {
+      if (method === "POST" && path.endsWith("/pulls")) {
+        interleaved = true;
+        const entries = owner.requests.find(r => r.path.endsWith("/git/trees"))?.body?.tree as Array<{path: string; content: string}>;
+        peer.branchFiles = Object.fromEntries(entries.map(file => [file.path, file.content]));
+        peer.refCollision = collision;
+        peer.branchExists = !collision;
+        expect(await service.process(initial)).toMatchObject([{ status: "held_enrollment_branch_conflict" }]);
+      }
+      return request(method, path, token, data);
+    };
+    expect(await new GitHubSetupService(runtime, owner).process(initial)).toMatchObject([{ status: "created" }]);
+    expect(interleaved).toBe(true);
+    peer.earlierInstallationPullRequest = 42;
+    expect(await service.process(initial)).toMatchObject([{ status: "skipped_pull_request_exists" }]);
+    expect(mutationRequests(peer).filter(r => r.path.endsWith("/pulls"))).toHaveLength(0);
   });
 
   it("holds an orphaned ref until an operator releases the stale reservation", async () => {
