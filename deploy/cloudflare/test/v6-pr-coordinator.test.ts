@@ -3287,6 +3287,14 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     }
   });
 
+  it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"])("continues to reject branch refs in %s", async key => {
+    const ref = WORKFLOW_REF.split("@")[0] + "@refs/heads/main";
+    const { engine, env, provider } = createHarness({ V6_PILOT_WORKFLOW_REF: undefined, [key]: ref });
+    const oidc_token = provider.registerOidc("branch", makeClaims({ job_workflow_ref: ref }));
+    expect((await engine.handleStatus(env, { oidc_token, pull_request: 42 })).status).toBe(403);
+    expect(provider.calls.mints).toBe(0);
+  });
+
   it("keeps explicit workflow commit pins exact even when a signed SHA has valid syntax", async () => {
     const ref = WORKFLOW_REF.split("@")[0] + "@" + WORKFLOW_SHA;
     const { engine, env, provider } = createHarness({ V6_PILOT_WORKFLOW_REF: ref });

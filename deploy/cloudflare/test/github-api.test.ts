@@ -275,6 +275,11 @@ describe("GitHubApi public workflow resolution", () => {
     const client = api();
     const request = vi.spyOn(client, "request");
 
+    // The historical coordinator forwarded branch-shaped refs to this
+    // single-segment tag resolver. It never resolved a branch head.
+    await expect(client.publicWorkflowRuntimeShas("refs/heads/main")).rejects.toThrow(
+      "github_workflow_tag_invalid",
+    );
     await expect(client.publicWorkflowSha("refs/tags/v4")).rejects.toThrow(
       "github_workflow_tag_invalid",
     );

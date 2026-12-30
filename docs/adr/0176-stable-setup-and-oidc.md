@@ -16,9 +16,11 @@ interrupt a run that started before promotion.
 ## Decision and scope
 
 The GitHub App renders `review-sensei-v6.yml@v6-stable` from a bundled
-template for new installations, repository additions and managed read-only
-upgrades. Check for open predecessor proposals at the same base. Defer
-customized and write-enabled migrations to a fenced cutover.
+template for new installations, including newly added repositories. Check
+for open predecessor proposals at the same base. Ordinary setup never
+replaces an existing caller. A read-only starter does not establish that
+prior writers have drained. Require verified enrollment for managed v5
+replacement and a manual cutover for other legacy callers.
 Hold caller replacements while stable admission is disabled. In optional
 receipt mode, only a verified installation selection can propose setup.
 Keep existing source and stable callers installed. Leave custom callers and

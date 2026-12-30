@@ -668,14 +668,10 @@ keeps that context on the configured local service.
 **Remove ReviewSensei setup** workflow opens a cleanup PR and leaves learnings
 and repository secrets for explicit operator review.
 
-If the GitHub App was already installed before a setup version change, do not
-remove the generated files manually. Deploy the updated Worker, then accept a
-pending App permission update or remove and re-add the repository to generate a
-fresh setup delivery. The bootstrap identifies older generated files, including
-a byte-exact managed v3 workflow (including its older SHA pin), and opens a
-migration PR to the stable caller for recognized read-only setups.
-For a customized policy or explicit legacy write setting, use a manual
-cutover. Fence v5 writers, settle pending writes and drain outstanding
+Ordinary GitHub App setup leaves existing callers in place, including on
+reinstall. Even a byte-exact read-only starter does not prove that prior
+writers have drained. Use verified enrollment for an eligible managed v5
+caller or perform a manual cutover. Fence v5 writers, settle pending writes and drain outstanding
 tokens before enabling stable. The App preserves learnings and repository secrets and
 never creates, reads, or rewrites a repository variable.
 
@@ -932,7 +928,7 @@ review workflow that exactly matches its own older valid public workflow SHA is
 recognized as managed stale content, while retained markers do not make edited
 content migratable. The current setup-v5 workflow contains exactly one valid
 tagged reusable-workflow reference; the byte-exact previously released two-job
-v4 caller remains recognizable only for managed migration. Setup branches are
+v4 caller remains recognizable for manual migration. Setup branches are
 create-only and bind the base
 and update channel in their names. Existing branches are reused only after App-author, exact-parent,
 canonical-content, and generated-path checks. A pre-existing or concurrent

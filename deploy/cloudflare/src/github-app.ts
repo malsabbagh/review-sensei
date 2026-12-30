@@ -47,7 +47,6 @@ import {
   buildPinnedV4SetupFiles,
   buildV6NewInstallSetupFiles,
   buildV6SetupFiles,
-  currentConfigFile,
   previousMinimalV5Config,
 } from "./setup-content";
 
@@ -832,30 +831,9 @@ export class GitHubSetupService {
       if (!empty && (caller === null || !(await isRecognizedManagedSetupFile(SETUP_WORKFLOW_PATH, caller)))) {
         return { repository, status: "skipped_unknown_setup" };
       }
-      if (!empty) {
-        const config = files[CONFIG_PATH];
-        if (config !== null) {
-          // Only byte-exact read-only starters are safe to migrate without
-          // a writer fence. Never infer publication policy from arbitrary YAML.
-          if (config !== currentConfigFile("v5") && config !== currentConfigFile("v6") &&
-              config !== previousMinimalV5Config() && !PREVIOUS_FULL_CONFIG_SHA256S.has(await sha256Hex(config))) {
-            return { repository, status: "skipped_v6_enrollment_required" };
-          }
-          replaceCaller = true;
-          setupFiles =
-            files[SETUP_UNINSTALL_WORKFLOW_PATH] === null
-              ? [v6Caller, setupFiles[1]]
-              : [v6Caller];
-        } else {
-          const uninstall = files[SETUP_UNINSTALL_WORKFLOW_PATH];
-          if (
-            uninstall !== null &&
-            !(await isRecognizedManagedSetupFile(SETUP_UNINSTALL_WORKFLOW_PATH, uninstall))
-          ) {
-            return { repository, status: "skipped_unknown_setup" };
-          }
-        }
-      }
+      // Even a read-only starter cannot establish that earlier writers have
+      // drained. Only the verified enrollment path may replace a caller.
+      if (!empty) return { repository, status: "skipped_v6_enrollment_required" };
     }
 
     // Do not replace a working legacy caller during a stable hold. A fresh
@@ -864,13 +842,8 @@ export class GitHubSetupService {
       return { repository, status: "skipped_stable_admission_held" };
     }
 
-    // A starter root policy does not prove an older writer was drained.
-    // Read both at the same commit, but never import over a root policy.
-    const legacyConfig = replaceCaller && installationId !== undefined ? null :
+    const legacyConfig = replaceCaller ? null :
       await this.readLegacyConfiguration(repository, installationToken, baseSha);
-    if (caller !== null && installationId === undefined && legacyConfig !== null) {
-      return { repository, status: "skipped_v6_enrollment_required" };
-    }
     const importedConfiguration = legacyConfig === null ? null :
       importLegacySetupConfiguration(legacyConfig, "v6");
     const repositoryFiles = importedConfiguration === null ? setupFiles : setupFiles.map((file) =>

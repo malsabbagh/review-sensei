@@ -120,8 +120,13 @@ configuration deliberately omits this switch. Keep `V6_WORKFLOW_TAG=v6`
 for source callers and `PUBLIC_WORKFLOW_TAG=v5` for the legacy broker.
 A hold defers managed caller replacements. New repositories still receive a stable proposal.
 
+Explicit `V6_WORKFLOW_REF` and `V6_PILOT_WORKFLOW_REF` values use the full
+workflow path followed by `@refs/tags/<tag>` or an exact 40-hex commit pin.
+Branch refs such as `@refs/heads/main` are unsupported. Configure a trusted
+release tag or immutable commit instead.
+
 The App renders `review-sensei-v6.yml@v6-stable` from the bundled caller for
-new installations, repository additions and managed upgrades. It reads no
+new installations, including newly added repositories. It reads no
 release tags, public workflow files or remote contracts during setup.
 The broker and coordinator use the verified GitHub Actions OIDC workflow ref
 and SHA for the run. A promoted tag can point to a newer commit while an
@@ -294,15 +299,13 @@ explicit operator cleanup.
 
 Generated files are marked `ReviewSensei setup version: 5`. The Worker
 inspects the three generated paths at one default-branch commit, bounded
-to 128 KiB each. A recognized legacy caller can receive a migration PR.
-Existing `@v6` and `@v6-stable` callers keep their channels. The App
-preserves the operator's configuration and existing cleanup workflow on
-caller-only upgrades. Ordinary upgrades require a recognized read-only
-starter policy or a new read-only configuration. The App checks for an
-older retired policy at the same base even when a root starter is present.
-A customized root policy
-or explicit legacy write setting requires manual cutover. Block v5 writers,
-settle pending writes and drain outstanding tokens before enabling v6.
+to 128 KiB each. Ordinary deliveries leave all existing callers unchanged,
+including managed legacy callers with a read-only starter. A current config
+cannot prove that earlier writers have drained. Only verified enrollment
+can propose a caller-only replacement for an exact managed v5 caller. It
+preserves configuration and cleanup workflows. For manual migration, block
+v5 writers, settle pending writes and drain outstanding tokens before
+enabling v6. Existing `@v6` and `@v6-stable` callers keep their channels.
 The App checks open setup branches on any channel for the same base before
 proposing stable. Unknown callers are skipped without writes.
 The retired

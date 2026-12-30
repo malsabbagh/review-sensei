@@ -187,17 +187,13 @@ PR bodies, logs, or errors.
 
 ### Updating an existing installation
 
-Generated setup files carry a `ReviewSensei setup version` marker. After a
-Worker deployment, the next setup-triggering installation delivery inspects the
-three generated paths on the repository default branch. Older generated files,
-including byte-exact v3 workflows with older SHA pins and managed v4 workflows
-following an older tag, are refreshed through a migration pull request; current
-files are left alone.
-The bootstrap skips custom, malformed, or future-version files instead of
-overwriting them. A deployment does not replay historical deliveries, so
-accept the App's permission update (`new_permissions_accepted`) or remove and
-re-add the repository to emit a fresh setup event. Merge the migration PR after
-review; an uninstall/reinstall cycle is not required.
+Ordinary setup inspects the three generated paths at the default branch
+commit and leaves existing callers unchanged. A recognized legacy caller
+returns `skipped_v6_enrollment_required` even with a read-only starter.
+Only verified enrollment can propose replacing an exact managed v5 caller.
+For manual cutover, fence prior writers, settle pending writes, drain
+outstanding tokens and check stable admission before switching callers.
+A Worker deployment does not replay historical deliveries.
 
 ## GitHub App setup lifecycle
 
@@ -223,7 +219,7 @@ setup PR. Add the secret manually when enabling cloud mode.
 
 | Delivery | Reconciliation | Write rule |
 | --- | --- | --- |
-| `installation.created` | Inspect every selected repository, including reinstall | Propose stable for new and managed read-only setups. Leave custom write policies for manual cutover. Preserve current `@v6` and `@v6-stable` callers. |
+| `installation.created` | Inspect every selected repository, including reinstall | Propose stable for new setups. Ordinary delivery preserves every existing caller. |
 | `installation.new_permissions_accepted` | Repeat the same selected-repository inspection | Reuse one open setup PR; custom/malformed/future -> zero writes |
 | `installation_repositories.added` | Inspect only added repositories | At most one deterministic stable setup PR per repository |
 | removed/deleted/suspended/unsupported | Do not reconcile setup | No setup write |
