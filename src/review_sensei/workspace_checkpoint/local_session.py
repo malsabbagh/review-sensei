@@ -947,6 +947,47 @@ def verify_read_only_export(
     }
 
 
+def _capture_snapshot_grant(
+    source: Mapping[str, Any],
+) -> tuple[dict[str, Any], bytes]:
+    """Detach the grant within the same byte limit as an on-disk grant."""
+    remaining = MAX_ARTIFACT_BYTES
+
+    def capture(value: Any, depth: int) -> Any:
+        nonlocal remaining
+        # Charge a lower bound before allocating copied nodes. Grants contain
+        # only strings, objects and arrays, with at most three nested levels.
+        remaining -= 2 + (len(value) if type(value) is str else 0)
+        if remaining < 0 or depth > 3:
+            raise ValueError
+        if type(value) is str:
+            return value
+        if type(value) is list:
+            return [capture(item, depth + 1) for item in value]
+        if type(value) is dict or (depth == 0 and isinstance(value, Mapping)):
+            result = {}
+            for key, item in value.items():
+                if type(key) is not str or key in result:
+                    raise ValueError
+                result[capture(key, depth + 1)] = capture(item, depth + 1)
+            return result
+        raise ValueError
+
+    try:
+        if not isinstance(source, Mapping):
+            raise ValueError
+        grant = capture(source, 0)
+        raw = canonical_json_bytes(grant)
+        if len(raw) > MAX_ARTIFACT_BYTES:
+            raise ValueError
+    except (ValueError, TypeError, RuntimeError):
+        raise WorkspaceContractError(
+            "transport_checkpoint_unverified",
+            "The pinned snapshot grant is unavailable or unverified.",
+        ) from None
+    return grant, raw
+
+
 def prepare_native_evidence_binding(
     *,
     snapshot: bytes,
@@ -965,7 +1006,7 @@ def prepare_native_evidence_binding(
         "transport_checkpoint_changed",
         "The pinned selection is unavailable.",
     )
-    grant = dict(snapshot_grant)
+    grant, grant_bytes = _capture_snapshot_grant(snapshot_grant)
     _require(
         grant.get("policy_digest") == approved_policy,
         "transport_checkpoint_changed",
@@ -978,7 +1019,7 @@ def prepare_native_evidence_binding(
         "The pinned snapshot is unavailable or unverified.",
     )
     return NativeEvidenceBinding(
-        grant_digest=sha256_hex(canonical_json_bytes(grant)),
+        grant_digest=sha256_hex(grant_bytes),
         scope_digest=grant["scope_digest"],
         policy_digest=approved_policy,
         snapshot_digest=grant["snapshot_digest"],

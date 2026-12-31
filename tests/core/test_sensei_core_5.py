@@ -10,11 +10,13 @@ from dataclasses import asdict, replace
 import pytest
 
 from review_sensei.cli import main
+from review_sensei.core_snapshot import MAX_ARTIFACT_BYTES
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.llm_routing import LLMRouteError
 from review_sensei.provider_usage import DispatchUsage
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.transport_intent import DispatchJournal
+from review_sensei.workspace_checkpoint import local_session
 from review_sensei.workspace_checkpoint.local_session import (
     prepare_native_evidence_binding,
 )
@@ -135,6 +137,54 @@ def test_changed_tree_scope_policy_or_selection_holds(tmp_path, capsys, checkpoi
     with pytest.raises(ReviewInputError, match="checkpoint has changed"):
         inspect_native_dispatch(adapted.journal, adapted.grant, changed)
     assert len(api.requests) == 1
+
+
+def test_checkpoint_binding_uses_the_grant_verified_before_caller_mutation(
+    checkpoint, monkeypatch
+):
+    api, _, _, _, _, inputs, original = checkpoint
+    caller_grant = inputs["snapshot_grant"]
+    verify = local_session.verify_snapshot
+
+    def mutate_after_verification(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        assert result["status"] == "verified"
+        caller_grant["paths"]["app"].remove("app/worker.py")
+        caller_grant["repositories"][0]["tree"] = "f" * 40
+        return result
+
+    monkeypatch.setattr(local_session, "verify_snapshot", mutate_after_verification)
+    assert prepare_native_evidence_binding(**inputs) == original
+    assert (
+        verify(inputs["snapshot"], grant=caller_grant, roots=inputs["roots"])["status"]
+        != "verified"
+    )
+    assert not api.requests
+
+
+@pytest.mark.parametrize("bad_grant", ["oversized", "non_json_paths"])
+def test_checkpoint_holds_invalid_grant_before_source_verification(
+    checkpoint, monkeypatch, bad_grant
+):
+    api, _, _, _, _, inputs, _ = checkpoint
+    paths = inputs["snapshot_grant"]["paths"]
+    if bad_grant == "oversized":
+        prefix = "/".join(["x" * 118] * 4)
+        paths["app"].extend(
+            f"{prefix}/{index}"
+            for index in range(MAX_ARTIFACT_BYTES // len(prefix) + 1)
+        )
+    else:
+        paths["app"] = tuple(paths["app"])
+
+    def unexpected_verification(*args, **kwargs):
+        pytest.fail("the malformed grant reached snapshot verification")
+
+    monkeypatch.setattr(local_session, "verify_snapshot", unexpected_verification)
+    with pytest.raises(ReviewInputError, match="snapshot grant") as caught:
+        prepare_native_evidence_binding(**inputs)
+    assert caught.value.diagnostic == "transport_checkpoint_unverified"
+    assert not api.requests
 
 
 def test_lost_ack_and_damaged_binding_cannot_dispatch_again(
