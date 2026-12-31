@@ -199,7 +199,8 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                 phases = []
                 with (
                     self.subTest(base_url=base_url, proxy=proxy),
-                    self.transport(proxy=proxy) as (sock, _, wrap_socket),
+                    self.transport(proxy=proxy) as (tcp_sock, _, wrap_socket),
+                    ExitStack() as after_wrap,
                     patch.object(request_packing, "monotonic", lambda: now),
                     patch.object(http_transport, "monotonic", lambda: now),
                     patch(
@@ -209,15 +210,18 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                 ):
                     provider = self.providers(base_url)
                     open_request = provider._safe_opener.open
+                    tls_sock = _Socket(tcp_sock.response)
+
+                    def advance(seconds: float) -> None:
+                        nonlocal now
+                        now += seconds
 
                     def enter_urllib(request: Request, *, timeout: float):
-                        nonlocal now
-                        now += 1.0
+                        advance(1.0)
                         return open_request(request, timeout=timeout)
 
                     def resolve(_host: str, port: int, *_args: object):
-                        nonlocal now
-                        now += 1.0
+                        advance(1.0)
                         return [
                             (
                                 socket.AF_INET,
@@ -228,31 +232,58 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                             )
                         ]
 
-                    def record_phase(phase: str, *, seconds: float = 1.0) -> None:
-                        nonlocal now
+                    def record_phase(
+                        phase: str, sock: _Socket, *, seconds: float = 1.0
+                    ) -> None:
                         phases.append(
                             (phase, sock.timeouts[-1] if sock.timeouts else None)
                         )
-                        now += seconds
+                        advance(seconds)
 
                     def dial(_address: tuple[str, int]) -> None:
-                        record_phase("TCP connect")
+                        record_phase("TCP connect", tcp_sock)
 
-                    send_all = sock.sendall
+                    send_tcp = tcp_sock.sendall
+                    send_tls = tls_sock.sendall
 
-                    def send(data: bytes) -> None:
-                        if data.startswith(b"CONNECT "):
-                            record_phase("proxy CONNECT")
+                    def send_connect(data: bytes) -> None:
+                        self.assertTrue(data.startswith(b"CONNECT "))
+                        record_phase("proxy CONNECT", tcp_sock)
+                        send_tcp(data)
+
+                    def send_post(data: bytes) -> None:
+                        send_tls(data)
                         if data.startswith(b"POST "):
-                            record_phase("POST", seconds=0.0)
-                        send_all(data)
+                            record_phase("POST", tls_sock, seconds=0.0)
+                        else:
+                            advance(0.5)
 
-                    def handshake(*_args: object, **_kwargs: object) -> _Socket:
-                        record_phase("TLS handshake")
-                        return sock
+                    def handshake(unwrapped: _Socket, **_kwargs: object) -> _Socket:
+                        self.assertIs(unwrapped, tcp_sock)
+                        record_phase("TLS handshake", tcp_sock)
+
+                        def reject_tcp(*_args, **_kwargs):
+                            self.fail("TCP socket used after TLS wrapping")
+
+                        after_wrap.enter_context(
+                            patch.multiple(
+                                tcp_sock,
+                                settimeout=reject_tcp,
+                                sendall=reject_tcp,
+                                makefile=reject_tcp,
+                                connect=reject_tcp,
+                                setsockopt=reject_tcp,
+                                close=reject_tcp,
+                            )
+                        )
+                        return tls_sock
 
                     wrap_socket.side_effect = handshake
+                    delayed = _DelayedResponse(
+                        tls_sock, [(0, tls_sock.response)], advance
+                    )
                     with (
+                        io.BufferedReader(delayed) as stream,
                         patch.object(
                             provider._safe_opener, "open", side_effect=enter_urllib
                         ),
@@ -262,9 +293,13 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                             wraps=connect_before,
                         ) as bounded_connect,
                         patch("socket.getaddrinfo", side_effect=resolve),
-                        patch("socket.socket", return_value=sock),
-                        patch.object(sock, "connect", side_effect=dial, create=True),
-                        patch.object(sock, "sendall", side_effect=send),
+                        patch("socket.socket", return_value=tcp_sock),
+                        patch.object(
+                            tcp_sock, "connect", side_effect=dial, create=True
+                        ),
+                        patch.object(tcp_sock, "sendall", side_effect=send_connect),
+                        patch.object(tls_sock, "sendall", side_effect=send_post),
+                        patch.object(tls_sock, "makefile", return_value=stream),
                     ):
                         response = provider.complete(
                             ProviderRequest(prompt="synthetic", timeout_seconds=7)
@@ -274,6 +309,8 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     bounded_connect.assert_called_once_with(257.0, address, 7.0, None)
                     ordinary_connect.assert_not_called()
                     self.assertEqual(phases, expected_phases)
+                    self.assertEqual(len(tcp_sock.sent), int(proxy))
+                    self.assertEqual(delayed.receive_timeouts, [1.5 if proxy else 2.5])
 
     def test_slow_connect_response_chunks_expire_before_tls_or_post(self) -> None:
         for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1"):
