@@ -612,9 +612,10 @@ class NativeTransportPolicy:
         adapter: RouteCompatibility | None = None,
     ) -> str:
         """Resolve before constructing a credential-bearing provider."""
+        required = tuple(sorted(set(self.selection.required).union(request.required)))
         if (
             replace(request, required=()) != replace(self.selection, required=())
-            or not set(request.required) <= self.capabilities
+            or not set(required) <= self.capabilities
         ):
             raise LLMRouteError(
                 "transport_route_denied",
@@ -628,7 +629,7 @@ class NativeTransportPolicy:
             raise LLMRouteError(
                 "transport_route_denied", "unsupported native transport options"
             )
-        if "token-limit" in request.required and (
+        if "token-limit" in required and (
             self.token_policy is None or not self.token_policy.qualified
         ):
             raise LLMRouteError(
@@ -641,6 +642,8 @@ class NativeTransportPolicy:
                 endpoint=self.endpoint,
                 completion_contract=COMPLETE_TEXT_CONTRACT,
             )
+        if required != request.required:
+            request = replace(request, required=required)
         if adapter is not None:
             try:
                 compatible = adapter.is_compatible(request) is True
