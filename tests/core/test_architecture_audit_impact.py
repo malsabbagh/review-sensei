@@ -532,18 +532,25 @@ def test_opaque_assignment_withholds_calls_only_for_mutated_sources(
 
 
 @pytest.mark.parametrize(
-    "stored",
+    ("stored", "mutation"),
     [
-        "refs['module'] = api",
-        "refs['module']: object = api",
-        "refs['module'], side = (api, None)",
+        ("refs['module'] = api", "alias = refs['module']\nalias.run = replacement"),
+        ("refs['module']: object = api", "refs['module'].run = replacement"),
+        ("refs['module'], side = (api, None)", "refs['module'].run = replacement"),
+        ("holder.module = api", "holder.module.run = replacement"),
+        ("holder.module: object = api", "holder.module.run = replacement"),
+        ("holder.module, side = (api, None)", "holder.module.run = replacement"),
+        (
+            "holder.module = []\nholder.module += [api]",
+            "holder.module[0].run = replacement",
+        ),
     ],
 )
-def test_container_store_withholds_call_support_for_escaped_receiver(stored):
+def test_object_store_withholds_call_support_for_escaped_receiver(stored, mutation):
     source = (
-        "import client as api\nimport peer\n"
-        f"refs = {{}}\n{stored}\nalias = refs['module']\n"
-        "alias.run = replacement\napi.run()\npeer.run()\n"
+        "import client as api\nimport peer\nfrom types import SimpleNamespace\n"
+        f"refs = {{}}\nholder = SimpleNamespace()\n{stored}\n{mutation}\n"
+        "api.run()\npeer.run()\n"
     )
     assert _references(source, {"client", "client.run", "peer.run"}) == {
         ("import", "client"): {1},
@@ -931,6 +938,10 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
     source_module = "bridge/source_module.py"
     member = "bridge/member.py"
     retained = "bridge/retained.py"
+    nested = "bridge/nested.py"
+    nested_retained = "bridge/nested_retained.py"
+    nested_member = "bridge/nested_member.py"
+    deferred = "bridge/deferred.py"
     peer_head = commit(
         peer,
         {
@@ -939,6 +950,10 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
             source_module: "import pkg\nfrom pkg.run import execute\npkg.run()\n",
             member: "from pkg import run\nrun()\n",
             retained: "from pkg import run\nimport pkg.run as runner\nrun()\n",
+            nested: "import pkg\nif flag:\n    import pkg.run as runner\npkg.run()\n",
+            nested_retained: "from pkg import run\nif flag:\n    import pkg.run as runner\nrun()\n",
+            nested_member: "if flag:\n    from pkg.run import execute\nfrom pkg import run\nrun()\n",
+            deferred: "import pkg\ndef later():\n    import pkg.run as runner\npkg.run()\n",
         },
     )
     request = {
@@ -963,6 +978,11 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
             (member, "import", 1),
             (member, "call", 2),
             (retained, "call", 3),
+            (nested, "call", 4),
+            (nested_retained, "call", 4),
+            (nested_member, "import", 3),
+            (nested_member, "call", 4),
+            (deferred, "call", 4),
         )
     ]
     snapshot, grant = projection(
@@ -970,7 +990,19 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
         facts,
         {
             "app": [package],
-            "peer": sorted((direct, aliased, member, retained, source_module)),
+            "peer": sorted(
+                (
+                    direct,
+                    aliased,
+                    member,
+                    retained,
+                    source_module,
+                    nested,
+                    nested_retained,
+                    nested_member,
+                    deferred,
+                )
+            ),
         },
         policy_digest=digest(request["baseline"]),
     )
@@ -981,10 +1013,12 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
     assert result["coverage"] == "native_inventory"
     assert result["changed"] == result["required"] == [{"repo": "app", "path": package}]
     assert result["supplemental"] == [
+        {"repo": "peer", "path": deferred},
         {"repo": "peer", "path": member},
+        {"repo": "peer", "path": nested_retained},
         {"repo": "peer", "path": retained},
     ]
-    assert result["uncorroborated_leads"] == 5
+    assert result["uncorroborated_leads"] == 8
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
