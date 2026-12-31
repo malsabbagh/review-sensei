@@ -1,6 +1,7 @@
 """Exercise the real urllib/HTTPSConnection stack without network I/O."""
 
 import io
+import socket
 import ssl
 import unittest
 from contextlib import ExitStack, contextmanager
@@ -148,15 +149,28 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     )
 
     def test_finite_deadline_reaches_the_bounded_https_connector(self) -> None:
+        connect_before = http_transport._connect_before
         for base_url, hostname in (
             ("https://api.openai.com/v1", "api.openai.com"),
             ("https://openrouter.ai/api/v1", "openrouter.ai"),
         ):
-            for proxy in (False, True):
+            for proxy, expected_phases in (
+                (False, [("TCP connect", 5.0), ("TLS handshake", 4.0), ("POST", 3.0)]),
+                (
+                    True,
+                    [
+                        ("TCP connect", 5.0),
+                        ("proxy CONNECT", 4.0),
+                        ("TLS handshake", 3.0),
+                        ("POST", 2.0),
+                    ],
+                ),
+            ):
                 now = 250.0
+                phases = []
                 with (
                     self.subTest(base_url=base_url, proxy=proxy),
-                    self.transport(proxy=proxy) as (sock, _, _),
+                    self.transport(proxy=proxy) as (sock, _, wrap_socket),
                     patch.object(request_packing, "monotonic", lambda: now),
                     patch.object(http_transport, "monotonic", lambda: now),
                     patch(
@@ -172,11 +186,43 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                         now += 1.0
                         return open_request(request, timeout=timeout)
 
-                    def connect_before(*_args: object) -> _Socket:
+                    def resolve(_host: str, port: int, *_args: object):
                         nonlocal now
-                        now += 2.0
+                        now += 1.0
+                        return [
+                            (
+                                socket.AF_INET,
+                                socket.SOCK_STREAM,
+                                6,
+                                "",
+                                ("192.0.2.1", port),
+                            )
+                        ]
+
+                    def record_phase(phase: str, *, seconds: float = 1.0) -> None:
+                        nonlocal now
+                        phases.append(
+                            (phase, sock.timeouts[-1] if sock.timeouts else None)
+                        )
+                        now += seconds
+
+                    def dial(_address: tuple[str, int]) -> None:
+                        record_phase("TCP connect")
+
+                    send_all = sock.sendall
+
+                    def send(data: bytes) -> None:
+                        if data.startswith(b"CONNECT "):
+                            record_phase("proxy CONNECT")
+                        if data.startswith(b"POST "):
+                            record_phase("POST", seconds=0.0)
+                        send_all(data)
+
+                    def handshake(*_args: object, **_kwargs: object) -> _Socket:
+                        record_phase("TLS handshake")
                         return sock
 
+                    wrap_socket.side_effect = handshake
                     with (
                         patch.object(
                             provider._safe_opener, "open", side_effect=enter_urllib
@@ -184,8 +230,12 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                         patch.object(
                             http_transport,
                             "_connect_before",
-                            side_effect=connect_before,
+                            wraps=connect_before,
                         ) as bounded_connect,
+                        patch("socket.getaddrinfo", side_effect=resolve),
+                        patch("socket.socket", return_value=sock),
+                        patch.object(sock, "connect", side_effect=dial, create=True),
+                        patch.object(sock, "sendall", side_effect=send),
                     ):
                         response = provider.complete(
                             ProviderRequest(prompt="synthetic", timeout_seconds=7)
@@ -194,7 +244,7 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     address = ("proxy.test", 8080) if proxy else (hostname, 443)
                     bounded_connect.assert_called_once_with(257.0, address, 7.0, None)
                     ordinary_connect.assert_not_called()
-                    self.assertEqual(set(sock.timeouts), {4.0})
+                    self.assertEqual(phases, expected_phases)
 
     def test_https_without_a_request_deadline_uses_the_ordinary_connector(self) -> None:
         base_url = "https://api.openai.com/v1"
