@@ -79,16 +79,21 @@ def test_uncertain_http_body_keeps_durable_dispatch_pending(
 
 
 @pytest.mark.parametrize("adapter", ("chat", "ollama"))
-def test_http_504_gateway_timeout_keeps_durable_dispatch_pending(
-    tmp_path, monkeypatch, adapter
+@pytest.mark.parametrize("status", (503, 504))
+def test_server_error_keeps_durable_dispatch_pending(
+    tmp_path, monkeypatch, adapter, status
 ):
     requests = []
 
     def opener(request, *, timeout, context=None):
         requests.append(request)
-        response = framed_response(b"synthetic gateway error", status=504)
+        response = framed_response(b"synthetic gateway error", status=status)
         raise HTTPError(
-            request.full_url, 504, "Gateway Timeout", response.headers, response
+            request.full_url,
+            status,
+            "Synthetic server failure",
+            response.headers,
+            response,
         )
 
     if adapter == "ollama":
@@ -110,7 +115,7 @@ def test_http_504_gateway_timeout_keeps_durable_dispatch_pending(
     tracker = ResourceBudgetTracker(ResourceBudget())
     with (
         capture_provider_usage() as usage,
-        pytest.raises(ProviderError, match="HTTP 504") as failure,
+        pytest.raises(ProviderError, match=f"HTTP {status}") as failure,
     ):
         dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
 

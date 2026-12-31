@@ -463,6 +463,16 @@ class _VerifiedHTTP:
     privacy: _PrivacyRun | None
     attempt: _Attempt | None
 
+    def direct_rejection(self, status: int, *, opened: bool) -> bool:
+        """Keep direct-provider 503 retries separate from durable settlement."""
+        if opened:
+            return False
+        if status == 503:
+            # The standalone direct adapters have a metered 503 retry contract.
+            # A journaled submission needs positive evidence before settlement.
+            return self.attempt is None or self.attempt.dispatch_fence is None
+        return 400 <= status < 500
+
 
 def _http_request_state(request: Request) -> tuple[object, ...]:
     return (

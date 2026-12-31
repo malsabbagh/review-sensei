@@ -513,13 +513,13 @@ class OpenRouterProvider:
             raise
         except HTTPError as exc:
             mark_provider_response_received()
-            rejected = not opened and 400 <= exc.code < 500
+            rejected = outbound.direct_rejection(exc.code, opened=opened)
             failure = ProviderHTTPRejected if rejected else ProviderError
             with suppress(OSError):
                 exc.close()
             raise failure(
                 f"OpenRouter request failed with HTTP {exc.code}",
-                transient=rejected and exc.code in {408, 425, 429},
+                transient=rejected and exc.code in {408, 425, 429, 503},
                 retry_after_seconds=parse_retry_after_seconds(exc),
             ) from exc
         except (TimeoutError, URLError) as exc:

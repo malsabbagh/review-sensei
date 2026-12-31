@@ -344,14 +344,13 @@ class OllamaProvider:
                     )
         except HTTPError as exc:
             mark_provider_response_received()
-            # A gateway may return 5xx after the upstream accepted the POST.
-            rejected = not opened and 400 <= exc.code < 500
+            rejected = outbound.direct_rejection(exc.code, opened=opened)
             failure = ProviderHTTPRejected if rejected else ProviderError
             with suppress(OSError):
                 exc.close()
             raise failure(
                 f"Ollama request failed with HTTP {exc.code}",
-                transient=rejected and exc.code == 429,
+                transient=rejected and exc.code in {429, 503},
                 retry_after_seconds=parse_retry_after_seconds(exc),
             ) from exc
         except ProviderError as exc:
