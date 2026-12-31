@@ -279,6 +279,11 @@ def _assignment_aliases(
         opaque_iterator = None
         if isinstance(node, ast.Assign):
             pairs = [(target, node.value) for target in node.targets]
+        elif isinstance(node, ast.AugAssign) and isinstance(
+            node.target, (ast.Attribute, ast.Subscript)
+        ):
+            stored_values.add(node.value)
+            continue
         elif (
             isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None
         ):
@@ -356,11 +361,11 @@ def _assignment_aliases(
                         assignment_sites.add(item)
                         aliases[value].add((item.id, ""))
                         opaque_values.add(value)
-                    elif isinstance(item, ast.Subscript) and isinstance(
-                        item.ctx, ast.Store
-                    ):
+                    elif isinstance(
+                        item, (ast.Attribute, ast.Subscript)
+                    ) and isinstance(item.ctx, ast.Store):
                         stored_values.add(value)
-            elif isinstance(destination, ast.Subscript):
+            elif isinstance(destination, (ast.Attribute, ast.Subscript)):
                 stored_values.add(value)
             elif isinstance(destination, (str, ast.Name)):
                 if isinstance(destination, ast.Name):
@@ -569,7 +574,7 @@ def _record_escapes(
     accessors: set[str],
     writes: dict[str, set[str]],
 ) -> bool:
-    """Treat values passed to unresolved code or stored in containers as escaped."""
+    """Treat values passed to unresolved code or stored in objects as escaped."""
     pending: list[ast.AST] = list(stored_values)
     remaining = MAX_LEAD_AST_NODES
     for call in calls:
@@ -606,16 +611,37 @@ def _record_escapes(
     return True
 
 
-def _record_module_load(
-    module: str,
-    position: tuple[int, int],
-    interface_loads: dict[str, tuple[int, int] | None],
-) -> None:
-    """An explicit submodule import can overwrite an export on its parent."""
-    while module:
-        if module in interface_loads and interface_loads[module] is None:
-            interface_loads[module] = position
-        module = module.rpartition(".")[0]
+def _possible_interface_loads(
+    tree: ast.Module, interface_targets: Set[str]
+) -> dict[str, tuple[int, int]]:
+    """Observe possible package-member replacement during module execution."""
+    loads: dict[str, tuple[int, int]] = {}
+    if not interface_targets:
+        return loads
+    # The caller already bounded this AST. Traverse control flow and class
+    # bodies while leaving deferred function bodies out of module execution.
+    pending: list[ast.AST] = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Import):
+            modules = tuple(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            modules = (node.module,)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        else:
+            pending.extend(ast.iter_child_nodes(node))
+            continue
+        position = (
+            node.end_lineno or node.lineno,
+            node.end_col_offset or node.col_offset,
+        )
+        for module in modules:
+            while module:
+                if module in interface_targets:
+                    loads[module] = min(loads.get(module, position), position)
+                module = module.rpartition(".")[0]
+    return loads
 
 
 def _references(
@@ -640,9 +666,7 @@ def _references(
     interface_targets = {
         target for target, module in target_modules.items() if target != module
     }
-    interface_loads: dict[str, tuple[int, int] | None] = dict.fromkeys(
-        interface_targets
-    )
+    interface_loads = _possible_interface_loads(tree, interface_targets)
     # Bindings are keyed by their full local spelling and carry the import kind.
     imports: dict[str, dict[tuple[str, bool], tuple[int, int]]] = defaultdict(dict)
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -656,7 +680,6 @@ def _references(
         if isinstance(statement, ast.Import):
             supported_imports.add(id(statement))
             for alias in statement.names:
-                _record_module_load(alias.name, end, interface_loads)
                 local = alias.asname or alias.name
                 imports[local].setdefault((alias.name, True), end)
                 if alias.name in targets and alias.name not in interface_targets:
@@ -667,7 +690,6 @@ def _references(
             and statement.module
         ):
             supported_imports.add(id(statement))
-            _record_module_load(statement.module, end, interface_loads)
             if (
                 statement.module in targets
                 and statement.module not in interface_targets
@@ -681,8 +703,10 @@ def _references(
                 imports[local].setdefault((target, False), end)
                 if target in ambiguous_members:
                     shadowed.add(local)
-                elif target in targets and interface_loads.get(target) is None:
-                    lines["import", target].add(statement.lineno)
+                elif target in targets:
+                    loaded = interface_loads.get(target)
+                    if loaded is None or end < loaded:
+                        lines["import", target].add(statement.lineno)
 
     # Unaliased dotted imports bind their first component. Resolve ambiguity
     # at that root before comparing the call's more specific spelling.
@@ -770,13 +794,14 @@ def _references(
         return dict(lines)
     assignment_sites: set[ast.Name] = set()
     stored_values: set[ast.expr] = set()
-    has_container_store = any(
-        isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+    has_object_store = any(
+        isinstance(node, (ast.Attribute, ast.Subscript))
+        and isinstance(node.ctx, ast.Store)
         for node in nodes
     )
     aliases = (
         _assignment_aliases(nodes, assignment_sites, stored_values)
-        if writes or calls_with_arguments or has_container_store
+        if writes or calls_with_arguments or has_object_store
         else {}
     )
     if aliases is None:
