@@ -179,8 +179,10 @@ def _references(text: str) -> dict[tuple[str, str], set[int]]:
         tree = ast.parse(text)
     imports: dict[str, set[tuple[str, str]]] = defaultdict(set)
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
+    supported_imports: set[int] = set()
     for statement in tree.body:
         if isinstance(statement, ast.Import):
+            supported_imports.add(id(statement))
             for alias in statement.names:
                 local = alias.asname or alias.name
                 imports[local.partition(".")[0]].add((local, alias.name))
@@ -190,6 +192,7 @@ def _references(text: str) -> dict[tuple[str, str], set[int]]:
             and statement.level == 0
             and statement.module
         ):
+            supported_imports.add(id(statement))
             lines["import", statement.module].add(statement.lineno)
             for alias in statement.names:
                 if alias.name == "*":
@@ -200,7 +203,6 @@ def _references(text: str) -> dict[tuple[str, str], set[int]]:
                 lines["import", target].add(statement.lineno)
 
     shadowed: set[str] = set()
-    top_level_imports = {id(node) for node in tree.body}
     wildcard = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -222,7 +224,7 @@ def _references(text: str) -> dict[tuple[str, str], set[int]]:
             wildcard = True
         elif (
             isinstance(node, (ast.Import, ast.ImportFrom))
-            and id(node) not in top_level_imports
+            and id(node) not in supported_imports
         ):
             shadowed.update(
                 alias.asname or alias.name.partition(".")[0] for alias in node.names

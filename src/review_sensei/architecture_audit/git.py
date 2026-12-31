@@ -6,8 +6,12 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from functools import cache
 from pathlib import Path
+from typing import IO
 
 from ..context import MAX_CONTEXT_FILE_BYTES, RepositoryContextStore
 from ..stages import ContextDocumentSource
@@ -16,6 +20,8 @@ from .contract import Record, require
 
 MAX_BLOB = 4 * 1024 * 1024
 MAX_TOTAL = 128 * 1024 * 1024
+_GIT_TIMEOUT = 60
+_READ_CHUNK = 65536
 
 
 class GitOutputLimit(ValueError):
@@ -30,6 +36,18 @@ def git_executable() -> str:
     return str(Path(executable).absolute())
 
 
+def _read_bounded(stdout: IO[bytes], limit: int) -> bytes:
+    raw = bytearray()
+    while True:
+        remaining = limit - len(raw)
+        chunk = stdout.read(min(_READ_CHUNK, remaining + 1))
+        if not chunk:
+            return bytes(raw)
+        if len(chunk) > remaining:
+            raise GitOutputLimit("Git inventory over limit")
+        raw.extend(chunk)
+
+
 def git(
     root: Path, *args: str, data: bytes = b"", limit: int = 32 * 1024 * 1024
 ) -> bytes:
@@ -42,25 +60,45 @@ def git(
         GIT_OPTIONAL_LOCKS="0",
         GIT_ALLOW_PROTOCOL="",
     )
-    with tempfile.TemporaryFile() as output:
-        try:
-            subprocess.run(
-                [git_executable(), *args],
-                cwd=root,
-                input=data,
-                stdout=output,
-                stderr=subprocess.DEVNULL,
-                check=True,
-                env=env,
-                timeout=60,
+    if limit < 0:
+        raise ValueError("invalid Git output limit")
+    deadline = time.monotonic() + _GIT_TIMEOUT
+    try:
+        with ExitStack() as stack:
+            stdin: int | IO[bytes] = subprocess.DEVNULL
+            if data:
+                # Git can emit a batch reply before reading the remaining input.
+                batch = stack.enter_context(tempfile.TemporaryFile())
+                batch.write(data)
+                batch.seek(0)
+                stdin = batch
+            # Windows selectors support sockets only. Keep the bounded pipe
+            # read in a worker and enforce the deadline in the caller.
+            reader = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+            child = stack.enter_context(
+                subprocess.Popen(
+                    [git_executable(), *args],
+                    cwd=root,
+                    stdin=stdin,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                    env=env,
+                )
             )
-        except (OSError, subprocess.SubprocessError):
-            raise ValueError("Git object unavailable") from None
-        output.seek(0)
-        raw = output.read(limit + 1)
-    if len(raw) > limit:
-        raise GitOutputLimit("Git inventory over limit")
-    return raw
+            try:
+                assert child.stdout is not None
+                pending = reader.submit(_read_bounded, child.stdout, limit)
+                raw = pending.result(timeout=max(0.0, deadline - time.monotonic()))
+                if child.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
+                    raise ValueError("Git object unavailable")
+                return raw
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+    except (OSError, TimeoutError, subprocess.SubprocessError):
+        raise ValueError("Git object unavailable") from None
 
 
 def validate_roots(roots: dict[str, Path]) -> None:
