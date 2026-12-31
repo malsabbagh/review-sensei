@@ -71,6 +71,7 @@ from ..providers.profiles import get_provider_profile
 from ..sanitization import sanitization_scope
 from ..service import ReviewRun, same_admitted_primary
 from ..session import (
+    SESSION_LEDGER_ENV,
     LocalSessionLedger,
     SessionRecord,
     has_unconsumed_successor_grant,
@@ -364,6 +365,8 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
         )
         if (
             transaction_requested
+            or getattr(args, "session_ledger", None) is not None
+            or os.getenv(SESSION_LEDGER_ENV, "").strip()
             or hosted_hooks is not None
             or any(
                 getattr(args, name, None) is not None
