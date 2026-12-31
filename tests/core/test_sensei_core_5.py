@@ -13,27 +13,93 @@ from review_sensei.cli import main
 from review_sensei.core_snapshot import MAX_ARTIFACT_BYTES
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.llm_routing import LLMRouteError
+from review_sensei.models import ProviderRequest
+from review_sensei.outbound_privacy import OutboundPrivacyRefused
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import DispatchUsage
-from review_sensei.request_packing import pack_primary, primary_intent_digest
+from review_sensei.request_packing import (
+    RequestHeld,
+    dispatch_primary,
+    pack_primary,
+    primary_intent_digest,
+)
 from review_sensei.transport_intent import DispatchGrantFence, DispatchJournal
 from review_sensei.workspace_checkpoint import local_session
 from review_sensei.workspace_checkpoint.local_session import (
     prepare_native_evidence_binding,
 )
 from review_sensei.workspace_checkpoint.timeline import inspect_native_dispatch
+from tests.core.test_sensei_core_3 import PrivacyDouble
 from tests.core.test_sensei_core_4 import (
     API,
+    TEXT,
     _native_journal,
     _native_ollama,
     _prepare,
     _send,
 )
+from tests.support.framed_response import framed_response
 from tests.support.synthetic_knowledge import commit, encode, fact, init, projection
 
 pytestmark = pytest.mark.skipif(
     os.name != "posix",
     reason="native dispatch checkpoints require a POSIX journal",
 )
+
+
+@pytest.mark.parametrize(
+    "surface", ("review_response", "review_response_metadata", "model_response", None)
+)
+def test_standalone_withheld_response_accounts_only_complete_output(
+    monkeypatch, surface
+):
+    withheld = '{"summary":"Synthetic café review","comments":[]}'
+    first = json.dumps({"response": withheld}).encode() if surface else b'{"response":'
+    bodies = iter((first, json.dumps({"response": TEXT}).encode()))
+    requests = []
+
+    def open_response(request, *, timeout):
+        requests.append(request)
+        return framed_response(next(bodies))
+
+    provider = _native_ollama(monkeypatch, open_response)
+    request = ProviderRequest("Review the synthetic change", max_response_bytes=1024)
+    output_bytes = len(withheld.encode("utf-8"))
+    ceiling = request.max_response_bytes + output_bytes
+    tracker = ResourceBudgetTracker(ResourceBudget.create(max_output_bytes=ceiling))
+    refused = []
+
+    def verify(packet):
+        if len(requests) == 1 and packet["surface"] == surface:
+            refused.append(surface)
+            raise ValueError("synthetic privacy refusal")
+
+    expected_error = OutboundPrivacyRefused if surface else ProviderError
+    expected_message = (
+        "outbound privacy verification refused" if surface else "invalid JSON"
+    )
+    with PrivacyDouble(verify=verify).scope(provider.endpoint):
+        with pytest.raises(expected_error, match=expected_message):
+            dispatch_primary(provider, request, tracker, max_total_output_bytes=ceiling)
+        assert refused == ([surface] if surface else [])
+        assert len(requests) == tracker.provider_calls == 1
+        if surface in {"review_response", "review_response_metadata"}:
+            assert tracker.response_bytes == output_bytes
+            assert tracker.response_bytes_reserved == 0
+            result = dispatch_primary(
+                provider, request, tracker, max_total_output_bytes=ceiling
+            )
+            assert result.text == TEXT
+            assert len(requests) == tracker.provider_calls == 2
+            assert tracker.response_bytes == output_bytes + len(TEXT.encode())
+        else:
+            assert tracker.response_bytes == 0
+            assert tracker.response_bytes_reserved == request.max_response_bytes
+            with pytest.raises(RequestHeld, match="output_budget"):
+                dispatch_primary(
+                    provider, request, tracker, max_total_output_bytes=ceiling
+                )
+            assert len(requests) == tracker.provider_calls == 1
 
 
 @pytest.fixture
