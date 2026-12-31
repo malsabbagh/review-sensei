@@ -87,6 +87,7 @@ def test_uncertain_http_body_keeps_durable_dispatch_pending(
         ("chat-gateway", 504),
         ("chat-first-party", 408),
         ("ollama", 408),
+        ("ollama", 429),
         ("ollama", 503),
         ("ollama", 504),
         ("openrouter", 408),
@@ -273,14 +274,39 @@ def test_gateway_timeout_does_not_prove_rejection(monkeypatch, adapter):
 @pytest.fixture
 def rejecting_provider(monkeypatch):
     requests = []
+    provider = OpenAICompatibleProvider(
+        model="synthetic-model",
+        api_key="fixture-key",
+        max_output_tokens=None,
+        first_party_only=True,
+        require_completion_metadata=True,
+    )
 
-    def opener(request, *, timeout, context=None):
+    def opener(request, *, timeout):
         requests.append(request)
         if len(requests) == 1:
-            raise HTTPError(request.full_url, 429, "synthetic rate limit", {}, None)
-        return io.BytesIO(json.dumps({"response": TEXT}).encode())
+            response = framed_response(b"", status=429)
+            raise HTTPError(
+                request.full_url,
+                429,
+                "Synthetic rate limit",
+                response.headers,
+                response,
+            )
+        completion = {
+            "model": provider.model,
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": TEXT},
+                }
+            ],
+            "usage": {"prompt_tokens": 16, "completion_tokens": 12, "total_tokens": 28},
+        }
+        return framed_response(json.dumps(completion).encode())
 
-    return _native_ollama(monkeypatch, opener), requests
+    monkeypatch.setattr(provider._safe_opener, "open", opener)
+    return provider, requests
 
 
 @requires_posix_journal

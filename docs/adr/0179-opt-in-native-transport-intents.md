@@ -36,9 +36,15 @@ integrity and the deadline before sending.
 
 An uncertain attempt holds the original reservation. To settle a pending
 attempt, provide an independently verified native receipt carrying the exact
-`DispatchGrant.binding`. A recorded legacy receipt can replay byte-for-byte.
+`DispatchGrant.binding`, including when recovering an older journal. An
+unbound version 1 receipt can replay an existing settlement only when the
+serialized receipt, state and output debit match the stored values.
 Estimated prices and provider charges retain their own provenance, and absent
 pricing remains unknown.
+
+A journaled Ollama HTTP 429 keeps the attempt pending until independent
+native evidence establishes its outcome. A loopback address identifies the
+listener, which may forward the request to an upstream service.
 
 The native sender holds a nonblocking lock on the original continuity witness
 from before claim through settlement. Recovery takes the same lock before
@@ -146,10 +152,9 @@ journal. A successful lock on the replacement cannot establish that the
 previous sender stopped.
 
 Retain the original private journal on a hold. Older journals with a valid
-claim-only witness can still inspect existing attempts and settle them against
-independently verified native receipts in their original format. Their witness
-cannot detect a restore between claim and settlement, so verify the original
-terminal evidence independently if a restore may have occurred. New claims and
+claim-only witness can still inspect and reconcile existing attempts. Their
+witness tracks claims, so verify the original terminal evidence independently
+if a restore between claim and settlement may have occurred. New claims and
 new bindings stop with `transport_settlement_history_unverified` in version 2
 or `transport_checkpoint_history_unverified` in the original unversioned
 schema. Reconcile the existing attempts before creating a fresh version 3
