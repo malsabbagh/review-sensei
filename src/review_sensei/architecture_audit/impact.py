@@ -193,15 +193,19 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
     nodes = list(islice(ast.walk(tree), MAX_LEAD_AST_NODES + 1))
     if len(nodes) > MAX_LEAD_AST_NODES:
         return {}
-    imports: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    imports: dict[str, dict[tuple[str, str], tuple[int, int]]] = defaultdict(dict)
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
     supported_imports: set[int] = set()
     for statement in tree.body:
+        end = (
+            statement.end_lineno or statement.lineno,
+            statement.end_col_offset or statement.col_offset,
+        )
         if isinstance(statement, ast.Import):
             supported_imports.add(id(statement))
             for alias in statement.names:
                 local = alias.asname or alias.name
-                imports[local.partition(".")[0]].add((local, alias.name))
+                imports[local.partition(".")[0]].setdefault((local, alias.name), end)
                 if alias.name in targets:
                     lines["import", alias.name].add(statement.lineno)
         elif (
@@ -217,7 +221,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
                     continue
                 target = f"{statement.module}.{alias.name}"
                 local = alias.asname or alias.name
-                imports[local].add((local, target))
+                imports[local].setdefault((local, target), end)
                 if target in targets:
                     lines["import", target].add(statement.lineno)
 
@@ -263,10 +267,14 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
             name = qualified.partition(".")[0]
             if name in shadowed:
                 continue
+            # Earlier module statements establish which bindings can be used.
+            # A deferred body before an import has no proven invocation order.
+            position = (node.lineno, node.col_offset)
             matches = {
                 target + qualified[len(local) :]
-                for local, target in imports.get(name, set())
-                if qualified == local or qualified.startswith(local + ".")
+                for (local, target), end in imports.get(name, {}).items()
+                if end <= position
+                and (qualified == local or qualified.startswith(local + "."))
             }
             if len(matches) == 1 and (target := next(iter(matches))) in targets:
                 lines["call", target].add(node.lineno)
