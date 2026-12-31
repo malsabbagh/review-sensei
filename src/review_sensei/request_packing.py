@@ -840,6 +840,7 @@ def _primary_payload_digest(
     plan: PlannedRequest,
     *,
     provider: ReviewProvider | None = None,
+    bind_original: bool = False,
 ) -> str:
     """Bind exact wire bytes or the full callback request, including its limits."""
     import json
@@ -847,11 +848,14 @@ def _primary_payload_digest(
     # Exact wire bytes already contain the effective model, effort and token
     # field. Bind the non-wire constraints and completion contract separately.
     limits = provider_stage_limits(provider)
-    identity = (
+    identity: dict[str, object] = (
         {"wire_sha256": plan.wire.digest}
         if plan.wire is not None
         else {"callback": asdict(request)}
     )
+    # A privacy projection can map distinct originals to the same wire body.
+    if bind_original and plan._privacy is not None:
+        identity["original_wire_sha256"] = plan._privacy.original_sha256
     raw = json.dumps(
         {
             **identity,
@@ -875,7 +879,9 @@ def primary_intent_digest(
     if plan.wire is None:
         raise RequestHeld("request_encoding_unavailable")
     sanitized, _ = sanitize_primary_request(request)
-    return _primary_payload_digest(sanitized, plan, provider=provider)
+    return _primary_payload_digest(
+        sanitized, plan, provider=provider, bind_original=True
+    )
 
 
 def _serialize_primary_response(
@@ -1124,7 +1130,9 @@ def dispatch_primary(
         if plan.wire is not None
         else (getattr(provider, "endpoint", "") or "")
     )
-    payload_sha = _primary_payload_digest(sanitized, plan, provider=provider)
+    payload_sha = _primary_payload_digest(
+        sanitized, plan, provider=provider, bind_original=adapted is not None
+    )
     channel_limits = ChannelLimits(
         channel="primary_llm",
         max_input_bytes=max(1, route_ceiling),
