@@ -253,6 +253,7 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
     sequences = (ast.Tuple, ast.List)
     remaining = MAX_LEAD_AST_NODES
     for node in nodes:
+        pairs: list[tuple[ast.expr | str, ast.expr]]
         opaque_iterator = None
         if isinstance(node, ast.Assign):
             pairs = [(target, node.value) for target in node.targets]
@@ -270,6 +271,27 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
                 # Reuse opaque flow when the yielded value is unresolved.
                 opaque_iterator = node.iter
                 pairs = [(node.target, node.iter)]
+        elif isinstance(node, ast.Match):
+            pairs = []
+            for case in node.cases:
+                for capture in ast.walk(case.pattern):
+                    remaining -= 1
+                    if remaining < 0:
+                        return None
+                    if isinstance(capture, (ast.MatchAs, ast.MatchStar)):
+                        binding = capture.name
+                    elif isinstance(capture, ast.MatchMapping):
+                        binding = capture.rest
+                    else:
+                        continue
+                    if binding is None:
+                        continue
+                    if capture is case.pattern and isinstance(capture, ast.MatchAs):
+                        pairs.append((binding, node.subject))
+                    else:
+                        # Nested captures may come from any part of the subject.
+                        aliases[node.subject].add((binding, ""))
+                        opaque_values.add(node.subject)
         else:
             continue
         while pairs:
@@ -296,7 +318,10 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
                     if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
                         aliases[value].add((item.id, ""))
                         opaque_values.add(value)
-            elif isinstance(destination, ast.Name):
+            elif isinstance(destination, (str, ast.Name)):
+                binding = (
+                    destination if isinstance(destination, str) else destination.id
+                )
                 if value is opaque_iterator:
                     qualified = ""
                 else:
@@ -307,9 +332,9 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
                     qualified = qualified_values[value]
                 if qualified:
                     name = qualified.partition(".")[0]
-                    aliases[name].add((destination.id, qualified[len(name) :]))
+                    aliases[name].add((binding, qualified[len(name) :]))
                 else:
-                    aliases[value].add((destination.id, ""))
+                    aliases[value].add((binding, ""))
                     opaque_values.add(value)
 
     # Model opaque assignments through a shared RHS node. A single large
@@ -478,7 +503,9 @@ def _record_argument_escapes(
     return True
 
 
-def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]:
+def _references(
+    text: str, targets: set[str], *, ambiguous_members: Set[str] = frozenset()
+) -> dict[tuple[str, str], set[int]]:
     """Recognize only simple absolute imports and calls on unambiguous imports."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
@@ -489,6 +516,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
     imports: dict[str, dict[tuple[str, str], tuple[int, int]]] = defaultdict(dict)
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
     supported_imports: set[int] = set()
+    shadowed: set[str] = set()
     for statement in tree.body:
         end = (
             statement.end_lineno or statement.lineno,
@@ -515,7 +543,9 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
                 target = f"{statement.module}.{alias.name}"
                 local = alias.asname or alias.name
                 imports[local].setdefault((local, target), end)
-                if target in targets:
+                if target in ambiguous_members:
+                    shadowed.add(local)
+                elif target in targets:
                     lines["import", target].add(statement.lineno)
 
     # Unaliased dotted imports bind their first component. Resolve ambiguity
@@ -534,7 +564,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
                 module, _, member = target.rpartition(".")
                 if module == "builtins" and member in builtin_helpers:
                     builtin_helpers[member].add(local)
-    shadowed = {name for name, roots in import_roots.items() if len(roots) > 1}
+    shadowed.update(name for name, roots in import_roots.items() if len(roots) > 1)
     writes: dict[str, set[str]] = defaultdict(set)
     indexed_values = {node.value for node in nodes if isinstance(node, ast.Subscript)}
     calls_with_arguments = []
@@ -640,8 +670,8 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
 
 def _unique_module_targets(
     targets: dict[str, set[Key]], pins: list[Record], roots: dict[str, Path]
-) -> set[str]:
-    """Resolve unique module ownership within the pinned root/src layouts."""
+) -> tuple[set[str], set[str]]:
+    """Resolve pinned module owners and member imports that may bind package exports."""
     origins = {
         target: next(iter(keys)) for target, keys in targets.items() if len(keys) == 1
     }
@@ -659,7 +689,7 @@ def _unique_module_targets(
                 probes[f"{root}{path}.py"] = prefix
                 probes[f"{root}{path}/__init__.py"] = prefix
             if len(probes) > limit:
-                return set()
+                return set(), set()
     owners: dict[str, set[Key]] = defaultdict(set)
     # Changed modules can also belong to the independently pinned base.
     for key, name in modules.items():
@@ -686,10 +716,10 @@ def _unique_module_targets(
                     _, raw_path = row.split(b"\t", 1)
                     path = raw_path.decode()
                     if path not in batch:
-                        return set()
+                        return set(), set()
                     owners[probes[path]].add((repo, path))
     except (KeyError, OSError, ValueError):
-        return set()
+        return set(), set()
 
     resolved = {
         key
@@ -704,7 +734,17 @@ def _unique_module_targets(
             for parent in prefixes[name]
         )
     }
-    return {target for target, owner in origins.items() if owner in resolved}
+    # A pinned package initializer can supply its own member binding.
+    # Tree ownership alone proves which file an explicit module import names.
+    ambiguous_members = {
+        member
+        for key in resolved
+        for member in (*prefixes[modules[key]], modules[key])
+        if owners.get(member.rpartition(".")[0])
+    }
+    return {
+        target for target, owner in origins.items() if owner in resolved
+    }, ambiguous_members
 
 
 def _verified_leads(
@@ -728,7 +768,7 @@ def _verified_leads(
         for fact in relevant
         if PurePosixPath(fact["path"]).suffix in {".py", ".pyi"}
     ]
-    resolved = _unique_module_targets(
+    resolved, ambiguous_members = _unique_module_targets(
         {fact["target"]: native.targets[fact["target"]] for fact in python_facts},
         pins,
         roots,
@@ -753,7 +793,11 @@ def _verified_leads(
                 continue
             facts = facts_by_blob[oid]
             try:
-                names = _references(blob.decode(), {fact["target"] for fact in facts})
+                names = _references(
+                    blob.decode(),
+                    {fact["target"] for fact in facts},
+                    ambiguous_members=ambiguous_members,
+                )
             except (ValueError, SyntaxError, RecursionError, MemoryError):
                 continue
             signature = hashlib.sha256(blob).hexdigest()
