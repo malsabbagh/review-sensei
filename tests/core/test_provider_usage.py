@@ -2,6 +2,7 @@
 
 import json
 from contextlib import nullcontext
+from dataclasses import replace
 from decimal import Decimal
 from urllib.error import HTTPError
 
@@ -23,6 +24,7 @@ from review_sensei.provider_usage import (
     DispatchUsage,
     ProviderCharge,
     capture_provider_usage,
+    reconcile_dispatch_usage,
 )
 from review_sensei.providers.decision import (
     OllamaDecisionProvider,
@@ -111,6 +113,51 @@ def test_dispatch_receipt_keeps_unknown_telemetry(state):
     assert all(
         row[field] is None
         for field in ("tokens", "token_basis", "charge", "estimate", "price_version")
+    )
+
+
+@pytest.fixture
+def legacy_charged_receipt():
+    return DispatchUsage(
+        "a" * 64,
+        "primary",
+        "b" * 64,
+        1,
+        "fixture",
+        "response_received",
+        charge=ProviderCharge.from_report("0.01", "USD"),
+    )
+
+
+@pytest.mark.parametrize("legacy_first", [True, False], ids=["v1-first", "v2-first"])
+def test_dispatch_receipt_reconciliation_rejects_ambiguous_versions(
+    legacy_charged_receipt, legacy_first
+):
+    bound = replace(legacy_charged_receipt, grant_binding="c" * 64)
+    receipts = (
+        (legacy_charged_receipt, bound)
+        if legacy_first
+        else (bound, legacy_charged_receipt)
+    )
+    with pytest.raises(ReviewInputError, match="^transport_receipt_conflict$"):
+        reconcile_dispatch_usage(iter(receipts))
+
+
+def test_dispatch_receipt_reconciliation_preserves_replays_and_distinct_attempts(
+    legacy_charged_receipt,
+):
+    bound = replace(legacy_charged_receipt, grant_binding="c" * 64)
+    other_grant = replace(bound, grant_binding="d" * 64)
+    unrelated = replace(legacy_charged_receipt, attempt=2)
+
+    assert reconcile_dispatch_usage([legacy_charged_receipt] * 2) == (
+        legacy_charged_receipt,
+    )
+    assert reconcile_dispatch_usage([bound, bound]) == (bound,)
+    assert reconcile_dispatch_usage([other_grant, bound, unrelated, unrelated]) == (
+        unrelated,
+        bound,
+        other_grant,
     )
 
 

@@ -517,11 +517,16 @@ def usage_receipt(
 def reconcile_dispatch_usage(
     receipts: Iterable[DispatchUsage],
 ) -> tuple[DispatchUsage, ...]:
-    """Retain one native receipt per origin attempt, and reject conflicting replays."""
+    """Deduplicate native replays and reject ambiguous mixed-version attempts."""
     unique: dict[tuple[str, str] | tuple[str, str, str, int], DispatchUsage] = {}
+    bound_by_attempt: dict[tuple[str, str, str, int], bool] = {}
     for receipt in receipts:
+        legacy_key = (receipt.product, receipt.task, receipt.request, receipt.attempt)
+        bound = receipt.grant_binding is not None
+        # A legacy key can signal ambiguity, but cannot identify a bound grant.
+        previous_bound = bound_by_attempt.setdefault(legacy_key, bound)
         existing = unique.setdefault(receipt.identity, receipt)
-        if existing != receipt:
+        if previous_bound != bound or existing != receipt:
             raise ReviewInputError(
                 "transport_receipt_conflict", diagnostic="transport_receipt_conflict"
             )
