@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import selectors
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
 from contextlib import ExitStack
 from functools import cache
 from pathlib import Path
@@ -36,16 +39,77 @@ def git_executable() -> str:
     return str(Path(executable).absolute())
 
 
-def _read_bounded(stdout: IO[bytes], limit: int) -> bytes:
+def _windows_pipe_reader(fd: int) -> Callable[[int, float], bytes]:
+    # Windows selectors cannot wait on pipes. Read only bytes known to be
+    # available so an inherited writer can never strand a blocked reader.
+    if sys.platform != "win32":
+        raise OSError("Windows pipe reader unavailable")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    peek.argtypes = (
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+    )
+    peek.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(fd)
+
+    def read(size: int, deadline: float) -> bytes:
+        available = wintypes.DWORD()
+        while time.monotonic() < deadline:
+            if not peek(handle, None, 0, None, ctypes.byref(available), None):
+                error = ctypes.get_last_error()
+                if error in (109, 233):  # ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
+                    return b""
+                raise ctypes.WinError(error)
+            if available.value:
+                return os.read(fd, min(size, available.value))
+            time.sleep(max(0.0, min(0.001, deadline - time.monotonic())))
+        raise TimeoutError
+
+    return read
+
+
+def _read_bounded(
+    read: Callable[[int, float], bytes], limit: int, deadline: float
+) -> bytes:
     raw = bytearray()
     while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
         remaining = limit - len(raw)
-        chunk = stdout.read(min(_READ_CHUNK, remaining + 1))
+        chunk = read(min(_READ_CHUNK, remaining + 1), deadline)
         if not chunk:
             return bytes(raw)
         if len(chunk) > remaining:
             raise GitOutputLimit("Git inventory over limit")
         raw.extend(chunk)
+
+
+def _read_stdout(stdout: IO[bytes], limit: int, deadline: float) -> bytes:
+    fd = stdout.fileno()
+    if sys.platform == "win32":
+        return _read_bounded(_windows_pipe_reader(fd), limit, deadline)
+    os.set_blocking(fd, False)
+    with selectors.DefaultSelector() as ready:
+        ready.register(fd, selectors.EVENT_READ)
+
+        def read(size: int, deadline: float) -> bytes:
+            while time.monotonic() < deadline:
+                if ready.select(max(0.0, deadline - time.monotonic())):
+                    try:
+                        return os.read(fd, size)
+                    except BlockingIOError:
+                        continue
+            raise TimeoutError
+
+        return _read_bounded(read, limit, deadline)
 
 
 def git(
@@ -72,9 +136,6 @@ def git(
                 batch.write(data)
                 batch.seek(0)
                 stdin = batch
-            # Windows selectors support sockets only. Keep the bounded pipe
-            # read in a worker and enforce the deadline in the caller.
-            reader = stack.enter_context(ThreadPoolExecutor(max_workers=1))
             child = stack.enter_context(
                 subprocess.Popen(
                     [git_executable(), *args],
@@ -84,19 +145,29 @@ def git(
                     stderr=subprocess.DEVNULL,
                     bufsize=0,
                     env=env,
+                    start_new_session=sys.platform != "win32",
                 )
             )
             try:
                 assert child.stdout is not None
-                pending = reader.submit(_read_bounded, child.stdout, limit)
-                raw = pending.result(timeout=max(0.0, deadline - time.monotonic()))
+                raw = _read_stdout(child.stdout, limit, deadline)
                 if child.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
                     raise ValueError("Git object unavailable")
                 return raw
             finally:
-                if child.poll() is None:
-                    child.kill()
-                child.wait()
+                if child.returncode is None:
+                    try:
+                        if sys.platform != "win32":
+                            # Signal the isolated group before reaping its leader.
+                            # A descendant may still hold the pipe after it exits.
+                            try:
+                                os.killpg(child.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait()
     except (OSError, TimeoutError, subprocess.SubprocessError):
         raise ValueError("Git object unavailable") from None
 
