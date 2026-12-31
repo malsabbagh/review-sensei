@@ -50,6 +50,21 @@ def test_calls_require_a_preceding_qualified_import(source, target, lines):
     assert _references(source, {target}).get(("call", target), set()) == lines
 
 
+def test_call_matching_with_many_imports_sharing_one_root():
+    width = 800
+    imported = f"pkg.unit{width - 1}.run"
+    missing = f"pkg.unit{width}.run"
+    source = (
+        "".join(f"import pkg.unit{i}\n" for i in range(width))
+        + f"{missing}()\n"
+        + f"{imported}()\n" * width
+    )
+    assert len(source.encode()) < impact.MAX_LEAD_BLOB_BYTES
+    assert _references(source, {imported, missing}) == {
+        ("call", imported): set(range(width + 2, 2 * width + 2)),
+    }
+
+
 @pytest.mark.parametrize(
     "write",
     [
@@ -263,6 +278,26 @@ def test_match_captures_withhold_calls_only_for_mutated_source(mutation):
         ("import", "client"): {1},
         ("call", "client.status"): {last - 1},
         ("call", "separate.run"): {last},
+    }
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    ["module=api.routes", "module=api.routes, /", "*, module=api.routes"],
+    ids=["positional", "positional-only", "keyword-only"],
+)
+def test_mutated_default_withholds_calls_only_for_affected_receiver(parameters):
+    source = (
+        "import client as api\nimport other as peer\n"
+        f"def patch({parameters}):\n    module.run = replacement\n"
+        "patch()\napi.routes.run()\napi.routes.status()\npeer.run()\n"
+    )
+    assert _references(
+        source, {"client", "client.routes.run", "client.routes.status", "other.run"}
+    ) == {
+        ("import", "client"): {1},
+        ("call", "client.routes.status"): {7},
+        ("call", "other.run"): {8},
     }
 
 
@@ -560,6 +595,7 @@ def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mut
         "for alias in (api,):\n    alias.run = replacement",
         "match api:\n    case alias:\n        alias.run = replacement",
         "def replace(module):\n    module.run = replacement\nreplace(api)",
+        "def replace(module=api):\n    module.run = replacement\nreplace()",
     ],
     ids=[
         "namespace-mutation",
@@ -568,6 +604,7 @@ def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mut
         "iteration",
         "match-capture",
         "local-helper",
+        "mutated-default",
     ],
 )
 def test_impact_withholds_mutation_citation_and_keeps_native_coverage(
@@ -760,6 +797,63 @@ def test_package_export_shadows_changed_submodule_for_member_import(tmp_path):
     assert result["changed"] == result["required"] == [{"repo": "app", "path": module}]
     assert result["supplemental"] == [{"repo": "peer", "path": direct}]
     assert result["uncorroborated_leads"] == 2
+
+
+def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_path):
+    app, peer = [init(tmp_path / repo) for repo in ("app", "peer")]
+    package, module = "pkg/__init__.py", "pkg/run.py"
+    base = commit(
+        app, {package: "def run(): return 1\n", module: "def execute(): return 3\n"}
+    )
+    head = commit(app, {package: "def run(): return 2\n"})
+    direct, source_module, member = (
+        "bridge/direct.py",
+        "bridge/source_module.py",
+        "bridge/member.py",
+    )
+    peer_head = commit(
+        peer,
+        {
+            direct: "import pkg.run\npkg.run()\n",
+            source_module: "from pkg.run import execute\nexecute()\n",
+            member: "from pkg import run\nrun()\n",
+        },
+    )
+    request = {
+        "baseline": {},
+        "repo_id": "app",
+        "snapshot": [{**pin, "repo_id": pin["id"]} for pin in (head, peer_head)],
+    }
+    roots = {"app": app, "peer": peer}
+    native = impact.native_impact(
+        request, roots, impact.inventory(request, roots), base["commit"], base["tree"]
+    )
+    assert native.diff == native.required == {("app", package)}
+    assert native.targets["pkg.run"] == {("app", package)}
+    facts = [
+        fact(peer, path, kind, "run", target="pkg.run", start=line, end=line)
+        for path, kind, line in (
+            (direct, "import", 1),
+            (direct, "call", 2),
+            (source_module, "import", 1),
+            (member, "import", 1),
+            (member, "call", 2),
+        )
+    ]
+    snapshot, grant = projection(
+        [head, peer_head],
+        facts,
+        {"app": [package], "peer": [direct, member, source_module]},
+        policy_digest=digest(request["baseline"]),
+    )
+
+    result = impact.audit_impact(request, native, encode(snapshot), grant, roots)
+
+    assert result["status"] == "verified"
+    assert result["coverage"] == "native_inventory"
+    assert result["changed"] == result["required"] == [{"repo": "app", "path": package}]
+    assert result["supplemental"] == [{"repo": "peer", "path": member}]
+    assert result["uncorroborated_leads"] == 3
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
