@@ -19,7 +19,7 @@ import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
-from http.client import HTTPException
+from http.client import HTTPException, HTTPResponse
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -509,6 +509,8 @@ class OpenRouterProvider:
                         request.max_response_bytes,
                         label="OpenRouter response",
                     )
+                    if isinstance(response, HTTPResponse) and response.length:
+                        raise ProviderError("OpenRouter HTTP response was truncated")
         except ProviderError:
             raise
         except HTTPError as exc:
