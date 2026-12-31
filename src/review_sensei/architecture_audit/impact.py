@@ -230,12 +230,9 @@ def _written_attribute(
     return ""
 
 
-def _assignment_aliases(
-    nodes: list[ast.AST],
-) -> tuple[_AliasEdges, set[ast.expr]] | None:
+def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
     aliases: _AliasEdges = defaultdict(set)
     opaque_values: set[ast.expr] = set()
-    unpacks: set[ast.expr] = set()
     qualified_values: dict[ast.expr, str] = {}
     sequences = (ast.Tuple, ast.List)
     remaining = MAX_LEAD_AST_NODES
@@ -271,7 +268,6 @@ def _assignment_aliases(
                         return None
                     if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
                         aliases[value].add((item.id, ""))
-                        unpacks.add(value)
                         opaque_values.add(value)
             elif isinstance(destination, ast.Name):
                 if value not in qualified_values:
@@ -284,8 +280,6 @@ def _assignment_aliases(
                     aliases[value].add((destination.id, ""))
                     opaque_values.add(value)
 
-    if not unpacks:
-        return aliases, unpacks
     # Model opaque assignments through a shared RHS node. A single large
     # unpacking must not create an edge for every source/destination pair.
     for value in opaque_values:
@@ -302,33 +296,30 @@ def _assignment_aliases(
                 aliases[name].add((value, qualified[len(name) :]))
             else:
                 pending.extend(ast.iter_child_nodes(item))
-    return aliases, unpacks
+    return aliases
 
 
-def _unpacked_mutation_sources(
-    aliases: _AliasEdges, unpacks: set[ast.expr], writes: dict[str, set[str]]
+def _opaque_mutation_sources(
+    aliases: _AliasEdges, writes: dict[str, set[str]]
 ) -> set[ast.expr]:
-    if not unpacks:
+    """Find unresolved values that may reach a mutated receiver."""
+    if not any(isinstance(source, ast.expr) for source in aliases):
         return set()
     incoming: dict[_AliasNode, set[_AliasNode]] = defaultdict(set)
     for source, assignments in aliases.items():
         for destination, _ in assignments:
             incoming[destination].add(source)
-    pending: list[tuple[_AliasNode, bool]] = [(name, False) for name in writes]
+    pending: list[_AliasNode] = list(writes)
     seen = set(pending)
     affected: set[ast.expr] = set()
     while pending:
-        node, unpacked = pending.pop()
-        if unpacked and isinstance(node, ast.expr):
+        node = pending.pop()
+        if isinstance(node, ast.expr):
             affected.add(node)
         for source in incoming.get(node, set()):
-            through_unpack = unpacked or (
-                isinstance(source, ast.expr) and source in unpacks
-            )
-            state = source, through_unpack
-            if state not in seen:
-                seen.add(state)
-                pending.append(state)
+            if source not in seen:
+                seen.add(source)
+                pending.append(source)
     return affected
 
 
@@ -365,14 +356,13 @@ def _mutation_helpers(
 
 def _mutated_import_paths(
     aliases: _AliasEdges,
-    unpacks: set[ast.expr],
     import_roots: dict[str, set[str]],
     writes: dict[str, set[str]],
     targets: set[str],
 ) -> set[str] | None:
     if not writes:
         return set()
-    uncertain_mutations = _unpacked_mutation_sources(aliases, unpacks, writes)
+    uncertain_mutations = _opaque_mutation_sources(aliases, writes)
 
     # Only paths that can affect a cited call need expansion. Treat assignments
     # as possible aliases wherever they occur, without trying to prove order.
@@ -515,12 +505,9 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
 
     if wildcard:
         return dict(lines)
-    assignment_graph = (
-        _assignment_aliases(nodes) if writes or helper_calls else ({}, set())
-    )
-    if assignment_graph is None:
+    aliases = _assignment_aliases(nodes) if writes or helper_calls else {}
+    if aliases is None:
         return dict(lines)
-    aliases, unpacks = assignment_graph
     if helper_calls:
         helpers = _mutation_helpers(mutators, builtin_modules, aliases)
         if helpers is None:
@@ -529,9 +516,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
             if path := _written_attribute(call, helpers, indexed_values):
                 name, dot, suffix = path.partition(".")
                 writes[name].add(dot + suffix)
-    mutated_attributes = _mutated_import_paths(
-        aliases, unpacks, import_roots, writes, targets
-    )
+    mutated_attributes = _mutated_import_paths(aliases, import_roots, writes, targets)
     if mutated_attributes is None:
         return dict(lines)
     for node in nodes:

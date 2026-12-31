@@ -334,6 +334,40 @@ def test_unresolved_unpacking_withholds_calls_only_for_mutated_sources(assignmen
     }
 
 
+@pytest.mark.parametrize(
+    ("assignment", "mutation", "keeps_root_call"),
+    [
+        ("alias = [api][0]", "alias.run = replacement", False),
+        (
+            "bundle = {'routes': api.routes}\nalias = bundle['routes']\nfinal = alias",
+            "del final.run",
+            True,
+        ),
+        (
+            "alias: object = (api.routes,)[0]",
+            "alias.__dict__['run'] = replacement",
+            True,
+        ),
+    ],
+)
+def test_opaque_assignment_withholds_calls_only_for_mutated_sources(
+    assignment, mutation, keeps_root_call
+):
+    prefix = f"import client as api\nimport peer\n{assignment}\n"
+    calls = "api.run()\napi.routes.run()\npeer.run()\n"
+    targets = {"client", "client.run", "client.routes.run", "peer.run"}
+    assert set(_references(prefix + "peer.other = replacement\n" + calls, targets)) == {
+        ("import", "client"),
+        ("call", "client.run"),
+        ("call", "client.routes.run"),
+        ("call", "peer.run"),
+    }
+    expected = {("import", "client"), ("call", "peer.run")}
+    if keeps_root_call:
+        expected.add(("call", "client.run"))
+    assert set(_references(prefix + mutation + "\n" + calls, targets)) == expected
+
+
 def test_wide_unresolved_unpacking_keeps_independent_call_support():
     width = 100
     destinations = ", ".join(f"alias_{i}" for i in range(width))
@@ -391,8 +425,17 @@ def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mut
     }
 
 
-def test_impact_withholds_namespace_mutation_citation_and_keeps_native_coverage(
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "api.__dict__.update(run=replacement)",
+        "alias = [api][0]\nalias.run = replacement",
+    ],
+    ids=["namespace-mutation", "opaque-alias-mutation"],
+)
+def test_impact_withholds_mutation_citation_and_keeps_native_coverage(
     tmp_path,
+    mutation,
 ):
     repo = init(tmp_path / "peer")
     mutated, control = "bridge/rebound.py", "bridge/unmodified.py"
@@ -402,13 +445,14 @@ def test_impact_withholds_namespace_mutation_citation_and_keeps_native_coverage(
         repo,
         {
             required: "def run(): pass\n",
-            mutated: "import client as api\napi.__dict__.update(run=replacement)\napi.run()\n",
+            mutated: f"import client as api\n{mutation}\napi.run()\n",
             control: "import client as api\noriginal = api.__dict__['run']\napi.run()\n",
         },
     )
+    mutated_line = len(mutation.splitlines()) + 2
     facts = [
-        fact(repo, path, "call", "run", target=target, start=3, end=3)
-        for path in (mutated, control)
+        fact(repo, path, "call", "run", target=target, start=line, end=line)
+        for path, line in ((mutated, mutated_line), (control, 3))
     ]
     request = {"baseline": {}, "snapshot": [{**pin, "repo_id": "peer"}]}
     snapshot, grant = projection(
