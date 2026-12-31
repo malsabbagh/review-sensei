@@ -359,6 +359,63 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     self.assertEqual(separator, b"\r\n\r\n")
                     self.assertEqual(body, b"")
 
+    def test_successful_upload_reduces_response_read_budget(self) -> None:
+        body = b'{"choices":[{"message":{"content":"ok"}}]}'
+        response = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+        for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1"):
+            for timeout in (7, 9):
+                now = 250.0
+                chunks = [(6, response)]
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                with (
+                    self.subTest(url=url, timeout=timeout),
+                    self.transport() as (sock, _, _),
+                    patch.object(request_packing, "monotonic", lambda: now),
+                    patch.object(http_transport, "monotonic", lambda: now),
+                ):
+                    provider = self.providers(url)
+                    request = ProviderRequest(
+                        prompt="synthetic", timeout_seconds=timeout
+                    )
+                    request_body = provider.encode_request(request).body
+                    send_all = sock.sendall
+
+                    def send(data):
+                        send_all(data)
+                        if data == request_body:
+                            advance(2)
+
+                    delayed = _DelayedResponse(sock, chunks, advance)
+                    with (
+                        io.BufferedReader(delayed) as stream,
+                        patch.object(sock, "makefile", return_value=stream),
+                        patch.object(sock, "sendall", side_effect=send),
+                    ):
+                        # The six-second response fits seven fresh seconds, but
+                        # the completed upload has already consumed two seconds.
+                        if timeout == 7:
+                            with self.assertRaisesRegex(
+                                ProviderError, "request timed out"
+                            ) as failure:
+                                provider.complete(request)
+                            self.assertTrue(failure.exception.transient)
+                            self.assertEqual(now, 257.0)
+                            self.assertEqual(chunks, [(6, response)])
+                        else:
+                            self.assertEqual(provider.complete(request).text, "ok")
+                            self.assertEqual(now, 258.0)
+                            self.assertEqual(chunks, [])
+
+                    headers, uploaded = sock.sent
+                    self.assertTrue(headers.startswith(b"POST "))
+                    self.assertEqual(uploaded, request_body)
+                    self.assertEqual(delayed.receive_timeouts, [timeout - 2])
+                    self.assertTrue(stream.closed)
+
     def test_slow_body_chunks_share_one_request_deadline(self) -> None:
         body = b'{"choices":[{"message":{"content":"ok"}}]}'
         head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
