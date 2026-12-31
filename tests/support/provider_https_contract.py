@@ -4,7 +4,7 @@ import io
 import ssl
 import unittest
 from contextlib import ExitStack, contextmanager
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import Request
 
 from review_sensei.errors import ProviderError
@@ -20,6 +20,10 @@ class _Socket:
     def __init__(self, response):
         self.response = response
         self.sent = []
+        self.timeouts = []
+
+    def settimeout(self, timeout):
+        self.timeouts.append(timeout)
 
     def sendall(self, data):
         self.sent.append(bytes(data))
@@ -74,8 +78,18 @@ class ProviderHTTPSContractTests(unittest.TestCase):
             )
         )
         stack.enter_context(patch("urllib.request.proxy_bypass", return_value=False))
-        connect = stack.enter_context(
-            patch("socket.create_connection", return_value=sock)
+        # Capture the same target for the standard and deadline-aware paths.
+        # Neither path may consult system DNS or open a network connection.
+        connect = Mock(return_value=sock)
+        stack.enter_context(patch("socket.create_connection", connect))
+        stack.enter_context(
+            patch(
+                "review_sensei.providers.transport._connect_before",
+                side_effect=lambda deadline, *args: connect(*args),
+            )
+        )
+        stack.enter_context(
+            patch("socket.getaddrinfo", side_effect=AssertionError("unexpected DNS"))
         )
         wrap = stack.enter_context(
             patch.object(
@@ -116,13 +130,15 @@ class ProviderHTTPSContractTests(unittest.TestCase):
         ):
             with self.subTest(url=url):
                 with self.transport() as transport:
-                    _, connect, wrap = transport
+                    sock, connect, wrap = transport
                     provider = self.providers(url)
                     self.assertEqual(
                         provider.complete(ProviderRequest(prompt="synthetic")).text,
                         "ok",
                     )
                     self.assertEqual(connect.call_args.args[0], (host, port))
+                    self.assertTrue(sock.timeouts)
+                    self.assertTrue(all(timeout > 0 for timeout in sock.timeouts))
                     self.assertEqual(wrap.call_args.kwargs["server_hostname"], host)
                     self.assertTrue(provider._ssl_context.check_hostname)
                     self.assertEqual(
