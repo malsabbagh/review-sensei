@@ -42,6 +42,7 @@ from .transport import (
     bounded_transport_timeout,
     parse_retry_after_seconds,
     read_bounded_body,
+    response_read_deadline,
     urllib_error_is_transient,
 )
 
@@ -102,17 +103,18 @@ class GeminiAPI:
         opened = False
         try:
             timeout = authorize_http_send(outbound)
-            mark_provider_sent(preauthorized=True)
-            response_ctx = open_response(request, timeout=timeout)
-            opened = True
-            with response_ctx as response:
-                mark_provider_response_received()
-                if response.status != 200:
-                    raise ProviderError("Gemini HTTP response was unsuccessful")
-                raw = read_bounded_body(response, maximum, label="Gemini response")
-                if isinstance(response, HTTPResponse) and response.length:
-                    raise ProviderError("Gemini HTTP response was truncated")
-                return raw.decode("utf-8", errors="strict")
+            with response_read_deadline(timeout, deadline_limit=outbound.deadline):
+                mark_provider_sent(preauthorized=True)
+                response_ctx = open_response(request, timeout=timeout)
+                opened = True
+                with response_ctx as response:
+                    mark_provider_response_received()
+                    if response.status != 200:
+                        raise ProviderError("Gemini HTTP response was unsuccessful")
+                    raw = read_bounded_body(response, maximum, label="Gemini response")
+                    if isinstance(response, HTTPResponse) and response.length:
+                        raise ProviderError("Gemini HTTP response was truncated")
+                    return raw.decode("utf-8", errors="strict")
         except HTTPError as exc:
             mark_provider_response_received()
             exc.close()
