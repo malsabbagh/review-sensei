@@ -1322,7 +1322,9 @@ def dispatch_primary(
                 # read. Only a definitive HTTP rejection can settle a sent
                 # attempt in this exception path.
                 if not_sent or rejected_http:
-                    adapted.record(observation, output_bytes=None)
+                    adapted.record(
+                        observation, output_bytes=0 if rejected_http else None
+                    )
             if isinstance(exc, RequestHeld):
                 if not_sent:
                     with tracker.dispatch_lock:
