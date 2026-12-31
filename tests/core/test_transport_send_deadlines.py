@@ -100,8 +100,11 @@ def test_adapted_http_uses_only_time_left_after_send_authorization(
 
 
 @pytest.mark.parametrize("version_probe", ["synthetic", "subprocess"])
-def test_adapted_native_cli_does_not_launch_after_send_authorization_expires(
-    tmp_path, monkeypatch, version_probe
+@pytest.mark.parametrize(
+    "authorization_seconds,expected_timeout", [(60, None), (6, 19)]
+)
+def test_adapted_native_cli_uses_only_time_left_after_send_authorization(
+    tmp_path, monkeypatch, version_probe, authorization_seconds, expected_timeout
 ):
     binding, launches, model, effort = _binding(tmp_path, monkeypatch, "codex")
     probes = launches.with_suffix(".probes")
@@ -112,15 +115,21 @@ def test_adapted_native_cli_does_not_launch_after_send_authorization_expires(
         binding=binding,
         timeout_seconds=25,
     )
-    elapsed = 0.0
+    # Keep the fake clock in the digest subprocess's monotonic time domain.
+    now = float(int(monotonic()))
+    send_checks = 0
+    model_launched = False
+    model_timeouts = set()
+    started_processes = []
 
     def clock():
-        return monotonic() + elapsed
+        return now
 
     def current(_grant):
-        nonlocal elapsed
+        nonlocal now, send_checks
         if probes.exists():
-            elapsed = 60.0
+            send_checks += 1
+            now += authorization_seconds
         return True
 
     original_popen = native_cli.subprocess.Popen
@@ -133,27 +142,56 @@ def test_adapted_native_cli_does_not_launch_after_send_authorization_expires(
         return original_execute(args, **kwargs)
 
     def watch_model_launch(args, **kwargs):
+        nonlocal model_launched
         if args[0] == str(binding.executable) and args[1:] != ("--version",):
-            pytest.fail("model process launched after the authorization deadline")
-        return original_popen(args, **kwargs)
+            if expected_timeout is None:
+                pytest.fail("model process launched after the authorization deadline")
+            model_launched = True
+        process = original_popen(args, **kwargs)
+        started_processes.append(process)
+        return process
+
+    def wait_for_fixture(process, deadline):
+        # The fixture never spawns descendants, so it can be reaped directly.
+        return process.wait(timeout=deadline - clock()), False
+
+    class ObservedSelector(native_cli.selectors.DefaultSelector):
+        def select(self, timeout=None):
+            if model_launched:
+                model_timeouts.add(timeout)
+            return super().select(timeout)
 
     monkeypatch.setattr(native_cli, "monotonic", clock)
     monkeypatch.setattr(native_cli, "_execute", execute)
+    monkeypatch.setattr(native_cli, "_wait_leader_unreaped", wait_for_fixture)
     monkeypatch.setattr(native_cli.subprocess, "Popen", watch_model_launch)
+    monkeypatch.setattr(native_cli.selectors, "DefaultSelector", ObservedSelector)
     tracker = ResourceBudgetTracker(ResourceBudget.create(), monotonic=clock)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal, current=current)
-    with (
-        capture_provider_usage() as usage,
-        pytest.raises(RequestHeld, match="deadline_exceeded"),
-    ):
-        dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+    with capture_provider_usage() as usage:
+        if expected_timeout is None:
+            with pytest.raises(RequestHeld, match="deadline_exceeded"):
+                dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+        else:
+            response = dispatch_primary(
+                provider, request, tracker, plan=plan, adapted=adapted
+            )
+            assert response.text == TEXT
 
-    assert elapsed == 60.0
+    assert send_checks == 1
     assert probes.read_text().splitlines() == ["probe"]
-    assert not launches.exists()
+    assert all(process.returncode is not None for process in started_processes)
     (observation,) = usage.snapshot()
-    assert observation.state == "not_dispatched"
-    assert observation.dispatched_at_ms is None
-    assert journal.observe(adapted.grant)[0] == "not_sent"
+    if expected_timeout is None:
+        assert model_timeouts == set()
+        assert not launches.exists()
+        assert observation.state == "not_dispatched"
+        assert observation.dispatched_at_ms is None
+        assert journal.observe(adapted.grant)[0] == "not_sent"
+    else:
+        assert model_timeouts == {expected_timeout}
+        assert launches.read_text().splitlines() == ["launch"]
+        assert observation.state == "response_received"
+        assert journal.observe(adapted.grant)[0] == "response_received"
     assert tracker.response_bytes_reserved == 0
