@@ -308,3 +308,56 @@ def test_decision_built_in_http_deadline(monkeypatch, route, delay, expires):
         assert clock[0] == pytest.approx(0.75)
     assert execution.calls == 1
     assert sock.closed and sock.stream.closed and sock.raw.closed
+
+
+@pytest.mark.parametrize(
+    ("review_seconds", "transport_seconds", "after_verify", "expected_timeout"),
+    [
+        pytest.param(1, 30, 0.0, 1.0, id="exact-review-timeout"),
+        pytest.param(30, 6, 2.0, 4.0, id="transport-bounded-by-tracker-clock"),
+        pytest.param(30, 6, 6.0, None, id="transport-expires-on-tracker-clock"),
+    ],
+)
+def test_http_send_uses_tracker_clock_without_patching_request_packing(
+    monkeypatch, review_seconds, transport_seconds, after_verify, expected_timeout
+):
+    provider = openrouter.OpenRouterProvider(
+        model="anthropic/claude-3.5-sonnet",
+        api_key="synthetic-key",
+        routing_policy=openrouter.OpenRouterRoutingPolicy("anthropic"),
+        timeout_seconds=transport_seconds,
+    )
+    now = 100.0
+    sent = []
+
+    def clock():
+        return now
+
+    def open_response(_request, *, timeout):
+        sent.append(timeout)
+        return io.BytesIO(
+            b'{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}'
+        )
+
+    verify = openrouter.verify_http_outbound
+
+    def timed_verification(request, timeout):
+        nonlocal now
+        outbound = verify(request, timeout)
+        now += after_verify
+        return outbound
+
+    monkeypatch.setattr(provider._safe_opener, "open", open_response)
+    monkeypatch.setattr(openrouter, "verify_http_outbound", timed_verification)
+    monkeypatch.setattr(transport, "monotonic", clock)
+    tracker = ResourceBudgetTracker(
+        ResourceBudget.create(timeout_ms=review_seconds * 1000), monotonic=clock
+    )
+    request = ProviderRequest("Synthetic review")
+    if expected_timeout is None:
+        with pytest.raises(RequestHeld, match="deadline_exceeded"):
+            dispatch_primary(provider, request, tracker)
+        assert sent == []
+    else:
+        assert dispatch_primary(provider, request, tracker).text == "ok"
+        assert sent == [expected_timeout]

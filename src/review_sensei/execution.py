@@ -746,7 +746,11 @@ def execute_call(
         try:
             with observe_usage_route(usage_route):
                 response = complete_primary(
-                    provider, bounded, plan, tracker.remaining_seconds
+                    provider,
+                    bounded,
+                    plan,
+                    tracker.remaining_seconds,
+                    clock=tracker.monotonic,
                 )
         except RequestHeld as exc:
             output_accounting.uncertain()
