@@ -376,14 +376,13 @@ class V6ReplyReassessmentTests(unittest.TestCase):
         fingerprint = "e" * 64
         reply_text = "The current code now rejects empty values."
         added_line = "+    return len(value) > 0"
+        file_diff = "@@ -1 +1 @@\n-    return True\n" + added_line + "\n"
         finding = V6PendingFinding(fingerprint, "src/checks.py", "Check empty values.")
         context = V6ReassessmentContext(
             head_sha=HEAD_SHA,
             base_sha=BASE_SHA,
             pending_findings=(finding,),
-            file_diffs={
-                finding.path: "@@ -1 +1 @@\n-    return True\n" + added_line + "\n"
-            },
+            file_diffs={finding.path: file_diff},
             human_reply=reply_text,
         )
         reference = FeedbackReference("issue", 18, "2026-11-29T00:00:00Z")
@@ -452,15 +451,30 @@ class V6ReplyReassessmentTests(unittest.TestCase):
                 configuration.inference, backend="local-ollama", model="fixture:1"
             ),
         )
-        for name, selected, reassessment_ctx, answer in (
+        for name, selected, reassessment_ctx, answer, expected_reply in (
             (
                 "reply",
                 operation,
                 None,
                 {"body": "The warning describes an empty input.", "resolve": False},
+                "The warning describes an empty input.",
             ),
-            ("reassessment", operation, context, reassessment_response),
-            ("targeted", targeted_operation, None, reassessment_response),
+            (
+                "reassessment",
+                operation,
+                context,
+                reassessment_response,
+                "The issue has been addressed.",
+            ),
+            (
+                "targeted",
+                targeted_operation,
+                None,
+                reassessment_response,
+                f"Reassessed `RS-EEEEEE` on `{HEAD_SHA[:12]}`: cleared. "
+                "0 human finding(s) remain pending on this commit. "
+                "The other findings were not reassessed. All approval requirements still apply.",
+            ),
         ):
             expected_handoff = None
             for deny in (False, True):
@@ -518,14 +532,53 @@ class V6ReplyReassessmentTests(unittest.TestCase):
                                 "synthetic refusal", str(refused.exception)
                             )
                         else:
-                            payloads, _ = analyze_mention(
+                            payloads, digests = analyze_mention(
                                 selected, configuration, **arguments
                             )
-                            self.assertEqual(payloads[0]["provider_calls"], 1)
-                            self.assertTrue(payloads[0]["body"])
+                            (payload,) = payloads
+                            self.assertEqual(digests, (selected.source_digest,))
+                            self.assertEqual(payload["provider_calls"], 1)
+                            self.assertEqual(payload["body"], expected_reply)
+                            self.assertIs(payload["resolve"], False)
+                            if name == "reply":
+                                self.assertNotIn("reassessment", payload)
+                            else:
+                                assessment = payload["reassessment"]
+                                self.assertEqual(assessment["head_sha"], HEAD_SHA)
+                                self.assertEqual(
+                                    assessment["cleared_fingerprints"], [fingerprint]
+                                )
+                                self.assertEqual(
+                                    assessment["remaining_pending_fingerprints"], []
+                                )
+                                self.assertIs(assessment["all_pending_cleared"], True)
+                                self.assertEqual(
+                                    assessment["assessments"],
+                                    [
+                                        {
+                                            **reassessment_response["assessments"][0],
+                                            "path": finding.path,
+                                        }
+                                    ],
+                                )
+                                if name == "targeted":
+                                    self.assertEqual(
+                                        assessment["target"],
+                                        {
+                                            "instance": fingerprint,
+                                            "base_sha": BASE_SHA,
+                                            "authority_sha256": "b" * 64,
+                                            "selection_sha256": feedback.digest,
+                                            "file_evidence_sha256": canonical_sha256(
+                                                [finding.path, file_diff]
+                                            ),
+                                        },
+                                    )
+                                else:
+                                    self.assertNotIn("target", assessment)
                             # The verifier receives JSON. Targeted replies are
                             # screened as a batch, ordinary replies individually.
-                            returned = payloads if name == "targeted" else payloads[0]
+                            returned = payloads if name == "targeted" else payload
                             expected_handoff = json.loads(json.dumps(returned))
                     opener.assert_called_once()
                     handoff.assert_called_once_with(expected_handoff)

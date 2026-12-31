@@ -768,7 +768,10 @@ def test_cli_screens_rendered_export_before_write_and_leaves_diff_untouched(
     assert http.requests
     assert not output.exists()
     assert diff.read_bytes() == diff_bytes
-    _assert_clean(capsys.readouterr().err)
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Synthetic review" not in captured.err
+    _assert_clean(captured.err)
     with PrivacyDouble().scope(provider.endpoint):
         assert cli.main(args) == 0
     _assert_clean(output.read_text(encoding="utf-8"))
