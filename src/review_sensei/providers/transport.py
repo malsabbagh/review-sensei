@@ -135,14 +135,19 @@ def _remaining(deadline: float) -> float:
 
 
 @contextmanager
-def response_read_deadline(timeout: float | None) -> Iterator[None]:
-    """Carry one opt-in deadline through urllib to its per-request response."""
+def response_read_deadline(
+    timeout: float | None, *, deadline_limit: float | None = None
+) -> Iterator[None]:
+    """Carry one deadline through urllib, capped by an earlier send deadline."""
     if timeout is None:
         yield
         return
     deadline = monotonic() + timeout
+    if deadline_limit is not None:
+        deadline = min(deadline, deadline_limit)
     token = _RESPONSE_DEADLINE.set(deadline)
     try:
+        _remaining(deadline)
         yield
         _remaining(deadline)
     finally:
