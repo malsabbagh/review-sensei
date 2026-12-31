@@ -7,8 +7,10 @@ from contextlib import ExitStack, contextmanager
 from unittest.mock import Mock, patch
 from urllib.request import Request
 
+from review_sensei import request_packing
 from review_sensei.errors import ProviderError
 from review_sensei.models import ProviderRequest
+from review_sensei.providers import transport as http_transport
 from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
 from review_sensei.providers.openrouter import (
     OpenRouterProvider,
@@ -68,7 +70,7 @@ class ProviderHTTPSContractTests(unittest.TestCase):
             def makefile(*args):
                 return responses.pop() if responses else original_makefile(*args)
 
-            sock.makefile = makefile
+            stack.enter_context(patch.object(sock, "makefile", side_effect=makefile))
         stack.enter_context(
             patch(
                 "urllib.request.getproxies",
@@ -144,6 +146,79 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     self.assertEqual(
                         provider._ssl_context.verify_mode, ssl.CERT_REQUIRED
                     )
+
+    def test_finite_deadline_reaches_the_bounded_https_connector(self) -> None:
+        for base_url, hostname in (
+            ("https://api.openai.com/v1", "api.openai.com"),
+            ("https://openrouter.ai/api/v1", "openrouter.ai"),
+        ):
+            for proxy in (False, True):
+                now = 250.0
+                with (
+                    self.subTest(base_url=base_url, proxy=proxy),
+                    self.transport(proxy=proxy) as (sock, _, _),
+                    patch.object(request_packing, "monotonic", lambda: now),
+                    patch.object(http_transport, "monotonic", lambda: now),
+                    patch(
+                        "socket.create_connection",
+                        side_effect=AssertionError("unexpected ordinary connector"),
+                    ) as ordinary_connect,
+                ):
+                    provider = self.providers(base_url)
+                    open_request = provider._safe_opener.open
+
+                    def enter_urllib(request: Request, *, timeout: float):
+                        nonlocal now
+                        now += 1.0
+                        return open_request(request, timeout=timeout)
+
+                    def connect_before(*_args: object) -> _Socket:
+                        nonlocal now
+                        now += 2.0
+                        return sock
+
+                    with (
+                        patch.object(
+                            provider._safe_opener, "open", side_effect=enter_urllib
+                        ),
+                        patch.object(
+                            http_transport,
+                            "_connect_before",
+                            side_effect=connect_before,
+                        ) as bounded_connect,
+                    ):
+                        response = provider.complete(
+                            ProviderRequest(prompt="synthetic", timeout_seconds=7)
+                        )
+                    self.assertEqual(response.text, "ok")
+                    address = ("proxy.test", 8080) if proxy else (hostname, 443)
+                    bounded_connect.assert_called_once_with(257.0, address, 7.0, None)
+                    ordinary_connect.assert_not_called()
+                    self.assertEqual(set(sock.timeouts), {4.0})
+
+    def test_https_without_a_request_deadline_uses_the_ordinary_connector(self) -> None:
+        base_url = "https://api.openai.com/v1"
+        for proxy in (False, True):
+            with (
+                self.subTest(proxy=proxy),
+                self.transport(proxy=proxy) as (sock, _, _),
+                patch(
+                    "socket.create_connection", return_value=sock
+                ) as ordinary_connect,
+                patch.object(
+                    http_transport,
+                    "_connect_before",
+                    side_effect=AssertionError("unexpected bounded connector"),
+                ) as bounded_connect,
+            ):
+                provider = self.providers(base_url)
+                with provider._safe_opener.open(
+                    Request(base_url), timeout=7
+                ) as response:
+                    self.assertEqual(response.status, 200)
+                address = ("proxy.test", 8080) if proxy else ("api.openai.com", 443)
+                ordinary_connect.assert_called_once_with(address, 7, None)
+                bounded_connect.assert_not_called()
 
     def test_proxy_connect_verifies_origin_and_separates_credentials(self):
         for url in (
@@ -234,7 +309,9 @@ class ProviderHTTPSContractTests(unittest.TestCase):
         provider = self.providers("https://api.openai.com/v1")
         request = Request("https://api.openai.com/v1")
         request.set_proxy("proxy.test:8080", "http")
-        request._tunnel_host = "evil.example:443"
-        with self.assertRaisesRegex(ProviderError, "TLS host mismatch"):
+        with (
+            patch.object(request, "_tunnel_host", "evil.example:443", create=True),
+            self.assertRaisesRegex(ProviderError, "TLS host mismatch"),
+        ):
             provider._safe_opener.open(request, timeout=1)
         self.assertEqual(connect.call_count, 0)
