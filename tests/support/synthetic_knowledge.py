@@ -18,7 +18,7 @@ def wire_digest(row, *, omit=None):
     return hashlib.sha256(raw).hexdigest()
 
 
-def git(root: Path, *args: str) -> str:
+def _git_bytes(root: Path, *args: str) -> bytes:
     # Hooks and Git-driven test runners can export repository and index overrides.
     env = {
         key: value
@@ -26,15 +26,15 @@ def git(root: Path, *args: str) -> str:
         if not key.upper().startswith("GIT_")
     }
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-    return (
-        subprocess.check_output(
-            ["git", "-C", str(root), *args],
-            stderr=subprocess.DEVNULL,
-            env=env,
-        )
-        .decode("utf-8")
-        .strip()
+    return subprocess.check_output(
+        ["git", "-C", str(root), *args],
+        stderr=subprocess.DEVNULL,
+        env=env,
     )
+
+
+def git(root: Path, *args: str) -> str:
+    return _git_bytes(root, *args).decode("utf-8").strip()
 
 
 def init(root: Path) -> Path:
@@ -81,7 +81,9 @@ def fact(root: Path, path: str, kind: str, subject: str, **kwargs):
         target="",
         origin=origin,
         confidence=confidence,
-        evidence_digest=hashlib.sha256((root / path).read_bytes()).hexdigest(),
+        evidence_digest=hashlib.sha256(
+            _git_bytes(root, "cat-file", "blob", oid)
+        ).hexdigest(),
     )
     row.update(kwargs)
     row["id"] = wire_digest(row)

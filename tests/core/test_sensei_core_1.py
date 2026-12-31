@@ -1,6 +1,7 @@
 """Standalone admission through the public reader and normal CLI."""
 
 from copy import deepcopy
+from hashlib import sha256
 
 import pytest
 
@@ -53,6 +54,27 @@ def test_fixture_git_ignores_inherited_repository_and_index(tmp_path, monkeypatc
     assert git(fixture, "ls-files") == "fixture.py"
     assert pin(caller) == original
     assert index.read_bytes() == original_index
+
+
+def test_fixture_fact_hashes_committed_blob_after_line_ending_normalization(tmp_path):
+    root = init(tmp_path / "app")
+    git(root, "config", "core.autocrlf", "true")
+    path = "fixture.py"
+    committed = b"def fixture():\n    return 'original'\n"
+    worktree = committed.replace(b"\n", b"\r\n")
+    repository = commit(root, {path: worktree.decode("utf-8")})
+    assert (root / path).read_bytes() == worktree
+
+    row = fact(root, path, "symbol", "fixture", end=2)
+    assert row["evidence_digest"] == sha256(committed).hexdigest()
+    (root / path).write_bytes(b"# Dirty working-tree override\n")
+    assert fact(root, path, "symbol", "fixture", end=2) == row
+
+    manifest, grant = projection([repository], [row], {"app": [path]})
+    result = core_snapshot.verify_snapshot(
+        encode(manifest), grant=grant, roots={"app": root}
+    )
+    assert result["status"] == "verified"
 
 
 def test_reader_pins_immutable_contents_and_cli_is_read_only(example, tmp_path, capsys):
