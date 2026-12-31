@@ -99,22 +99,20 @@ with outbound_privacy_scope(
     exit_code = main(["--diff", "review.patch", "--output", "review.json", "--format", "json"])
 ```
 
-The session implements `sanitize(packet, *, native_action="continue")` and
-returns sanitized JSON or raises. The verifier implements
-`require_clean(packet, *, policy=None, native_action="continue")` and returns
-`None` for clean data or raises. The grant callback receives the exact endpoint
-and must return `True` when the authorization is current. The host supplies a
-separate session for each job and clears its pseudonym state on scope exit.
-Disable this integration for new jobs by omitting the scope. Existing jobs
-retain their selected policy until completion or grant revocation.
+Use a separate session per job and clear its pseudonyms on exit.
+`sanitize(packet, *, native_action="continue")` returns sanitized JSON or
+raises. `require_clean(packet, *, policy=None, native_action="continue")`
+returns `None` without changing a clean packet and raises on refusal.
+`grant_is_current(endpoint)` must return `True` for the exact destination.
+Omit the scope for new standalone jobs. Existing jobs keep their policy
+until completion or grant revocation.
 
-To use the same job with a one-use native HTTP dispatch grant, supply
-`combined_send_is_current(endpoint, dispatch_grant)` on the privacy scope.
-Bind the callback to that job and return `True` only when one authorization
-decision approves both the job's privacy grant for the exact endpoint and the
-supplied dispatch grant. QA checks the individual grants during admission and
-uses the combined decision at the final send. A missing callback holds before
-claiming the dispatch grant. A refused or unavailable decision holds the send.
+For a one-use native HTTP grant, also pass
+`combined_send_is_current(endpoint, dispatch_grant)` to the scope.
+ReviewSensei checks the individual grants at admission. At the final send,
+the host callback must return `True` for both grants in one decision for
+this job and endpoint. If the callback is missing, ReviewSensei stops
+before claiming the grant. A denied or unavailable decision prevents the POST.
 
 | Surface | Verification point |
 | --- | --- |
@@ -126,17 +124,14 @@ claiming the dispatch grant. A refused or unavailable decision holds the send.
 | Native CLI providers, opaque callbacks, tool and attachment requests | Refuse before a provider process or request. The HTTP contract admits inline text and structured Decision state. |
 | Hosted publication, persisted journals, workspace and transactional CLI paths | Refuse early when selected under the opt-in scope. |
 
-The privacy scope requires the HTTP adapter's built-in opener. Injected
-openers are refused before dispatch. The final HTTP check tests the exact
-admitted bytes and destination again after verification. A changed grant,
-unsupported field, recognizer error, mutated projection or over-budget result
-stops the affected attempt.
-Authentication remains in the native transport. Responses are screened before
-use and outbound exports are independently refused if a verifier cannot clear
-them. Provider-response cache reads and writes are bypassed in the scope.
-ReviewSensei still validates findings against the original source and owns
-coverage, disposition and approval. The host remains responsible for sinks
-and subprocesses it runs outside the covered entry points.
+Only the built-in HTTP opener is supported. ReviewSensei rechecks the
+exact bytes and destination after verification. Changed grants or bytes,
+unsupported fields, recognizer errors and budget overruns stop the attempt.
+The native transport handles authentication. Responses and exports each
+require screening. The scope bypasses provider-response caches.
+ReviewSensei validates findings against the original source and retains
+coverage, disposition and approval decisions. The host controls any other
+outputs or subprocesses.
 
 ## Architecture audit
 

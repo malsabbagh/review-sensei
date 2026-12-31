@@ -27,12 +27,10 @@ explicit grant at primary dispatch. Supported transports use instrumented
 native HTTP and CLI adapters. Hosted workflow, approval, retry and usage
 publication contracts keep their existing entry points.
 
-When an adapted HTTP dispatch runs inside an outbound privacy scope, the host
-must supply that scope's `combined_send_is_current(endpoint, dispatch_grant)`
-authority. It checks the current privacy and dispatch grants in one decision
-for the exact destination and grant. QA holds before claiming an intent when
-the authority is missing, and checks scope, request integrity and the deadline
-again after an approved final decision.
+For adapted HTTP inside a privacy scope, ReviewSensei requires the host's
+[joint authorization callback](../data-handling.md#optional-final-outbound-verification)
+before claiming the intent. After approval it rechecks scope, request
+integrity and the deadline before sending.
 
 ## Consequences
 
@@ -59,11 +57,6 @@ Native hosts opt in per call. Omitting the adapted context for new invocations
 disables the route. Retain admitted grants and their original local journals
 for recovery, then purge them after the independent operator retention window.
 
-## Follow-up work
-
-[#942](https://github.com/malsabbagh/review-sensei/issues/942) binds private
-evidence checkpoints to these intents and exercises installed qualification.
-
 ## Amendment · Private evidence checkpoint
 
 For [#942](https://github.com/malsabbagh/review-sensei/issues/942), bind the
@@ -72,11 +65,11 @@ review role and screened packet to a private native checkpoint. Retain only
 canonical commitments, the irreversible claim marker and the terminal usage
 receipt digest. Workspace v1 remains unchanged.
 
-The inspector verifies the supplied original evidence and reads the native
-journal without obtaining writer authority. Changed or damaged evidence holds
-even after a terminal response. A crash after a claim retains the original
-reservation and requires native reconciliation. A derived cache can be removed
-once the original evidence has been retained.
+The [read-only inspector](../native-cli-review.md#inspect-a-checkpointed-transport-attempt)
+requires the original evidence even after settlement. A usage receipt
+alone cannot authorize content replay. Retain the original inputs before
+clearing a derived cache. A crash after a claim holds the reservation for
+native reconciliation.
 
 Validate in fresh local wheel environments using a standalone review fixture,
 synthetic route and ledger checks, and an explicitly installed optional snapshot
