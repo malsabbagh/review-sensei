@@ -58,6 +58,7 @@ from review_sensei.sanitization import (
     SanitizationUnavailableError,
     sanitization_scope,
 )
+from tests.core.test_native_cli_provider import _binding
 from tests.core.test_review_decision_adapters import request_for, response_for, settings
 
 REFERENCE = "synthetic-patient-Moonstone"
@@ -341,27 +342,34 @@ def test_no_send_on_mutation_after_filter_or_revoked_grant(mutation, monkeypatch
     assert not http.requests
 
 
-def test_native_refusal_precedes_optional_sanitizer_and_never_launches(
-    tmp_path, monkeypatch
-):
-    executable = tmp_path / "unavailable-executable"
-    binding = native_cli.NativeCLIBinding(executable, "a" * 64, "0.163.0", tmp_path)
+@pytest.mark.skipif(os.name != "posix", reason="native CLI transport is POSIX-only")
+def test_privacy_refuses_runnable_native_cli_before_launch(tmp_path, monkeypatch):
+    binding, calls, model, effort = _binding(tmp_path, monkeypatch, "codex")
     provider = native_cli.NativeCLIProvider(
         name="codex",
-        model="gpt-6.2-sol",
-        reasoning_effort="medium",
+        model=model,
+        reasoning_effort=effort,
         timeout_seconds=10,
         binding=binding,
     )
-    launches = []
-    monkeypatch.setattr(
-        native_cli.subprocess, "Popen", lambda *args, **kw: launches.append(args)
-    )
-    with PrivacyDouble().scope(provider.endpoint), pytest.raises(RequestHeld):
-        provider.complete(ProviderRequest(f"Read {executable}"))
-    assert launches == []
-    assert not executable.exists()
+    request = ProviderRequest("Review this synthetic change.")
+    assert json.loads(provider.complete(request).text) == json.loads(REVIEW)
+    assert calls.read_text().splitlines() == ["launch"]
 
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail("privacy refusal must precede subprocess launch")
+
+    monkeypatch.setattr(native_cli.subprocess, "Popen", unexpected_launch)
+    with (
+        PrivacyDouble().scope(provider.endpoint),
+        pytest.raises(RequestHeld) as refusal,
+    ):
+        provider.complete(request)
+    assert refusal.value.diagnostic == "sanitization_unavailable"
+    assert calls.read_text().splitlines() == ["launch"]
+
+
+def test_native_sanitizer_refusal_precedes_optional_projection():
     class RefusingNative:
         version = "test-v1"
         policy_id = "closed"
