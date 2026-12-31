@@ -112,8 +112,15 @@ def test_checkpoint_dispatch_and_read_only_terminal_inspection(
     assert b"only-the-original-commit" not in launch_bytes
 
 
-def test_inspector_checks_reconciled_usage_and_changed_checkpoint(
-    tmp_path, capsys, checkpoint
+@pytest.mark.parametrize(
+    ("state", "action", "exit_code"),
+    [
+        pytest.param("pending", "hold", 2, id="pending"),
+        pytest.param("response_received", "inspect", 0, id="reconciled"),
+    ],
+)
+def test_inspector_checks_checkpoint_evidence_without_writes(
+    tmp_path, capsys, checkpoint, state, action, exit_code
 ):
     api, provider, request, plan, adapted, inputs, evidence = checkpoint
     journal, grant = adapted.journal, adapted.grant
@@ -123,18 +130,19 @@ def test_inspector_checks_reconciled_usage_and_changed_checkpoint(
         _send(provider, request, plan, adapted)
     assert journal.observe(grant) == ("pending", None)
 
-    receipt = DispatchUsage(
-        grant.task,
-        grant.stage,
-        grant.request,
-        grant.attempt,
-        "ollama",
-        "response_received",
-    )
-    journal.reconcile(
-        grant, receipt, output_bytes=51, verify_native_receipt=lambda *_: True
-    )
-    assert journal.observe(grant) == ("response_received", receipt.to_json())
+    if state == "response_received":
+        receipt = DispatchUsage(
+            grant.task,
+            grant.stage,
+            grant.request,
+            grant.attempt,
+            "ollama",
+            state,
+        )
+        journal.reconcile(
+            grant, receipt, output_bytes=51, verify_native_receipt=lambda *_: True
+        )
+        assert journal.observe(grant) == (state, receipt.to_json())
     witness = journal.path.with_name(f"{journal.path.name}.continuity")
     saved = {
         path: (path.read_bytes(), path.stat().st_mtime_ns)
@@ -142,23 +150,27 @@ def test_inspector_checks_reconciled_usage_and_changed_checkpoint(
     }
 
     other_selection = b'{"selection":"changed-after-dispatch"}'
-    changed = {
+    changed_selection = {
         **inputs,
         "selection": other_selection,
         "selection_digest": hashlib.sha256(other_selection).hexdigest(),
     }
-    assert prepare_native_evidence_binding(**changed).digest != evidence.digest
-    for current, exit_code, state, action in (
-        (inputs, 0, "response_received", "inspect"),
-        (changed, 2, "unverified", "hold"),
+    assert (
+        prepare_native_evidence_binding(**changed_selection).digest != evidence.digest
+    )
+    changed_policy = {**inputs, "approved_policy": "3" * 64}
+    for current, expected_code, expected_state, expected_action in (
+        (inputs, exit_code, state, action),
+        (changed_selection, 2, "unverified", "hold"),
+        (changed_policy, 2, "unverified", "hold"),
     ):
-        assert main(_inspect_args(tmp_path, adapted, current)) == exit_code
+        assert main(_inspect_args(tmp_path, adapted, current)) == expected_code
         output = capsys.readouterr()
         assert output.err == ""
         assert json.loads(output.out) == {
             "schema": "review-sensei.private-dispatch-status/1",
-            "state": state,
-            "next_action": action,
+            "state": expected_state,
+            "next_action": expected_action,
             "authority": "inspect_only",
         }
         for path, original in saved.items():
