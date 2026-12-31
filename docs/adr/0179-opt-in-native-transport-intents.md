@@ -100,6 +100,9 @@ or recovering a grant.
 
 A separate commitment records the complete inventory of request, attempt and
 grant-binding identities, including claims without an evidence checkpoint.
+Each debit commits to whether a checkpoint was required and to its identity.
+Removing or replacing a settled attempt's checkpoint therefore blocks a later
+claim, even when the new grant has a different request and binding.
 The reservation, inventory update and any checkpoint claim marker commit in
 one SQLite transaction. Settlement preserves the claimed identity. A missing
 attempt or inventory blocks inspection, settlement and new admission.
@@ -117,7 +120,10 @@ unchanged. If a host or volume restore may have rolled back both files, suspend
 grant use and reconcile the original attempts against independent native evidence
 before issuing fresh grants.
 
-Retain the original private journal on a hold. Earlier private sidecars that
-lack the required commitments or the witness hold under this format. Retain their
-original tooling and sidecar for native reconciliation before issuing a fresh grant.
+Retain the original private journal on a hold. Journals with valid earlier
+commitments and a witness can still settle and inspect existing attempts.
+If they lack per-debit checkpoint identities, new claims and new bindings
+stop with `transport_checkpoint_history_unverified`. Reconcile the existing
+attempts before creating a fresh journal. For older sidecars missing the
+commitments or witness, retain the original tooling for reconciliation.
 Workspace v1 still uses the existing checkpoint format.
