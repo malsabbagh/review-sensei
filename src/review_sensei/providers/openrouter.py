@@ -481,15 +481,17 @@ class OpenRouterProvider:
             method="POST",
         )
 
-        timeout = verify_http_outbound(http_request, timeout)
+        open_response = (
+            self._safe_opener.open
+            if self._test_opener is None
+            else self._call_test_opener
+        )
+        outbound = verify_http_outbound(http_request, timeout)
         opened = False
         try:
-            timeout = authorize_http_send(timeout)
+            timeout = authorize_http_send(outbound)
             mark_provider_sent(preauthorized=True)
-            if self._test_opener is None:
-                response_ctx = self._safe_opener.open(http_request, timeout=timeout)
-            else:
-                response_ctx = self._call_test_opener(http_request, timeout=timeout)
+            response_ctx = open_response(http_request, timeout=timeout)
             opened = True
             with response_ctx as response:
                 mark_provider_response_received()

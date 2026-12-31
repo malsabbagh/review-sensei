@@ -147,9 +147,9 @@ class _DecisionHTTP:
             request = Request(
                 encoded.endpoint, data=data, headers=headers, method="POST"
             )
-            timeout = verify_http_outbound(request, timeout)
+            outbound = verify_http_outbound(request, timeout)
             try:
-                timeout = authorize_http_send(timeout)
+                timeout = authorize_http_send(outbound)
                 mark_provider_sent(preauthorized=True)
                 with opener(request, timeout=timeout) as response:
                     mark_provider_response_received()

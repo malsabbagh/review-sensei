@@ -308,16 +308,17 @@ class OllamaProvider:
             method="POST",
         )
 
-        timeout = verify_http_outbound(http_request, timeout)
+        if self._opener is urlopen:
+            assert self._safe_opener is not None
+            open_response = self._safe_opener.open
+        else:
+            open_response = self._call_custom_opener
+        outbound = verify_http_outbound(http_request, timeout)
         opened = False
         try:
-            timeout = authorize_http_send(timeout)
+            timeout = authorize_http_send(outbound)
             mark_provider_sent(preauthorized=True)
-            if self._opener is urlopen:
-                assert self._safe_opener is not None
-                response_ctx = self._safe_opener.open(http_request, timeout=timeout)
-            else:
-                response_ctx = self._call_custom_opener(http_request, timeout=timeout)
+            response_ctx = open_response(http_request, timeout=timeout)
             opened = True
             with response_ctx as response:
                 mark_provider_response_received()
