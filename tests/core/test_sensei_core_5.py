@@ -11,6 +11,7 @@ import pytest
 
 from review_sensei.cli import main
 from review_sensei.errors import ProviderError, ReviewInputError
+from review_sensei.provider_usage import DispatchUsage
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.transport_intent import DispatchJournal
 from review_sensei.workspace_checkpoint.local_session import (
@@ -244,6 +245,130 @@ def test_noncheckpointed_debit_damage_also_blocks_later_accounting(tmp_path):
     with pytest.raises(ReviewInputError, match="transport_accounting_invalid"):
         _send(provider, request, plan, retry)
     assert len(api.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("statement", "changed"),
+    [
+        ("UPDATE settings SET calls = ?", 1),
+        ("UPDATE settings SET input = ?", 32769),
+        ("UPDATE settings SET output = ?", 32769),
+        ("UPDATE settings SET task = ?", "c" * 64),
+        ("UPDATE settings SET calls = ?", "unbounded"),
+        ("UPDATE settings SET input = ?", -1),
+        ("UPDATE settings SET output = ?", 128 * 1024 * 1024 + 1),
+    ],
+)
+def test_existing_grant_holds_when_original_journal_settings_change(
+    tmp_path, statement, changed
+):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path, calls=0)
+    request, plan, adapted = _prepare(provider, journal)
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    with pytest.raises(ReviewInputError, match="transport_budget_exhausted"):
+        _send(provider, request, plan, adapted)
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        db.execute(statement, (changed,))
+
+    damaged = journal.path.read_bytes()
+    reopened = DispatchJournal(journal.path)
+    with pytest.raises(ReviewInputError, match="transport_journal_unavailable"):
+        reopened.observe(adapted.grant)
+    with pytest.raises(ReviewInputError, match="transport_journal_unavailable"):
+        _send(provider, request, plan, replace(adapted, journal=reopened))
+    with pytest.raises(ReviewInputError, match="transport_journal_unavailable"):
+        _prepare(provider, reopened)
+    assert api.requests == []
+    assert journal.path.read_bytes() == damaged
+
+
+@pytest.mark.parametrize("state", ["pending", "response_received"])
+def test_missing_uncheckpointed_claim_never_reopens_dispatch_budget(tmp_path, state):
+    api = API()
+    api.lose = state == "pending"
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    grant = adapted.grant
+    assert grant.checkpoint is None
+    assert journal.observe(grant) == ("unclaimed", None)
+    if api.lose:
+        with pytest.raises(ProviderError):
+            _send(provider, request, plan, adapted)
+    else:
+        _send(provider, request, plan, adapted)
+    assert journal.observe(grant)[0] == state
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        assert db.execute("DELETE FROM attempts").rowcount == 1
+
+    damaged = journal.path.read_bytes()
+    reopened = DispatchJournal(journal.path)
+    adapted = replace(adapted, journal=reopened)
+    new_claim = replace(adapted, grant=replace(grant, request="d" * 64))
+    for context in (adapted, new_claim):
+        with pytest.raises(ReviewInputError, match="transport_accounting_invalid"):
+            reopened.observe(context.grant)
+        with pytest.raises(ReviewInputError, match="transport_accounting_invalid"):
+            _send(provider, request, plan, context)
+    receipt = DispatchUsage(
+        grant.task, grant.stage, grant.request, grant.attempt, "ollama", "not_sent"
+    )
+    with pytest.raises(ReviewInputError, match="transport_accounting_invalid"):
+        reopened.reconcile(
+            grant, receipt, output_bytes=0, verify_native_receipt=lambda *_: True
+        )
+    assert len(api.requests) == 1
+    assert journal.path.read_bytes() == damaged
+
+
+@pytest.mark.parametrize(
+    ("action", "diagnostic"),
+    [
+        (
+            "RAISE(ABORT, 'fixture inventory write failure')",
+            "transport_journal_unavailable",
+        ),
+        ("RAISE(IGNORE)", "transport_accounting_invalid"),
+    ],
+)
+def test_claim_inventory_and_checkpoint_marker_roll_back_together(
+    checkpoint, action, diagnostic
+):
+    api, provider, request, plan, adapted, _, evidence = checkpoint
+    journal, grant = adapted.journal, adapted.grant
+    journal.bind_checkpoint(grant, evidence)
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        db.execute(
+            f"""CREATE TRIGGER fixture_abort_inventory BEFORE UPDATE ON journal_state
+                BEGIN SELECT {action}; END"""
+        )
+    with pytest.raises(ReviewInputError, match=diagnostic):
+        _send(provider, request, plan, adapted)
+    assert api.requests == []
+    assert journal.observe(grant) == ("unclaimed", None)
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        assert db.execute("SELECT COUNT(*) FROM attempts").fetchone() == (0,)
+        assert db.execute("SELECT claimed FROM checkpoints").fetchone() == (0,)
+        db.execute("DROP TRIGGER fixture_abort_inventory")
+    _send(provider, request, plan, adapted)
+    assert journal.observe(grant)[0] == "response_received"
+    assert len(api.requests) == 1
+
+
+def test_journal_without_inventory_cannot_recover_an_old_grant(tmp_path):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        db.execute("DROP TABLE journal_state")
+    with pytest.raises(ReviewInputError, match="transport_journal_unavailable"):
+        journal.observe(adapted.grant)
+    with pytest.raises(ReviewInputError, match="transport_journal_unavailable"):
+        _send(provider, request, plan, adapted)
+    assert api.requests == []
 
 
 def _approve_options(adapted, options, *, checker=None):

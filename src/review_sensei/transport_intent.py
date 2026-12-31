@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from .workspace_checkpoint.contract import NativeEvidenceBinding
 
 _HEX = re.compile(r"[0-9a-f]{64}")
+_NONCE = re.compile(r"[0-9a-f]{32}")
 _STAGE = re.compile(r"[a-z][a-z0-9._-]{0,63}")
 _MAX_CALLS = 64
 _MAX_ATTEMPTS = 256
@@ -43,6 +44,17 @@ def digest(value: object) -> str:
             value, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode()
     ).hexdigest()
+
+
+def _valid_limits(calls: object, input_bytes: object, output_bytes: object) -> bool:
+    return all(
+        type(value) is int and 0 <= value <= maximum
+        for value, maximum in (
+            (calls, _MAX_CALLS),
+            (input_bytes, _MAX_BYTES),
+            (output_bytes, _MAX_BYTES),
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -171,6 +183,11 @@ class _Debit:
         return debit
 
 
+def _inventory_digest(debits: list[_Debit]) -> str:
+    claims = sorted((row.request, row.attempt, row.binding) for row in debits)
+    return digest(["review-sensei.transport-inventory/1", claims])
+
+
 class DispatchJournal:
     """Private native sidecar with durable atomic claims and a fixed task budget."""
 
@@ -187,15 +204,13 @@ class DispatchJournal:
         max_input_bytes: int,
         max_output_bytes: int,
     ) -> DispatchJournal:
-        _require(_HEX.fullmatch(task), "transport_grant_invalid")
-        for limit, maximum in (
-            (max_calls, _MAX_CALLS),
-            (max_input_bytes, _MAX_BYTES),
-            (max_output_bytes, _MAX_BYTES),
-        ):
-            _require(
-                type(limit) is int and 0 <= limit <= maximum, "transport_budget_invalid"
-            )
+        _require(
+            isinstance(task, str) and _HEX.fullmatch(task), "transport_grant_invalid"
+        )
+        _require(
+            _valid_limits(max_calls, max_input_bytes, max_output_bytes),
+            "transport_budget_invalid",
+        )
         journal = cls(path)
         _private(journal.path.parent, directory=True)
         fd = os.open(journal.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -204,7 +219,12 @@ class DispatchJournal:
             with journal._connect() as db:
                 db.executescript(
                     """
+                    BEGIN IMMEDIATE;
                     CREATE TABLE settings (nonce TEXT, task TEXT, calls INTEGER, input INTEGER, output INTEGER);
+                    CREATE TABLE journal_state (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        settings_digest TEXT NOT NULL, inventory_digest TEXT NOT NULL
+                    );
                     CREATE TABLE checkpoints (
                         binding TEXT PRIMARY KEY, commitments BLOB NOT NULL,
                         claimed INTEGER NOT NULL DEFAULT 0, receipt_digest TEXT
@@ -216,9 +236,20 @@ class DispatchJournal:
                     );
                     """
                 )
+                settings = (
+                    uuid4().hex,
+                    task,
+                    max_calls,
+                    max_input_bytes,
+                    max_output_bytes,
+                )
+                db.execute("INSERT INTO settings VALUES (?, ?, ?, ?, ?)", settings)
                 db.execute(
-                    "INSERT INTO settings VALUES (?, ?, ?, ?, ?)",
-                    (uuid4().hex, task, max_calls, max_input_bytes, max_output_bytes),
+                    "INSERT INTO journal_state VALUES (1, ?, ?)",
+                    (
+                        digest(["review-sensei.transport-settings/1", settings]),
+                        _inventory_digest([]),
+                    ),
                 )
             directory = os.open(journal.path.parent, os.O_RDONLY)
             try:
@@ -252,24 +283,46 @@ class DispatchJournal:
                 diagnostic="transport_journal_unavailable",
             ) from None
 
-    def _settings(self, db: sqlite3.Connection) -> tuple[str, str, int, int, int]:
+    def _settings(self, db: sqlite3.Connection) -> tuple[str, str, int, int, int, str]:
         row = db.execute(
             "SELECT nonce, task, calls, input, output FROM settings LIMIT 2"
         ).fetchall()
         _require(len(row) == 1, "transport_journal_unavailable")
         nonce, task, calls, maximum_in, maximum_out = row[0]
+        _require(
+            isinstance(nonce, str)
+            and _NONCE.fullmatch(nonce)
+            and isinstance(task, str)
+            and _HEX.fullmatch(task)
+            and _valid_limits(calls, maximum_in, maximum_out),
+            "transport_journal_unavailable",
+        )
+        commitment = digest(["review-sensei.transport-settings/1", row[0]])
+        state = db.execute(
+            "SELECT settings_digest, inventory_digest FROM journal_state WHERE id = 1"
+        ).fetchone()
+        _require(
+            state is not None
+            and state[0] == commitment
+            and isinstance(state[1], str)
+            and _HEX.fullmatch(state[1]),
+            "transport_journal_unavailable",
+        )
+        assert state is not None
         st = _private(self.path, directory=False)
         return (
-            digest([nonce, st.st_dev, st.st_ino]),
+            digest([commitment, st.st_dev, st.st_ino]),
             task,
             calls,
             maximum_in,
             maximum_out,
+            state[1],
         )
 
     @property
     def identity(self) -> str:
         with self._connect(readonly=True) as db:
+            db.execute("BEGIN")
             return self._settings(db)[0]
 
     def bind_checkpoint(
@@ -286,11 +339,12 @@ class DispatchJournal:
         )
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            journal, task, *_ = self._settings(db)
+            journal, task, _, _, _, inventory = self._settings(db)
             _require(
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
             )
+            debits = self._read_debits(db, inventory)
             existing = db.execute(
                 "SELECT commitments FROM checkpoints WHERE binding = ?",
                 (grant.binding,),
@@ -300,11 +354,13 @@ class DispatchJournal:
                     existing[0] == evidence.canonical(), "transport_checkpoint_changed"
                 )
                 return
-            attempt = db.execute(
-                "SELECT 1 FROM attempts WHERE request = ? AND attempt = ?",
-                (grant.request, grant.attempt),
-            ).fetchone()
-            _require(attempt is None, "transport_checkpoint_missing")
+            _require(
+                not any(
+                    (row.request, row.attempt) == (grant.request, grant.attempt)
+                    for row in debits
+                ),
+                "transport_checkpoint_missing",
+            )
             count = db.execute("SELECT COUNT(*) FROM checkpoints").fetchone()[0]
             _require(count < _MAX_ATTEMPTS, "transport_budget_exhausted")
             db.execute(
@@ -347,7 +403,9 @@ class DispatchJournal:
         )
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            journal, task, max_calls, max_input, max_output = self._settings(db)
+            journal, task, max_calls, max_input, max_output, inventory = self._settings(
+                db
+            )
             _require(
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
@@ -361,9 +419,8 @@ class DispatchJournal:
                    WHERE c.claimed = 1 AND a.binding IS NULL LIMIT 1"""
             ).fetchone()
             _require(overlap is None, "transport_checkpoint_missing")
-            rows = db.execute(_ATTEMPTS + " LIMIT ?", (_MAX_ATTEMPTS + 1,)).fetchall()
-            _require(len(rows) < _MAX_ATTEMPTS, "transport_budget_exhausted")
-            debits = [_Debit.read(row) for row in rows]
+            debits = self._read_debits(db, inventory)
+            _require(len(debits) < _MAX_ATTEMPTS, "transport_budget_exhausted")
             previous = max(
                 (row.attempt for row in debits if row.request == grant.request),
                 default=0,
@@ -389,39 +446,51 @@ class DispatchJournal:
                 "pending",
                 None,
             )
-            db.execute(
+            reservation = db.execute(
                 "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (*asdict(pending).values(), pending.commitment),
             )
+            _require(reservation.rowcount == 1, "transport_accounting_invalid")
 
             if grant.checkpoint is not None:
-                db.execute(
+                marker = db.execute(
                     "UPDATE checkpoints SET claimed = 1 WHERE binding = ?",
                     (grant.binding,),
                 )
+                _require(marker.rowcount == 1, "transport_checkpoint_missing")
+            recorded = db.execute(
+                "UPDATE journal_state SET inventory_digest = ? WHERE id = 1",
+                (_inventory_digest([*debits, pending]),),
+            )
+            _require(recorded.rowcount == 1, "transport_accounting_invalid")
 
     @staticmethod
-    def _read_debit(db: sqlite3.Connection, grant: DispatchGrant) -> _Debit | None:
-        row = db.execute(
-            _ATTEMPTS + " WHERE a.request = ? AND a.attempt = ?",
-            (grant.request, grant.attempt),
-        ).fetchone()
-        if row is None:
-            return None
-        _require(row[2] == grant.binding, "transport_grant_changed")
-        return _Debit.read(row)
+    def _read_debits(db: sqlite3.Connection, inventory: str) -> list[_Debit]:
+        rows = db.execute(_ATTEMPTS + " LIMIT ?", (_MAX_ATTEMPTS + 1,)).fetchall()
+        _require(len(rows) <= _MAX_ATTEMPTS, "transport_accounting_invalid")
+        debits = [_Debit.read(row) for row in rows]
+        _require(_inventory_digest(debits) == inventory, "transport_accounting_invalid")
+        return debits
+
+    @staticmethod
+    def _find_debit(debits: list[_Debit], grant: DispatchGrant) -> _Debit | None:
+        for debit in debits:
+            if (debit.request, debit.attempt) == (grant.request, grant.attempt):
+                _require(debit.binding == grant.binding, "transport_grant_changed")
+                return debit
+        return None
 
     def observe(self, grant: DispatchGrant) -> tuple[str, str | None]:
         """Read a result or a crash hold. A missing grant in an intact journal is unclaimed."""
         with self._connect(readonly=True) as db:
             db.execute("BEGIN")
-            journal, task, *_ = self._settings(db)
+            journal, task, _, _, _, inventory = self._settings(db)
             _require(
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
             )
             checkpoint = self._verify_checkpoint(db, grant)
-            debit = self._read_debit(db, grant)
+            debit = self._find_debit(self._read_debits(db, inventory), grant)
             if debit is None:
                 _require(
                     checkpoint is None or not checkpoint[0],
@@ -447,7 +516,7 @@ class DispatchJournal:
         serialized = receipt.to_json()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            journal, task, *_ = self._settings(db)
+            journal, task, _, _, _, inventory = self._settings(db)
             _require(
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
@@ -456,7 +525,7 @@ class DispatchJournal:
             _require(
                 checkpoint is None or checkpoint[0], "transport_checkpoint_missing"
             )
-            debit = self._read_debit(db, grant)
+            debit = self._find_debit(self._read_debits(db, inventory), grant)
             _require(debit is not None, "transport_grant_changed")
             assert debit is not None
             sent = receipt.state != "not_sent"
@@ -481,7 +550,7 @@ class DispatchJournal:
                 receipt.state,
                 serialized,
             )
-            db.execute(
+            updated = db.execute(
                 "UPDATE attempts SET state = ?, input = ?, output = ?, receipt = ?, debit_digest = ? WHERE request = ? AND attempt = ?",
                 (
                     settled.state,
@@ -493,12 +562,14 @@ class DispatchJournal:
                     grant.attempt,
                 ),
             )
+            _require(updated.rowcount == 1, "transport_accounting_invalid")
 
             if checkpoint is not None:
-                db.execute(
+                marker = db.execute(
                     "UPDATE checkpoints SET receipt_digest = ? WHERE binding = ?",
                     (settled.commitment, grant.binding),
                 )
+                _require(marker.rowcount == 1, "transport_checkpoint_missing")
 
     def reconcile(
         self,

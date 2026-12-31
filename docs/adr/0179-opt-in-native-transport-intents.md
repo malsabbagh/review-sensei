@@ -90,8 +90,21 @@ unsupported adapter or option holds before the transport is entered.
 An attempt commits its request identity, binding, state, receipt, and input
 and output byte debits as one accounting record. A checkpoint terminal
 commitment includes those debits. Verify accounting records before counting
-them toward a new claim as well as before replay or settlement. Retain the
-original private journal on a hold. Earlier private sidecars that lack debit
-commitments hold under this format. Retain their original tooling and sidecar
-for native reconciliation before issuing a fresh grant.
+them toward a new claim as well as before replay or settlement.
+
+The journal commits its original task and call, input-byte and output-byte
+ceilings at creation. The grant's journal identity incorporates this settings
+commitment, the private journal nonce and the original file identity. The
+journal validates the retained settings and their commitment before admitting
+or recovering a grant.
+
+A separate commitment records the complete inventory of request, attempt and
+grant-binding identities, including claims without an evidence checkpoint.
+The reservation, inventory update and any checkpoint claim marker commit in
+one SQLite transaction. Settlement preserves the claimed identity. A missing
+attempt or inventory blocks inspection, settlement and new admission.
+
+Retain the original private journal on a hold. Earlier private sidecars that
+lack the required commitments hold under this format. Retain their original
+tooling and sidecar for native reconciliation before issuing a fresh grant.
 Workspace v1 still uses the existing checkpoint format.
