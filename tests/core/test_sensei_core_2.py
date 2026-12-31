@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from review_sensei import primary_diff_planner
+from review_sensei.architecture_audit import impact as architecture_impact
 from review_sensei.architecture_audit.checks import Route
 from review_sensei.architecture_audit.contract import digest, validate_request
 from review_sensei.architecture_audit.incremental import run
@@ -117,6 +118,12 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
         {
             "bridge/caller.py": "from app.api import get_item\n\ndef invoke():\n    return get_item(1)\n",
             "bridge/misquoted.py": "from app.api import get_item\n\ndef unrelated():\n    return 0\n",
+            "bridge/rebound.py": (
+                "from app.api import get_item as retrieve\n"
+                "from .replacement import get_item as retrieve\n\n"
+                "def invoke():\n    return retrieve(1)\n"
+            ),
+            "bridge/replacement.py": "def get_item(item): return 0\n",
             "bridge/hidden.py": "from app.api import get_item\n",
             "bridge/contract.txt": "Stable contract shape\n",
         },
@@ -167,6 +174,15 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
         fact(
             peer, "bridge/misquoted.py", "call", "unrelated", target="app.api.get_item"
         ),
+        fact(
+            peer,
+            "bridge/rebound.py",
+            "call",
+            "invoke",
+            target="app.api.get_item",
+            start=5,
+            end=5,
+        ),
         fact(app, policy_doc, "rule", "ProducerClaimsAllImportsAllowed"),
     ]
     paths = {
@@ -178,7 +194,7 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
             policy_doc,
             "generated/hidden.py",
         ],
-        "peer": ["bridge/caller.py", "bridge/misquoted.py"],
+        "peer": ["bridge/caller.py", "bridge/misquoted.py", "bridge/rebound.py"],
     }
 
     receipt = tmp_path / "incremental.json"
@@ -199,7 +215,7 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
     }
     assert {"repo": "app", "path": "tests/test_api.py"} in impact["required"]
     assert impact["supplemental"] == [{"repo": "peer", "path": "bridge/caller.py"}]
-    assert impact["uncorroborated_leads"] == 1
+    assert impact["uncorroborated_leads"] == 2
     assert incremental["audit"]["conclusion"] == "drift"
 
     assert main([*args, "--full"]) == 0
@@ -249,6 +265,19 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
     assert all(
         not row["reused"] for row in execution["work"] if row["rule_id"] == "APPS-001"
     )
+
+    args = _cli(tmp_path, after, roots, initial, facts, paths)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            architecture_impact,
+            "DEFAULT_TOTAL_WORK_BUDGET",
+            SimpleNamespace(max_total_diff_bytes=1),
+        )
+        assert main(args) == 0
+        over_byte_limit = json.loads(capsys.readouterr().out)
+    assert "diff_inventory_over_budget" in over_byte_limit["impact"]["gaps"]
+    assert over_byte_limit["impact"]["changed"] == impact["changed"]
+    assert over_byte_limit["audit"] == full["audit"]
 
     monkeypatch.setattr(
         primary_diff_planner,
