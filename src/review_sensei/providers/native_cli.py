@@ -969,13 +969,14 @@ class NativeCLIProvider:
                 directory=cwd,
                 environment=env,
             )
+            if raw:
+                mark_provider_response_received()
         decode = {
             "codex": _codex_completion,
             "gemini-cli": _gemini_completion,
             "muse-cli": _muse_completion,
         }[self.name]
         completion = decode(_events(raw), self._bound_model)
-        mark_provider_response_received()
         if len(completion.text.encode("utf-8")) > request.max_response_bytes:
             report_provider_usage(
                 model=completion.observed_model, tokens=completion.usage

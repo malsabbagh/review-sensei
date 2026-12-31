@@ -592,3 +592,66 @@ def test_actual_native_cli_parity_and_launch_refusal(tmp_path, monkeypatch):
         _send(provider, request, plan, retry)
     assert journal.observe(retry.grant)[0] == "not_sent"
     assert calls.read_text().splitlines() == ["launch", "launch"]
+
+
+@requires_posix_journal
+@pytest.mark.parametrize(
+    ("stdout", "diagnostic", "state"),
+    [
+        pytest.param(
+            b"{malformed}\n",
+            "invalid native CLI event stream",
+            "response_received",
+            id="invalid-json",
+        ),
+        pytest.param(
+            b'{"type":"turn.started"}\n',
+            "Codex did not return a single completed text-only turn",
+            "response_received",
+            id="missing-terminal",
+        ),
+        pytest.param(
+            b"",
+            "invalid native CLI event stream",
+            "outcome_unknown",
+            id="no-stdout",
+        ),
+    ],
+)
+def test_native_cli_invalid_output_holds_dispatch(
+    tmp_path, monkeypatch, stdout, diagnostic, state
+):
+    binding, calls, model, effort = _binding(
+        tmp_path,
+        monkeypatch,
+        "codex",
+        events=[],
+        extra=f"sys.stdout.buffer.write({stdout!r})\n",
+    )
+    provider = NativeCLIProvider(
+        name="codex",
+        model=model,
+        reasoning_effort=effort,
+        binding=binding,
+        timeout_seconds=25,
+    )
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    tracker = ResourceBudgetTracker(ResourceBudget())
+    with capture_provider_usage() as usage:
+        with pytest.raises(ProviderError, match=diagnostic):
+            dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+    (observation,) = usage.snapshot()
+    assert observation.state == state
+    assert observation.tokens is None
+    assert observation.charge is None
+    assert tracker.provider_calls == 1
+    assert tracker.response_bytes_reserved == request.max_response_bytes
+
+    reopened = DispatchJournal(journal.path)
+    assert reopened.observe(adapted.grant) == ("pending", None)
+    request, plan, retry = _prepare(provider, reopened, attempt=2)
+    with pytest.raises(ReviewInputError, match="transport_outcome_unsettled"):
+        _send(provider, request, plan, retry)
+    assert reopened.observe(retry.grant) == ("unclaimed", None)
+    assert calls.read_text().splitlines() == ["launch"]
