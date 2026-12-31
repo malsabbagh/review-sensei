@@ -380,6 +380,60 @@ def test_advisory_corroboration_budget_preserves_native_audit(
     assert impact["uncorroborated_leads"] == 1
 
 
+@pytest.mark.parametrize("shadow", [None, "src/client/api.py", "client/__init__.py"])
+def test_peer_impact_requires_unambiguous_pinned_module_owner(tmp_path, capsys, shadow):
+    app, peer = [init(tmp_path / name) for name in ("app", "peer")]
+    roots = {"app": app, "peer": peer}
+    module, independent = "client/api.py", "util/other.py"
+    policy = "docs/policy.md"
+    original = "def run(): return 1\n"
+    changed = "def run(): return 2\n"
+    base = commit(app, {module: original, independent: original, policy: "# Rule\n"})
+    commit(app, {module: changed, independent: changed})
+    leaf, control = "bridge/caller.py", "bridge/control.py"
+    peer_sources = {
+        leaf: "from client.api import run\nrun()\n",
+        control: "from util import other\nother.run()\n",
+    }
+    if shadow:
+        peer_sources[shadow] = original
+    commit(peer, peer_sources)
+    rule = dict(
+        rule_id="APPS-001",
+        repo_id="app",
+        kind="forbidden_import",
+        scope=[module],
+        target="blocked_lib",
+        peer="",
+        document=_policy(app, policy),
+        expected="Avoid the blocked library.",
+    )
+    q = _request(roots, "app", [rule])
+    facts = [
+        fact(peer, leaf, "import", "run", target="client.api.run"),
+        fact(peer, leaf, "call", "run", target="client.api.run", start=2, end=2),
+        fact(peer, control, "call", "run", target="util.other.run", start=2, end=2),
+    ]
+    args = _cli(
+        tmp_path,
+        q,
+        roots,
+        base,
+        facts,
+        {"app": [module, independent, policy], "peer": [leaf, control]},
+    )
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)["impact"]
+    assert result["status"] == "verified"
+    assert result["verified_facts"] == 3
+    assert result["coverage"] == "native_inventory"
+    assert {row["path"] for row in result["required"]} == {module, independent, policy}
+    assert [row["path"] for row in result["supplemental"]] == (
+        [control] if shadow else [leaf, control]
+    )
+    assert result["uncorroborated_leads"] == (2 if shadow else 0)
+
+
 def test_native_impact_keeps_grouped_tests_for_deleted_sources(tmp_path):
     root = init(tmp_path / "app")
     roots = {"app": root}

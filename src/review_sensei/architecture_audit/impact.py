@@ -32,6 +32,7 @@ from .retry_amplification import retry_bound_summary
 MAX_LEAD_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_LEAD_BLOB_BYTES = 64 * 1024
 MAX_LEAD_AST_NODES = 8_192
+MAX_LEAD_OWNER_LOOKUPS = 8_192
 
 _AliasNode = str | ast.expr
 _AliasEdges = dict[_AliasNode, set[tuple[_AliasNode, str]]]
@@ -41,13 +42,14 @@ _AliasEdges = dict[_AliasNode, set[tuple[_AliasNode, str]]]
 class NativeImpact:
     diff: set[Key]
     required: set[Key]
-    targets: set[str]
+    targets: dict[str, set[Key]]
     sources: set[Key]
     gaps: set[str]
 
 
-def _names(paths: set[str], inv: Inventory) -> set[str]:
-    result = set()
+def _collect_targets(
+    targets: defaultdict[str, set[Key]], paths: set[str], inv: Inventory, repo: str
+) -> None:
     for path in paths:
         source = inv.files.get(path)
         if (
@@ -56,9 +58,9 @@ def _names(paths: set[str], inv: Inventory) -> set[str]:
             or not (module := module_name(path))
         ):
             continue
-        result.add(module)
-        result.update(f"{module}.{name}" for name, _ in source.interfaces)
-    return result
+        targets[module].add((repo, path))
+        for name, _ in source.interfaces:
+            targets[f"{module}.{name}"].add((repo, path))
 
 
 def native_impact(
@@ -128,10 +130,11 @@ def native_impact(
             }
 
     graphs = [{p: s.edges for p, s in current.files.items()}]
-    targets = _names(diff, current)
+    targets: defaultdict[str, set[Key]] = defaultdict(set)
+    _collect_targets(targets, diff, current, subject)
     if previous is not None:
         graphs.append({p: s.edges for p, s in previous.files.items()})
-        targets.update(_names(diff, previous))
+        _collect_targets(targets, diff, previous, subject)
     local = transitive_callers(diff, *graphs)
     grouped_tests: set[str] = set()
     for pinned in (current, previous):
@@ -250,15 +253,25 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
     sequences = (ast.Tuple, ast.List)
     remaining = MAX_LEAD_AST_NODES
     for node in nodes:
+        opaque_iterator = None
         if isinstance(node, ast.Assign):
-            destinations, value = node.targets, node.value
+            pairs = [(target, node.value) for target in node.targets]
         elif (
             isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None
         ):
-            destinations, value = [node.target], node.value
+            pairs = [(node.target, node.value)]
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            if isinstance(node.iter, sequences) and not any(
+                isinstance(item, ast.Starred) for item in node.iter.elts
+            ):
+                pairs = [(node.target, item) for item in node.iter.elts]
+            else:
+                # Iteration does not bind the container itself to the target.
+                # Reuse opaque flow when the yielded value is unresolved.
+                opaque_iterator = node.iter
+                pairs = [(node.target, node.iter)]
         else:
             continue
-        pairs = [(destination, value) for destination in destinations]
         while pairs:
             destination, value = pairs.pop()
             remaining -= 1
@@ -266,7 +279,8 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
                 return None
             if isinstance(destination, sequences):
                 if (
-                    isinstance(value, sequences)
+                    value is not opaque_iterator
+                    and isinstance(value, sequences)
                     and len(destination.elts) == len(value.elts)
                     and not any(
                         isinstance(item, ast.Starred) for item in destination.elts
@@ -283,9 +297,14 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
                         aliases[value].add((item.id, ""))
                         opaque_values.add(value)
             elif isinstance(destination, ast.Name):
-                if value not in qualified_values:
-                    qualified_values[value] = _call_name(value, follow_assignment=True)
-                qualified = qualified_values[value]
+                if value is opaque_iterator:
+                    qualified = ""
+                else:
+                    if value not in qualified_values:
+                        qualified_values[value] = _call_name(
+                            value, follow_assignment=True
+                        )
+                    qualified = qualified_values[value]
                 if qualified:
                     name = qualified.partition(".")[0]
                     aliases[name].add((destination.id, qualified[len(name) :]))
@@ -580,21 +599,107 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
     return dict(lines)
 
 
+def _cross_repo_targets(
+    targets: dict[str, set[Key]], pins: list[Record], roots: dict[str, Path]
+) -> set[str]:
+    """Resolve unique module ownership within the pinned root/src layouts."""
+    origins = {
+        target: next(iter(keys)) for target, keys in targets.items() if len(keys) == 1
+    }
+    modules = {key: name for key in origins.values() if (name := module_name(key[1]))}
+    prefixes = {
+        name: tuple(name[: match.start()] for match in re.finditer(r"\.", name))
+        for name in modules.values()
+    }
+    probes = {}
+    limit = MAX_LEAD_OWNER_LOOKUPS // max(1, len(pins))
+    for name, parents in prefixes.items():
+        for prefix in (*parents, name):
+            path = prefix.replace(".", "/")
+            for root in ("", "src/"):
+                probes[f"{root}{path}.py"] = prefix
+                probes[f"{root}{path}/__init__.py"] = prefix
+            if len(probes) > limit:
+                return set()
+    owners: dict[str, set[Key]] = defaultdict(set)
+    # Changed modules can also belong to the independently pinned base.
+    for key, name in modules.items():
+        owners[name].add(key)
+    paths = sorted(probes)
+    try:
+        for pin in pins:
+            repo = pin["id"]
+            for start in range(0, len(paths), 64):
+                batch = paths[start : start + 64]
+                rows = git(
+                    roots[repo],
+                    "ls-tree",
+                    "-z",
+                    "--full-tree",
+                    pin["commit"],
+                    "--",
+                    *(":(literal)" + path for path in batch),
+                    limit=sum(len(path.encode()) + 96 for path in batch),
+                )
+                for row in rows.split(b"\0"):
+                    if not row:
+                        continue
+                    _, raw_path = row.split(b"\t", 1)
+                    path = raw_path.decode()
+                    if path not in batch:
+                        return set()
+                    owners[probes[path]].add((repo, path))
+    except (KeyError, OSError, ValueError):
+        return set()
+
+    resolved = {
+        key
+        for key, name in modules.items()
+        if owners[name] == {key}
+        and all(
+            len(owners[parent]) <= 1
+            and all(
+                repo == key[0] and path.endswith("/__init__.py")
+                for repo, path in owners[parent]
+            )
+            for parent in prefixes[name]
+        )
+    }
+    return {target for target, owner in origins.items() if owner in resolved}
+
+
 def _verified_leads(
-    native: NativeImpact, snapshot: SnapshotAdmission, roots: dict[str, Path]
+    native: NativeImpact,
+    snapshot: SnapshotAdmission,
+    pins: list[Record],
+    roots: dict[str, Path],
 ) -> tuple[set[Key], int]:
     candidates: dict[str, dict[str, list[Record]]] = defaultdict(
         lambda: defaultdict(list)
     )
-    unconfirmed = 0
-    for fact in snapshot.facts:
-        if (
-            fact["kind"] in {"import", "call", "test", "hint"}
-            and fact["target"] in native.targets
-        ):
-            unconfirmed += 1
-            if PurePosixPath(fact["path"]).suffix in {".py", ".pyi"}:
-                candidates[fact["repo"]][fact["blob"]].append(fact)
+    relevant = [
+        fact
+        for fact in snapshot.facts
+        if fact["kind"] in {"import", "call", "test", "hint"}
+        and fact["target"] in native.targets
+    ]
+    unconfirmed = len(relevant)
+    cross_repo = []
+    for fact in relevant:
+        if PurePosixPath(fact["path"]).suffix not in {".py", ".pyi"}:
+            continue
+        if any(repo == fact["repo"] for repo, _ in native.targets[fact["target"]]):
+            candidates[fact["repo"]][fact["blob"]].append(fact)
+        else:
+            cross_repo.append(fact)
+    resolved = _cross_repo_targets(
+        {fact["target"]: native.targets[fact["target"]] for fact in cross_repo},
+        pins,
+        roots,
+    )
+    for fact in cross_repo:
+        if fact["target"] in resolved:
+            candidates[fact["repo"]][fact["blob"]].append(fact)
     leads: set[Key] = set()
     remaining = MAX_LEAD_SOURCE_BYTES
     for repo, facts_by_blob in candidates.items():
@@ -649,7 +754,7 @@ def audit_impact(
     result = snapshot.summary()
     if snapshot.status != "verified":
         return result
-    leads, unconfirmed = _verified_leads(native, snapshot, roots)
+    leads, unconfirmed = _verified_leads(native, snapshot, expected, roots)
     allowed = {repo: set(paths) for repo, paths in grant["paths"].items()}
     visible_sources = native.sources | leads
 
