@@ -259,10 +259,6 @@ class _CancellationSafeHTTPResponse(http.client.HTTPResponse):
             raise
 
 
-class _CancellationSafeHTTPConnection(http.client.HTTPConnection):
-    response_class = _CancellationSafeHTTPResponse
-
-
 def has_request_deadline(response: object) -> bool:
     """Only the live request's timed reader can prove bounded HTTP delivery."""
     if not isinstance(response, _CancellationSafeHTTPResponse):
@@ -347,7 +343,7 @@ def _connect_before(
     raise failure
 
 
-class _CancellationSafeHTTPSConnection(http.client.HTTPSConnection):
+class _CancellationSafeHTTPConnection(http.client.HTTPConnection):
     response_class = _CancellationSafeHTTPResponse
     _create_connection: Callable[..., socket.socket]
 
@@ -355,8 +351,8 @@ class _CancellationSafeHTTPSConnection(http.client.HTTPSConnection):
         deadline = _RESPONSE_DEADLINE.get()
         if deadline is None:
             return super().connect()
-        # Keep http.client's proxy, TLS context, verification and SNI handling.
-        # Only this connection gets a deadline-aware socket factory.
+        # The standard connection still handles proxying and TLS. Only this
+        # connection gets a deadline-aware socket factory.
         original = self._create_connection
         self._create_connection = partial(_connect_before, deadline)
         try:
@@ -364,12 +360,6 @@ class _CancellationSafeHTTPSConnection(http.client.HTTPSConnection):
             _remaining(deadline)
         finally:
             self._create_connection = original
-
-    def _tunnel(self) -> None:
-        super()._tunnel()  # type: ignore[misc]
-        deadline = _RESPONSE_DEADLINE.get()
-        if deadline is not None and self.sock is not None:
-            self.sock.settimeout(_remaining(deadline))
 
     def send(self, data: Any) -> None:
         deadline = _RESPONSE_DEADLINE.get()
@@ -383,6 +373,16 @@ class _CancellationSafeHTTPSConnection(http.client.HTTPSConnection):
             self.sock.settimeout(_remaining(deadline))
         super().send(data)
         _remaining(deadline)
+
+
+class _CancellationSafeHTTPSConnection(
+    _CancellationSafeHTTPConnection, http.client.HTTPSConnection
+):
+    def _tunnel(self) -> None:
+        super()._tunnel()  # type: ignore[misc]
+        deadline = _RESPONSE_DEADLINE.get()
+        if deadline is not None and self.sock is not None:
+            self.sock.settimeout(_remaining(deadline))
 
 
 class CancellationSafeHTTPHandler(HTTPHandler):

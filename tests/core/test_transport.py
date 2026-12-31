@@ -217,6 +217,48 @@ class ResponseConstructionTests(unittest.TestCase):
                     ],
                 )
 
+    def test_plain_http_upload_does_not_reset_the_connect_budget(self):
+        handler, scheme = self.handlers()[0]
+        now = 0.0
+        timeouts, phases = [], []
+
+        def spend(phase):
+            nonlocal now
+            time_left = timeouts[-1]
+            phases.append((phase, time_left))
+            if time_left < 0.6:
+                now += time_left
+                raise TimeoutError("synthetic socket timed out")
+            now += 0.6
+
+        with (
+            self.transport() as sock,
+            patch("review_sensei.providers.transport.monotonic", lambda: now),
+        ):
+
+            def connect(address, timeout, _source):
+                sock.settimeout(timeout)
+                sock.connect(address)
+                return sock
+
+            sock.settimeout = timeouts.append
+            sock.connect = lambda _address: spend("connect")
+            sock.sendall = lambda data: spend(
+                "body" if data == b"synthetic" else "headers"
+            )
+            with (
+                patch("socket.create_connection", side_effect=connect),
+                patch.object(sock, "makefile", wraps=sock.makefile) as read,
+                self.assertRaises(URLError) as failure,
+                response_read_deadline(1),
+            ):
+                self.open(handler, scheme)
+            self.assertIsInstance(failure.exception.reason, TimeoutError)
+            self.assertEqual(now, 1.0)
+            self.assertEqual(phases, [("connect", 1.0), ("headers", 0.4)])
+            read.assert_not_called()
+            self.assertTrue(sock.closed)
+
     def test_blocked_lookup_cannot_outlive_the_callers_wait_or_connect_late(self):
         handler, _ = self.handlers()[-1]
         slots = threading.BoundedSemaphore(1)
