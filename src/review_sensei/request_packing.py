@@ -41,7 +41,7 @@ from .provider_usage import (
     require_provider_send_authorized,
 )
 from .stage_limits import provider_stage_limits
-from .validation import utf8_size
+from .validation import utf8_size, validate_bounded_text
 
 if TYPE_CHECKING:
     from .decision_execution import DecisionExecution
@@ -850,7 +850,17 @@ def _dispatch_primary_completion(
             _screen_primary_response(response)
         except SanitizationUnavailableError as exc:
             if dispatch_fence is None:
-                raise
+                if plan.wire is None:
+                    raise
+                try:
+                    validate_bounded_text(
+                        response.text,
+                        bounded.max_response_bytes,
+                        label="provider response",
+                        allow_empty=False,
+                    )
+                except ReviewInputError:
+                    raise exc from None
             # The adapter returned a complete result. Finish admission checks
             # and allow bounded accounting before releasing the refusal.
             return _PrimaryCompletion(response, exc)
@@ -1364,9 +1374,10 @@ def dispatch_primary(
                 )
                 if completion.refusal is not None:
                     if (
-                        adapted is None
-                        or usage_route is None
-                        or usage_route.observation().state != "response_received"
+                        adapted is not None
+                        and usage_route is None
+                        or usage_route is not None
+                        and usage_route.observation().state != "response_received"
                     ):
                         raise completion.refusal
                     # Preserve the withheld result's bounded counters without
