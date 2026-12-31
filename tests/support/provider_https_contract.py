@@ -280,6 +280,67 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     self.assertEqual(separator, b"\r\n\r\n")
                     self.assertEqual(body, b"")
 
+    def test_slow_body_chunks_share_one_request_deadline(self) -> None:
+        body = b'{"choices":[{"message":{"content":"ok"}}]}'
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
+        for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1"):
+            for timeout in (5, 7):
+                now = 250.0
+                # The headers arrive immediately and each body fragment arrives
+                # after two seconds, below either original inactivity timeout.
+                chunks = [(0, head), (2, body[:4]), (2, body[4:8]), (2, body[8:])]
+                receive_timeouts = []
+                with (
+                    self.subTest(url=url, timeout=timeout),
+                    self.transport() as (sock, _, _),
+                    patch.object(request_packing, "monotonic", lambda: now),
+                    patch.object(http_transport, "monotonic", lambda: now),
+                ):
+
+                    class SlowResponse(io.RawIOBase):
+                        def readable(self) -> bool:
+                            return True
+
+                        def readinto(self, buffer) -> int:
+                            nonlocal now
+                            if not chunks:
+                                return 0
+                            delay, chunk = chunks[0]
+                            remaining = sock.timeouts[-1]
+                            receive_timeouts.append(remaining)
+                            if delay > remaining:
+                                now += remaining
+                                raise TimeoutError("synthetic socket timed out")
+                            now += delay
+                            assert len(chunk) <= len(buffer)
+                            buffer[: len(chunk)] = chunk
+                            chunks.pop(0)
+                            return len(chunk)
+
+                    with (
+                        io.BufferedReader(SlowResponse()) as stream,
+                        patch.object(sock, "makefile", return_value=stream),
+                    ):
+                        provider = self.providers(url)
+                        request = ProviderRequest(
+                            prompt="synthetic", timeout_seconds=timeout
+                        )
+                        if timeout == 5:
+                            with self.assertRaisesRegex(
+                                ProviderError, "request timed out"
+                            ) as failure:
+                                provider.complete(request)
+                            self.assertTrue(failure.exception.transient)
+                            self.assertEqual(receive_timeouts, [5, 5, 3, 1])
+                            self.assertEqual(now, 255.0)
+                            self.assertEqual(chunks, [(2, body[8:])])
+                        else:
+                            self.assertEqual(provider.complete(request).text, "ok")
+                            self.assertEqual(receive_timeouts, [7, 7, 5, 3])
+                            self.assertEqual(now, 256.0)
+                            self.assertEqual(chunks, [])
+                        self.assertTrue(stream.closed)
+
     def test_dns_at_deadline_stops_before_tcp_connect(self) -> None:
         connect_before = http_transport._connect_before
         for url, hostname in (
