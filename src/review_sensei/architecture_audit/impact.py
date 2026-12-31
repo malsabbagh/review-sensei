@@ -190,18 +190,31 @@ def _call_name(node: ast.expr, *, follow_assignment: bool = False) -> str:
     return ""
 
 
-def _written_attribute(node: ast.Attribute | ast.Call, mutators: set[str]) -> str:
+def _written_attribute(
+    node: ast.Attribute | ast.Call | ast.Subscript, mutators: set[str]
+) -> str:
     if isinstance(node, ast.Attribute):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             return _call_name(node, follow_assignment=True)
         return ""
-    if (
-        len(node.args) < 2
-        or _call_name(node.func, follow_assignment=True) not in mutators
-    ):
-        return ""
-    receiver = _call_name(node.args[0], follow_assignment=True)
-    attribute = node.args[1]
+    if isinstance(node, ast.Subscript):
+        namespace = node.value
+        if (
+            not isinstance(node.ctx, (ast.Store, ast.Del))
+            or not isinstance(namespace, ast.Attribute)
+            or namespace.attr != "__dict__"
+        ):
+            return ""
+        receiver = _call_name(namespace.value, follow_assignment=True)
+        attribute = node.slice
+    else:
+        if (
+            len(node.args) < 2
+            or _call_name(node.func, follow_assignment=True) not in mutators
+        ):
+            return ""
+        receiver = _call_name(node.args[0], follow_assignment=True)
+        attribute = node.args[1]
     if not receiver or not isinstance(attribute, ast.Constant):
         # A dynamic name can change any attribute of this receiver.
         return receiver
@@ -465,7 +478,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
             shadowed.add(node.id)
         elif isinstance(node, ast.Call) and len(node.args) >= 2:
             helper_calls.append(node)
-        elif isinstance(node, ast.Attribute) and (
+        elif isinstance(node, (ast.Attribute, ast.Subscript)) and (
             path := _written_attribute(node, mutators)
         ):
             name, dot, suffix = path.partition(".")
