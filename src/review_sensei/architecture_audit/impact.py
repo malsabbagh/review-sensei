@@ -246,6 +246,24 @@ def _written_attribute(
     return ""
 
 
+def _alias_reference(node: ast.expr, *, opaque: bool = False) -> str:
+    if not isinstance(node, ast.Subscript):
+        return _call_name(node, follow_assignment=True)
+    receiver = _namespace_receiver(node.value, frozenset())
+    if not receiver:
+        return ""
+    key = node.slice
+    if (
+        isinstance(key, ast.Constant)
+        and isinstance(key.value, str)
+        and key.value.isidentifier()
+    ):
+        return f"{receiver}.{key.value}"
+    # An unresolved slot may contain any member. The opaque alias graph
+    # withholds that receiver only if this value can reach a write.
+    return receiver if opaque else ""
+
+
 def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
     aliases: _AliasEdges = defaultdict(set)
     opaque_values: set[ast.expr] = set()
@@ -326,9 +344,7 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
                     qualified = ""
                 else:
                     if value not in qualified_values:
-                        qualified_values[value] = _call_name(
-                            value, follow_assignment=True
-                        )
+                        qualified_values[value] = _alias_reference(value)
                     qualified = qualified_values[value]
                 if qualified:
                     name = qualified.partition(".")[0]
@@ -346,8 +362,8 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
             remaining -= 1
             if remaining < 0:
                 return None
-            if isinstance(item, (ast.Name, ast.Attribute)) and (
-                qualified := _call_name(item, follow_assignment=True)
+            if isinstance(item, (ast.Name, ast.Attribute, ast.Subscript)) and (
+                qualified := _alias_reference(item, opaque=True)
             ):
                 name = qualified.partition(".")[0]
                 aliases[name].add((value, qualified[len(name) :]))
