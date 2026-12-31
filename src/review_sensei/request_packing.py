@@ -667,6 +667,15 @@ def _require_privacy_http_adapter(
         raise RequestHeld("sanitization_unavailable")
 
 
+def _require_current_privacy_proof(plan: PlannedRequest) -> _PrivacyRun | None:
+    run, proof = privacy_run(), plan._privacy
+    if (run is not None and not run.active) or (
+        proof.scope_identity if proof else None
+    ) is not (run.identity if run else None):
+        raise RequestHeld("sanitization_unavailable")
+    return run
+
+
 def dispatch(
     plan: PlannedRequest,
     remaining_seconds: Callable[[], float],
@@ -679,9 +688,7 @@ def dispatch(
     _require_privacy_http_adapter(adapter)
     if plan.input_bytes > plan.window:
         raise RequestHeld("prompt_budget")
-    run, proof = privacy_run(), plan._privacy
-    if (proof.scope_identity if proof else None) is not (run.identity if run else None):
-        raise RequestHeld("sanitization_unavailable")
+    run = _require_current_privacy_proof(plan)
     remaining = remaining_seconds()
     if remaining <= 0:
         raise RequestHeld("deadline_exceeded")
@@ -1124,6 +1131,15 @@ def dispatch_primary(
                     raise RequestHeld("output_budget")
                 wire = plan.wire
                 assert wire is not None
+                _require_current_privacy_proof(plan)
+
+                def remaining_for_claim() -> float:
+                    # Claim validation runs after the host grant callback and
+                    # before the journal advances its continuity witness.
+                    remaining = tracker.remaining_seconds()
+                    _require_current_privacy_proof(plan)
+                    return remaining
+
                 adapted.claim(
                     wire,
                     provider=provider,
@@ -1131,7 +1147,7 @@ def dispatch_primary(
                     packet_digest=payload_sha,
                     response_bytes=sanitized.max_response_bytes,
                     stage=stage_limits.scope,
-                    remaining_seconds=tracker.remaining_seconds,
+                    remaining_seconds=remaining_for_claim,
                     original_body_sha256=(
                         plan._privacy.original_sha256
                         if plan._privacy is not None
