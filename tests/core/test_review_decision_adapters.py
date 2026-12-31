@@ -786,18 +786,10 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                     adapter = self.adapter(configuration, opener)
                     execution = self.execution(configuration)
                     if framing in {"premature_eof", "missing_final_chunk"}:
-                        with self.assertRaises(ProviderError) as raised:
+                        with self.assertRaisesRegex(
+                            ProviderError, "decision HTTP response was truncated"
+                        ):
                             adapter.evaluate(request_for(configuration), execution)
-                        if framing == "premature_eof":
-                            self.assertEqual(
-                                str(raised.exception),
-                                "decision HTTP response was truncated",
-                            )
-                            self.assertIsNone(raised.exception.__cause__)
-                        else:
-                            self.assertIsInstance(
-                                raised.exception.__cause__, IncompleteRead
-                            )
                         self.assertEqual(execution.output_reserved, 8192)
                         self.assertEqual(
                             execution.tracker.response_bytes_reserved, 8192
@@ -808,6 +800,47 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                         self.assertEqual(execution.output_reserved, len(body))
                     opener.assert_called_once()
                     self.assertEqual(execution.tracker.provider_calls, 1)
+
+    def test_builtin_decision_requires_a_complete_chunk_trailer(self):
+        for provider in ("ollama", "openrouter"):
+            configuration = settings(provider)
+            body = json.dumps(response_for(configuration)).encode()
+            chunked = (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + f"{len(body):x}\r\n".encode()
+                + body
+                + b"\r\n0\r\nX-Fixture: complete\r\n"
+            )
+            for terminator in (b"\r\n", b""):
+                with (
+                    self.subTest(provider=provider, complete=bool(terminator)),
+                    patch(
+                        "urllib.request.OpenerDirector.open",
+                        return_value=http_response(io.BytesIO(chunked + terminator)),
+                    ) as opener,
+                ):
+                    adapter = self.adapter(configuration, None)
+                    execution = self.execution(configuration)
+                    reservation = execution.remaining_response_bytes()
+                    request = request_for(configuration)
+                    if terminator:
+                        self.assertEqual(
+                            adapter.evaluate(request, execution).answers[0].choice,
+                            "uncertain",
+                        )
+                        self.assertEqual(execution.output_reserved, len(body))
+                    else:
+                        with self.assertRaisesRegex(
+                            ProviderError, "decision HTTP response was truncated"
+                        ):
+                            adapter.evaluate(request, execution)
+                        self.assertEqual(execution.output_reserved, reservation)
+                        self.assertEqual(
+                            execution.tracker.response_bytes_reserved, reservation
+                        )
+                    opener.assert_called_once()
+                    self.assertEqual(execution.tracker.provider_calls, 1)
+                    self.assertEqual(execution.tracker.transport_retries, 0)
 
     def test_response_byte_limit_accepts_exact_and_rejects_one_extra(self):
         configuration = settings()

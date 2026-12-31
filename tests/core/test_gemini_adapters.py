@@ -33,6 +33,7 @@ from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
 )
+from tests.core.test_review_decision_adapters import http_response
 from tests.support.provider_common_flow_contract import assert_transport_admission
 
 
@@ -256,6 +257,70 @@ class GeminiAdapterTests(unittest.TestCase):
         )
         self.assertEqual(json.loads(decision.body)["input"], decision_request.state)
         self.assertEqual(work.input_bytes, len(decision.body))
+
+    def test_builtin_gemini_requires_a_complete_chunk_trailer(self):
+        primary = GeminiProvider(model="gemini-2.5-flash", api_key="synthetic-key")
+        primary_request = ProviderRequest(
+            prompt="synthetic review", max_response_bytes=8192
+        )
+        primary_output = {
+            "candidates": [
+                {
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": "Synthetic review"}]},
+                }
+            ]
+        }
+        decision_output = {"answers": {"prior_1": self.choice}}
+
+        for route, output in (
+            ("review", primary_output),
+            ("decision", decision_output),
+        ):
+            body = json.dumps(output).encode()
+            chunked = (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + f"{len(body):x}\r\n".encode()
+                + body
+                + b"\r\n0\r\nX-Fixture: complete\r\n"
+            )
+            for terminator in (b"\r\n", b""):
+                tracker = ResourceBudgetTracker(ResourceBudget.create())
+                work = self.work(tracker=tracker)
+
+                def execute():
+                    if route == "review":
+                        return dispatch_primary(primary, primary_request, tracker).text
+                    return (
+                        dispatch_decision(self.adapter, self.request, work)
+                        .answers[0]
+                        .choice
+                    )
+
+                with (
+                    self.subTest(route=route, complete=bool(terminator)),
+                    patch(
+                        "urllib.request.OpenerDirector.open",
+                        return_value=http_response(io.BytesIO(chunked + terminator)),
+                    ) as opener,
+                    capture_provider_usage() as usage,
+                ):
+                    if terminator:
+                        self.assertEqual(
+                            execute(),
+                            "Synthetic review" if route == "review" else "uncertain",
+                        )
+                    else:
+                        with self.assertRaisesRegex(
+                            ProviderError, "Gemini HTTP response was truncated"
+                        ):
+                            execute()
+                        self.assertEqual(tracker.response_bytes_reserved, 8192)
+                    opener.assert_called_once()
+                    self.assertEqual(tracker.provider_calls, 1)
+                    self.assertEqual(tracker.transport_retries, 0)
+                    (observation,) = usage.snapshot()
+                    self.assertEqual(observation.state, "response_received")
 
     def test_malformed_calibrated_choices_do_not_resolve_a_finding(self):
         for update in (
