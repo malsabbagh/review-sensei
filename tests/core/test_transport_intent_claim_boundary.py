@@ -290,9 +290,10 @@ def test_same_size_changed_original_body_does_not_consume_grant(
         wire = plan.wire
         assert wire is not None
         assert (wire.digest != original_wire.digest) is projected
-        alternate = pack_primary(provider, stale, require_wire=True).wire
-        assert alternate is not None
-        assert (alternate.body == wire.body) is projected
+        alternate_plan = pack_primary(provider, stale, require_wire=True)
+        alternate_wire = alternate_plan.wire
+        assert alternate_wire is not None
+        assert (alternate_wire.body == wire.body) is projected
         adapted = replace(
             adapted,
             grant=replace(
@@ -302,6 +303,14 @@ def test_same_size_changed_original_body_does_not_consume_grant(
         )
         with pytest.raises(ReviewInputError, match="^request_admission_mismatch$"):
             _send(provider, stale, plan, adapted)
+        tracker = ResourceBudgetTracker(ResourceBudget())
+        with pytest.raises(ReviewInputError, match="^transport_grant_changed$"):
+            dispatch_primary(
+                provider, stale, tracker, plan=alternate_plan, adapted=adapted
+            )
+        assert tracker.provider_calls == tracker.charged_input_bytes == 0
+        assert tracker.response_bytes_reserved == 0
+        assert tracker.stage_usage == {}
         assert api.requests == []
         assert journal.observe(adapted.grant) == ("unclaimed", None)
         assert witness.read_bytes() == before
