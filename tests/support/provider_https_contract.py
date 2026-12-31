@@ -4,7 +4,9 @@ import io
 import socket
 import ssl
 import unittest
+from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
+from threading import Event, Thread
 from unittest.mock import Mock, patch
 from urllib.request import Request
 
@@ -286,6 +288,83 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                         ProviderRequest(prompt="synthetic", timeout_seconds=7)
                     )
                 resolve.assert_called_once_with(257.0, (hostname, 443))
+                ordinary_connect.assert_not_called()
+                tcp_socket.assert_not_called()
+                wrap_socket.assert_not_called()
+                self.assertEqual(sock.sent, [])
+
+    def test_blocked_dns_expires_before_the_resolver_returns(self) -> None:
+        connect_before = http_transport._connect_before
+        for url, hostname in (
+            ("https://api.openai.com/v1", "api.openai.com"),
+            ("https://openrouter.ai/api/v1", "openrouter.ai"),
+        ):
+            entered, release = Event(), Event()
+            workers: list[Thread] = []
+            result = Future()
+
+            def resolve(_host, port, *_args):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError(
+                        "the request did not finish while DNS was blocked"
+                    )
+                return [
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", port))
+                ]
+
+            def track_thread(*args, **kwargs):
+                worker = Thread(*args, **kwargs)
+                workers.append(worker)
+                return worker
+
+            wait = result.result
+
+            def wait_for_result(*, timeout):
+                with self.assertRaises(TimeoutError) as expired:
+                    wait(timeout=timeout)
+                raise expired.exception
+
+            # Freeze deadline arithmetic and exercise the real timed wait.
+            # The release event is opened only after the caller has returned.
+            with (
+                self.subTest(url=url),
+                self.transport() as (sock, ordinary_connect, wrap_socket),
+                patch.object(request_packing, "monotonic", return_value=250.0),
+                patch.object(http_transport, "monotonic", return_value=250.0),
+                patch.object(http_transport, "_connect_before", connect_before),
+                patch.object(http_transport, "Thread", side_effect=track_thread),
+                patch.object(http_transport, "Future", return_value=result),
+                patch.object(
+                    result, "result", side_effect=wait_for_result
+                ) as wait_for_dns,
+                patch("socket.getaddrinfo", side_effect=resolve) as lookup,
+                patch(
+                    "socket.socket", side_effect=AssertionError("unexpected TCP socket")
+                ) as tcp_socket,
+            ):
+                provider = self.providers(url)
+                try:
+                    with self.assertRaises(ProviderError) as error:
+                        provider.complete(
+                            ProviderRequest(prompt="synthetic", timeout_seconds=0.25)
+                        )
+                    self.assertTrue(error.exception.transient)
+                    self.assertTrue(
+                        entered.wait(3), "the resolver never entered getaddrinfo"
+                    )
+                    lookup.assert_called_once_with(hostname, 443, 0, socket.SOCK_STREAM)
+                    wait_for_dns.assert_called_once_with(timeout=0.25)
+                    self.assertEqual(len(workers), 1)
+                    self.assertTrue(workers[0].is_alive())
+                    self.assertFalse(result.done())
+                finally:
+                    release.set()
+                    for worker in workers:
+                        if worker.ident is not None:
+                            worker.join(3)
+                            self.assertFalse(worker.is_alive())
+
                 ordinary_connect.assert_not_called()
                 tcp_socket.assert_not_called()
                 wrap_socket.assert_not_called()
