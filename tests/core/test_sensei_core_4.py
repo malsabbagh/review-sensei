@@ -26,6 +26,11 @@ from review_sensei.provider_usage import (
 from review_sensei.providers import native_cli, ollama
 from review_sensei.providers.native_cli import NativeCLIProvider
 from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+from review_sensei.providers.openrouter import (
+    OpenRouterProvider,
+    OpenRouterRoutingPolicy,
+)
 from review_sensei.request_packing import (
     dispatch_primary,
     pack_primary,
@@ -73,6 +78,12 @@ class CompatibilityDouble:
         return self.compatible
 
 
+def _native_ollama(monkeypatch, opener, **options):
+    provider = OllamaProvider(model="synthetic:1", **options)
+    monkeypatch.setattr(provider._safe_opener, "open", opener)
+    return provider
+
+
 def _native_journal(tmp_path, *, calls=3):
     private = tmp_path / "native"
     private.mkdir(mode=0o700)
@@ -85,19 +96,19 @@ def _native_journal(tmp_path, *, calls=3):
     )
 
 
-def _prepare(provider, journal, *, attempt=1, current=lambda _: True):
+def _prepare(provider, journal, *, attempt=1, current=lambda _: True, options=()):
     request = ProviderRequest(PROMPT, max_response_bytes=1024)
     route = TransportRequest(
         provider.name,
         provider.model,
-        "api" if provider.name == "ollama" else "native-cli",
+        "native-cli" if isinstance(provider, NativeCLIProvider) else "api",
         "local-fixture",
         "operator",
         options=(
             (("reasoning_effort", provider.reasoning_effort),)
             if isinstance(provider, NativeCLIProvider)
             and provider.reasoning_effort is not None
-            else ()
+            else options
         ),
         required=("complete-text",),
     )
@@ -130,9 +141,65 @@ def _send(provider, request, plan, adapted=None, *, budget=None):
 
 
 @requires_posix_journal
-def test_api_equivalence_one_use_and_usage(tmp_path):
+@pytest.mark.parametrize("name", ["ollama", "openai-compatible", "openrouter"])
+def test_adapted_dispatch_refuses_opaque_openers(tmp_path, monkeypatch, name):
+    options = ()
+    if name == "ollama":
+        factory = OllamaProvider
+        config = {"model": "synthetic:1"}
+        opener_option = "opener"
+        response = {"response": TEXT}
+    else:
+        config = {
+            "model": "anthropic/synthetic",
+            "api_key": "fixture-key",
+            "max_output_tokens": None,
+        }
+        response = {
+            "choices": [{"finish_reason": "stop", "message": {"content": TEXT}}]
+        }
+        if name == "openrouter":
+            factory = OpenRouterProvider
+            config["routing_policy"] = OpenRouterRoutingPolicy("anthropic")
+            opener_option = "_test_opener"
+            options = (("upstream", "anthropic"),)
+            response["provider"] = "Anthropic"
+        else:
+            factory = OpenAICompatibleProvider
+            opener_option = "opener"
+
+    sends = []
+
+    def opener(request, *, timeout, context=None):
+        sends.append(request)
+        return io.BytesIO(json.dumps(response).encode())
+
+    provider = factory(**config, **{opener_option: opener})
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal, options=options)
+    assert _send(provider, request, plan).text == TEXT
+    assert len(sends) == 1
+
+    request, plan, adapted = _prepare(provider, journal, options=options)
+    witness = journal.path.with_suffix(".sqlite.continuity")
+    before = witness.read_bytes()
+    with pytest.raises(ReviewInputError, match="^transport_route_denied$"):
+        _send(provider, request, plan, adapted)
+    assert len(sends) == 1
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert witness.read_bytes() == before
+
+    native = factory(**config)
+    monkeypatch.setattr(native._safe_opener, "open", opener)
+    assert _send(native, request, plan, adapted).text == TEXT
+    assert sends[0].data == sends[1].data
+    assert journal.observe(adapted.grant)[0] == "response_received"
+
+
+@requires_posix_journal
+def test_api_equivalence_one_use_and_usage(tmp_path, monkeypatch):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     with capture_provider_usage() as standalone_usage:
@@ -177,10 +244,12 @@ def test_api_equivalence_one_use_and_usage(tmp_path):
 
 @requires_posix_journal
 @pytest.mark.parametrize("lost_response", [False, True])
-def test_in_place_journal_rollback_cannot_reuse_grant(tmp_path, lost_response):
+def test_in_place_journal_rollback_cannot_reuse_grant(
+    tmp_path, monkeypatch, lost_response
+):
     api = API()
     api.lose = lost_response
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     before_claim = journal.path.read_bytes()
@@ -213,9 +282,9 @@ def test_in_place_journal_rollback_cannot_reuse_grant(tmp_path, lost_response):
 
 @requires_posix_journal
 @pytest.mark.parametrize("missing", [True, False])
-def test_reopen_refuses_missing_or_foreign_continuity(tmp_path, missing):
+def test_reopen_refuses_missing_or_foreign_continuity(tmp_path, monkeypatch, missing):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     witness = journal.path.with_name("dispatch.sqlite.continuity")
@@ -243,7 +312,7 @@ def test_reopen_refuses_missing_or_foreign_continuity(tmp_path, missing):
 @requires_posix_journal
 def test_uncertain_continuity_update_holds_before_send(tmp_path, monkeypatch):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     sync = os.fsync
@@ -301,9 +370,9 @@ def test_native_route_rejects_unsupported_capabilities_without_a_journal():
 
 
 @requires_posix_journal
-def test_refusals_precede_dispatch_and_debit(tmp_path):
+def test_refusals_precede_dispatch_and_debit(tmp_path, monkeypatch):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path, calls=0)
     request, plan, adapted = _prepare(provider, journal)
     with pytest.raises(ReviewInputError, match="provider_call_limit"):
@@ -320,9 +389,7 @@ def test_refusals_precede_dispatch_and_debit(tmp_path):
         _send(
             provider, request, plan, replace(adapted, grant_is_current=lambda _: False)
         )
-    other = OllamaProvider(
-        model=provider.model, base_url="http://127.0.0.1:12345/api", opener=api
-    )
+    other = _native_ollama(monkeypatch, api, base_url="http://127.0.0.1:12345/api")
     changed = pack_primary(other, request, require_wire=True)
     with pytest.raises(ReviewInputError, match="transport_grant_changed"):
         _send(other, request, changed, adapted)
@@ -334,7 +401,7 @@ def test_refusals_precede_dispatch_and_debit(tmp_path):
 @pytest.mark.parametrize("revoke_at", ["claim", "http_send"])
 def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revoke_at):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     current = True
     request, plan, adapted = _prepare(provider, journal, current=lambda _: current)
@@ -387,10 +454,10 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
 
 
 @requires_posix_journal
-def test_lost_response_holds_until_verified_native_receipt(tmp_path):
+def test_lost_response_holds_until_verified_native_receipt(tmp_path, monkeypatch):
     api = API()
     api.lose = True
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     with pytest.raises(ProviderError):
