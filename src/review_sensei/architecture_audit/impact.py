@@ -1,0 +1,350 @@
+"""Compare optional snapshot leads with independently inventoried audit sources."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import re
+import warnings
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..core_snapshot import SnapshotAdmission, admit_snapshot
+from ..errors import EvidenceBudgetExhausted, ReviewSenseiError
+from ..primary_diff_planner import build_group_keys, impact_diff_paths
+from ..validation import DEFAULT_TOTAL_WORK_BUDGET
+from .contract import Record, digest
+from .git import MAX_TOTAL, GitOutputLimit, git, read_blobs
+from .inventory import (
+    Inventory,
+    Key,
+    inventory,
+    module_name,
+    source_exclusion,
+    transitive_callers,
+)
+from .retry_amplification import retry_bound_summary
+
+
+@dataclass(frozen=True)
+class NativeImpact:
+    diff: set[Key]
+    required: set[Key]
+    targets: set[str]
+    sources: set[Key]
+    gaps: set[str]
+
+
+def _names(paths: set[str], inv: Inventory) -> set[str]:
+    result = set()
+    for path in paths:
+        source = inv.files.get(path)
+        if (
+            source is None
+            or source.status != "assessed"
+            or not (module := module_name(path))
+        ):
+            continue
+        result.add(module)
+        result.update(f"{module}.{name}" for name, _ in source.interfaces)
+    return result
+
+
+def native_impact(
+    q: Record, roots: dict[str, Path], current: Inventory, base: str, base_tree: str
+) -> NativeImpact:
+    """Inventory the diff, current policy dependencies and both native import graphs."""
+    subject = q["repo_id"]
+    head = next(pin for pin in q["snapshot"] if pin["repo_id"] == subject)
+    diff: set[str] = set()
+    gaps = {"native_inventory_incomplete"} if current.inventory_gaps else set()
+    pin_pattern = r"[a-f0-9]{40}"
+    if not re.fullmatch(pin_pattern, base) or not re.fullmatch(pin_pattern, base_tree):
+        raise ValueError("invalid base pin")
+    try:
+        root = roots[subject]
+        base_type = git(root, "cat-file", "-t", base)
+        actual_tree = git(root, "rev-parse", base + "^{tree}").strip()
+    except (KeyError, ValueError, OSError):
+        actual_tree = None
+        gaps.add("base_unavailable")
+    previous = None
+    if actual_tree is not None:
+        if base_type != b"commit\n" or actual_tree != base_tree.encode():
+            raise ValueError("invalid base tree")
+        previous = inventory(
+            {
+                **q,
+                "snapshot": [
+                    {**head, "commit": base, "tree": base_tree} if pin == head else pin
+                    for pin in q["snapshot"]
+                ],
+            },
+            roots,
+        )
+        if previous.inventory_gaps:
+            gaps.add("base_inventory_incomplete")
+    if previous is not None and subject in current.present_repos:
+        try:
+            diff = impact_diff_paths(
+                git(
+                    roots[subject],
+                    "diff",
+                    "--name-only",
+                    "-z",
+                    "--no-renames",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    base,
+                    head["commit"],
+                    "--",
+                    limit=DEFAULT_TOTAL_WORK_BUDGET.max_total_diff_bytes,
+                )
+            )
+        except (GitOutputLimit, EvidenceBudgetExhausted):
+            gaps.add("diff_inventory_over_budget")
+        except (ValueError, OSError, ReviewSenseiError):
+            gaps.add("diff_inventory_unavailable")
+        if gaps & {"diff_inventory_over_budget", "diff_inventory_unavailable"}:
+            # Preserve the complete file inventory from the two pinned trees.
+            diff = {
+                path
+                for path in current.files.keys() | previous.files.keys()
+                if path not in current.files
+                or path not in previous.files
+                or (current.files[path].mode, current.files[path].oid)
+                != (previous.files[path].mode, previous.files[path].oid)
+            }
+
+    graphs = [{p: s.edges for p, s in current.files.items()}]
+    targets = _names(diff, current)
+    if previous is not None:
+        graphs.append({p: s.edges for p, s in previous.files.items()})
+        targets.update(_names(diff, previous))
+    local = transitive_callers(diff, *graphs)
+    group_keys = build_group_keys(list(current.files))
+    impacted_groups = {key[:2] for p in local if (key := group_keys.get(p))}
+    local.update(
+        p for p, key in group_keys.items() if key[2] and key[:2] in impacted_groups
+    )
+
+    subject_sources = {**(previous.files if previous else {}), **current.files}
+    sources = {
+        (subject, path)
+        for path, source in subject_sources.items()
+        if source.mode in {"100644", "100755"} and source.status != "excluded"
+    }
+    sources.update(
+        key
+        for key, source in current.layer_files.items()
+        if source.mode in {"100644", "100755"} and source.status != "excluded"
+    )
+    required = {(subject, path) for path in local}
+    required.update((subject, path) for _, path in current.obligations)
+    for rule in current.rules.values():
+        doc = rule["document"]
+        document_key = (doc["repo_id"], doc["path"])
+        required.add(document_key)
+        if current.documents.get(digest(doc)):
+            sources.add(document_key)
+        if rule["kind"] == "contract":
+            peer_key = (rule["peer"], rule["target"])
+            required.add(peer_key)
+            if rule["rule_id"] in current.peers:
+                sources.add(peer_key)
+        if rule["kind"] == "retry_amplification":
+            required.update(
+                (hop["repo_id"], hop["module"]) for hop in rule["retry_policy"]["path"]
+            )
+    return NativeImpact(
+        {(subject, path) for path in diff}, required, targets, sources, gaps
+    )
+
+
+def _call_name(node: ast.expr) -> str:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        return ".".join([node.id, *reversed(parts)])
+    return ""
+
+
+def _references(text: str) -> dict[tuple[str, str], set[int]]:
+    """Recognize only simple absolute imports and calls on unambiguous imports."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        tree = ast.parse(text)
+    imports: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    lines: dict[tuple[str, str], set[int]] = defaultdict(set)
+    for statement in tree.body:
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                local = alias.asname or alias.name
+                imports[local.partition(".")[0]].add((local, alias.name))
+                lines["import", alias.name].add(statement.lineno)
+        elif (
+            isinstance(statement, ast.ImportFrom)
+            and statement.level == 0
+            and statement.module
+        ):
+            lines["import", statement.module].add(statement.lineno)
+            for alias in statement.names:
+                if alias.name == "*":
+                    continue
+                target = f"{statement.module}.{alias.name}"
+                local = alias.asname or alias.name
+                imports[local].add((local, target))
+                lines["import", target].add(statement.lineno)
+
+    shadowed: set[str] = set()
+    top_level_imports = {id(node) for node in tree.body}
+    wildcard = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            shadowed.add(node.id)
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            shadowed.add(node.name)
+        elif isinstance(node, ast.arg):
+            shadowed.add(node.arg)
+        elif (
+            isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar))
+            and node.name
+        ):
+            shadowed.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            shadowed.add(node.rest)
+        elif isinstance(node, ast.ImportFrom) and any(
+            a.name == "*" for a in node.names
+        ):
+            wildcard = True
+        elif (
+            isinstance(node, (ast.Import, ast.ImportFrom))
+            and id(node) not in top_level_imports
+        ):
+            shadowed.update(
+                alias.asname or alias.name.partition(".")[0] for alias in node.names
+            )
+
+    if wildcard:
+        return dict(lines)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            qualified = _call_name(node.func)
+            name = qualified.partition(".")[0]
+            targets = {
+                target + qualified[len(local) :]
+                for local, target in imports.get(name, set())
+                if qualified == local or qualified.startswith(local + ".")
+            }
+            if name not in shadowed and len(targets) == 1:
+                lines["call", next(iter(targets))].add(node.lineno)
+    return dict(lines)
+
+
+def _verified_leads(
+    native: NativeImpact, snapshot: SnapshotAdmission, roots: dict[str, Path]
+) -> tuple[set[Key], int]:
+    candidates: dict[str, list[Record]] = defaultdict(list)
+    for fact in snapshot.facts:
+        if (
+            fact["kind"] in {"import", "call", "test", "hint"}
+            and fact["target"] in native.targets
+        ):
+            candidates[fact["repo"]].append(fact)
+    leads: set[Key] = set()
+    rejected = 0
+    remaining = MAX_TOTAL
+    for repo, facts in candidates.items():
+        ids = sorted({fact["blob"] for fact in facts})
+        try:
+            blobs = read_blobs(roots[repo], ids, total_limit=remaining)
+        except (ValueError, OSError):
+            blobs = {}
+        remaining -= sum(map(len, blobs.values()))
+        references = {}
+        for oid, blob in blobs.items():
+            try:
+                references[oid] = (
+                    hashlib.sha256(blob).hexdigest(),
+                    _references(blob.decode()),
+                )
+            except (ValueError, SyntaxError, RecursionError):
+                continue
+        for fact in facts:
+            signature, names = references.get(fact["blob"], ("", {}))
+            kinds = (
+                (fact["kind"],)
+                if fact["kind"] in {"import", "call"}
+                else ("import", "call")
+            )
+            if signature == fact["evidence_digest"] and any(
+                fact["start"] <= n <= fact["end"]
+                for kind in kinds
+                for n in names.get((kind, fact["target"]), ())
+            ):
+                leads.add((repo, fact["path"]))
+            else:
+                rejected += 1
+    return leads, rejected
+
+
+def audit_impact(
+    q: Record, native: NativeImpact, raw: bytes, grant: Record, roots: dict[str, Path]
+) -> Record:
+    """Produce a redacted supplemental result; it does not change audit obligations."""
+    expected = [
+        {"id": p["repo_id"], "commit": p["commit"], "tree": p["tree"]}
+        for p in q["snapshot"]
+    ]
+    if expected != grant.get("repositories") or digest(q["baseline"]) != grant.get(
+        "policy_digest"
+    ):
+        return SnapshotAdmission("stale", "audit_pin_mismatch").summary()
+    snapshot = admit_snapshot(raw, grant=grant, roots=roots)
+    result = snapshot.summary()
+    if snapshot.status != "verified":
+        return result
+    leads, rejected = _verified_leads(native, snapshot, roots)
+    allowed = {repo: set(paths) for repo, paths in grant["paths"].items()}
+    visible_sources = native.sources | leads
+
+    def visible(paths: set[Key]) -> list[Record]:
+        return [
+            dict(repo=repo, path=path)
+            for repo, path in sorted(paths)
+            if path in allowed.get(repo, set())
+            and not source_exclusion(path)
+            and (repo, path) in visible_sources
+        ]
+
+    cited = {
+        (f["repo"], f["path"]) for f in snapshot.facts if f["origin"] == "observed"
+    }
+    return dict(
+        **result,
+        coverage="incomplete" if native.gaps else "native_inventory",
+        gaps=sorted(native.gaps),
+        changed=visible(native.diff),
+        required=visible(native.required),
+        supplemental=visible(leads - native.required),
+        affected=visible(native.required | leads),
+        native_required_count=len(native.required),
+        native_requirements_without_observed_facts=len(native.required - cited),
+        uncorroborated_leads=rejected,
+    )
+
+
+def audit_summary(result: Record) -> Record:
+    """Only fixed native outcomes and counters cross the opt-in stdout boundary."""
+    return dict(
+        execution=result["execution"],
+        conclusion=result["conclusion"],
+        coverage=dict(Counter(row["status"] for row in result["coverage"])),
+        findings=dict(Counter(row["disposition"] for row in result["findings"])),
+        retry_assessments=[
+            retry_bound_summary(row) for row in result.get("retry_assessments", [])
+        ],
+    )

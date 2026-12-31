@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -261,8 +264,25 @@ def _verify_source(
         raise _Refusal("stale", "local_pin_unavailable") from None
 
 
+def read_snapshot_file(path: Path) -> bytes:
+    flags = os.O_RDONLY
+    for flag in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, flag, 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("expected regular file")
+        raw = stream.read(MAX_ARTIFACT_BYTES + 1)
+        if len(raw) > MAX_ARTIFACT_BYTES:
+            raise ValueError("input exceeds byte limit")
+        return raw
+
+
+def read_snapshot_grant(path: Path) -> Record:
+    return parse(read_snapshot_file(path).decode("utf-8"))
+
+
 def admit_snapshot(
-    raw: bytes, *, grant: Record, roots: dict[str, Path | str]
+    raw: bytes, *, grant: Record, roots: Mapping[str, Path | str]
 ) -> SnapshotAdmission:
     """Admit a local projection. Internal facts are still only candidate leads."""
     try:
@@ -281,7 +301,10 @@ def admit_snapshot(
         expected = _trust_fields(grant)
         pins = _trust_fields(snapshot)
         allowed = _authorized_paths(grant, expected)
-        _fields(roots, set(expected), "root_bindings")
+        _require(
+            isinstance(roots, Mapping) and roots.keys() == expected.keys(),
+            "root_bindings",
+        )
         _require(
             all(isinstance(root, (str, Path)) and root for root in roots.values()),
             "root_bindings",
@@ -346,7 +369,7 @@ def admit_snapshot(
 
 
 def verify_snapshot(
-    raw: bytes, *, grant: Record, roots: dict[str, Path | str]
+    raw: bytes, *, grant: Record, roots: Mapping[str, Path | str]
 ) -> Record:
     """Return a redacted preview. The grant and roots come from the caller."""
     return admit_snapshot(raw, grant=grant, roots=roots).summary()

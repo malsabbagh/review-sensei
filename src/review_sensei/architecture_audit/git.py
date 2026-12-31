@@ -18,6 +18,10 @@ MAX_BLOB = 4 * 1024 * 1024
 MAX_TOTAL = 128 * 1024 * 1024
 
 
+class GitOutputLimit(ValueError):
+    """A local Git inventory exceeded its byte ceiling."""
+
+
 @cache
 def git_executable() -> str:
     executable = shutil.which("git")
@@ -54,7 +58,8 @@ def git(
             raise ValueError("Git object unavailable") from None
         output.seek(0)
         raw = output.read(limit + 1)
-    require(len(raw) <= limit, "Git inventory over limit")
+    if len(raw) > limit:
+        raise GitOutputLimit("Git inventory over limit")
     return raw
 
 

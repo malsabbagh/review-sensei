@@ -3,7 +3,7 @@
 - Status: Proposed
 - Date: 2026-12-31
 - Reviewers: ReviewSensei maintainers
-- Issue: [#938](https://github.com/malsabbagh/review-sensei/issues/938)
+- Issues: [#938](https://github.com/malsabbagh/review-sensei/issues/938), [#939](https://github.com/malsabbagh/review-sensei/issues/939)
 
 ## Context
 
@@ -56,3 +56,23 @@ audit authority need no migration.
 
 [#939](https://github.com/malsabbagh/review-sensei/issues/939) integrates advisory
 impact leads with independent native coverage.
+
+
+## Amendment · Independent impact coverage
+
+The optional static audit impact view uses pinned native base and candidate
+file inventories before reading snapshot facts. Old and new import edges
+retain affected callers and renamed endpoints. Policy dependencies remain
+part of the required inventory. The same native reverse traversal invalidates
+cached evidence when source, dependencies or policy change.
+
+Only locally corroborated snapshot citations enter the advisory union.
+The output exposes grant-permitted paths and outcome counts. Native coverage,
+findings, retries and cache receipts depend on original source and independently
+approved rules. If native impact cannot be enumerated within its budget, run
+the full candidate audit and mark impact incomplete. An unverified required
+snapshot stops the opt-in operation before writing local results.
+
+Validate unchanged and changed caller sets, renamed paths, stale peers and
+cache invalidation. A separate client-owner fixture checks 27→9, 9→3 and
+3→3 while omitting gateway observations from the supplied projection.

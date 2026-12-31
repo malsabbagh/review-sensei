@@ -108,6 +108,41 @@ approval, finding disposition or authority to dispatch. Omit the preview for
 new runs that do not use external snapshots. Existing audit requests and
 receipts are self-contained.
 
+## Expand a pinned diff with advisory impact leads
+
+Select the snapshot and grant together with independently trusted subject base
+commit and tree IDs. The existing audit request pins the candidate and peers.
+The grant's repository vector and policy digest must match that request.
+
+```sh
+review-sensei architecture-audit --request "$request" --approved-baseline "$owner_pin" \
+  --repo "app=$app_dir" --repo "peer=$peer_dir" \
+  --knowledge-snapshot "$snapshot" --knowledge-grant "$grant" \
+  --impact-base "$base_commit" --impact-base-tree "$base_tree"
+```
+
+The JSON impact result includes native diff paths, required paths and
+supplemental leads. It reports how many required paths lacked observed snapshot
+facts and how many relevant cited leads could not be confirmed. The planner
+uses the old and new native import graphs and source/test grouping. Both
+endpoints of a rename stay in the file inventory. Simple absolute Python
+imports and unambiguous imported calls can corroborate supplemental leads
+in permitted peer files. The lead remains advisory even when its citation
+matches.
+
+The optional `--plan` reports counts from the native plan. An audit reports
+native execution, coverage and finding counts and retry bounds. Impact output
+lists only grant-permitted paths backed by eligible sources. Native cache and
+execution receipt files remain private and carry the evidence used by the
+standalone audit. Keep using the standalone audit for complete native findings
+and replay. The impact summary supplies no PR approval or verdict authority.
+
+A refused required snapshot exits 2 before cache or receipt writes. Incomplete
+native discovery, including a diff over the inventory budget or a missing base,
+forces the full authorized candidate audit and leaves the impact coverage
+incomplete. A mismatched base tree is refused. Omit all four impact options to
+use the standalone audit for new jobs. The impact options use static JSON mode.
+
 ## Interpret the evidence
 
 Exit 0 means a document was produced. Exit 2 indicates refusal. A partial

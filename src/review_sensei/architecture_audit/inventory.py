@@ -7,6 +7,7 @@ import re
 import tomllib
 import warnings
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -251,6 +252,24 @@ def resolve(files: dict[str, Source]) -> None:
                 s.reason = s.reason or "ambiguous_import"
             elif level and not aliases[module.rpartition(".")[0]]:
                 s.reason = s.reason or "unresolved_relative_import"
+
+
+def transitive_callers(
+    seeds: Iterable[str], *graphs: Mapping[str, Iterable[str]]
+) -> set[str]:
+    """Walk native reverse edges in the old and new graph."""
+    reached = set(seeds)
+    callers = defaultdict(set)
+    for graph in graphs:
+        for source, edges in graph.items():
+            for target in edges:
+                callers[target].add(source)
+    pending = list(reached)
+    while pending:
+        for caller in callers[pending.pop()] - reached:
+            reached.add(caller)
+            pending.append(caller)
+    return reached
 
 
 @dataclass

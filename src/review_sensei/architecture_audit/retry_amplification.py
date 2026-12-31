@@ -165,6 +165,14 @@ def assess_retry_amplification(
     return assessment, evidence
 
 
+def retry_bound_summary(assessment: Record) -> Record:
+    """Project the native proof outcome without source or policy identities."""
+    return {
+        key: assessment[key]
+        for key in ("proven_bound", "limit", "bound_status", "obligations")
+    }
+
+
 def retry_finding_id(
     rule_id: str, operation: str, dependency: str, obligation: str
 ) -> str:

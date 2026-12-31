@@ -29,11 +29,15 @@ from typing import Any
 
 from .budgets import MIN_PROMPT_BYTES
 from .diff import DiffFileRecord, DiffHunk, analyze_diff, analyze_materialized_file_diff
-from .errors import ReviewInputError, ReviewSenseiError
+from .errors import EvidenceBudgetExhausted, ReviewInputError, ReviewSenseiError
 from .evidence import EvidenceSnapshot, HunkFragment
 from .hunk_subdivision import subdivide_hunk
 from .request_packing import plan_atomic_batches
-from .validation import DEFAULT_REVIEW_LIMITS
+from .validation import (
+    DEFAULT_REVIEW_LIMITS,
+    DEFAULT_TOTAL_WORK_BUDGET,
+    validate_repository_path,
+)
 
 # The raw-diff cap matches the built-in prompt floor. A lower default would
 # split a batch whose measured prompt still fits. Callers may pass a tighter cap.
@@ -258,6 +262,28 @@ def build_group_keys(paths: Sequence[str]) -> dict[str, tuple[str, str, int]]:
         cluster_dir = source_dirs_by_stem.get(stem, parent) if is_test else parent
         group_keys[path] = (cluster_dir, stem, is_test)
     return group_keys
+
+
+def impact_diff_paths(raw: bytes) -> set[str]:
+    """Inventory every name in a pinned NUL-delimited Git diff.
+
+    Disabling rename detection at the source preserves both endpoints and
+    avoids turning a similarity heuristic into a required coverage decision.
+    """
+    if not raw:
+        return set()
+    if not raw.endswith(b"\0"):
+        raise ValueError("truncated diff inventory")
+    names = raw[:-1].split(b"\0")
+    if len(names) > DEFAULT_TOTAL_WORK_BUDGET.max_total_files:
+        raise EvidenceBudgetExhausted("diff file inventory over budget")
+    paths = {
+        validate_repository_path(name.decode("utf-8"), allow_glob_chars=True)
+        for name in names
+    }
+    if len(paths) != len(names):
+        raise ValueError("duplicate diff path")
+    return paths
 
 
 def split_and_group_diff_units(
