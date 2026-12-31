@@ -587,6 +587,10 @@ class DispatchJournal:
             # Advance the witness before SQLite can commit or the adapter can send.
             # A crash between writes leaves a mismatch and holds the journal.
             self._check_continuity(journal, inventory, next_inventory=next_inventory)
+            if validate_admission is not None:
+                # If admission changed during the sync, roll back only SQLite.
+                # Keeping the synced witness holds the journal on the mismatch.
+                validate_admission()
 
     @staticmethod
     def _read_debits(
@@ -933,7 +937,7 @@ class AdaptedDispatch:
             )
             _require(observed.digest == expected, "request_admission_mismatch")
             # Encoding can take time. Check the original grant and review
-            # deadline under the writer lock before the continuity witness advances.
+            # deadline under the writer lock at each continuity checkpoint.
             self.require_current()
             if remaining_seconds() <= 0:
                 from .request_packing import RequestHeld
