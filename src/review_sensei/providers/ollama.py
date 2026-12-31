@@ -6,6 +6,7 @@ import os
 import ssl
 import unicodedata
 from collections.abc import Callable
+from contextlib import suppress
 from http.client import HTTPException, HTTPResponse
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -83,6 +84,9 @@ class _NoRedirect(HTTPRedirectHandler):
     """Reject redirects before urllib can replay a credentialed request."""
 
     def redirect_request(self, req, fp, code, msg, headers, new):
+        if fp is not None:
+            with suppress(OSError):
+                fp.close()
         raise ProviderError("Ollama endpoint redirected")
 
 

@@ -6,6 +6,7 @@ import json
 import os
 import ssl
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from decimal import Decimal, InvalidOperation, localcontext
 from http.client import HTTPException, HTTPResponse
 from typing import Any
@@ -67,6 +68,9 @@ from .transport import (
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, new):
+        if fp is not None:
+            with suppress(OSError):
+                fp.close()
         raise ProviderError("decision endpoint redirected")
 
 

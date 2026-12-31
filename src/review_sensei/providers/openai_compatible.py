@@ -339,6 +339,9 @@ class _NoRedirect(HTTPRedirectHandler):
     """Reject redirects so the configured bearer token cannot be forwarded."""
 
     def redirect_request(self, req, fp, code, msg, headers, new):
+        if fp is not None:
+            with suppress(OSError):
+                fp.close()
         raise ProviderError("OpenAI-compatible endpoint redirected")
 
 
