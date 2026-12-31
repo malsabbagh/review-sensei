@@ -17,6 +17,7 @@ import ssl
 import stat
 import unicodedata
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 from http.client import HTTPException, HTTPResponse
@@ -183,6 +184,9 @@ class OpenRouterRoutingPolicy:
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, new):
+        if fp is not None:
+            with suppress(OSError):
+                fp.close()
         raise ProviderError("OpenRouter endpoint redirected")
 
 
