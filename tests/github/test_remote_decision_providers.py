@@ -276,8 +276,12 @@ class RemoteDecisionProviderTests(unittest.TestCase):
     def test_attempted_failure_and_shared_deadline_do_not_retry(self):
         for provider in _ROUTES:
             clock = [0.0]
+
+            def monotonic():
+                return clock[0]
+
             tracker = ResourceBudgetTracker(
-                ResourceBudget(timeout_ms=1000), monotonic=lambda: clock[0]
+                ResourceBudget(timeout_ms=1000), monotonic=monotonic
             )
             configuration = _configuration(provider)
             execution = DecisionExecution(tracker, configuration, 8)
@@ -285,9 +289,16 @@ class RemoteDecisionProviderTests(unittest.TestCase):
             wire = Wire(
                 _response(provider)[0], after_open=lambda: clock.__setitem__(0, 1.1)
             )
-            for _ in range(2):
-                with self.subTest(provider=provider), self.assertRaises(ProviderError):
-                    self.evaluate(configuration, wire, execution)
+            with (
+                patch("review_sensei.request_packing.monotonic", monotonic),
+                patch("review_sensei.providers.transport.monotonic", monotonic),
+            ):
+                for _ in range(2):
+                    with (
+                        self.subTest(provider=provider),
+                        self.assertRaises(ProviderError),
+                    ):
+                        self.evaluate(configuration, wire, execution)
             [(_, timeout)] = wire.requests
             self.assertAlmostEqual(timeout, 0.2)
             self.assertEqual(tracker.provider_calls, 1)
