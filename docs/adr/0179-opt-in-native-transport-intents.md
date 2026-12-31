@@ -104,7 +104,20 @@ The reservation, inventory update and any checkpoint claim marker commit in
 one SQLite transaction. Settlement preserves the claimed identity. A missing
 attempt or inventory blocks inspection, settlement and new admission.
 
+At journal creation, ReviewSensei also creates an owner-only
+`<journal>.continuity` file beside the database. It contains the original
+journal identity and the latest claim inventory digest. Each claim syncs this
+witness before committing the SQLite transaction and entering the adapter.
+Inspection only reads the witness. A missing witness or a mismatch, including an
+interruption between the two durable writes, holds the journal.
+
+Keep the witness under host control and exclude it from database restores. A
+database-only rollback then leaves a mismatch even when the database inode is
+unchanged. If a host or volume restore may have rolled back both files, suspend
+grant use and reconcile the original attempts against independent native evidence
+before issuing fresh grants.
+
 Retain the original private journal on a hold. Earlier private sidecars that
-lack the required commitments hold under this format. Retain their original
-tooling and sidecar for native reconciliation before issuing a fresh grant.
+lack the required commitments or the witness hold under this format. Retain their
+original tooling and sidecar for native reconciliation before issuing a fresh grant.
 Workspace v1 still uses the existing checkpoint format.

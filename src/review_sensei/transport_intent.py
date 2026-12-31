@@ -31,6 +31,7 @@ _STAGE = re.compile(r"[a-z][a-z0-9._-]{0,63}")
 _MAX_CALLS = 64
 _MAX_ATTEMPTS = 256
 _MAX_BYTES = 128 * 1024 * 1024
+_CONTINUITY_INVALID = "transport_continuity_invalid"
 
 
 def _require(value: object, code: str) -> None:
@@ -102,7 +103,9 @@ class DispatchGrant:
         return digest(asdict(self))
 
 
-def _private(path: Path, *, directory: bool) -> os.stat_result:
+def _private(
+    path: Path, *, directory: bool, code: str = "transport_journal_unavailable"
+) -> os.stat_result:
     st = path.lstat()
     _require(
         os.name == "posix"
@@ -114,7 +117,7 @@ def _private(path: Path, *, directory: bool) -> os.stat_result:
             else stat.S_ISREG(st.st_mode) and st.st_nlink == 1
         )
         and path.resolve() == path.absolute(),
-        "transport_journal_unavailable",
+        code,
     )
     return st
 
@@ -188,17 +191,23 @@ def _inventory_digest(debits: list[_Debit]) -> str:
     return digest(["review-sensei.transport-inventory/1", claims])
 
 
+def _continuity_record(journal: str, inventory: str) -> bytes:
+    return f"review-sensei.transport-continuity/1\n{journal}\n{inventory}\n".encode(
+        "ascii"
+    )
+
+
 class DispatchJournal:
     """Private native sidecar with durable atomic claims and a fixed task budget.
 
-    The host retains the original journal as its authority across restarts.
-    An in-place restore can preserve file identity and older valid accounting.
-    If journal continuity is uncertain, suspend grant use until independent
-    native reconciliation.
+    Keep the adjacent continuity witness independent of database restores.
+    If a restore may have rolled both files back, suspend grant use until
+    independent native reconciliation.
     """
 
     def __init__(self, path: Path) -> None:
         self.path = path.absolute()
+        self._continuity_path = self.path.with_name(self.path.name + ".continuity")
 
     @classmethod
     def create(
@@ -221,6 +230,7 @@ class DispatchJournal:
         _private(journal.path.parent, directory=True)
         fd = os.open(journal.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
+        created_witness = False
         try:
             with journal._connect() as db:
                 db.executescript(
@@ -257,6 +267,19 @@ class DispatchJournal:
                         _inventory_digest([]),
                     ),
                 )
+                identity, _, _, _, _, inventory = journal._settings(db)
+                fd = os.open(
+                    journal._continuity_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                )
+                created_witness = True
+                try:
+                    record = _continuity_record(identity, inventory)
+                    _require(os.write(fd, record) == len(record), _CONTINUITY_INVALID)
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
             directory = os.open(journal.path.parent, os.O_RDONLY)
             try:
                 os.fsync(directory)
@@ -264,6 +287,8 @@ class DispatchJournal:
                 os.close(directory)
         except BaseException:
             journal.path.unlink(missing_ok=True)
+            if created_witness:
+                journal._continuity_path.unlink(missing_ok=True)
             raise
         return journal
 
@@ -325,11 +350,47 @@ class DispatchJournal:
             state[1],
         )
 
+    def _check_continuity(
+        self, journal: str, inventory: str, *, next_inventory: str | None = None
+    ) -> None:
+        expected = _continuity_record(journal, inventory)
+        flags = os.O_RDONLY if next_inventory is None else os.O_RDWR
+        try:
+            fd = os.open(self._continuity_path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                opened = os.fstat(fd)
+                named = _private(
+                    self._continuity_path, directory=False, code=_CONTINUITY_INVALID
+                )
+                _require(
+                    os.path.samestat(opened, named)
+                    and os.pread(fd, len(expected) + 1, 0) == expected,
+                    _CONTINUITY_INVALID,
+                )
+                if next_inventory is not None:
+                    record = _continuity_record(journal, next_inventory)
+                    _require(
+                        os.pwrite(fd, record, 0) == len(record), _CONTINUITY_INVALID
+                    )
+                    os.fsync(fd)
+                    named = _private(
+                        self._continuity_path, directory=False, code=_CONTINUITY_INVALID
+                    )
+                    _require(os.path.samestat(opened, named), _CONTINUITY_INVALID)
+            finally:
+                os.close(fd)
+        except OSError:
+            raise ReviewInputError(
+                _CONTINUITY_INVALID, diagnostic=_CONTINUITY_INVALID
+            ) from None
+
     @property
     def identity(self) -> str:
         with self._connect(readonly=True) as db:
             db.execute("BEGIN")
-            return self._settings(db)[0]
+            journal, _, _, _, _, inventory = self._settings(db)
+            self._check_continuity(journal, inventory)
+            return journal
 
     def bind_checkpoint(
         self, grant: DispatchGrant, evidence: NativeEvidenceBinding
@@ -350,6 +411,7 @@ class DispatchJournal:
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
             )
+            self._check_continuity(journal, inventory)
             debits = self._read_debits(db, inventory)
             existing = db.execute(
                 "SELECT commitments FROM checkpoints WHERE binding = ?",
@@ -408,7 +470,7 @@ class DispatchJournal:
             "transport_budget_invalid",
         )
         with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+            db.execute("BEGIN EXCLUSIVE")
             journal, task, max_calls, max_input, max_output, inventory = self._settings(
                 db
             )
@@ -416,6 +478,7 @@ class DispatchJournal:
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
             )
+            self._check_continuity(journal, inventory)
             checkpoint = self._verify_checkpoint(db, grant)
             _require(
                 checkpoint is None or not checkpoint[0], "transport_grant_consumed"
@@ -464,11 +527,15 @@ class DispatchJournal:
                     (grant.binding,),
                 )
                 _require(marker.rowcount == 1, "transport_checkpoint_missing")
+            next_inventory = _inventory_digest([*debits, pending])
             recorded = db.execute(
                 "UPDATE journal_state SET inventory_digest = ? WHERE id = 1",
-                (_inventory_digest([*debits, pending]),),
+                (next_inventory,),
             )
             _require(recorded.rowcount == 1, "transport_accounting_invalid")
+            # Advance the witness before SQLite can commit or the adapter can send.
+            # A crash between writes leaves a mismatch and holds the journal.
+            self._check_continuity(journal, inventory, next_inventory=next_inventory)
 
     @staticmethod
     def _read_debits(db: sqlite3.Connection, inventory: str) -> list[_Debit]:
@@ -495,6 +562,7 @@ class DispatchJournal:
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
             )
+            self._check_continuity(journal, inventory)
             checkpoint = self._verify_checkpoint(db, grant)
             debit = self._find_debit(self._read_debits(db, inventory), grant)
             if debit is None:
@@ -527,6 +595,7 @@ class DispatchJournal:
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
             )
+            self._check_continuity(journal, inventory)
             checkpoint = self._verify_checkpoint(db, grant)
             _require(
                 checkpoint is None or checkpoint[0], "transport_checkpoint_missing"
