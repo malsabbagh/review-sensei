@@ -607,19 +607,34 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
 
 
 @requires_posix_journal
-def test_live_sender_excludes_direct_settlement_and_recovery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("pause_at", ["authorization", "opener"])
+def test_live_sender_excludes_direct_settlement_and_recovery(
+    tmp_path, monkeypatch, pause_at
+):
     journal = _native_journal(tmp_path)
     api = API()
-    provider = _native_ollama(monkeypatch, api)
     entered, release = Event(), Event()
+
+    def wait_for_recovery():
+        entered.set()
+        assert release.wait(15)
+
+    def pause_in_opener(request, *, timeout):
+        with api(request, timeout=timeout) as response:
+            wait_for_recovery()
+            return io.BytesIO(response.read())
+
+    provider = _native_ollama(
+        monkeypatch, pause_in_opener if pause_at == "opener" else api
+    )
 
     def current(grant):
         state = DispatchJournal(journal.path).observe(grant)
         if state == ("unclaimed", None):
             return True
         assert state == ("pending", None)
-        entered.set()
-        assert release.wait(15)
+        if pause_at == "authorization":
+            wait_for_recovery()
         return True
 
     request, plan, adapted = _prepare(provider, journal, current=current)
@@ -673,6 +688,10 @@ assert journal.observe(grant) == ("pending", None)
         sender = executor.submit(_send, provider, request, plan, adapted)
         try:
             assert entered.wait(5)
+            assert len(api.requests) == (1 if pause_at == "opener" else 0)
+            original_requests = list(api.requests)
+            witness = journal.path.with_suffix(".sqlite.continuity")
+            pending_files = journal.path.read_bytes(), witness.read_bytes()
             for holder in (adapted, replace(adapted, journal=recovery)):
                 with pytest.raises(
                     ReviewInputError, match="^transport_sender_required$"
@@ -700,7 +719,8 @@ assert journal.observe(grant) == ("pending", None)
             assert child.returncode == 0, child.stderr
             assert child.stdout.strip() == "transport_sender_active"
             assert recovery.observe(grant) == ("pending", None)
-            assert api.requests == []
+            assert (journal.path.read_bytes(), witness.read_bytes()) == pending_files
+            assert api.requests == original_requests
         finally:
             release.set()
         assert sender.result(timeout=5).text == TEXT
