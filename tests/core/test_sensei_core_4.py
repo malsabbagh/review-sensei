@@ -174,6 +174,95 @@ def test_api_equivalence_one_use_and_usage(tmp_path):
     assert len(api.requests) == 3
 
 
+@requires_posix_journal
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_in_place_journal_rollback_cannot_reuse_grant(tmp_path, lost_response):
+    api = API()
+    api.lose = lost_response
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    before_claim = journal.path.read_bytes()
+    original = journal.path.stat()
+
+    if lost_response:
+        with pytest.raises(ProviderError):
+            _send(provider, request, plan, adapted)
+    else:
+        _send(provider, request, plan, adapted)
+    request, plan, retry = _prepare(provider, journal)
+    assert retry.grant == adapted.grant
+    witness = journal.path.with_name("dispatch.sqlite.continuity")
+    retained_witness = witness.read_bytes(), witness.stat().st_mtime_ns
+    assert journal.observe(adapted.grant)[0] == (
+        "pending" if lost_response else "response_received"
+    )
+
+    journal.path.write_bytes(before_claim)
+    assert os.path.samestat(original, journal.path.stat())
+    reopened = DispatchJournal(journal.path)
+    with pytest.raises(ReviewInputError, match="transport_continuity_invalid"):
+        reopened.observe(adapted.grant)
+    with pytest.raises(ReviewInputError, match="transport_continuity_invalid"):
+        _send(provider, request, plan, replace(retry, journal=reopened))
+    assert len(api.requests) == 1
+    assert journal.path.read_bytes() == before_claim
+    assert (witness.read_bytes(), witness.stat().st_mtime_ns) == retained_witness
+
+
+@requires_posix_journal
+@pytest.mark.parametrize("missing", [True, False])
+def test_reopen_refuses_missing_or_foreign_continuity(tmp_path, missing):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    witness = journal.path.with_name("dispatch.sqlite.continuity")
+    if missing:
+        witness.unlink()
+    else:
+        other_root = tmp_path / "other"
+        other_root.mkdir()
+        other = _native_journal(other_root)
+        foreign = other.path.with_name(witness.name).read_bytes()
+        witness.write_bytes(foreign)
+
+    reopened = DispatchJournal(journal.path)
+    with pytest.raises(ReviewInputError, match="transport_continuity_invalid"):
+        reopened.observe(adapted.grant)
+    with pytest.raises(ReviewInputError, match="transport_continuity_invalid"):
+        _send(provider, request, plan, replace(adapted, journal=reopened))
+    assert not api.requests
+    if missing:
+        assert not witness.exists()
+    else:
+        assert witness.read_bytes() == foreign
+
+
+@requires_posix_journal
+def test_uncertain_continuity_update_holds_before_send(tmp_path, monkeypatch):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    sync = os.fsync
+
+    def fail_after_sync(fd):
+        sync(fd)
+        raise OSError("synthetic failure after syncing the witness")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(transport_intent.os, "fsync", fail_after_sync)
+        with pytest.raises(ReviewInputError, match="transport_continuity_invalid"):
+            _send(provider, request, plan, adapted)
+    assert not api.requests
+    reopened = DispatchJournal(journal.path)
+    with pytest.raises(ReviewInputError, match="transport_continuity_invalid"):
+        reopened.observe(adapted.grant)
+    with pytest.raises(ReviewInputError, match="transport_continuity_invalid"):
+        reopened.claim(adapted.grant, input_bytes=1)
+
+
 def test_native_journal_refuses_unqualified_platform_without_writing(
     tmp_path, monkeypatch
 ):
@@ -296,6 +385,28 @@ def test_lost_response_holds_until_verified_native_receipt(tmp_path):
     assert receipt.tokens.reasoning_tokens == 2
     assert receipt.charge is None
     assert len(api.requests) == 1
+
+    api.lose = False
+    journal = DispatchJournal(journal.path)
+    request, plan, next_attempt = _prepare(provider, journal, attempt=2)
+    with capture_provider_usage() as retry_usage:
+        assert _send(provider, request, plan, next_attempt).text == TEXT
+    second_receipt = usage_receipt(
+        retry_usage.snapshot()[0],
+        task=TASK,
+        request=REQUEST,
+        attempt=2,
+        stage="primary",
+        provider="ollama",
+    )
+    assert len(api.requests) == 2
+
+    reopened = DispatchJournal(journal.path)
+    assert reopened.observe(next_attempt.grant) == (
+        "response_received",
+        second_receipt.to_json(),
+    )
+    assert reopened.observe(adapted.grant) == ("response_received", receipt.to_json())
 
 
 @requires_posix_journal
