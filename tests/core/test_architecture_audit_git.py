@@ -56,13 +56,30 @@ def test_batch_input_and_output_can_both_exceed_a_pipe_buffer(
     assert child_processes[0].returncode == 0
 
 
-def test_overflow_terminates_and_reaps_before_normal_exit(tmp_path, child_processes):
+@pytest.mark.parametrize(
+    "group_signal_denied",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(os.name != "posix", reason="POSIX process group"),
+        ),
+    ],
+)
+def test_overflow_terminates_and_reaps_before_normal_exit(
+    tmp_path, monkeypatch, child_processes, group_signal_denied
+):
+    if group_signal_denied:
+        kill_group = Mock(side_effect=PermissionError("group signal denied"))
+        monkeypatch.setattr(git_io.os, "killpg", kill_group)
     command = "import sys,time; sys.stdout.buffer.write(b'x' * 65536); sys.stdout.buffer.flush(); time.sleep(10)"
     with pytest.raises(git_io.GitOutputLimit, match="^Git inventory over limit$"):
         git_io.git(tmp_path, "-I", "-B", "-c", command, limit=31)
     (child,) = child_processes
     assert child.returncode not in (None, 0)
     assert child.stdout is not None and child.stdout.closed
+    if group_signal_denied:
+        kill_group.assert_called_once_with(child.pid, signal.SIGKILL)
 
 
 @pytest.mark.parametrize("before_wait", ["", "import os; os.close(1); "])

@@ -162,7 +162,9 @@ def git(
                             # A descendant may still hold the pipe after it exits.
                             try:
                                 os.killpg(child.pid, signal.SIGKILL)
-                            except ProcessLookupError:
+                            except (ProcessLookupError, PermissionError):
+                                # Some sandboxes deny group signals. Reap the direct
+                                # child without replacing the original read failure.
                                 pass
                     finally:
                         if child.poll() is None:
