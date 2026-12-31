@@ -396,6 +396,55 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     self.assertEqual(separator, b"\r\n\r\n")
                     self.assertEqual(body, b"")
 
+    def test_stalled_upload_uses_budget_left_after_post_headers(self) -> None:
+        for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1"):
+            now = 250.0
+            with (
+                self.subTest(url=url),
+                self.transport() as (tcp_sock, _, wrap_socket),
+                patch.object(request_packing, "monotonic", lambda: now),
+                patch.object(http_transport, "monotonic", lambda: now),
+            ):
+                tls_sock = _Socket(tcp_sock.response)
+                wrap_socket.return_value = tls_sock
+                provider = self.providers(url)
+                request = ProviderRequest(prompt="synthetic", timeout_seconds=7)
+                request_body = provider.encode_request(request).body
+                send_all = tls_sock.sendall
+                write_timeouts = []
+
+                def send(data: bytes) -> None:
+                    nonlocal now
+                    timeout = tls_sock.timeouts[-1]
+                    write_timeouts.append(timeout)
+                    if data.startswith(b"POST "):
+                        send_all(data)
+                        now += 5.0
+                        return
+                    self.assertEqual(data, request_body)
+                    body_write_seconds = 3.0
+                    now += min(timeout, body_write_seconds)
+                    if timeout < body_write_seconds:
+                        raise TimeoutError("synthetic body write timed out")
+                    send_all(data)
+
+                with (
+                    patch.object(tls_sock, "sendall", side_effect=send),
+                    patch.object(tls_sock, "makefile") as read_response,
+                    patch.object(tls_sock, "close", wraps=tls_sock.close) as close,
+                    self.assertRaisesRegex(
+                        ProviderError, "request timed out"
+                    ) as failure,
+                ):
+                    provider.complete(request)
+
+                self.assertTrue(failure.exception.transient)
+                self.assertEqual(write_timeouts, [7.0, 2.0])
+                self.assertEqual(now, 257.0)
+                self.assertEqual(tcp_sock.sent, [])
+                read_response.assert_not_called()
+                close.assert_called_once()
+
     def test_successful_upload_reduces_response_read_budget(self) -> None:
         body = b'{"choices":[{"message":{"content":"ok"}}]}'
         response = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body
