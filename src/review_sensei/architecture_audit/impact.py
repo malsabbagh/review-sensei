@@ -178,11 +178,13 @@ def native_impact(
     )
 
 
-def _call_name(node: ast.expr) -> str:
+def _call_name(node: ast.expr, *, follow_assignment: bool = False) -> str:
     parts = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
         node = node.value
+    if follow_assignment and isinstance(node, ast.NamedExpr):
+        node = node.target
     if isinstance(node, ast.Name):
         return ".".join([node.id, *reversed(parts)])
     return ""
@@ -190,10 +192,12 @@ def _call_name(node: ast.expr) -> str:
 
 def _written_attribute(node: ast.Attribute | ast.Call, mutators: set[str]) -> str:
     if isinstance(node, ast.Attribute):
-        return _call_name(node) if isinstance(node.ctx, (ast.Store, ast.Del)) else ""
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            return _call_name(node, follow_assignment=True)
+        return ""
     if len(node.args) < 2 or _call_name(node.func) not in mutators:
         return ""
-    receiver = _call_name(node.args[0])
+    receiver = _call_name(node.args[0], follow_assignment=True)
     attribute = node.args[1]
     if not receiver or not isinstance(attribute, ast.Constant):
         # A dynamic name can change any attribute of this receiver.
@@ -216,7 +220,9 @@ def _assignment_aliases(
     for node in nodes:
         if isinstance(node, ast.Assign):
             destinations, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+        elif (
+            isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None
+        ):
             destinations, value = [node.target], node.value
         else:
             continue
@@ -247,7 +253,7 @@ def _assignment_aliases(
                         opaque_values.add(value)
             elif isinstance(destination, ast.Name):
                 if value not in qualified_values:
-                    qualified_values[value] = _call_name(value)
+                    qualified_values[value] = _call_name(value, follow_assignment=True)
                 qualified = qualified_values[value]
                 if qualified:
                     name = qualified.partition(".")[0]
@@ -268,7 +274,7 @@ def _assignment_aliases(
             if remaining < 0:
                 return None
             if isinstance(item, (ast.Name, ast.Attribute)) and (
-                qualified := _call_name(item)
+                qualified := _call_name(item, follow_assignment=True)
             ):
                 name = qualified.partition(".")[0]
                 aliases[name].add((value, qualified[len(name) :]))

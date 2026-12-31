@@ -37,6 +37,12 @@ from tests.support.synthetic_knowledge import commit, encode, fact, init, projec
             {2, 4},
         ),
         ("import client as api\nalias = api\nalias.run()\n", "client.run", set()),
+        pytest.param(
+            "import client as api\n(alias := api).run()\napi.run()\n",
+            "client.run",
+            {3},
+            id="named-expression-call",
+        ),
     ],
 )
 def test_calls_require_a_preceding_qualified_import(source, target, lines):
@@ -120,6 +126,38 @@ def test_calls_require_a_preceding_qualified_import(source, target, lines):
             id="alias-of-alias",
         ),
         pytest.param(
+            "import client as api\nif (alias := api):\n    pass",
+            "alias.run",
+            "api.run()\napi.status()",
+            "client.run",
+            "client.status",
+            id="named-expression-binding",
+        ),
+        pytest.param(
+            "import client as api\nalias: object = (routes := (root := api).routes)",
+            "alias.run",
+            "api.routes.run()\napi.routes.status()",
+            "client.routes.run",
+            "client.routes.status",
+            id="named-expression-nested-and-annotated",
+        ),
+        pytest.param(
+            "import client as api\n[alias] = [(routes := api.routes)]",
+            "alias.run",
+            "api.routes.run()\napi.routes.status()",
+            "client.routes.run",
+            "client.routes.status",
+            id="named-expression-unpack",
+        ),
+        pytest.param(
+            "import client as api",
+            "(alias := api.routes).run",
+            "api.routes.run()\napi.routes.status()",
+            "client.routes.run",
+            "client.routes.status",
+            id="named-expression-receiver",
+        ),
+        pytest.param(
             "import client as api\nalias, = (api,)",
             "alias.run",
             "api.run()\napi.status()",
@@ -198,6 +236,7 @@ def test_dynamic_attribute_mutation_withholds_only_the_receiver_subtree(mutation
         "alias, = pick(api.routes)",
         "[alias, *rest] = [*api.routes]",
         "bundle = [api.routes]\nalias, = bundle",
+        "(bundle := [api.routes])\nalias, = bundle",
         "bundle = pick(api.routes)\nalias, = bundle",
     ],
 )
