@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from _thread import LockType
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
@@ -1266,6 +1266,10 @@ def dispatch_primary(
             except SanitizationUnavailableError:
                 raise RequestHeld("sanitization_unavailable") from None
             adapted._require_local(remaining_for_claim)
+        if adapted is not None:
+            # Recovery must never release our claim while authorization or
+            # dispatch can still resume. Keep this guard through settlement.
+            active_sender.enter_context(adapted.journal._dispatch_guard())
         with tracker.dispatch_lock:
             stage_limits = provider_stage_limits(provider)
             retry = structural_retry or transport_retry
@@ -1414,21 +1418,24 @@ def dispatch_primary(
                     raise
         return completion.release()
 
-    return DEFAULT_REQUEST_GATEWAY.execute(
-        channel_limits=channel_limits,
-        provider=str(provider_name),
-        model=model_name,
-        endpoint=str(endpoint),
-        payload_sha256=payload_sha,
-        input_bytes=plan.input_bytes,
-        policy_version=PRIMARY_WIRE_ADMISSION_POLICY,
-        admit_and_send=_admit_and_send,
-        allow_cache=adapted is None and not legacy_callback and not structural_retry,
-        validate_cached=lambda payload: _validate_cached_primary_response(
-            payload, expected_provider=str(provider_name), request=sanitized
-        ),
-        serialize_for_cache=_serialize_primary_response,
-    )
+    with ExitStack() as active_sender:
+        return DEFAULT_REQUEST_GATEWAY.execute(
+            channel_limits=channel_limits,
+            provider=str(provider_name),
+            model=model_name,
+            endpoint=str(endpoint),
+            payload_sha256=payload_sha,
+            input_bytes=plan.input_bytes,
+            policy_version=PRIMARY_WIRE_ADMISSION_POLICY,
+            admit_and_send=_admit_and_send,
+            allow_cache=adapted is None
+            and not legacy_callback
+            and not structural_retry,
+            validate_cached=lambda payload: _validate_cached_primary_response(
+                payload, expected_provider=str(provider_name), request=sanitized
+            ),
+            serialize_for_cache=_serialize_primary_response,
+        )
 
 
 def _encode_decision_sanitized(

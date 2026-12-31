@@ -532,16 +532,20 @@ def test_recovery_cannot_settle_while_sender_waits_for_host_authorization(
     tmp_path, monkeypatch
 ):
     journal = _native_journal(tmp_path)
-    provider = _native_ollama(monkeypatch, API())
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
     entered, release = Event(), Event()
 
     def current(grant):
-        assert DispatchJournal(journal.path).observe(grant) == ("pending", None)
+        state = DispatchJournal(journal.path).observe(grant)
+        if state == ("unclaimed", None):
+            return True
+        assert state == ("pending", None)
         entered.set()
         assert release.wait(5)
         return True
 
-    _, _, adapted = _prepare(provider, journal, current=current)
+    request, plan, adapted = _prepare(provider, journal, current=current)
     grant = adapted.grant
     recovery = DispatchJournal(journal.path)
     receipt = DispatchUsage(
@@ -559,13 +563,8 @@ def test_recovery_cannot_settle_while_sender_waits_for_host_authorization(
         verified.append(args)
         return True
 
-    def await_authorization():
-        with journal._dispatch_guard():
-            journal.claim(grant, input_bytes=16)
-            adapted.require_current(lambda: 1.0)
-
     with ThreadPoolExecutor(max_workers=1) as executor:
-        sender = executor.submit(await_authorization)
+        sender = executor.submit(_send, provider, request, plan, adapted)
         try:
             assert entered.wait(5)
             with pytest.raises(ReviewInputError, match="^transport_sender_active$"):
@@ -576,11 +575,14 @@ def test_recovery_cannot_settle_while_sender_waits_for_host_authorization(
             assert recovery.observe(grant) == ("pending", None)
         finally:
             release.set()
-        sender.result(timeout=5)
+        assert sender.result(timeout=5).text == TEXT
 
-    recovery.reconcile(grant, receipt, output_bytes=0, verify_native_receipt=verify)
+    assert len(api.requests) == 1
+    assert recovery.observe(grant)[0] == "response_received"
+    with pytest.raises(ReviewInputError, match="^transport_receipt_conflict$"):
+        recovery.reconcile(grant, receipt, output_bytes=0, verify_native_receipt=verify)
     assert verified == [(grant, receipt, 0)]
-    assert recovery.observe(grant) == ("not_sent", receipt.to_json())
+    assert recovery.observe(grant)[0] == "response_received"
 
 
 @requires_posix_journal
