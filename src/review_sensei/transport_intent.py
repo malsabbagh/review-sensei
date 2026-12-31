@@ -898,7 +898,12 @@ def _wire_options(
 
 @dataclass(frozen=True)
 class AdaptedDispatch:
-    """Explicit single-attempt context. Existing calls omit it."""
+    """Explicit single-attempt context for a trusted embedding host.
+
+    `grant_is_current` is synchronous and must return promptly. Journal
+    admission rechecks it while holding the writer lock, and the dispatch
+    deadline includes its elapsed time.
+    """
 
     policy: NativeTransportPolicy
     request: TransportRequest
@@ -940,7 +945,17 @@ class AdaptedDispatch:
             == (wire.provider, wire.model, wire.endpoint),
             "transport_grant_changed",
         )
-        self.require_current()
+
+        def require_current_admission() -> None:
+            from .request_packing import RequestHeld
+
+            if remaining_seconds() <= 0:
+                raise RequestHeld("deadline_exceeded")
+            self.require_current()
+            if remaining_seconds() <= 0:
+                raise RequestHeld("deadline_exceeded")
+
+        require_current_admission()
         effective = _wire_options(provider, wire, self.request.transport)
         approved: dict[str, str | int | bool] = {
             "json_mode": True,
@@ -980,13 +995,9 @@ class AdaptedDispatch:
                 wire.digest if original_body_sha256 is None else original_body_sha256
             )
             _require(observed.digest == expected, "request_admission_mismatch")
-            # Encoding can take time. Check the original grant and review
-            # deadline under the writer lock at each continuity checkpoint.
-            self.require_current()
-            if remaining_seconds() <= 0:
-                from .request_packing import RequestHeld
-
-                raise RequestHeld("deadline_exceeded")
+            # Lock waits, encoding and witness sync can spend the original
+            # deadline. Check it before and after the synchronous grant check.
+            require_current_admission()
 
         self.journal.claim(
             self.grant,
