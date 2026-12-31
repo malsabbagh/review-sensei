@@ -36,6 +36,25 @@ def example(tmp_path):
     return manifest, grant, {"app": app, "peer": peer}
 
 
+def test_fixture_git_ignores_inherited_repository_and_index(tmp_path, monkeypatch):
+    caller = init(tmp_path / "caller")
+    original = commit(caller, {"caller.py": "def original(): pass\n"})
+    index = caller / ".git" / "index"
+    original_index = index.read_bytes()
+
+    with monkeypatch.context() as git_overrides:
+        git_overrides.setenv("GIT_DIR", str(caller / ".git"))
+        git_overrides.setenv("GIT_WORK_TREE", str(caller))
+        git_overrides.setenv("GIT_INDEX_FILE", str(index))
+        fixture = init(tmp_path / "fixture")
+        fixture_pin = commit(fixture, {"fixture.py": "def fixture(): pass\n"})
+
+    assert pin(fixture) == fixture_pin
+    assert git(fixture, "ls-files") == "fixture.py"
+    assert pin(caller) == original
+    assert index.read_bytes() == original_index
+
+
 def test_reader_pins_immutable_contents_and_cli_is_read_only(example, tmp_path, capsys):
     manifest, grant, roots = example
     (roots["app"] / "app/service.py").write_text("# Dirty local override\n")

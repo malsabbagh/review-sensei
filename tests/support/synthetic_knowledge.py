@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -18,10 +19,18 @@ def wire_digest(row, *, omit=None):
 
 
 def git(root: Path, *args: str) -> str:
+    # Hooks and Git-driven test runners can export repository and index overrides.
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("GIT_")
+    }
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     return (
         subprocess.check_output(
             ["git", "-C", str(root), *args],
             stderr=subprocess.DEVNULL,
+            env=env,
         )
         .decode("utf-8")
         .strip()

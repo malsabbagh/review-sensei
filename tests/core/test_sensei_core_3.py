@@ -20,8 +20,14 @@ from review_sensei_github.v6_prior_finding_verification import (
 
 from review_sensei import cli
 from review_sensei.conversation import ConversationService
+from review_sensei.decision_diagnostics import DecisionUnavailable
 from review_sensei.decision_execution import DecisionExecution
-from review_sensei.models import ConversationContext, ProviderRequest, ReviewResult
+from review_sensei.models import (
+    ConversationContext,
+    ProviderRequest,
+    ProviderResponse,
+    ReviewResult,
+)
 from review_sensei.outbound_privacy import (
     OutboundPrivacyRefused,
     outbound_privacy_scope,
@@ -40,7 +46,14 @@ from review_sensei.request_gateway import (
     BoundedInMemoryRequestCache,
     with_request_cache,
 )
-from review_sensei.request_packing import RequestHeld, dispatch_primary, pack_primary
+from review_sensei.request_packing import (
+    RequestHeld,
+    decision_adapter,
+    dispatch_primary,
+    observes_provider_transport,
+    pack_primary,
+    primary_adapter,
+)
 from review_sensei.sanitization import (
     SanitizationUnavailableError,
     sanitization_scope,
@@ -417,6 +430,71 @@ def test_opaque_attachment_already_on_wire_refuses_before_recognition(tmp_path):
     assert not http.requests
 
 
+@pytest.mark.parametrize("direct", [False, True])
+def test_opaque_completion_with_builtin_encoder_is_never_entered(direct):
+    http = HTTP({"response": REVIEW})
+    native = _ollama(http)
+    entered = []
+
+    class OpaqueCompletion:
+        name = native.name
+        model = native.model
+        endpoint = native.endpoint
+        encode_request = staticmethod(native.encode_request)
+
+        @observes_provider_transport
+        @primary_adapter
+        def complete(self, request):
+            entered.append(request)
+            return ProviderResponse(REVIEW, provider=self.name, model=self.model)
+
+    provider = OpaqueCompletion()
+    request = ProviderRequest(REFERENCE)
+    tracker = ResourceBudgetTracker(ResourceBudget.create())
+    with (
+        PrivacyDouble().scope(provider.endpoint),
+        pytest.raises(RequestHeld, match="sanitization_unavailable"),
+    ):
+        if direct:
+            provider.complete(request)
+        else:
+            plan = pack_primary(provider, request, require_wire=True)
+            dispatch_primary(provider, request, tracker, plan=plan)
+
+    assert entered == http.requests == []
+    assert tracker.provider_calls == 0
+
+
+def test_opaque_decision_with_builtin_encoder_is_never_entered():
+    configuration = settings()
+    http = HTTP(response_for(configuration))
+    native = OllamaDecisionProvider(configuration, opener=http)
+    entered = []
+
+    class OpaqueDecision:
+        name = native.name
+        model = native.model
+        endpoint = native.endpoint
+        encode_request = staticmethod(native.encode_request)
+
+        @observes_provider_transport
+        @decision_adapter
+        def evaluate(self, request, execution):
+            entered.append(request)
+            return native.evaluate(request, execution)
+
+    work = DecisionExecution(
+        ResourceBudgetTracker(ResourceBudget.create()), configuration, 3
+    )
+    with (
+        PrivacyDouble().scope(native.endpoint),
+        pytest.raises(DecisionUnavailable, match="decision request held"),
+    ):
+        OpaqueDecision().evaluate(request_for(configuration), work)
+    assert entered == http.requests == []
+    assert work.calls == 0
+
+
 def test_admission_cannot_escape_privacy_scope_or_change_source():
     http = HTTP({"response": REVIEW})
     provider = _ollama(http)
@@ -450,7 +528,8 @@ def test_hosted_prior_finding_reaches_guarded_http_with_original_inventory():
     merged = ReviewResult(
         summary="ok", comments=(), provider=provider.name, review_status="complete"
     )
-    with PrivacyDouble().scope(provider.endpoint):
+    backend = PrivacyDouble()
+    with backend.scope(provider.endpoint):
         verify_carried_forward_prior_findings(
             head_sha="a" * 40,
             prior_head_sha="b" * 40,
@@ -462,9 +541,12 @@ def test_hosted_prior_finding_reaches_guarded_http_with_original_inventory():
             remaining_provider_calls=1,
             timeout_seconds=30.0,
         )
+        alias = backend.mapping[REFERENCE]
     (sent,) = http.requests
     _assert_clean(sent.data.decode())
-    assert b"app.py" in sent.data
+    prompt = json.loads(sent.data)["prompt"]
+    assert "app.py" in prompt
+    assert prior.body.replace(REFERENCE, alias) in prompt
     assert REFERENCE in prior.body and EMAIL in PATCH
 
 

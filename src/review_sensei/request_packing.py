@@ -10,6 +10,7 @@ from functools import wraps
 from hashlib import sha256
 from threading import Lock
 from time import monotonic
+from types import MethodType
 from typing import TYPE_CHECKING, TypeVar
 from urllib.request import Request
 
@@ -515,12 +516,52 @@ def check_decision_body(payload: str) -> str:
         return wire.body.decode("utf-8")
 
 
+def _require_privacy_http_adapter(adapter: object) -> None:
+    """Admit only native HTTP implementations with a final outbound check."""
+    if privacy_run() is None:
+        return
+
+    # Resolve concrete implementations after provider construction, avoiding
+    # their import-time dependency on the request packer.
+    from .providers.decision import (
+        OllamaCloudDecisionProvider,
+        OllamaDecisionProvider,
+        OpenAIDecisionProvider,
+        OpenRouterDecisionProvider,
+    )
+    from .providers.gemini import GeminiProvider
+    from .providers.gemini_decision import GeminiDecisionProvider
+    from .providers.ollama import OllamaProvider
+    from .providers.openai_compatible import OpenAICompatibleProvider
+    from .providers.openrouter import OpenRouterProvider
+
+    supported = (
+        (GeminiProvider, GeminiProvider.complete),
+        (OllamaProvider, OllamaProvider.complete),
+        (OpenAICompatibleProvider, OpenAICompatibleProvider.complete),
+        (OpenRouterProvider, OpenRouterProvider.complete),
+        (GeminiDecisionProvider, GeminiDecisionProvider.evaluate),
+        (OllamaCloudDecisionProvider, OllamaCloudDecisionProvider.evaluate),
+        (OllamaDecisionProvider, OllamaDecisionProvider.evaluate),
+        (OpenAIDecisionProvider, OpenAIDecisionProvider.evaluate),
+        (OpenRouterDecisionProvider, OpenRouterDecisionProvider.evaluate),
+    )
+    if not isinstance(adapter, MethodType) or not any(
+        type(adapter.__self__) is provider_type and adapter.__func__ is method
+        for provider_type, method in supported
+    ):
+        raise RequestHeld("sanitization_unavailable")
+
+
 def dispatch(
     plan: PlannedRequest,
     remaining_seconds: Callable[[], float],
     send: Callable[[float], T],
+    *,
+    adapter: object = None,
 ) -> T:
     """Arm one transport admission after the original caller's budget debit."""
+    _require_privacy_http_adapter(adapter)
     if plan.input_bytes > plan.window:
         raise RequestHeld("prompt_budget")
     run, proof = privacy_run(), plan._privacy
@@ -556,6 +597,7 @@ def _complete_primary_sanitized(
 ) -> ProviderResponse:
     if plan.input_bytes > route_input_ceiling(provider, plan.window):
         raise RequestHeld("prompt_budget")
+    complete = provider.complete
 
     def send(remaining: float) -> ProviderResponse:
         bounded = replace(
@@ -564,7 +606,7 @@ def _complete_primary_sanitized(
         )
         mark_opaque_dispatch()
         try:
-            response = provider.complete(bounded)
+            response = complete(bounded)
         except RequestHeld:
             mark_opaque_dispatch(preflight_refused=True)
             raise
@@ -572,7 +614,7 @@ def _complete_primary_sanitized(
         report_primary_response(response)
         return response
 
-    return dispatch(plan, remaining_seconds, send)
+    return dispatch(plan, remaining_seconds, send, adapter=complete)
 
 
 def complete_primary(
@@ -626,6 +668,7 @@ def primary_adapter(
             plan,
             lambda: deadline - monotonic(),
             lambda _: _screen_primary_response(complete(provider, sanitized)),
+            adapter=MethodType(guarded, provider),
         )
 
     return primary_wire_adapter(guarded)
@@ -870,6 +913,7 @@ def dispatch_primary(
     adapted: AdaptedDispatch | None = None,
 ) -> ProviderResponse:
     """Meter a completed inline response or conservatively retain unknown usage."""
+    _require_privacy_http_adapter(provider.complete)
     if adapted is not None:
         if (
             legacy_callback
@@ -1175,11 +1219,13 @@ def dispatch_decision(
                 stage="decision-followup" if evidence_followup else "decision",
                 decision=True,
             )
+            evaluate = provider.evaluate
             with observe_usage_route(route):
                 result = dispatch(
                     plan,
                     work.remaining_seconds,
-                    lambda _: provider.evaluate(sanitized, work),
+                    lambda _: evaluate(sanitized, work),
+                    adapter=evaluate,
                 )
                 from .review_decision_contract import ReviewDecisionResponse
 
@@ -1269,6 +1315,7 @@ def verify_primary(
     A hit must still fit the current response reservation. Durable receipts
     requiring one provider call per verification must never opt in.
     """
+    _require_privacy_http_adapter(provider.complete)
     window = work.tracker.input_window()
     try:
         sanitized, _ = sanitize_primary_request(request, surface="evidence_followup")
