@@ -788,7 +788,8 @@ def test_cli_refuses_legacy_session_ledger_in_privacy_scope(
     config = tmp_path / ".reviewsensei.yml"
     config.write_text("schema: 1\ndecision:\n  enabled: false\n", encoding="utf-8")
     diff = tmp_path / "review.patch"
-    diff.write_text(PATCH, encoding="utf-8")
+    # Preserve Git's LF framing even when text files default to CRLF.
+    diff.write_bytes(PATCH.encode("utf-8"))
     output = tmp_path / "review.json"
     ledger = tmp_path / "ledger"
     args = [
