@@ -363,18 +363,33 @@ class ProviderHTTPSContractTests(unittest.TestCase):
         body = b'{"choices":[{"message":{"content":"ok"}}]}'
         head = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
         for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1"):
-            for timeout, tls_seconds in ((5, 0), (7, 0), (7, 2)):
+            for timeout, tls_seconds, header_seconds in (
+                (5, 0, 0),
+                (7, 0, 0),
+                (7, 2, 0),
+                (7, 0, 2),
+            ):
                 now = 250.0
                 # The six-second body fits a fresh seven-second timeout, but
-                # exceeds the original deadline after a two-second handshake.
-                chunks = [(0, head), (2, body[:4]), (2, body[4:8]), (2, body[8:])]
+                # exceeds the original deadline after two seconds of TLS or headers.
+                chunks = [
+                    (header_seconds, head),
+                    (2, body[:4]),
+                    (2, body[4:8]),
+                    (2, body[8:]),
+                ]
 
                 def advance(seconds):
                     nonlocal now
                     now += seconds
 
                 with (
-                    self.subTest(url=url, timeout=timeout, tls_seconds=tls_seconds),
+                    self.subTest(
+                        url=url,
+                        timeout=timeout,
+                        tls_seconds=tls_seconds,
+                        header_seconds=header_seconds,
+                    ),
                     self.transport() as (sock, _, wrap_socket),
                     patch.object(request_packing, "monotonic", lambda: now),
                     patch.object(http_transport, "monotonic", lambda: now),
@@ -396,13 +411,16 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                         request = ProviderRequest(
                             prompt="synthetic", timeout_seconds=timeout
                         )
-                        if timeout - tls_seconds == 5:
+                        header_timeout = timeout - tls_seconds
+                        if header_timeout - header_seconds == 5:
                             with self.assertRaisesRegex(
                                 ProviderError, "request timed out"
                             ) as failure:
                                 provider.complete(request)
                             self.assertTrue(failure.exception.transient)
-                            self.assertEqual(delayed.receive_timeouts, [5, 5, 3, 1])
+                            self.assertEqual(
+                                delayed.receive_timeouts, [header_timeout, 5, 3, 1]
+                            )
                             self.assertEqual(now, 250.0 + timeout)
                             self.assertEqual(chunks, [(2, body[8:])])
                         else:
