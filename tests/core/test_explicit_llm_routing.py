@@ -1,5 +1,6 @@
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -61,6 +62,51 @@ def _native_transport_policy(provider, options):
         provider, model, transport, "synthetic", "operator", options=options
     )
     return NativeTransportPolicy(route, endpoint)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        pytest.param("https://[::1", id="unclosed-bracket"),
+        pytest.param("https://[fixture.invalid]/api", id="invalid-bracketed-host"),
+        pytest.param("https://fixture.invalid:bad/api", id="nonnumeric-port"),
+        pytest.param("https://fixture.invalid:65536/api", id="out-of-range-port"),
+        pytest.param("https://fixture.invalid:/api", id="empty-port"),
+        pytest.param("", id="empty-url"),
+    ],
+)
+def test_native_transport_policy_refuses_malformed_endpoint_before_compatibility(
+    endpoint,
+):
+    policy = replace(_native_transport_policy("ollama", ()), endpoint=endpoint)
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    with pytest.raises(
+        LLMRouteError, match="^transport_route_denied: unsupported native destination$"
+    ):
+        policy.resolve(policy.selection, adapter=adapter)
+
+    adapter.is_compatible.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("provider", "endpoint"),
+    [
+        ("ollama", "http://[::1]:11434/api"),
+        ("ollama", "https://fixture.invalid/api"),
+        ("codex", "native-cli://codex"),
+    ],
+)
+def test_native_transport_policy_preserves_supported_destinations(provider, endpoint):
+    policy = replace(_native_transport_policy(provider, ()), endpoint=endpoint)
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    assert policy.resolve(policy.selection, adapter=adapter) == policy.resolve(
+        policy.selection
+    )
+    adapter.is_compatible.assert_called_once_with(policy.selection)
 
 
 @pytest.mark.parametrize(
