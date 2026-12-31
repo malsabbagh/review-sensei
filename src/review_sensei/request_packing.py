@@ -762,8 +762,10 @@ def dispatch(
     adapter: object = None,
     dispatch_fence: DispatchGrantFence | None = None,
 ) -> T:
-    """Arm one transport admission after the original caller's budget debit."""
+    """Arm one unscoped transport admission after the caller's budget debit."""
 
+    if privacy_run() is not None:
+        raise RequestHeld("sanitization_unavailable")
     return _dispatch(
         plan, remaining_seconds, send, adapter=adapter, dispatch_fence=dispatch_fence
     )
@@ -775,9 +777,10 @@ def _dispatch(
     send: Callable[[float], T],
     *,
     adapter: object,
-    dispatch_fence: DispatchGrantFence | None,
+    dispatch_fence: DispatchGrantFence | None = None,
     plan_reserved: bool = False,
 ) -> T:
+    # Scoped callers build the sender here in the request packer around the native adapter.
     _require_privacy_http_adapter(adapter)
     if plan.input_bytes > plan.window:
         raise RequestHeld("prompt_budget")
@@ -891,7 +894,7 @@ def primary_adapter(
         # Direct adapter callers supply their own request timeout. The network
         # adapter still validates and intersects its configured transport cap.
         deadline = monotonic() + (sanitized.timeout_seconds or 3600)
-        return dispatch(
+        return _dispatch(
             plan,
             lambda: deadline - monotonic(),
             lambda _: _screen_primary_response(complete(provider, sanitized)),
@@ -1497,7 +1500,7 @@ def dispatch_decision(
             )
             evaluate = provider.evaluate
             with observe_usage_route(route):
-                result = dispatch(
+                result = _dispatch(
                     plan,
                     work.remaining_seconds,
                     lambda _: evaluate(sanitized, work),
