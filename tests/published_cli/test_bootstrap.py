@@ -111,13 +111,25 @@ def _find_unstaged_operation_fixture_imports(
             and left.value == "__main__"
         )
 
+    def _class_definition_time_nodes(cls: ast.ClassDef) -> list[ast.AST]:
+        nodes: list[ast.AST] = [*cls.bases, *cls.keywords, *cls.decorator_list]
+        for stmt in cls.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                nodes.extend(stmt.decorator_list)
+                nodes.extend(stmt.args.defaults)
+                nodes.extend(d for d in stmt.args.kw_defaults if d is not None)
+            elif isinstance(stmt, ast.ClassDef):
+                nodes.extend(_class_definition_time_nodes(stmt))
+            else:
+                nodes.append(stmt)
+        return nodes
+
     missing: list[tuple[str, int, str]] = []
     for rel in sorted(manifest):
         if not (rel.startswith("tests/") and rel.endswith(".py")):
             continue
         tree = ast.parse((source_root / rel).read_bytes(), filename=rel)
-        is_github_module = rel.startswith("tests/github/")
-        if rel in contract_classes:
+        if rel.startswith("tests/github/"):
             class_defs = {
                 node.name: node for node in tree.body if isinstance(node, ast.ClassDef)
             }
@@ -125,13 +137,43 @@ def _find_unstaged_operation_fixture_imports(
             for node in tree.body:
                 if isinstance(node, ast.ClassDef):
                     continue
-                if is_github_module and _is_main_guard(node):
+                if _is_main_guard(node):
                     assert isinstance(node, ast.If)
                     non_class_roots.extend(node.orelse)
                     continue
                 non_class_roots.append(node)
-            queue = list(contract_classes[rel])
-            for node in non_class_roots:
+            class_def_time_roots: list[ast.AST] = []
+            for cls_node in class_defs.values():
+                class_def_time_roots.extend(_class_definition_time_nodes(cls_node))
+
+            testcase_classes: set[str] = set()
+            changed = True
+            while changed:
+                changed = False
+                for cls_name, cls_node in class_defs.items():
+                    if cls_name in testcase_classes:
+                        continue
+                    for base in cls_node.bases:
+                        if (
+                            (isinstance(base, ast.Name) and base.id == "TestCase")
+                            or (
+                                isinstance(base, ast.Attribute)
+                                and base.attr == "TestCase"
+                            )
+                            or (
+                                isinstance(base, ast.Name)
+                                and base.id in testcase_classes
+                            )
+                        ):
+                            testcase_classes.add(cls_name)
+                            changed = True
+                            break
+
+            queue = [
+                *contract_classes.get(rel, ()),
+                *(name for name in class_defs if name not in testcase_classes),
+            ]
+            for node in (*non_class_roots, *class_def_time_roots):
                 for sub in ast.walk(node):
                     if isinstance(sub, ast.Name) and sub.id in class_defs:
                         queue.append(sub.id)
@@ -146,16 +188,9 @@ def _find_unstaged_operation_fixture_imports(
                         queue.append(sub.id)
             roots: list[ast.AST] = [
                 *non_class_roots,
+                *class_def_time_roots,
                 *(class_defs[name] for name in class_defs if name in reachable),
             ]
-        elif is_github_module:
-            roots = []
-            for node in tree.body:
-                if _is_main_guard(node):
-                    assert isinstance(node, ast.If)
-                    roots.extend(node.orelse)
-                    continue
-                roots.append(node)
         else:
             roots = [tree]
 
@@ -779,17 +814,17 @@ class BootstrapContracts(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_operation_fixture_tests_imports_are_self_contained(self):
-        manifest = operation_fixture(
-            SOURCE_ROOT, selected_suites(None), "stable-published"
-        )
-        missing = _find_unstaged_operation_fixture_imports(
-            SOURCE_ROOT, manifest, OPERATION_CONTRACTS
-        )
-        self.assertEqual(
-            missing,
-            [],
-            f"Unstaged tests.* imports found in operation fixtures: {missing}",
-        )
+        for suite in ("operations", "operation_state"):
+            with self.subTest(suite=suite):
+                manifest = operation_fixture(SOURCE_ROOT, (suite,), "stable-published")
+                missing = _find_unstaged_operation_fixture_imports(
+                    SOURCE_ROOT, manifest, {suite: OPERATION_CONTRACTS[suite]}
+                )
+                self.assertEqual(
+                    missing,
+                    [],
+                    f"Unstaged tests.* imports found in {suite} fixtures: {missing}",
+                )
 
     def test_operation_fixture_import_check_catches_composed_helper_class(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -801,18 +836,24 @@ class BootstrapContracts(unittest.TestCase):
             (github_dir / "unstaged_helper.py").write_text(
                 "secret = 1\n", encoding="utf-8"
             )
+            (github_dir / "class_body_unstaged.py").write_text(
+                "at_import = 3\n", encoding="utf-8"
+            )
             (github_dir / "other_unstaged.py").write_text(
                 "ignored = 2\n", encoding="utf-8"
             )
             (github_dir / "test_selected.py").write_text(
+                "import unittest\n\n"
                 "class _ComposedHelper:\n"
                 "    def build(self):\n"
                 "        from tests.github.unstaged_helper import secret\n"
                 "        return secret\n\n"
-                "class SelectedContractTests:\n"
+                "class SelectedContractTests(unittest.TestCase):\n"
                 "    def test_uses_helper(self):\n"
                 "        return _ComposedHelper().build()\n\n"
-                "class UnselectedCheckoutOnlyTests:\n"
+                "class UnselectedClassBodyImportTests(unittest.TestCase):\n"
+                "    from tests.github.class_body_unstaged import at_import\n\n"
+                "class UnselectedCheckoutOnlyTests(unittest.TestCase):\n"
                 "    def test_other(self):\n"
                 "        from tests.github.other_unstaged import ignored\n"
                 "        return ignored\n",
@@ -829,8 +870,11 @@ class BootstrapContracts(unittest.TestCase):
                 {"operation_state": (("test_selected", "SelectedContractTests"),)},
             )
         self.assertEqual(
-            [(rel, mod) for rel, _line, mod in missing],
-            [("tests/github/test_selected.py", "tests.github.unstaged_helper")],
+            {(rel, mod) for rel, _line, mod in missing},
+            {
+                ("tests/github/test_selected.py", "tests.github.unstaged_helper"),
+                ("tests/github/test_selected.py", "tests.github.class_body_unstaged"),
+            },
         )
 
     def test_operation_stage_binds_executed_files_and_rejects_mutation(self):
