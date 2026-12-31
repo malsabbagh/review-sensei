@@ -196,7 +196,9 @@ def test_derived_inputs_can_be_restored_but_native_journal_cannot_be_substituted
     assert len(api.requests) == 1
 
 
-@pytest.mark.parametrize("column", ["input", "output"])
+@pytest.mark.parametrize(
+    "column", [pytest.param(None, id="undamaged"), "input", "output"]
+)
 def test_terminal_debits_are_bound_before_replay_and_new_admission(
     tmp_path, capsys, checkpoint, column
 ):
@@ -207,7 +209,23 @@ def test_terminal_debits_are_bound_before_replay_and_new_admission(
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["next_action"] == "replay"
 
-    with closing(sqlite3.connect(adapted.journal.path)) as db, db:
+    journal = adapted.journal
+    followups = []
+    for request_id, attempt in ((adapted.grant.request, 2), ("d" * 64, 1)):
+        request, plan, followup = _prepare(provider, journal, attempt=attempt)
+        grant = replace(followup.grant, request=request_id, checkpoint=evidence.digest)
+        journal.bind_checkpoint(grant, evidence)
+        assert journal.observe(grant) == ("unclaimed", None)
+        followups.append((request, plan, replace(followup, grant=grant)))
+
+    if column is None:
+        for request, plan, followup in followups:
+            _send(provider, request, plan, followup)
+            assert journal.observe(followup.grant)[0] == "response_received"
+        assert len(api.requests) == 3
+        return
+
+    with closing(sqlite3.connect(journal.path)) as db, db:
         before = db.execute("SELECT input, output FROM attempts").fetchone()
         assert min(before) > 1
         # Reduce a valid debit without touching the terminal receipt or commitment.
@@ -216,18 +234,13 @@ def test_terminal_debits_are_bound_before_replay_and_new_admission(
             (int(column == "input"), int(column == "output")),
         )
 
-    saved = adapted.journal.path.read_bytes()
+    saved = journal.path.read_bytes()
     assert main(args) == 2
     assert json.loads(capsys.readouterr().out)["state"] == "unverified"
-    request, plan, retry = _prepare(provider, adapted.journal, attempt=2)
-    with pytest.raises(ReviewInputError, match="transport_checkpoint_missing"):
-        _send(provider, request, plan, retry)
-    changed_request = replace(
-        retry, grant=replace(retry.grant, request="d" * 64, attempt=1)
-    )
-    with pytest.raises(ReviewInputError, match="transport_checkpoint_missing"):
-        _send(provider, request, plan, changed_request)
-    assert adapted.journal.path.read_bytes() == saved
+    for request, plan, followup in followups:
+        with pytest.raises(ReviewInputError, match="^transport_checkpoint_missing$"):
+            _send(provider, request, plan, followup)
+    assert journal.path.read_bytes() == saved
     assert len(api.requests) == 1
 
 
