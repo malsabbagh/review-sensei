@@ -347,7 +347,15 @@ def test_advisory_corroboration_budget_preserves_native_audit(
     commit(app, {"app/api.py": "import blocked_lib\ndef get_item(): pass\n"})
     small, dense = "bridge/small.py", "bridge/dense.py"
     caller = "from app.api import get_item\nget_item()\n"
-    commit(peer, {small: caller, dense: caller + "get_item()\n" * 30})
+    cumulative = budget == "MAX_LEAD_SOURCE_BYTES"
+    sources = {
+        small: caller,
+        dense: caller + "get_item()\n" * (5 if cumulative else 30),
+    }
+    if cumulative:
+        sizes = [len(source.encode()) for source in sources.values()]
+        assert max(sizes) <= limit < sum(sizes)
+    commit(peer, sources)
     q = _request(roots, "app", [rule])
     facts = [
         fact(peer, path, "call", "get_item", target="app.api.get_item", start=2, end=2)
@@ -376,7 +384,9 @@ def test_advisory_corroboration_budget_preserves_native_audit(
     assert impact["status"] == "verified"
     assert impact["coverage"] == control["impact"]["coverage"] == "native_inventory"
     assert impact["required"] == control["impact"]["required"]
-    assert impact["supplemental"] == [{"repo": "peer", "path": small}]
+    (lead,) = impact["supplemental"]
+    assert lead["repo"] == "peer"
+    assert lead["path"] in (sources if cumulative else {small})
     assert impact["uncorroborated_leads"] == 1
 
 
