@@ -1,5 +1,7 @@
 """Local import evidence must already be available at the cited call."""
 
+import sys
+
 import pytest
 
 from review_sensei.architecture_audit import impact
@@ -557,6 +559,25 @@ def test_indexed_receiver_mutation_withholds_only_possible_aliases(mutation):
 
 
 @pytest.mark.parametrize(
+    ("operation", "keeps_client_call"),
+    [
+        ("alias.run = replacement", False),
+        ("del alias.run", False),
+        ("original = alias.run", True),
+    ],
+)
+def test_augmented_name_assignment_tracks_indexed_aliases(operation, keeps_client_call):
+    source = (
+        "import client as api\nimport peer\nrefs = []\nrefs += [api]\n"
+        f"alias = refs[0]\n{operation}\napi.run()\npeer.run()\n"
+    )
+    expected = {("call", "peer.run"): {8}}
+    if keeps_client_call:
+        expected["call", "client.run"] = {7}
+    assert _references(source, {"client.run", "peer.run"}) == expected
+
+
+@pytest.mark.parametrize(
     ("stored", "mutation"),
     [
         ("refs['module'] = api", "alias = refs['module']\nalias.run = replacement"),
@@ -1047,6 +1068,7 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
     lookup_after = "bridge/lookup_after.py"
     captured_after = "bridge/captured_after.py"
     definition_default = "bridge/definition_default.py"
+    default_load = "bridge/default_load.py"
     transitive = "bridge/transitive.py"
     transitive_after = "bridge/transitive_after.py"
     helpers = "import pkg\ndef load():\n    import pkg.run as runner\ndef start():\n    load()\n"
@@ -1067,6 +1089,7 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
             lookup_after: "import pkg\ndef invoke():\n    pkg.run()\nimport pkg.run as runner\ninvoke()\n",
             captured_after: "from pkg import run\ndef invoke():\n    run()\nimport pkg.run as runner\ninvoke()\n",
             definition_default: "import pkg\ndef invoke(value=pkg.run()): pass\nimport pkg.run as runner\n",
+            default_load: "import pkg\ndef load():\n    import pkg.run as runner\ndef configure(value=load()): pass\npkg.run()\n",
             transitive: helpers + "start()\npkg.run()\n",
             transitive_after: helpers + "pkg.run()\nstart()\n",
         },
@@ -1103,6 +1126,7 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
             (lookup_after, "call", 3),
             (captured_after, "call", 3),
             (definition_default, "call", 2),
+            (default_load, "call", 5),
             (transitive, "call", 7),
             (transitive_after, "call", 6),
         )
@@ -1128,6 +1152,7 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
                     lookup_after,
                     captured_after,
                     definition_default,
+                    default_load,
                     transitive,
                     transitive_after,
                 )
@@ -1151,7 +1176,7 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
         {"repo": "peer", "path": retained},
         {"repo": "peer", "path": transitive_after},
     ]
-    assert result["uncorroborated_leads"] == 11
+    assert result["uncorroborated_leads"] == 12
 
 
 @pytest.mark.parametrize(
@@ -1173,6 +1198,59 @@ def test_package_interface_observes_relative_submodule_loads(
         source_package=source_package,
     )
     assert refs.get(("call", "pkg.run"), set()) == corroborated
+
+
+@pytest.mark.parametrize(
+    ("definitions", "corroborated"),
+    [
+        ("def configure(value=load()): pass", False),
+        ("async def configure(*, value=load()): pass", False),
+        ("configure = lambda value=load(): value", False),
+        ("@load()\ndef configure(): pass", False),
+        ("@load\ndef configure(): pass", False),
+        ("def configure():\n    load()", True),
+        ("configure = lambda: load()", True),
+        ("def configure(value: load()) -> load(): pass", sys.version_info >= (3, 14)),
+    ],
+)
+def test_package_interface_observes_definition_time_submodule_loads(
+    definitions, corroborated
+):
+    source = (
+        "import pkg\nimport peer\ndef load(function=None):\n"
+        "    from pkg.run import execute\n    return lambda fn: fn\n"
+        f"{definitions}\npkg.run()\npeer.run()\n"
+    )
+    lines = len(source.splitlines())
+    expected = {("call", "peer.run"): {lines}}
+    if corroborated:
+        expected["call", "pkg.run"] = {lines - 1}
+    assert (
+        _references(source, {"pkg.run", "peer.run"}, target_modules={"pkg.run": "pkg"})
+        == expected
+    )
+
+
+def test_bare_decorator_load_follows_default_evaluation():
+    source = (
+        "import pkg\ndef decorate(function):\n"
+        "    from pkg.run import execute\n    return function\n"
+        "@decorate\ndef configure(value=pkg.run()): pass\npkg.run()\n"
+    )
+    assert _references(source, {"pkg.run"}, target_modules={"pkg.run": "pkg"}) == {
+        ("call", "pkg.run"): {6},
+    }
+
+
+def test_future_annotations_do_not_load_submodule_at_definition():
+    source = (
+        "from __future__ import annotations\nimport pkg\ndef load():\n"
+        "    from pkg.run import execute\n"
+        "def configure(value: load()) -> load(): pass\npkg.run()\n"
+    )
+    assert _references(source, {"pkg.run"}, target_modules={"pkg.run": "pkg"}) == {
+        ("call", "pkg.run"): {6},
+    }
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
