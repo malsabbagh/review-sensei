@@ -79,8 +79,16 @@ def test_receipt_projection_preserves_null_and_refuses_damaged_debits(
     assert len(api.requests) == int(settled)
 
 
+@pytest.mark.parametrize("claimed", [False, True], ids=["direct", "joined"])
+@pytest.mark.parametrize(
+    "damaged_commitments",
+    [
+        pytest.param("\0" + "x" * 4096, id="oversized-text"),
+        pytest.param(b"\0" * 4097, id="oversized-blob"),
+    ],
+)
 def test_sql_bounds_checkpoint_commitments_on_direct_and_joined_reads(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, claimed, damaged_commitments
 ):
     provider = OllamaProvider(model="synthetic:1", opener=API())
     journal = _native_journal(tmp_path)
@@ -96,13 +104,21 @@ def test_sql_bounds_checkpoint_commitments_on_direct_and_joined_reads(
     )
     grant = replace(adapted.grant, checkpoint=evidence.digest)
     journal.bind_checkpoint(grant, evidence)
-    journal.claim(grant, input_bytes=42)
+    if claimed:
+        journal.claim(grant, input_bytes=42)
+        # A grant without its own checkpoint reaches the joined debit scan.
+        observed = replace(adapted.grant, request="a" * 64)
+    else:
+        # A bound grant with no debit row can only load its checkpoint directly.
+        observed = grant
     _check_sql_projection(monkeypatch, journal)
+    assert journal.observe(observed) == ("unclaimed", None)
 
     with closing(sqlite3.connect(journal.path)) as db, db:
-        db.execute("UPDATE checkpoints SET commitments = ?", ("\0" + "x" * 4096,))
+        changed = db.execute(
+            "UPDATE checkpoints SET commitments = ? WHERE binding = ?",
+            (damaged_commitments, grant.binding),
+        )
+        assert changed.rowcount == 1
     with pytest.raises(ReviewInputError, match="^transport_checkpoint_missing$"):
-        journal.observe(grant)
-    unclaimed = replace(adapted.grant, request="a" * 64)
-    with pytest.raises(ReviewInputError, match="^transport_checkpoint_missing$"):
-        journal.observe(unclaimed)
+        journal.observe(observed)
