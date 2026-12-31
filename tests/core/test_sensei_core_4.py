@@ -3,8 +3,11 @@
 import io
 import json
 import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -616,7 +619,7 @@ def test_live_sender_excludes_direct_settlement_and_recovery(tmp_path, monkeypat
             return True
         assert state == ("pending", None)
         entered.set()
-        assert release.wait(5)
+        assert release.wait(15)
         return True
 
     request, plan, adapted = _prepare(provider, journal, current=current)
@@ -640,6 +643,32 @@ def test_live_sender_excludes_direct_settlement_and_recovery(tmp_path, monkeypat
         verified.append(args)
         return True
 
+    recovery_script = """
+import json
+import sys
+from pathlib import Path
+
+from review_sensei.errors import ReviewInputError
+from review_sensei.provider_usage import DispatchUsage
+from review_sensei.transport_intent import DispatchGrant, DispatchJournal
+
+
+def verify(*args):
+    raise AssertionError("A live sender's receipt verifier must not run")
+
+
+grant_data, receipt_data = json.load(sys.stdin)
+grant = DispatchGrant(**grant_data)
+receipt = DispatchUsage(**receipt_data)
+journal = DispatchJournal(Path(sys.argv[1]))
+try:
+    journal.reconcile(grant, receipt, output_bytes=0, verify_native_receipt=verify)
+except ReviewInputError as error:
+    print(error.diagnostic)
+else:
+    raise AssertionError("Recovery unexpectedly proceeded while the sender was active")
+assert journal.observe(grant) == ("pending", None)
+"""
     with ThreadPoolExecutor(max_workers=1) as executor:
         sender = executor.submit(_send, provider, request, plan, adapted)
         try:
@@ -654,6 +683,22 @@ def test_live_sender_excludes_direct_settlement_and_recovery(tmp_path, monkeypat
                     grant, receipt, output_bytes=0, verify_native_receipt=verify
                 )
             assert verified == []
+            child = subprocess.run(
+                [sys.executable, "-B", "-c", recovery_script, str(journal.path)],
+                input=json.dumps((asdict(grant), asdict(receipt))),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": str(
+                        Path(transport_intent.__file__).resolve().parents[1]
+                    ),
+                },
+            )
+            assert child.returncode == 0, child.stderr
+            assert child.stdout.strip() == "transport_sender_active"
             assert recovery.observe(grant) == ("pending", None)
             assert api.requests == []
         finally:
