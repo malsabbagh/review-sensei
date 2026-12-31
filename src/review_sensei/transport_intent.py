@@ -15,6 +15,7 @@ from pathlib import Path
 from sys import float_info
 from threading import Event
 from time import monotonic
+from types import FunctionType, MethodType
 from typing import TYPE_CHECKING, final
 from urllib.request import urlopen
 from uuid import uuid4
@@ -972,6 +973,52 @@ class AdaptedDispatch:
         self.require_current(remaining_seconds)
         return route_digest
 
+    @staticmethod
+    def _bind_native_encoder(
+        provider: ReviewProvider,
+    ) -> Callable[[ProviderRequest], EncodedRequest]:
+        """Pin the native encoder before acquiring the dispatch or journal lock."""
+        from .providers.gemini import GeminiProvider
+        from .providers.native_cli import NativeCLIProvider
+        from .providers.ollama import OllamaProvider
+        from .providers.openai_compatible import OpenAICompatibleProvider
+        from .providers.openrouter import OpenRouterProvider
+
+        denied = "transport_route_denied"
+        provider_type = type(provider)
+        supported: dict[type, tuple[str, ...]] = {
+            GeminiProvider: ("_effective_model", "_encode_request"),
+            NativeCLIProvider: (),
+            OllamaProvider: ("_require_completion_binding", "_encode_request"),
+            OpenAICompatibleProvider: (),
+            OpenRouterProvider: (),
+        }
+        _require(provider_type in supported, denied)
+        encoder = provider_type.__dict__.get("encode_request")
+        hooks = ("encode_request", *supported[provider_type])
+        _require(
+            type(encoder) is FunctionType
+            and all(hook not in vars(provider) for hook in hooks),
+            denied,
+        )
+        assert isinstance(encoder, FunctionType)
+
+        def encode(request: ProviderRequest) -> EncodedRequest:
+            _require(
+                type(provider) is provider_type
+                and provider_type.__dict__.get("encode_request") is encoder,
+                denied,
+            )
+            # Snapshot current settings for each check. An instance hook
+            # installed after this point cannot intercept native encoding.
+            settings = vars(provider).copy()
+            _require(all(hook not in settings for hook in hooks), denied)
+            native = object.__new__(provider_type)
+            vars(native).update(settings)
+            return MethodType(encoder, native)(request)
+
+        return encode
+
     def claim(
         self,
         wire: EncodedRequest,
@@ -1006,7 +1053,10 @@ class AdaptedDispatch:
             sanitized, _ = sanitize_primary_request(native_request)
         except SanitizationUnavailableError:
             raise RequestHeld("sanitization_unavailable") from None
-        plan = _pack_primary_sanitized(provider, sanitized, require_wire=True)
+        encode_native = self._bind_native_encoder(provider)
+        plan = _pack_primary_sanitized(
+            provider, sanitized, require_wire=True, encode_native=encode_native
+        )
         _require(
             plan._privacy is None
             and response_bytes == sanitized.max_response_bytes
@@ -1019,6 +1069,7 @@ class AdaptedDispatch:
             route_digest=route_digest,
             provider=provider,
             native_request=sanitized,
+            encode_native=encode_native,
             packet_digest=packet_digest,
             response_bytes=response_bytes,
             stage=stage,
@@ -1032,6 +1083,7 @@ class AdaptedDispatch:
         route_digest: str,
         provider: ReviewProvider,
         native_request: ProviderRequest,
+        encode_native: Callable[[ProviderRequest], EncodedRequest],
         packet_digest: str,
         response_bytes: int,
         stage: str,
@@ -1076,7 +1128,7 @@ class AdaptedDispatch:
         def validate_admission() -> None:
             self._require_local(remaining_seconds)
             try:
-                observed = getattr(provider, "encode_request")(native_request)
+                observed = encode_native(native_request)
             except (ProviderError, ReviewInputError, ValueError, TypeError):
                 raise ReviewInputError(
                     "transport_route_denied", diagnostic="transport_route_denied"
