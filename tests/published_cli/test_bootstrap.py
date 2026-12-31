@@ -1,6 +1,7 @@
 """Credential-free publication/installer contracts; no network or package install."""
 
 import argparse
+import ast
 import base64
 import hashlib
 import io
@@ -32,6 +33,7 @@ from qualify_published_cli import (
     HISTORICAL_PAIR,
     HISTORICAL_SUITES,
     HOSTED_MANIFEST,
+    OPERATION_CONTRACTS,
     SOURCE_ROOT,
     ReviewResourceContract,
     clean_environment,
@@ -634,6 +636,146 @@ class BootstrapContracts(unittest.TestCase):
                         check=False,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_operation_fixture_tests_imports_are_self_contained(self):
+        manifest = operation_fixture(
+            SOURCE_ROOT, selected_suites(None), "stable-published"
+        )
+        staged_modules: set[str] = set()
+        for rel in manifest:
+            if not (rel.startswith("tests/") and rel.endswith(".py")):
+                continue
+            dotted = rel[:-3].replace("/", ".")
+            staged_modules.add(dotted)
+            if dotted.endswith(".__init__"):
+                staged_modules.add(dotted[: -len(".__init__")])
+
+        contract_classes: dict[str, set[str]] = {}
+        for entries in OPERATION_CONTRACTS.values():
+            for module, contract in entries:
+                contract_classes.setdefault(f"tests/github/{module}.py", set()).add(
+                    contract
+                )
+
+        def _module_exists_in_source(module_name: str) -> bool:
+            base = SOURCE_ROOT.joinpath(*module_name.split("."))
+            return base.with_suffix(".py").is_file() or (base / "__init__.py").is_file()
+
+        def _is_main_guard(node: ast.AST) -> bool:
+            if not isinstance(node, ast.If):
+                return False
+            test = node.test
+            if (
+                not isinstance(test, ast.Compare)
+                or len(test.ops) != 1
+                or not isinstance(test.ops[0], ast.Eq)
+                or len(test.comparators) != 1
+            ):
+                return False
+            left, right = test.left, test.comparators[0]
+            return (
+                isinstance(left, ast.Name)
+                and left.id == "__name__"
+                and isinstance(right, ast.Constant)
+                and right.value == "__main__"
+            ) or (
+                isinstance(right, ast.Name)
+                and right.id == "__name__"
+                and isinstance(left, ast.Constant)
+                and left.value == "__main__"
+            )
+
+        missing: list[tuple[str, int, str]] = []
+        for rel in sorted(manifest):
+            if not (rel.startswith("tests/") and rel.endswith(".py")):
+                continue
+            tree = ast.parse((SOURCE_ROOT / rel).read_bytes(), filename=rel)
+            is_github_module = rel.startswith("tests/github/")
+            if rel in contract_classes:
+                class_defs = {
+                    node.name: node
+                    for node in tree.body
+                    if isinstance(node, ast.ClassDef)
+                }
+                reachable: set[str] = set()
+                queue = list(contract_classes[rel])
+                while queue:
+                    cls_name = queue.pop()
+                    if cls_name in reachable or cls_name not in class_defs:
+                        continue
+                    reachable.add(cls_name)
+                    for base in class_defs[cls_name].bases:
+                        for sub in ast.walk(base):
+                            if isinstance(sub, ast.Name) and sub.id in class_defs:
+                                queue.append(sub.id)
+                roots: list[ast.AST] = []
+                for node in tree.body:
+                    if isinstance(node, ast.ClassDef) and node.name not in reachable:
+                        continue
+                    if is_github_module and _is_main_guard(node):
+                        assert isinstance(node, ast.If)
+                        roots.extend(node.orelse)
+                        continue
+                    roots.append(node)
+            elif is_github_module:
+                roots = []
+                for node in tree.body:
+                    if _is_main_guard(node):
+                        assert isinstance(node, ast.If)
+                        roots.extend(node.orelse)
+                        continue
+                    roots.append(node)
+            else:
+                roots = [tree]
+
+            current_pkg = rel[:-3].replace("/", ".")
+            if current_pkg.endswith(".__init__"):
+                current_pkg = current_pkg[: -len(".__init__")]
+            else:
+                current_pkg = current_pkg.rsplit(".", 1)[0]
+
+            for root in roots:
+                for node in ast.walk(root):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            if alias.name == "tests" or alias.name.startswith("tests."):
+                                if alias.name not in staged_modules:
+                                    missing.append((rel, node.lineno, alias.name))
+                    elif isinstance(node, ast.ImportFrom):
+                        if node.level > 0:
+                            parts = current_pkg.split(".")
+                            up = node.level - 1
+                            base_parts = parts[: len(parts) - up] if up else parts
+                            module_name = ".".join(
+                                [
+                                    *base_parts,
+                                    *(node.module.split(".") if node.module else []),
+                                ]
+                            )
+                        else:
+                            module_name = node.module or ""
+                        if not (
+                            module_name == "tests" or module_name.startswith("tests.")
+                        ):
+                            continue
+                        if module_name not in staged_modules:
+                            missing.append((rel, node.lineno, module_name))
+                            continue
+                        for alias in node.names:
+                            if alias.name == "*":
+                                continue
+                            candidate = f"{module_name}.{alias.name}"
+                            if (
+                                _module_exists_in_source(candidate)
+                                and candidate not in staged_modules
+                            ):
+                                missing.append((rel, node.lineno, candidate))
+
+        self.assertEqual(
+            missing,
+            [],
+            f"Unstaged tests.* imports found in operation fixtures: {missing}",
+        )
 
     def test_operation_stage_binds_executed_files_and_rejects_mutation(self):
         from qualify_published_cli import stage_operations
