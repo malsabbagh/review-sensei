@@ -567,16 +567,17 @@ def test_opaque_attachment_already_on_wire_refuses_before_recognition(
     tmp_path, monkeypatch
 ):
     origin = tmp_path / "unavailable.attachment"
+    encode = OllamaProvider._encode_request
 
-    class UnknownPayload(OllamaProvider):
-        def _encode_request(self, request):
-            encoded = super()._encode_request(request)
-            payload = json.loads(encoded.body)
-            payload["images"] = [str(origin)]
-            return replace(encoded, body=json.dumps(payload).encode())
+    def encode_attachment(provider, request):
+        encoded = encode(provider, request)
+        payload = json.loads(encoded.body)
+        payload["images"] = [str(origin)]
+        return replace(encoded, body=json.dumps(payload).encode())
 
     http = HTTP({"response": REVIEW})
-    provider = UnknownPayload(model="fixture:1")
+    provider = OllamaProvider(model="fixture:1")
+    monkeypatch.setattr(OllamaProvider, "_encode_request", encode_attachment)
     monkeypatch.setattr(provider._safe_opener, "open", http)
     backend = PrivacyDouble(
         mutate=lambda _: pytest.fail("opaque packet reached recognizer")

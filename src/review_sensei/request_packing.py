@@ -334,6 +334,7 @@ def _encode_primary_sanitized(
 def encode_primary(
     provider: ReviewProvider, request: ProviderRequest
 ) -> EncodedRequest | None:
+    _require_privacy_http_provider(provider, "complete")
     sanitized, _ = sanitize_primary_request(request)
     return _encode_primary_sanitized(provider, sanitized)
 
@@ -347,6 +348,7 @@ def _pack_primary_sanitized(
     require_wire: bool = False,
     preserve_provider_error: bool = False,
 ) -> PlannedRequest:
+    _require_privacy_http_provider(provider, "complete")
     return pack(
         lambda: _encode_primary_sanitized(provider, request),
         source_bytes=utf8_size(request.prompt, label="review prompt"),
@@ -543,10 +545,9 @@ def bound_send_timeout(timeout: float) -> float:
 
 def authorize_http_send(outbound: _VerifiedHTTP) -> float:
     """Check live grants, revalidate the POST, and return its remaining timeout."""
-    adapted = require_provider_send_authorized()
     run, attempt = outbound.privacy, outbound.attempt
     if run is None:
-        if not adapted:
+        if not require_provider_send_authorized():
             return outbound.timeout
         _require_http_integrity(outbound)
         return bound_send_timeout(outbound.deadline - monotonic())
@@ -555,6 +556,8 @@ def authorize_http_send(outbound: _VerifiedHTTP) -> float:
         run.check_destination(outbound.endpoint)
     except SanitizationUnavailableError:
         raise RequestHeld("sanitization_unavailable") from None
+    # The destination callback can take time or revoke the one-use grant.
+    require_provider_send_authorized()
     if privacy_run() is not run or not run.active:
         raise RequestHeld("sanitization_unavailable")
     _require_http_integrity(outbound)
@@ -593,7 +596,16 @@ def check_decision_body(payload: str) -> str:
         return wire.body.decode("utf-8")
 
 
-def _require_privacy_http_adapter(adapter: object) -> None:
+def _require_privacy_http_provider(provider: object, operation: str) -> None:
+    if privacy_run() is not None:
+        _require_privacy_http_adapter(
+            getattr(provider, operation, None), owner=provider
+        )
+
+
+def _require_privacy_http_adapter(
+    adapter: object, *, owner: object | None = None
+) -> None:
     """Admit only native HTTP implementations with a final outbound check."""
     if privacy_run() is None:
         return
@@ -624,14 +636,22 @@ def _require_privacy_http_adapter(adapter: object) -> None:
         (OpenAIDecisionProvider, OpenAIDecisionProvider.evaluate),
         (OpenRouterDecisionProvider, OpenRouterDecisionProvider.evaluate),
     )
-    if not isinstance(adapter, MethodType) or not any(
-        type(adapter.__self__) is provider_type and adapter.__func__ is method
-        for provider_type, method in supported
+    if (
+        not isinstance(adapter, MethodType)
+        or (owner is not None and adapter.__self__ is not owner)
+        or not any(
+            type(adapter.__self__) is provider_type and adapter.__func__ is method
+            for provider_type, method in supported
+        )
     ):
         raise RequestHeld("sanitization_unavailable")
     provider = adapter.__self__
+    encoder = getattr(provider, "encode_request", None)
     if (
-        (
+        not isinstance(encoder, MethodType)
+        or encoder.__self__ is not provider
+        or encoder.__func__ is not getattr(type(provider), "encode_request", None)
+        or (
             isinstance(provider, (OllamaProvider, OpenAICompatibleProvider))
             and provider._opener is not urlopen
         )
@@ -1004,7 +1024,7 @@ def dispatch_primary(
     adapted: AdaptedDispatch | None = None,
 ) -> ProviderResponse:
     """Meter a completed inline response or conservatively retain unknown usage."""
-    _require_privacy_http_adapter(provider.complete)
+    _require_privacy_http_adapter(provider.complete, owner=provider)
     if adapted is not None:
         if (
             legacy_callback
@@ -1206,8 +1226,6 @@ def _encode_decision_sanitized(
     encoder = getattr(provider, "encode_request", None)
     if callable(encoder):
         return encoder(request)
-    if privacy_run() is not None:
-        return None
     serialize = getattr(provider, "serialize_request", None)
     if callable(serialize):
         return EncodedRequest(
@@ -1223,6 +1241,7 @@ def _encode_decision_sanitized(
 def encode_decision(
     provider: ReviewDecisionProvider, request: ReviewDecisionRequest
 ) -> EncodedRequest | None:
+    _require_privacy_http_provider(provider, "evaluate")
     sanitized, _ = sanitize_decision_request(request)
     return _encode_decision_sanitized(provider, sanitized)
 
@@ -1235,6 +1254,7 @@ def _pack_decision_sanitized(
     require_wire: bool = False,
     evidence_ids: tuple[str, ...] = (),
 ) -> PlannedRequest:
+    _require_privacy_http_provider(provider, "evaluate")
     return pack(
         lambda: _encode_decision_sanitized(provider, request),
         source_bytes=utf8_size(request.state, label="decision state"),
@@ -1282,6 +1302,8 @@ def dispatch_decision(
     try:
         if work.remaining_seconds() <= 0:
             raise RequestHeld("deadline_exceeded")
+        if plan is not None:
+            _require_privacy_http_provider(provider, "evaluate")
         try:
             sanitized, _ = sanitize_decision_request(request)
         except SanitizationUnavailableError:
@@ -1417,7 +1439,7 @@ def verify_primary(
     A hit must still fit the current response reservation. Durable receipts
     requiring one provider call per verification must never opt in.
     """
-    _require_privacy_http_adapter(provider.complete)
+    _require_privacy_http_adapter(provider.complete, owner=provider)
     window = work.tracker.input_window()
     try:
         sanitized, _ = sanitize_primary_request(request, surface="evidence_followup")
