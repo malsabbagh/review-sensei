@@ -189,7 +189,13 @@ def _inventory_digest(debits: list[_Debit]) -> str:
 
 
 class DispatchJournal:
-    """Private native sidecar with durable atomic claims and a fixed task budget."""
+    """Private native sidecar with durable atomic claims and a fixed task budget.
+
+    The host retains the original journal as its authority across restarts.
+    An in-place restore can preserve file identity and older valid accounting.
+    If journal continuity is uncertain, suspend grant use until independent
+    native reconciliation.
+    """
 
     def __init__(self, path: Path) -> None:
         self.path = path.absolute()

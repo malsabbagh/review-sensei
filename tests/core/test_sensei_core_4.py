@@ -297,6 +297,28 @@ def test_lost_response_holds_until_verified_native_receipt(tmp_path):
     assert receipt.charge is None
     assert len(api.requests) == 1
 
+    api.lose = False
+    journal = DispatchJournal(journal.path)
+    request, plan, next_attempt = _prepare(provider, journal, attempt=2)
+    with capture_provider_usage() as retry_usage:
+        assert _send(provider, request, plan, next_attempt).text == TEXT
+    second_receipt = usage_receipt(
+        retry_usage.snapshot()[0],
+        task=TASK,
+        request=REQUEST,
+        attempt=2,
+        stage="primary",
+        provider="ollama",
+    )
+    assert len(api.requests) == 2
+
+    reopened = DispatchJournal(journal.path)
+    assert reopened.observe(next_attempt.grant) == (
+        "response_received",
+        second_receipt.to_json(),
+    )
+    assert reopened.observe(adapted.grant) == ("response_received", receipt.to_json())
+
 
 @requires_posix_journal
 def test_actual_native_cli_parity_and_launch_refusal(tmp_path, monkeypatch):
