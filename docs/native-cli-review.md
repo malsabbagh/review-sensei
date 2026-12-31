@@ -103,10 +103,27 @@ separate from the deterministic CI.
 2. Create a `DispatchJournal` in an owner-only POSIX directory. Fix the
    task's call and byte limits at creation. Bind the screened packet with
    `pack_primary` and `primary_intent_digest` in `review_sensei.request_packing`.
-3. Issue a single-use `DispatchGrant`. Supply the grant, current-grant
-   check, route and journal in `AdaptedDispatch`. Pass it and the plan to
-   `dispatch_primary`. For scoped HTTP, also supply the
+3. Issue a single-use `DispatchGrant`. Create a `DispatchGrantFence` for that
+   exact grant and supply it with the current-grant check, route and journal in
+   `AdaptedDispatch`. Pass it and the plan to `dispatch_primary`. For scoped
+   HTTP, also supply the
    [joint authorization callback](data-handling.md#optional-final-outbound-verification).
+
+```python
+from review_sensei.transport_intent import AdaptedDispatch, DispatchGrantFence
+
+fence = DispatchGrantFence(grant)
+adapted = AdaptedDispatch(policy, route, grant, journal, grant_is_current, fence=fence)
+```
+
+The host retains the fence and synchronously calls `fence.revoke()` when it
+withdraws the grant. Share that same fence with every user of the grant.
+Revocation is permanent. A new authorization requires a new grant and fence.
+The synchronous host check runs outside the tracker lock and journal
+transaction. Its elapsed time counts against the deadline. ReviewSensei
+checks the local fence inside the transaction and at final authorization,
+including after the joint callback when outbound privacy is active.
+An exchange already released remains subject to ordinary settlement.
 
 Each new attempt must pass call, retry, output and deadline checks. To use
 the standalone route for new calls, omit the adapted context. This is a

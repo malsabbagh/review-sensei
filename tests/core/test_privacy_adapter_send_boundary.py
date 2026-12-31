@@ -7,6 +7,7 @@ import pytest
 
 from review_sensei.decision_diagnostics import DecisionUnavailable
 from review_sensei.decision_execution import DecisionExecution
+from review_sensei.errors import ReviewInputError
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
@@ -40,8 +41,9 @@ from tests.core.test_sensei_core_4 import (
 
 
 @requires_posix_journal
+@pytest.mark.parametrize("combined_approval", [False, True])
 def test_combined_send_authority_can_revoke_the_one_use_dispatch_grant(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, combined_approval
 ):
     http = HTTP({"response": TEXT})
     provider = OllamaProvider(model="synthetic:1")
@@ -49,7 +51,6 @@ def test_combined_send_authority_can_revoke_the_one_use_dispatch_grant(
     journal = _native_journal(tmp_path)
     tracker = ResourceBudgetTracker(ResourceBudget.create())
     in_send = False
-    grant_live = True
     send_checks = []
     authorize = ollama.authorize_http_send
 
@@ -59,15 +60,14 @@ def test_combined_send_authority_can_revoke_the_one_use_dispatch_grant(
         return authorize(outbound)
 
     def combined_send(endpoint, grant):
-        nonlocal grant_live
         assert in_send and endpoint == provider.endpoint
-        grant_live = False
-        send_checks.append((grant, grant_live))
-        return grant_live
+        adapted.fence.revoke()
+        send_checks.append((grant, combined_approval))
+        return combined_approval
 
     def current(_grant):
         assert not in_send
-        return grant_live
+        return True
 
     monkeypatch.setattr(ollama, "authorize_http_send", final_send)
     with PrivacyDouble().scope(
@@ -76,11 +76,16 @@ def test_combined_send_authority_can_revoke_the_one_use_dispatch_grant(
         request, plan, adapted = _prepare(provider, journal, current=current)
         with (
             capture_provider_usage() as usage,
-            pytest.raises(RequestHeld, match="sanitization_unavailable"),
+            pytest.raises(
+                ReviewInputError,
+                match="transport_grant_changed"
+                if combined_approval
+                else "sanitization_unavailable",
+            ),
         ):
             dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
 
-    assert send_checks == [(adapted.grant, False)]
+    assert send_checks == [(adapted.grant, combined_approval)]
     assert http.requests == []
     (observation,) = usage.snapshot()
     assert observation.state == "not_dispatched"

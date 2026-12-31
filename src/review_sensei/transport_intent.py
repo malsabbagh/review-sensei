@@ -10,9 +10,10 @@ import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from threading import Event
+from typing import TYPE_CHECKING, final
 from urllib.request import urlopen
 from uuid import uuid4
 
@@ -104,6 +105,25 @@ class DispatchGrant:
     @property
     def binding(self) -> str:
         return digest(asdict(self))
+
+
+@final
+@dataclass(frozen=True, slots=True, eq=False)
+class DispatchGrantFence:
+    """Host-owned, one-way local revocation of one exact grant."""
+
+    grant: DispatchGrant
+    _revoked: Event = field(default_factory=Event, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        _require(type(self.grant) is DispatchGrant, "transport_grant_invalid")
+
+    def revoke(self) -> None:
+        """Synchronously close authorization for every user of this fence."""
+        self._revoked.set()
+
+    def _require_current(self) -> None:
+        _require(not self._revoked.is_set(), "transport_grant_changed")
 
 
 def _private(
@@ -549,6 +569,15 @@ class DispatchJournal:
         grant: DispatchGrant,
         *,
         input_bytes: int,
+    ) -> None:
+        """Reserve a debit in the journal without authorizing transport."""
+        self._claim(grant, input_bytes=input_bytes)
+
+    def _claim(
+        self,
+        grant: DispatchGrant,
+        *,
+        input_bytes: int,
         validate_admission: Callable[[], None] | None = None,
     ) -> None:
         _require(
@@ -900,9 +929,8 @@ def _wire_options(
 class AdaptedDispatch:
     """Explicit single-attempt context for a trusted embedding host.
 
-    `grant_is_current` is synchronous and must return promptly. Journal
-    admission rechecks it while holding the writer lock, and the dispatch
-    deadline includes its elapsed time.
+    `grant_is_current` runs synchronously outside native locks. The host must
+    revoke the local fence synchronously when it withdraws the grant.
     """
 
     policy: NativeTransportPolicy
@@ -911,19 +939,42 @@ class AdaptedDispatch:
     journal: DispatchJournal
     grant_is_current: Callable[[DispatchGrant], bool]
     adapter: RouteCompatibility | None = None
+    fence: DispatchGrantFence = field(kw_only=True)
 
-    def require_current(self) -> None:
+    def __post_init__(self) -> None:
+        _require(
+            type(self.fence) is DispatchGrantFence and self.fence.grant is self.grant,
+            "transport_grant_invalid",
+        )
+
+    def _require_local(self, remaining_seconds: Callable[[], float]) -> None:
+        from .request_packing import RequestHeld
+
+        if remaining_seconds() <= 0:
+            raise RequestHeld("deadline_exceeded")
+        self.fence._require_current()
+
+    def require_current(self, remaining_seconds: Callable[[], float]) -> None:
+        self._require_local(remaining_seconds)
         try:
             current = self.grant_is_current(self.grant)
         except Exception:
             # Native admission treats an unavailable host grant as a refusal.
             current = False
+        self._require_local(remaining_seconds)
         _require(current is True, "transport_grant_changed")
 
-    def claim(
+    def _preflight(self, remaining_seconds: Callable[[], float]) -> str:
+        self._require_local(remaining_seconds)
+        route_digest = self.policy.resolve(self.request, adapter=self.adapter)
+        self.require_current(remaining_seconds)
+        return route_digest
+
+    def _claim(
         self,
         wire: EncodedRequest,
         *,
+        route_digest: str,
         provider: ReviewProvider,
         native_request: ProviderRequest,
         packet_digest: str,
@@ -932,7 +983,6 @@ class AdaptedDispatch:
         remaining_seconds: Callable[[], float],
         original_body_sha256: str | None = None,
     ) -> None:
-        route_digest = self.policy.resolve(self.request, adapter=self.adapter)
         _require(
             (
                 self.grant.route_digest,
@@ -946,16 +996,7 @@ class AdaptedDispatch:
             "transport_grant_changed",
         )
 
-        def require_current_admission() -> None:
-            from .request_packing import RequestHeld
-
-            if remaining_seconds() <= 0:
-                raise RequestHeld("deadline_exceeded")
-            self.require_current()
-            if remaining_seconds() <= 0:
-                raise RequestHeld("deadline_exceeded")
-
-        require_current_admission()
+        self._require_local(remaining_seconds)
         effective = _wire_options(provider, wire, self.request.transport)
         approved: dict[str, str | int | bool] = {
             "json_mode": True,
@@ -978,6 +1019,7 @@ class AdaptedDispatch:
             )
 
         def validate_admission() -> None:
+            self._require_local(remaining_seconds)
             try:
                 observed = getattr(provider, "encode_request")(native_request)
             except (ProviderError, ReviewInputError, ValueError, TypeError):
@@ -995,11 +1037,11 @@ class AdaptedDispatch:
                 wire.digest if original_body_sha256 is None else original_body_sha256
             )
             _require(observed.digest == expected, "request_admission_mismatch")
-            # Lock waits, encoding and witness sync can spend the original
-            # deadline. Check it before and after the synchronous grant check.
-            require_current_admission()
+            # The writer wait, encoder and witness sync can expire the local
+            # admission. No host authorization runs in this transaction.
+            self._require_local(remaining_seconds)
 
-        self.journal.claim(
+        self.journal._claim(
             self.grant,
             input_bytes=len(wire.body),
             validate_admission=validate_admission,

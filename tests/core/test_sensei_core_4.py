@@ -38,6 +38,7 @@ from review_sensei.request_packing import (
 from review_sensei.transport_intent import (
     AdaptedDispatch,
     DispatchGrant,
+    DispatchGrantFence,
     DispatchJournal,
 )
 from tests.core.test_native_cli_provider import _binding
@@ -125,7 +126,13 @@ def _prepare(provider, journal, *, attempt=1, current=lambda _: True, options=()
         primary_intent_digest(provider, request, plan),
         request.max_response_bytes,
     )
-    return request, plan, AdaptedDispatch(policy, route, grant, journal, current)
+    return (
+        request,
+        plan,
+        AdaptedDispatch(
+            policy, route, grant, journal, current, fence=DispatchGrantFence(grant)
+        ),
+    )
 
 
 def _send(provider, request, plan, adapted=None, *, budget=None):
@@ -402,8 +409,7 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
     api = API()
     provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
-    current = True
-    request, plan, adapted = _prepare(provider, journal, current=lambda _: current)
+    request, plan, adapted = _prepare(provider, journal)
     wire_consumptions = 0
     consume = ollama.consume_transport
 
@@ -414,21 +420,19 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
 
     monkeypatch.setattr(ollama, "consume_transport", observe_consumption)
     if revoke_at == "claim":
-        claim = journal.claim
+        claim = journal._claim
 
         def revoke_after_claim(*args, **kwargs):
-            nonlocal current
             claim(*args, **kwargs)
-            current = False
+            adapted.fence.revoke()
 
-        monkeypatch.setattr(journal, "claim", revoke_after_claim)
+        monkeypatch.setattr(journal, "_claim", revoke_after_claim)
     else:
         verify = ollama.verify_http_outbound
 
         def revoke_after_http_verification(*args, **kwargs):
-            nonlocal current
             timeout = verify(*args, **kwargs)
-            current = False
+            adapted.fence.revoke()
             return timeout
 
         monkeypatch.setattr(
@@ -444,7 +448,6 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
     assert state == "not_sent" and receipt is not None
     assert json.loads(receipt)["state"] == "not_sent"
 
-    current = True
     request, plan, duplicate = _prepare(provider, reopened)
     with pytest.raises(ReviewInputError, match="transport_grant_consumed"):
         _send(provider, request, plan, duplicate)
@@ -542,15 +545,13 @@ def test_native_cli_grant_revoked_during_version_probe(tmp_path, monkeypatch):
         timeout_seconds=25,
     )
     journal = _native_journal(tmp_path)
-    current = True
-    request, plan, adapted = _prepare(provider, journal, current=lambda _: current)
+    request, plan, adapted = _prepare(provider, journal)
     execute = native_cli._execute
 
     def revoke_after_version(args, **kwargs):
-        nonlocal current
         result = execute(args, **kwargs)
         if args[1:] == ("--version",):
-            current = False
+            adapted.fence.revoke()
         return result
 
     monkeypatch.setattr(native_cli, "_execute", revoke_after_version)

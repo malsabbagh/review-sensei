@@ -15,7 +15,7 @@ from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.llm_routing import LLMRouteError
 from review_sensei.provider_usage import DispatchUsage
 from review_sensei.request_packing import pack_primary, primary_intent_digest
-from review_sensei.transport_intent import DispatchJournal
+from review_sensei.transport_intent import DispatchGrantFence, DispatchJournal
 from review_sensei.workspace_checkpoint import local_session
 from review_sensei.workspace_checkpoint.local_session import (
     prepare_native_evidence_binding,
@@ -60,7 +60,10 @@ def checkpoint(tmp_path, monkeypatch):
         request_digest=adapted.grant.packet_digest,
     )
     evidence = prepare_native_evidence_binding(**inputs)
-    adapted = replace(adapted, grant=replace(adapted.grant, checkpoint=evidence.digest))
+    checkpoint_grant = replace(adapted.grant, checkpoint=evidence.digest)
+    adapted = replace(
+        adapted, grant=checkpoint_grant, fence=DispatchGrantFence(checkpoint_grant)
+    )
     return api, provider, request, plan, adapted, inputs, evidence
 
 
@@ -390,9 +393,13 @@ def test_terminal_debits_are_bound_before_inspection_and_new_admission(
 
     retry_request, retry_plan, retry = _prepare(provider, journal, attempt=2)
     assert retry.grant.packet_digest == adapted.grant.packet_digest
-    retry = replace(retry, grant=replace(retry.grant, checkpoint=evidence.digest))
+    retry_grant = replace(retry.grant, checkpoint=evidence.digest)
+    retry = replace(retry, grant=retry_grant, fence=DispatchGrantFence(retry_grant))
+    next_attempt = replace(
+        adapted, grant=new_grant, fence=DispatchGrantFence(new_grant)
+    )
     followups = (
-        (new_request, new_plan, replace(adapted, grant=new_grant), new_evidence),
+        (new_request, new_plan, next_attempt, new_evidence),
         (retry_request, retry_plan, retry, evidence),
     )
     for _, _, followup, binding in followups:
@@ -527,7 +534,8 @@ def test_missing_uncheckpointed_claim_never_reopens_dispatch_budget(
     damaged = journal.path.read_bytes()
     reopened = DispatchJournal(journal.path)
     adapted = replace(adapted, journal=reopened)
-    new_claim = replace(adapted, grant=replace(grant, request="d" * 64))
+    new_grant = replace(grant, request="d" * 64)
+    new_claim = replace(adapted, grant=new_grant, fence=DispatchGrantFence(new_grant))
     for context in (adapted, new_claim):
         with pytest.raises(ReviewInputError, match="transport_accounting_invalid"):
             reopened.observe(context.grant)
@@ -595,12 +603,14 @@ def test_journal_without_inventory_cannot_recover_an_old_grant(tmp_path, monkeyp
 def _approve_options(adapted, options, *, checker=None):
     route = replace(adapted.request, options=options)
     policy = replace(adapted.policy, selection=route)
+    grant = replace(adapted.grant, route_digest=policy.resolve(route))
     return replace(
         adapted,
         request=route,
         policy=policy,
         adapter=checker,
-        grant=replace(adapted.grant, route_digest=policy.resolve(route)),
+        grant=grant,
+        fence=DispatchGrantFence(grant),
     )
 
 
