@@ -265,7 +265,9 @@ def _alias_reference(node: ast.expr, *, opaque: bool = False) -> str:
 
 
 def _assignment_aliases(
-    nodes: list[ast.AST], assignment_sites: set[ast.Name]
+    nodes: list[ast.AST],
+    assignment_sites: set[ast.Name],
+    stored_values: set[ast.expr],
 ) -> _AliasEdges | None:
     aliases: _AliasEdges = defaultdict(set)
     opaque_values: set[ast.expr] = set()
@@ -354,6 +356,12 @@ def _assignment_aliases(
                         assignment_sites.add(item)
                         aliases[value].add((item.id, ""))
                         opaque_values.add(value)
+                    elif isinstance(item, ast.Subscript) and isinstance(
+                        item.ctx, ast.Store
+                    ):
+                        stored_values.add(value)
+            elif isinstance(destination, ast.Subscript):
+                stored_values.add(value)
             elif isinstance(destination, (str, ast.Name)):
                 if isinstance(destination, ast.Name):
                     assignment_sites.add(destination)
@@ -554,13 +562,15 @@ def _mutated_import_paths(
     return mutated
 
 
-def _record_argument_escapes(
+def _record_escapes(
     calls: list[ast.Call],
+    stored_values: set[ast.expr],
     mutators: set[str],
     accessors: set[str],
     writes: dict[str, set[str]],
 ) -> bool:
-    """Treat imported values passed to unresolved code as possibly mutated."""
+    """Treat values passed to unresolved code or stored in containers as escaped."""
+    pending: list[ast.AST] = list(stored_values)
     remaining = MAX_LEAD_AST_NODES
     for call in calls:
         args = call.args
@@ -575,24 +585,37 @@ def _record_argument_escapes(
         ):
             # The known builtin and receiver have a specific mutation check.
             args = args[1:]
-        pending: list[ast.AST] = [*args, *(keyword.value for keyword in call.keywords)]
-        while pending:
-            node = pending.pop()
-            remaining -= 1
-            if remaining < 0:
-                return False
-            if isinstance(node, ast.Call):
-                # Its arguments are checked separately. Do not equate a
-                # function or receiver with the result of calling it.
-                continue
-            if isinstance(node, (ast.Name, ast.Attribute)) and (
-                path := _call_name(node, follow_assignment=True)
-            ):
-                name, dot, suffix = path.partition(".")
-                writes[name].add(dot + suffix)
-            else:
-                pending.extend(ast.iter_child_nodes(node))
+        pending.extend(args)
+        pending.extend(keyword.value for keyword in call.keywords)
+    while pending:
+        node = pending.pop()
+        remaining -= 1
+        if remaining < 0:
+            return False
+        if isinstance(node, ast.Call):
+            # Its arguments are checked separately. Do not equate a
+            # function or receiver with the result of calling it.
+            continue
+        if isinstance(node, (ast.Name, ast.Attribute)) and (
+            path := _call_name(node, follow_assignment=True)
+        ):
+            name, dot, suffix = path.partition(".")
+            writes[name].add(dot + suffix)
+        else:
+            pending.extend(ast.iter_child_nodes(node))
     return True
+
+
+def _record_module_load(
+    module: str,
+    position: tuple[int, int],
+    interface_loads: dict[str, tuple[int, int] | None],
+) -> None:
+    """An explicit submodule import can overwrite an export on its parent."""
+    while module:
+        if module in interface_loads and interface_loads[module] is None:
+            interface_loads[module] = position
+        module = module.rpartition(".")[0]
 
 
 def _references(
@@ -606,13 +629,20 @@ def _references(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         tree = ast.parse(text)
-    nodes = list(islice(ast.walk(tree), MAX_LEAD_AST_NODES + 1))
-    if len(nodes) > MAX_LEAD_AST_NODES:
-        return {}
+        nodes = list(islice(ast.walk(tree), MAX_LEAD_AST_NODES + 1))
+        if len(nodes) > MAX_LEAD_AST_NODES:
+            return {}
+        try:
+            compile(tree, "<impact-source>", "exec", dont_inherit=True)
+        except SyntaxError:
+            return {}
     target_modules = target_modules or {}
     interface_targets = {
         target for target, module in target_modules.items() if target != module
     }
+    interface_loads: dict[str, tuple[int, int] | None] = dict.fromkeys(
+        interface_targets
+    )
     # Bindings are keyed by their full local spelling and carry the import kind.
     imports: dict[str, dict[tuple[str, bool], tuple[int, int]]] = defaultdict(dict)
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -626,6 +656,7 @@ def _references(
         if isinstance(statement, ast.Import):
             supported_imports.add(id(statement))
             for alias in statement.names:
+                _record_module_load(alias.name, end, interface_loads)
                 local = alias.asname or alias.name
                 imports[local].setdefault((alias.name, True), end)
                 if alias.name in targets and alias.name not in interface_targets:
@@ -636,6 +667,7 @@ def _references(
             and statement.module
         ):
             supported_imports.add(id(statement))
+            _record_module_load(statement.module, end, interface_loads)
             if (
                 statement.module in targets
                 and statement.module not in interface_targets
@@ -649,7 +681,7 @@ def _references(
                 imports[local].setdefault((target, False), end)
                 if target in ambiguous_members:
                     shadowed.add(local)
-                elif target in targets:
+                elif target in targets and interface_loads.get(target) is None:
                     lines["import", target].add(statement.lineno)
 
     # Unaliased dotted imports bind their first component. Resolve ambiguity
@@ -737,14 +769,19 @@ def _references(
     if wildcard:
         return dict(lines)
     assignment_sites: set[ast.Name] = set()
+    stored_values: set[ast.expr] = set()
+    has_container_store = any(
+        isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+        for node in nodes
+    )
     aliases = (
-        _assignment_aliases(nodes, assignment_sites)
-        if writes or calls_with_arguments
+        _assignment_aliases(nodes, assignment_sites, stored_values)
+        if writes or calls_with_arguments or has_container_store
         else {}
     )
     if aliases is None:
         return dict(lines)
-    if calls_with_arguments:
+    if calls_with_arguments or stored_values:
         untrusted_bindings.update(node.id for node in name_writes - assignment_sites)
         helpers = _mutation_helpers(
             builtin_helpers, builtin_modules, aliases, untrusted_bindings, writes
@@ -761,8 +798,8 @@ def _references(
             ):
                 name, dot, suffix = path.partition(".")
                 writes[name].add(dot + suffix)
-        if not _record_argument_escapes(
-            calls_with_arguments, mutators, helpers["vars"], writes
+        if not _record_escapes(
+            calls_with_arguments, stored_values, mutators, helpers["vars"], writes
         ):
             return dict(lines)
     mutated_attributes = _mutated_import_paths(aliases, import_roots, writes, targets)
@@ -792,11 +829,15 @@ def _references(
                         ):
                             # Importing a parent package does not bind its submodule.
                             continue
-                        # A direct module binding cannot prove a call to a
-                        # package interface with the same dotted spelling.
+                        # An explicit module binding used as a callable cannot
+                        # attest a same-named package export. A package member
+                        # lookup also sees earlier submodule loads, while a
+                        # direct from-import retains its original value.
+                        loaded = interface_loads.get(qualified_target)
+                        lookup = end if not module_import and not suffix else position
                         module_collision = (
                             module_import and not suffix and target in interface_targets
-                        )
+                        ) or (loaded is not None and loaded <= lookup)
                         matches.add((qualified_target, module_collision))
                 local = local.rpartition(".")[0]
             if len(matches) == 1:
