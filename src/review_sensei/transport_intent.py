@@ -280,9 +280,12 @@ class DispatchJournal:
     def __init__(self, path: Path) -> None:
         self.path = path.absolute()
         self._continuity_path = self.path.with_name(self.path.name + ".continuity")
+        self._active_sender: tuple[DispatchGrant | None, object] | None = None
 
     @contextmanager
-    def _dispatch_guard(self) -> Iterator[None]:
+    def _dispatch_guard(
+        self, *, grant: DispatchGrant | None = None
+    ) -> Iterator[object]:
         """Exclude recovery while a native dispatch owns the original journal."""
         fd = None
         try:
@@ -310,7 +313,12 @@ class DispatchJournal:
                 raise ReviewInputError(
                     _CONTINUITY_INVALID, diagnostic=_CONTINUITY_INVALID
                 ) from None
-            yield
+            sender_token = object()
+            self._active_sender = (grant, sender_token)
+            try:
+                yield sender_token
+            finally:
+                self._active_sender = None
         finally:
             if fd is not None:
                 os.close(fd)
@@ -1213,8 +1221,20 @@ class AdaptedDispatch:
         )
 
     def record(
-        self, observation: ProviderUsageObservation, *, output_bytes: int | None
+        self,
+        observation: ProviderUsageObservation,
+        *,
+        output_bytes: int | None,
+        _sender_token: object | None = None,
     ) -> None:
+        """Settle an observation from the guarded sender of this exact grant."""
+        sender = self.journal._active_sender
+        _require(
+            sender is not None
+            and sender[0] is self.grant
+            and sender[1] is _sender_token,
+            "transport_sender_required",
+        )
         if observation.state in ("response_received", "not_dispatched"):
             receipt = usage_receipt(
                 observation,

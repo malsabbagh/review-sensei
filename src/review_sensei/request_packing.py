@@ -1270,10 +1270,13 @@ def dispatch_primary(
             except SanitizationUnavailableError:
                 raise RequestHeld("sanitization_unavailable") from None
             adapted._require_local(remaining_for_claim)
+        sender_token = None
         if adapted is not None:
             # Recovery must never release our claim while authorization or
             # dispatch can still resume. Keep this guard through settlement.
-            active_sender.enter_context(adapted.journal._dispatch_guard())
+            sender_token = active_sender.enter_context(
+                adapted.journal._dispatch_guard(grant=adapted.grant)
+            )
         with tracker.dispatch_lock:
             stage_limits = provider_stage_limits(provider)
             retry = structural_retry or transport_retry
@@ -1385,7 +1388,9 @@ def dispatch_primary(
                 # attempt in this exception path.
                 if not_sent or rejected_http:
                     adapted.record(
-                        observation, output_bytes=0 if rejected_http else None
+                        observation,
+                        output_bytes=0 if rejected_http else None,
+                        _sender_token=sender_token,
                     )
             if isinstance(exc, RequestHeld):
                 if not_sent:
@@ -1409,7 +1414,11 @@ def dispatch_primary(
                 if isinstance(text, str)
                 else None
             )
-            adapted.record(usage_route.observation(), output_bytes=actual_bytes)
+            adapted.record(
+                usage_route.observation(),
+                output_bytes=actual_bytes,
+                _sender_token=sender_token,
+            )
         with tracker.dispatch_lock:
             tracker.response_bytes_reserved -= sanitized.max_response_bytes
             if isinstance(text, str):

@@ -20,6 +20,7 @@ from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import (
     DispatchUsage,
     ProviderCharge,
+    ProviderUsageObservation,
     capture_provider_usage,
     normalize_usage,
     reconcile_dispatch_usage,
@@ -557,9 +558,7 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
 
 
 @requires_posix_journal
-def test_recovery_cannot_settle_while_sender_waits_for_host_authorization(
-    tmp_path, monkeypatch
-):
+def test_live_sender_excludes_direct_settlement_and_recovery(tmp_path, monkeypatch):
     journal = _native_journal(tmp_path)
     api = API()
     provider = _native_ollama(monkeypatch, api)
@@ -577,6 +576,9 @@ def test_recovery_cannot_settle_while_sender_waits_for_host_authorization(
     request, plan, adapted = _prepare(provider, journal, current=current)
     grant = adapted.grant
     recovery = DispatchJournal(journal.path)
+    observation = ProviderUsageObservation(
+        1, grant.stage, "initial", "not_dispatched", provider.name, provider.model
+    )
     receipt = DispatchUsage(
         grant.task,
         grant.stage,
@@ -596,12 +598,18 @@ def test_recovery_cannot_settle_while_sender_waits_for_host_authorization(
         sender = executor.submit(_send, provider, request, plan, adapted)
         try:
             assert entered.wait(5)
+            for holder in (adapted, replace(adapted, journal=recovery)):
+                with pytest.raises(
+                    ReviewInputError, match="^transport_sender_required$"
+                ):
+                    holder.record(observation, output_bytes=0)
             with pytest.raises(ReviewInputError, match="^transport_sender_active$"):
                 recovery.reconcile(
                     grant, receipt, output_bytes=0, verify_native_receipt=verify
                 )
             assert verified == []
             assert recovery.observe(grant) == ("pending", None)
+            assert api.requests == []
         finally:
             release.set()
         assert sender.result(timeout=5).text == TEXT
