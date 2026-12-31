@@ -93,3 +93,33 @@ output, rejected tool activity, durable local replay and hosted refusal.
 Those fixture results do not qualify real external accounts or current model
 availability. Live native qualification and Daybreak security assessment are
 separate from the deterministic CI.
+
+## Embed one explicitly granted primary call
+
+A local embedding host can use `TransportRequest` and `NativeTransportPolicy`
+from `review_sensei.llm_routing`. Start with the independently selected native
+configuration and defer credential lookup. Resolve the request against that
+configuration. If explicitly selected, a `RouteCompatibility` implementation
+checks the same versioned request. It receives public route metadata only.
+Instantiate the provider through its ordinary product credential boundary
+after resolution. Options contain route settings only.
+
+Use `pack_primary` and `primary_intent_digest` from
+`review_sensei.request_packing` to bind the screened packet. The native host
+issues a `DispatchGrant` and supplies its current-grant check, the route and the
+original `DispatchJournal` in `AdaptedDispatch`. Pass that object and the plan
+to `dispatch_primary` explicitly. Journal creation is an explicit local
+operation in an owner-only POSIX directory. Per-task call and byte ceilings
+are fixed at creation.
+
+A grant is single-use. Launch refusal can settle as `not_sent`. After an
+attempted send, absence of a confirmed outcome holds the original reservation.
+Reconciliation needs an independent native receipt. A terminal replay returns
+accounting state without entering the provider. An explicit additional attempt
+still passes the native call, retry, output and deadline gates. Missing prices
+remain unknown. Provider charges and versioned estimates are distinct.
+
+Omit the adapted context for new calls to select the standalone route. Retain
+the original journal and immutable grant for outstanding attempts. This local
+API does not change the hosted workflow or add a route activation flag to the
+command line.

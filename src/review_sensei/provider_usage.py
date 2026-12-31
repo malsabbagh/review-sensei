@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from threading import Lock
 from typing import Literal
@@ -247,6 +248,12 @@ class _Route:
         # The caller holds its normal dispatch lock.
         self.attempt = self.capture._admit(self)
 
+    def observation(self) -> ProviderUsageObservation:
+        with self.capture._lock:
+            if self.attempt is None:
+                raise ReviewInputError("transport_observation_missing")
+            return self.attempt.snapshot()
+
 
 _capture: ContextVar[UsageCapture | None] = ContextVar(
     "provider_usage_capture", default=None
@@ -278,8 +285,9 @@ def new_usage_route(
     stage: str | None = None,
     retry: RetryKind = "initial",
     decision: bool = False,
+    local_capture: UsageCapture | None = None,
 ) -> _Route | None:
-    capture = _capture.get()
+    capture = _capture.get() or local_capture
     if capture is None:
         return None
     method = getattr(provider, "evaluate" if decision else "complete", None)
@@ -382,3 +390,110 @@ def report_primary_response(response: object) -> None:
             if tokens is not None
             else None,
         )
+
+
+@dataclass(frozen=True)
+class DispatchUsage:
+    """Portable native receipt with opaque attribution and distinct price bases."""
+
+    task: str
+    stage: str
+    request: str
+    attempt: int
+    provider: str
+    state: Literal["not_sent", "response_received"]
+    tokens: ProviderTokenUsage | None = None
+    token_basis: Literal["measured", "estimated"] | None = None
+    charge: ProviderCharge | None = None
+    estimate: ProviderCharge | None = None
+    price_version: str | None = None
+    product: Literal["review"] = "review"
+
+    def __post_init__(self) -> None:
+        if (
+            self.product != "review"
+            or any(
+                not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                for value in (self.task, self.request)
+            )
+            or usage_identifier(self.stage, 64) != self.stage
+            or usage_identifier(self.provider, 128) != self.provider
+            or self.state not in ("not_sent", "response_received")
+            or type(self.attempt) is not int
+            or not 1 <= self.attempt <= 64
+            or (self.tokens is None) != (self.token_basis is None)
+            or self.token_basis not in (None, "measured", "estimated")
+            or self.tokens is not None
+            and not isinstance(self.tokens, ProviderTokenUsage)
+            or (self.estimate is None) != (self.price_version is None)
+            or self.price_version is not None
+            and usage_identifier(self.price_version, 64) != self.price_version
+            or self.state == "not_sent"
+            and any(v is not None for v in (self.tokens, self.charge, self.estimate))
+            or any(
+                value is not None
+                and (
+                    not isinstance(value, ProviderCharge)
+                    or ProviderCharge.from_report(value.amount, value.currency) != value
+                )
+                for value in (self.charge, self.estimate)
+            )
+        ):
+            raise ReviewInputError(
+                "transport_receipt_invalid", diagnostic="transport_receipt_invalid"
+            )
+
+    @property
+    def identity(self) -> tuple[str, str, str, int]:
+        return self.product, self.task, self.request, self.attempt
+
+    def to_json(self) -> str:
+        return json.dumps(
+            dict(schema="review-sensei.dispatch-usage/1", **asdict(self)),
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+
+
+def usage_receipt(
+    observation: ProviderUsageObservation,
+    *,
+    task: str,
+    request: str,
+    attempt: int,
+    stage: str,
+    provider: str,
+) -> DispatchUsage:
+    """Project an observed native transport outcome; no raw payload or provider metadata."""
+    if observation.state not in ("not_dispatched", "response_received"):
+        raise ReviewInputError(
+            "transport_outcome_unsettled", diagnostic="transport_outcome_unsettled"
+        )
+    return DispatchUsage(
+        task=task,
+        stage=stage,
+        request=request,
+        attempt=attempt,
+        provider=provider,
+        state="response_received"
+        if observation.state == "response_received"
+        else "not_sent",
+        tokens=observation.tokens,
+        token_basis="measured" if observation.tokens is not None else None,
+        charge=observation.charge,
+    )
+
+
+def reconcile_dispatch_usage(
+    receipts: Iterable[DispatchUsage],
+) -> tuple[DispatchUsage, ...]:
+    """Retain one native receipt per origin attempt, and reject conflicting replays."""
+    unique: dict[tuple[str, str, str, int], DispatchUsage] = {}
+    for receipt in receipts:
+        existing = unique.setdefault(receipt.identity, receipt)
+        if existing != receipt:
+            raise ReviewInputError(
+                "transport_receipt_conflict", diagnostic="transport_receipt_conflict"
+            )
+    return tuple(unique[key] for key in sorted(unique))

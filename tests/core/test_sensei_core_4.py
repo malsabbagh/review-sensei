@@ -1,0 +1,272 @@
+"""Exact-route and durable primary dispatch tests with offline transports."""
+
+import io
+import json
+from dataclasses import replace
+from urllib.error import URLError
+
+import pytest
+
+from review_sensei.errors import ProviderError, ReviewInputError
+from review_sensei.llm_routing import NativeTransportPolicy, TransportRequest
+from review_sensei.models import ProviderRequest
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.provider_usage import (
+    DispatchUsage,
+    ProviderCharge,
+    capture_provider_usage,
+    normalize_usage,
+    reconcile_dispatch_usage,
+    usage_receipt,
+)
+from review_sensei.providers import native_cli
+from review_sensei.providers.native_cli import NativeCLIProvider
+from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.request_packing import (
+    dispatch_primary,
+    pack_primary,
+    primary_intent_digest,
+)
+from review_sensei.transport_intent import (
+    AdaptedDispatch,
+    DispatchGrant,
+    DispatchJournal,
+)
+from tests.core.test_native_cli_provider import _binding
+
+TASK = "1" * 64
+REQUEST = "2" * 64
+PROMPT = "Review this synthetic line containing test@example.invalid"
+TEXT = '{"summary": "Synthetic review", "comments": []}'
+
+
+class API:
+    def __init__(self):
+        self.requests = []
+        self.lose = False
+
+    def __call__(self, request, *, timeout, context=None):
+        self.requests.append(request)
+        if self.lose:
+            raise URLError("synthetic lost response")
+        return io.BytesIO(
+            json.dumps(dict(response=TEXT, prompt_eval_count=11, eval_count=7)).encode()
+        )
+
+
+class CompatibilityDouble:
+    def __init__(self, compatible=True):
+        self.compatible = compatible
+
+    def is_compatible(self, request):
+        assert set(request.required) <= {"complete-text"}
+        return self.compatible
+
+
+def _native_journal(tmp_path, *, calls=3):
+    private = tmp_path / "native"
+    private.mkdir(mode=0o700)
+    return DispatchJournal.create(
+        private / "dispatch.sqlite",
+        task=TASK,
+        max_calls=calls,
+        max_input_bytes=32_768,
+        max_output_bytes=32_768,
+    )
+
+
+def _prepare(provider, journal, *, attempt=1, current=lambda _: True):
+    request = ProviderRequest(PROMPT, max_response_bytes=1024)
+    route = TransportRequest(
+        provider.name,
+        provider.model,
+        "api" if provider.name == "ollama" else "native-cli",
+        "local-fixture",
+        "operator",
+        required=("complete-text",),
+    )
+    policy = NativeTransportPolicy(
+        route, provider.endpoint, frozenset({"complete-text"})
+    )
+    plan = pack_primary(provider, request, require_wire=True)
+    grant = DispatchGrant(
+        journal.identity,
+        TASK,
+        "primary",
+        REQUEST,
+        attempt,
+        policy.resolve(route, adapter=CompatibilityDouble()),
+        primary_intent_digest(provider, request, plan),
+        request.max_response_bytes,
+    )
+    return request, plan, AdaptedDispatch(policy, route, grant, journal, current)
+
+
+def _send(provider, request, plan, adapted=None, *, budget=None):
+    return dispatch_primary(
+        provider,
+        request,
+        ResourceBudgetTracker(budget or ResourceBudget()),
+        plan=plan,
+        adapted=adapted,
+        transport_retry=bool(adapted and adapted.grant.attempt > 1),
+    )
+
+
+def test_api_equivalence_one_use_and_usage(tmp_path):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    with capture_provider_usage() as standalone_usage:
+        standalone = _send(provider, request, plan)
+    original = standalone_usage.snapshot()[0]
+    request, plan, adapted = _prepare(provider, journal)
+    with capture_provider_usage() as adapted_usage:
+        actual = _send(provider, request, plan, adapted)
+    assert actual.text == standalone.text == TEXT
+    assert api.requests[0].data == api.requests[1].data
+    assert b"test@example.invalid" not in api.requests[0].data
+    obs = adapted_usage.snapshot()[0]
+    assert obs.tokens == original.tokens
+    receipt = usage_receipt(
+        obs, task=TASK, request=REQUEST, attempt=1, stage="primary", provider="ollama"
+    )
+    assert journal.observe(adapted.grant) == ("response_received", receipt.to_json())
+    assert receipt.charge is None
+    assert reconcile_dispatch_usage([receipt, receipt]) == (receipt,)
+    request, plan, duplicate = _prepare(provider, journal)
+    with pytest.raises(ReviewInputError, match="consumed"):
+        _send(provider, request, plan, duplicate)
+    assert len(api.requests) == 2
+
+    request, plan, retry = _prepare(provider, journal, attempt=2)
+    with capture_provider_usage() as retry_usage:
+        _send(provider, request, plan, retry)
+    second = usage_receipt(
+        retry_usage.snapshot()[0],
+        task=TASK,
+        request=REQUEST,
+        attempt=2,
+        stage="primary",
+        provider="ollama",
+    )
+    charge = ProviderCharge.from_report("0.0123", "USD")
+    paid_retry = replace(second, charge=charge)
+    unique = reconcile_dispatch_usage([paid_retry, receipt, paid_retry, receipt])
+    assert sum(row.charge.amount for row in unique if row.charge) == charge.amount
+    assert len(api.requests) == 3
+
+
+def test_refusals_precede_dispatch_and_debit(tmp_path):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path, calls=0)
+    request, plan, adapted = _prepare(provider, journal)
+    denied = replace(adapted.request, required=("imaginary-feature",))
+    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+        adapted.policy.resolve(denied)
+    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+        adapted.policy.resolve(adapted.request, adapter=CompatibilityDouble(False))
+    with pytest.raises(ReviewInputError, match="provider_call_limit"):
+        _send(
+            provider,
+            request,
+            plan,
+            adapted,
+            budget=ResourceBudget(max_provider_calls=0),
+        )
+    with pytest.raises(ReviewInputError, match="transport_budget_exhausted"):
+        _send(provider, request, plan, adapted)
+    with pytest.raises(ReviewInputError, match="transport_grant_changed"):
+        _send(
+            provider, request, plan, replace(adapted, grant_is_current=lambda _: False)
+        )
+    other = OllamaProvider(
+        model=provider.model, base_url="http://127.0.0.1:12345/api", opener=api
+    )
+    changed = pack_primary(other, request, require_wire=True)
+    with pytest.raises(ReviewInputError, match="transport_grant_changed"):
+        _send(other, request, changed, adapted)
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert api.requests == []
+
+
+def test_lost_response_holds_until_verified_native_receipt(tmp_path):
+    api = API()
+    api.lose = True
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    with pytest.raises(ProviderError):
+        _send(provider, request, plan, adapted)
+    assert DispatchJournal(journal.path).observe(adapted.grant) == ("pending", None)
+    request, plan, next_attempt = _prepare(provider, journal, attempt=2)
+    with pytest.raises(ReviewInputError, match="transport_outcome_unsettled"):
+        _send(provider, request, plan, next_attempt)
+    assert len(api.requests) == 1
+    receipt = DispatchUsage(
+        TASK,
+        "primary",
+        REQUEST,
+        1,
+        "ollama",
+        "response_received",
+        tokens=normalize_usage(
+            prompt=10, output=8, cached=5, reasoning=2, reasoning_in_completion=True
+        ),
+        token_basis="estimated",
+        estimate=ProviderCharge.from_report("0.02", "USD"),
+        price_version="synthetic-rates-1",
+    )
+    with pytest.raises(ReviewInputError, match="unverified"):
+        journal.reconcile(
+            adapted.grant,
+            receipt,
+            output_bytes=51,
+            verify_native_receipt=lambda *args: False,
+        )
+    for _ in range(2):
+        journal.reconcile(
+            adapted.grant,
+            receipt,
+            output_bytes=51,
+            verify_native_receipt=lambda *args: True,
+        )
+    assert journal.observe(adapted.grant) == ("response_received", receipt.to_json())
+    assert receipt.tokens.cached_prompt_tokens == 5
+    assert receipt.tokens.reasoning_tokens == 2
+    assert receipt.charge is None
+    assert len(api.requests) == 1
+
+
+def test_actual_native_cli_parity_and_launch_refusal(tmp_path, monkeypatch):
+    binding, calls, model, effort = _binding(tmp_path, monkeypatch, "codex")
+    provider = NativeCLIProvider(
+        name="codex",
+        model=model,
+        reasoning_effort=effort,
+        binding=binding,
+        timeout_seconds=25,
+    )
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    original = _send(provider, request, plan)
+    request, plan, adapted = _prepare(provider, journal)
+    assert _send(provider, request, plan, adapted).text == original.text
+    assert calls.read_text().splitlines() == ["launch", "launch"]
+    assert journal.observe(adapted.grant)[0] == "response_received"
+
+    original_popen = native_cli.subprocess.Popen
+
+    def fail_only_completion(args, **kwargs):
+        if args[0] == str(binding.executable) and args[1:] != ("--version",):
+            raise OSError("synthetic launch refusal")
+        return original_popen(args, **kwargs)
+
+    monkeypatch.setattr(native_cli.subprocess, "Popen", fail_only_completion)
+    request, plan, retry = _prepare(provider, journal, attempt=2)
+    with pytest.raises(ProviderError, match="could not start"):
+        _send(provider, request, plan, retry)
+    assert journal.observe(retry.grant)[0] == "not_sent"
+    assert calls.read_text().splitlines() == ["launch", "launch"]

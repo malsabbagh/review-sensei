@@ -25,8 +25,18 @@ from ..models import (
     ProviderTokenUsage,
     _validate_observed_identifier,
 )
-from ..provider_usage import normalize_usage, report_provider_usage
-from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..provider_usage import (
+    mark_provider_response_received,
+    mark_provider_sent,
+    normalize_usage,
+    report_provider_usage,
+)
+from ..request_packing import (
+    EncodedRequest,
+    consume_transport,
+    observes_provider_transport,
+    primary_adapter,
+)
 from ..review_decision_contract import strict_json
 from ..stage_limits import StageLimits
 from ..validation import DEFAULT_REVIEW_LIMITS
@@ -516,6 +526,8 @@ def _execute(
     offset = 0
     group_cleaned = False
     try:
+        if body:
+            mark_provider_sent()
         with selectors.DefaultSelector() as selector:
             os.set_blocking(process.stdout.fileno(), False)
             selector.register(process.stdout, selectors.EVENT_READ)
@@ -893,6 +905,7 @@ class NativeCLIProvider:
             self.name, self.model, self.endpoint, request.prompt.encode("utf-8")
         )
 
+    @observes_provider_transport
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         body, timeout = consume_transport(
@@ -956,6 +969,7 @@ class NativeCLIProvider:
             "muse-cli": _muse_completion,
         }[self.name]
         completion = decode(_events(raw), self._bound_model)
+        mark_provider_response_received()
         if len(completion.text.encode("utf-8")) > request.max_response_bytes:
             report_provider_usage(
                 model=completion.observed_model, tokens=completion.usage

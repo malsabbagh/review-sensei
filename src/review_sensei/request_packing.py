@@ -28,6 +28,7 @@ from .outbound_privacy import (
     require_outbound_clean,
 )
 from .provider_usage import (
+    UsageCapture,
     admit_provider_usage,
     mark_opaque_dispatch,
     new_usage_route,
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
         ReviewDecisionRequest,
         ReviewDecisionResponse,
     )
+    from .transport_intent import AdaptedDispatch
 
 from .request_gateway import (
     DEFAULT_REQUEST_GATEWAY,
@@ -662,6 +664,16 @@ def _primary_payload_digest(
     return sha256(raw).hexdigest()
 
 
+def primary_intent_digest(
+    provider: ReviewProvider, request: ProviderRequest, plan: PlannedRequest
+) -> str:
+    """Return the native identity of an already packed primary request."""
+    if plan.wire is None:
+        raise RequestHeld("request_encoding_unavailable")
+    sanitized, _ = sanitize_primary_request(request)
+    return _primary_payload_digest(sanitized, plan, provider=provider)
+
+
 def _serialize_primary_response(
     response: ProviderResponse,
 ) -> tuple[dict[str, object], int]:
@@ -855,8 +867,19 @@ def dispatch_primary(
     legacy_callback: bool = False,
     structural_retry: bool = False,
     transport_retry: bool = False,
+    adapted: AdaptedDispatch | None = None,
 ) -> ProviderResponse:
     """Meter a completed inline response or conservatively retain unknown usage."""
+    if adapted is not None:
+        if (
+            legacy_callback
+            or plan is None
+            or plan.wire is None
+            or not getattr(provider.complete, "observes_provider_transport", False)
+            or (adapted.grant.attempt > 1) != (structural_retry or transport_retry)
+        ):
+            raise RequestHeld("transport_route_denied")
+        require_wire = True
     window = tracker.input_window(request.max_prompt_bytes)
     try:
         sanitized, _ = sanitize_primary_request(request)
@@ -925,6 +948,22 @@ def dispatch_primary(
                 raise RequestHeld("output_budget")
             if tracker.remaining_seconds() <= 0:
                 raise RequestHeld("deadline_exceeded")
+            if adapted is not None:
+                if (
+                    tracker.response_bytes
+                    + tracker.response_bytes_reserved
+                    + sanitized.max_response_bytes
+                    > tracker.budget.max_output_bytes
+                ):
+                    raise RequestHeld("output_budget")
+                wire = plan.wire
+                assert wire is not None
+                adapted.claim(
+                    wire,
+                    packet_digest=payload_sha,
+                    response_bytes=sanitized.max_response_bytes,
+                    stage=stage_limits.scope,
+                )
             tracker.record_packed_request(
                 plan.source_bytes, plan.input_bytes if plan.wire is not None else None
             )
@@ -940,6 +979,8 @@ def dispatch_primary(
                 else "transport"
                 if transport_retry
                 else "initial",
+                stage=stage_limits.scope if adapted else None,
+                local_capture=UsageCapture() if adapted else None,
             )
             if usage_route is not None:
                 admit_provider_usage(usage_route)
@@ -948,9 +989,17 @@ def dispatch_primary(
                 response = _complete_primary_sanitized(
                     provider, sanitized, plan, tracker.remaining_seconds
                 )
-        except RequestHeld:
-            raise
         except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
+            not_sent = False
+            if adapted is not None and usage_route is not None:
+                observation = usage_route.observation()
+                adapted.record(observation, output_bytes=None)
+                not_sent = observation.state == "not_dispatched"
+            if isinstance(exc, RequestHeld):
+                if not_sent:
+                    with tracker.dispatch_lock:
+                        tracker.response_bytes_reserved -= sanitized.max_response_bytes
+                raise
             # The built-in HTTP adapters turn rejected HTTP status responses into
             # ProviderError without reading or decoding their error body. A network
             # failure, timeout, truncated body or unclassified wire failure does
@@ -964,11 +1013,18 @@ def dispatch_primary(
             callback_no_text = (
                 legacy_callback and plan.wire is None and exc.__cause__ is None
             )
-            if rejected_http or callback_no_text:
+            if rejected_http or callback_no_text or not_sent:
                 with tracker.dispatch_lock:
                     tracker.response_bytes_reserved -= sanitized.max_response_bytes
             raise
         text = getattr(response, "text", None)
+        if adapted is not None and usage_route is not None:
+            actual_bytes = (
+                utf8_size(text, label="provider response")
+                if isinstance(text, str)
+                else None
+            )
+            adapted.record(usage_route.observation(), output_bytes=actual_bytes)
         with tracker.dispatch_lock:
             tracker.response_bytes_reserved -= sanitized.max_response_bytes
             if isinstance(text, str):
@@ -990,7 +1046,7 @@ def dispatch_primary(
         input_bytes=plan.input_bytes,
         policy_version=PRIMARY_WIRE_ADMISSION_POLICY,
         admit_and_send=_admit_and_send,
-        allow_cache=not legacy_callback and not structural_retry,
+        allow_cache=adapted is None and not legacy_callback and not structural_retry,
         validate_cached=lambda payload: _validate_cached_primary_response(
             payload, expected_provider=str(provider_name), request=sanitized
         ),

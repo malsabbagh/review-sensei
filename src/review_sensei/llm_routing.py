@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from hashlib import sha256
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, Literal, Protocol, cast
+from urllib.parse import urlsplit
 
+from .budgets import COMPLETE_TEXT_CONTRACT, ProviderCapabilities
 from .errors import ReviewInputError
 from .llm_capability_data import known_first_party_chat_models
+from .provider_usage import usage_identifier
 from .stage_limits import (
     GENERATION_POLICY,
     LIMIT_FIELDS,
@@ -459,3 +463,127 @@ def parse_invocation_provider_options(value: str) -> Mapping[str, Mapping[str, o
             "llm_route_invalid_config", "--provider-options requires unique-key JSON"
         ) from exc
     return parse_provider_options(parsed)
+
+
+@dataclass(frozen=True)
+class TransportRequest:
+    """Credential-free selection supplied explicitly by the embedding product."""
+
+    provider: str
+    model: str
+    transport: Literal["api", "native-cli"]
+    endpoint_profile: str
+    origin: str
+    options: tuple[tuple[str, str | int | bool], ...] = ()
+    required: tuple[str, ...] = ()
+    schema: str = "review-sensei.transport-request/1"
+
+    def __post_init__(self) -> None:
+        if (
+            self.schema != "review-sensei.transport-request/1"
+            or self.transport not in ("api", "native-cli")
+            or not all(
+                isinstance(value, str) and OPTION_ID.fullmatch(value)
+                for value in (self.provider, self.endpoint_profile, self.origin)
+            )
+            or usage_identifier(self.model) is None
+            or len(self.options) > 16
+            or tuple(sorted(dict(self.options).items())) != self.options
+            or any(
+                not OPTION_ID.fullmatch(key)
+                or type(value) not in (str, int, bool)
+                or isinstance(value, str)
+                and usage_identifier(value) is None
+                for key, value in self.options
+            )
+            or len(self.required) > 16
+            or tuple(sorted(set(self.required))) != self.required
+            or any(not OPTION_ID.fullmatch(value) for value in self.required)
+        ):
+            raise LLMRouteError(
+                "transport_request_invalid", "invalid transport request"
+            )
+
+
+@dataclass(frozen=True)
+class NativeTransportPolicy:
+    """Exact route selected and approved by native, credential-free configuration."""
+
+    selection: TransportRequest
+    endpoint: str = field(repr=False)
+    capabilities: frozenset[str] = frozenset()
+    token_policy: ProviderCapabilities | None = None
+
+    def resolve(
+        self,
+        request: TransportRequest,
+        *,
+        adapter: RouteCompatibility | None = None,
+    ) -> str:
+        """Resolve before constructing a credential-bearing provider."""
+        if (
+            replace(request, required=()) != replace(self.selection, required=())
+            or not set(request.required) <= self.capabilities
+        ):
+            raise LLMRouteError(
+                "transport_route_denied",
+                "route or capability differs from native policy",
+            )
+        parts = urlsplit(self.endpoint)
+        allowed_schemes = (
+            {"http", "https"} if request.transport == "api" else {"native-cli"}
+        )
+        if (
+            parts.scheme not in allowed_schemes
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+            or len(self.endpoint) > 1024
+            or any(ord(char) < 33 or ord(char) > 126 for char in self.endpoint)
+        ):
+            raise LLMRouteError(
+                "transport_route_denied", "unsupported native destination"
+            )
+        if "token-limit" in request.required and (
+            self.token_policy is None or not self.token_policy.qualified
+        ):
+            raise LLMRouteError(
+                "transport_route_denied", "native token limit is unqualified"
+            )
+        if self.token_policy is not None:
+            self.token_policy.require_identity(
+                provider_name=request.provider,
+                model=request.model,
+                endpoint=self.endpoint,
+                completion_contract=COMPLETE_TEXT_CONTRACT,
+            )
+        if adapter is not None:
+            try:
+                compatible = adapter.is_compatible(request) is True
+            except Exception:
+                compatible = False
+            if not compatible:
+                raise LLMRouteError(
+                    "transport_route_denied", "adapter compatibility unavailable"
+                )
+        return sha256(
+            json.dumps(
+                dict(
+                    request=asdict(request),
+                    endpoint=self.endpoint,
+                    capabilities=sorted(self.capabilities),
+                    limits=self.token_policy and asdict(self.token_policy),
+                ),
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode()
+        ).hexdigest()
+
+
+class RouteCompatibility(Protocol):
+    """Optional host-selected adapter checks the public selection only."""
+
+    def is_compatible(self, request: TransportRequest) -> bool: ...
