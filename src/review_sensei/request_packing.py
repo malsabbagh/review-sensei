@@ -464,6 +464,10 @@ class _VerifiedHTTP:
     privacy: _PrivacyRun | None
     attempt: _Attempt | None
 
+    @property
+    def has_dispatch_fence(self) -> bool:
+        return self.attempt is not None and self.attempt.dispatch_fence is not None
+
     def direct_rejection(self, status: int, *, opened: bool) -> bool:
         """Classify direct provider errors independently of durable accounting."""
         if opened:
@@ -710,6 +714,9 @@ def _is_bound_native_adapter(
 
 def _require_adapted_primary_adapter(adapter: object, *, owner: object) -> None:
     from .providers.native_cli import NativeCLIProvider
+    from .providers.ollama import OllamaProvider
+    from .providers.openai_compatible import OpenAICompatibleProvider
+    from .providers.openrouter import OpenRouterProvider
 
     supported = (
         *_primary_http_completions(),
@@ -717,6 +724,16 @@ def _require_adapted_primary_adapter(adapter: object, *, owner: object) -> None:
     )
     if not _is_bound_native_adapter(adapter, supported, owner=owner):
         raise RequestHeld("transport_route_denied")
+    provider = adapter.__self__
+    if (
+        isinstance(provider, (OllamaProvider, OpenAICompatibleProvider))
+        and provider._opener is not urlopen
+    ) or (
+        isinstance(provider, OpenRouterProvider) and provider._test_opener is not None
+    ):
+        raise ReviewInputError(
+            "transport_route_denied", diagnostic="transport_route_denied"
+        )
 
 
 def _require_privacy_http_adapter(

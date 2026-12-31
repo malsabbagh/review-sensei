@@ -630,7 +630,8 @@ class DispatchJournal:
         input_bytes: int,
     ) -> None:
         """Reserve a debit in the journal without authorizing transport."""
-        self._claim(grant, input_bytes=input_bytes)
+        with self._dispatch_guard(grant=grant):
+            self._claim(grant, input_bytes=input_bytes)
 
     def _claim(
         self,
@@ -1160,17 +1161,18 @@ class AdaptedDispatch:
             == _primary_payload_digest(sanitized, plan, provider=provider),
             "transport_route_denied",
         )
-        self._claim(
-            wire,
-            route_digest=route_digest,
-            provider=provider,
-            native_request=sanitized,
-            encode_native=encode_native,
-            packet_digest=packet_digest,
-            response_bytes=response_bytes,
-            stage=stage,
-            remaining_seconds=remaining,
-        )
+        with self.journal._dispatch_guard(grant=self.grant):
+            self._claim(
+                wire,
+                route_digest=route_digest,
+                provider=provider,
+                native_request=sanitized,
+                encode_native=encode_native,
+                packet_digest=packet_digest,
+                response_bytes=response_bytes,
+                stage=stage,
+                remaining_seconds=remaining,
+            )
 
     def _claim(
         self,

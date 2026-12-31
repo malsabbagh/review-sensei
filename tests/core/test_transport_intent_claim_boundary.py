@@ -528,7 +528,7 @@ def test_combined_privacy_refusal_records_no_send_with_individual_grants_current
 ):
     api = API()
     provider = _native_ollama(monkeypatch, api)
-    journal = _native_journal(tmp_path)
+    journal = _native_journal(tmp_path, max_output_bytes=1024)
     tracker = ResourceBudgetTracker(ResourceBudget())
     destination_is_current = Mock(return_value=True)
     dispatch_is_current = Mock(return_value=True)
@@ -570,6 +570,12 @@ def test_combined_privacy_refusal_records_no_send_with_individual_grants_current
     assert tracker.provider_calls == 1
     assert tracker.charged_input_bytes == plan.input_bytes
     assert tracker.response_bytes == tracker.response_bytes_reserved == 0
+
+    reopened = DispatchJournal(journal.path)
+    next_request, next_plan, next_adapted = _prepare(provider, reopened, attempt=2)
+    assert _send(provider, next_request, next_plan, next_adapted).text == TEXT
+    assert reopened.observe(next_adapted.grant)[0] == "response_received"
+    assert len(api.requests) == 1
 
 
 def test_reserve_only_claim_uses_host_preflight_and_local_deadline(
@@ -772,3 +778,75 @@ def test_same_size_changed_original_body_does_not_consume_grant(
 
     assert journal.observe(adapted.grant)[0] == "response_received"
     assert [sent.data for sent in api.requests] == [wire.body]
+
+
+@pytest.mark.parametrize("route", ["ollama", "openai_compatible", "openrouter"])
+def test_adapted_dispatch_rejects_custom_http_openers_before_claim_and_at_send(
+    tmp_path, monkeypatch, route
+):
+    from review_sensei.providers.ollama import OllamaProvider
+    from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+
+    calls = []
+
+    def custom_opener(request, **kwargs):
+        calls.append(request)
+        raise AssertionError("custom opener must not be called")
+
+    def make_provider(*, custom: bool):
+        if route == "ollama":
+            return OllamaProvider(
+                model="synthetic:1",
+                **({"opener": custom_opener} if custom else {}),
+            )
+        if route == "openai_compatible":
+            return OpenAICompatibleProvider(
+                model="synthetic:1",
+                api_key="fixture-key",
+                max_output_tokens=None,
+                **({"opener": custom_opener} if custom else {}),
+            )
+        return OpenRouterProvider(
+            model="anthropic/synthetic",
+            api_key="fixture-key",
+            routing_policy=OpenRouterRoutingPolicy("anthropic"),
+            max_output_tokens=None,
+            **({"_test_opener": custom_opener} if custom else {}),
+        )
+
+    options = (("upstream", "anthropic"),) if route == "openrouter" else ()
+    journal = _native_journal(tmp_path)
+    custom_provider = make_provider(custom=True)
+    request, plan, adapted = _prepare(custom_provider, journal, options=options)
+    tracker = ResourceBudgetTracker(ResourceBudget())
+    with pytest.raises(ReviewInputError, match="^transport_route_denied$"):
+        dispatch_primary(custom_provider, request, tracker, plan=plan, adapted=adapted)
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert tracker.provider_calls == 0
+    assert calls == []
+
+    # Installing a custom opener during final authorization must also fail
+    # before sending and settle the durable claim as not_sent.
+    native_provider = make_provider(custom=False)
+    monkeypatch.setattr(native_provider._safe_opener, "open", custom_opener)
+
+    def swap_opener_during_auth(grant):
+        if journal.observe(grant) == ("pending", None):
+            if route == "openrouter":
+                native_provider._test_opener = custom_opener
+            else:
+                native_provider._opener = custom_opener
+        return True
+
+    request, plan, adapted = _prepare(
+        native_provider,
+        journal,
+        current=swap_opener_during_auth,
+        options=options,
+    )
+    tracker = ResourceBudgetTracker(ResourceBudget())
+    with pytest.raises(RequestHeld, match="transport_route_denied"):
+        dispatch_primary(native_provider, request, tracker, plan=plan, adapted=adapted)
+    assert journal.observe(adapted.grant)[0] == "not_sent"
+    assert tracker.response_bytes_reserved == 0
+    assert calls == []

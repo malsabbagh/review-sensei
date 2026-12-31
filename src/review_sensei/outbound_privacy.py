@@ -122,6 +122,8 @@ class _PrivacyRun:
                 self.check_destination(endpoint)
             if _encode(packet) != before:
                 raise _refused()
+            if _CURRENT.get() is not self or not self.active:
+                raise _refused()
         except Exception:
             raise _refused() from None
 

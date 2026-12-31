@@ -492,10 +492,11 @@ class OpenRouterProvider:
         opened = False
         try:
             timeout = authorize_http_send(outbound)
-            if privacy_run() is not None and (
-                not builtin_opener or self._test_opener is not None
-            ):
-                raise RequestHeld("sanitization_unavailable")
+            if not builtin_opener or self._test_opener is not None:
+                if privacy_run() is not None:
+                    raise RequestHeld("sanitization_unavailable")
+                if outbound.has_dispatch_fence:
+                    raise RequestHeld("transport_route_denied")
             with response_read_deadline(
                 timeout if builtin_opener else None, deadline_limit=outbound.deadline
             ):

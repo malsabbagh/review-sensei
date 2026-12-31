@@ -629,6 +629,33 @@ def test_object_store_withholds_call_support_for_escaped_receiver(stored, mutati
     }
 
 
+def test_returned_receiver_escape_withholds_module_and_keeps_peer():
+    source = (
+        "import client as api\n"
+        "import peer\n"
+        "def get_api(): return api\n"
+        "patch(get_api())\n"
+        "api.run()\n"
+        "api.status()\n"
+        "peer.run()\n"
+    )
+    assert _references(source, {"client.run", "client.status", "peer.run"}) == {
+        ("call", "peer.run"): {7},
+    }
+
+
+def test_member_import_withheld_after_attribute_mutation():
+    source = (
+        "import client as api\n"
+        "api.run = replacement\n"
+        "from client import run\n"
+        "from client import status\n"
+    )
+    assert _references(source, {"client.run", "client.status"}) == {
+        ("import", "client.status"): {4},
+    }
+
+
 def test_wide_unresolved_unpacking_keeps_independent_call_support():
     width = 100
     destinations = ", ".join(f"alias_{i}" for i in range(width))

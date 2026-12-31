@@ -618,6 +618,7 @@ def _record_escapes(
     mutators: set[str],
     accessors: set[str],
     writes: dict[str, set[str]],
+    return_aliases: Set[str] = frozenset(),
 ) -> bool:
     """Treat values passed to unresolved code or stored in objects as escaped."""
     pending: list[ast.AST] = list(stored_values)
@@ -625,9 +626,19 @@ def _record_escapes(
     for call in calls:
         args = call.args
         name = _call_name(call.func, follow_assignment=True)
+        first_arg = (
+            _call_name(
+                args[0],
+                follow_assignment=True,
+                follow_local_returns=bool(return_aliases),
+            )
+            if args
+            else ""
+        )
+        first_root = first_arg.partition(".")[0]
         if (
-            args
-            and _call_name(args[0], follow_assignment=True)
+            first_arg
+            and (not first_root.endswith("()") or first_root in return_aliases)
             and (
                 (name in mutators and len(args) >= 2)
                 or (name in accessors and len(args) == 1 and not call.keywords)
@@ -643,16 +654,27 @@ def _record_escapes(
         if remaining < 0:
             return False
         if isinstance(node, ast.Call):
+            if (
+                return_aliases
+                and (returned := _call_name(node, follow_local_returns=True))
+                and returned in return_aliases
+            ):
+                writes[returned].add("")
             # Its arguments are checked separately. Do not equate a
             # function or receiver with the result of calling it.
             continue
         if isinstance(node, (ast.Name, ast.Attribute)) and (
-            path := _call_name(node, follow_assignment=True)
+            path := _call_name(
+                node,
+                follow_assignment=True,
+                follow_local_returns=bool(return_aliases),
+            )
         ):
             name, dot, suffix = path.partition(".")
-            writes[name].add(dot + suffix)
-        else:
-            pending.extend(ast.iter_child_nodes(node))
+            if not name.endswith("()") or name in return_aliases:
+                writes[name].add(dot + suffix)
+                continue
+        pending.extend(ast.iter_child_nodes(node))
     return True
 
 
@@ -689,8 +711,9 @@ def _eager_calls(node: ast.AST) -> Iterator[tuple[tuple[int, int], str]]:
                 yield position, decorator.id
 
 
-def _record_return_aliases(body: list[ast.stmt], aliases: _AliasEdges) -> None:
+def _record_return_aliases(body: list[ast.stmt], aliases: _AliasEdges) -> set[str]:
     """Link a local helper's possible returned names to its result."""
+    recorded: set[str] = set()
     for function, module_scope in _eager_nodes(body, eager_annotations=False):
         if not module_scope or not isinstance(function, ast.FunctionDef):
             continue
@@ -703,6 +726,8 @@ def _record_return_aliases(body: list[ast.stmt], aliases: _AliasEdges) -> None:
             ):
                 name, dot, suffix = path.partition(".")
                 aliases.setdefault(name, set()).add((result, dot + suffix))
+                recorded.add(result)
+    return recorded
 
 
 def _from_module(node: ast.ImportFrom, source_package: tuple[str, ...]) -> str:
@@ -857,6 +882,7 @@ def _references(
     # Bindings are keyed by their full local spelling and carry the import kind.
     imports: dict[str, dict[tuple[str, bool], tuple[int, int]]] = defaultdict(dict)
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
+    member_imports: list[tuple[str, int]] = []
     supported_imports: set[int] = set()
     shadowed: set[str] = set()
     for statement in tree.body:
@@ -893,7 +919,7 @@ def _references(
                 elif target in targets:
                     loaded = interface_loads.get(target)
                     if loaded is None or end < loaded:
-                        lines["import", target].add(statement.lineno)
+                        member_imports.append((target, statement.lineno))
 
     # Unaliased dotted imports bind their first component. Resolve ambiguity
     # at that root before comparing the call's more specific spelling.
@@ -986,8 +1012,19 @@ def _references(
                 elif module := _from_module(node, source_package):
                     import_roots[local].add(f"{module}.{alias.name}")
 
-    if wildcard:
+    def _with_member_imports(
+        mutated: Set[str] = frozenset(),
+    ) -> dict[tuple[str, str], set[int]]:
+        for target, lineno in member_imports:
+            prefix = target
+            while prefix and prefix not in mutated:
+                prefix = prefix.rpartition(".")[0]
+            if not prefix:
+                lines["import", target].add(lineno)
         return dict(lines)
+
+    if wildcard:
+        return _with_member_imports()
     assignment_sites: set[ast.Name] = set()
     stored_values: set[ast.expr] = set()
     has_object_store = any(
@@ -1001,14 +1038,15 @@ def _references(
         else {}
     )
     if aliases is None:
-        return dict(lines)
+        return _with_member_imports()
+    return_aliases: set[str] | None = None
     if calls_with_arguments or stored_values or helper_uses:
         untrusted_bindings.update(node.id for node in name_writes - assignment_sites)
         helpers = _mutation_helpers(
             builtin_helpers, builtin_modules, aliases, untrusted_bindings, writes
         )
         if helpers is None:
-            return dict(lines)
+            return _with_member_imports()
         mutators = helpers["setattr"] | helpers["delattr"]
         for use in helper_uses:
             if path := _written_attribute(
@@ -1026,15 +1064,21 @@ def _references(
                 if isinstance(receiver, ast.Subscript):
                     # Any value reachable through the container may be mutated.
                     stored_values.add(receiver.value)
+        return_aliases = _record_return_aliases(tree.body, aliases)
         if not _record_escapes(
-            calls_with_arguments, stored_values, mutators, helpers["vars"], writes
+            calls_with_arguments,
+            stored_values,
+            mutators,
+            helpers["vars"],
+            writes,
+            return_aliases,
         ):
-            return dict(lines)
-    if writes:
+            return _with_member_imports()
+    if writes and return_aliases is None:
         _record_return_aliases(tree.body, aliases)
     mutated_attributes = _mutated_import_paths(aliases, import_roots, writes, targets)
     if mutated_attributes is None:
-        return dict(lines)
+        return _with_member_imports()
     deferred = _deferred_function_nodes(nodes) if interface_loads else set()
     for node in nodes:
         if isinstance(node, ast.Call):
@@ -1084,7 +1128,7 @@ def _references(
                     prefix = prefix.rpartition(".")[0]
                 if not prefix:
                     lines["call", target].add(node.lineno)
-    return dict(lines)
+    return _with_member_imports(mutated_attributes)
 
 
 def _unique_module_targets(

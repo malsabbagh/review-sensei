@@ -91,7 +91,7 @@ def _native_ollama(monkeypatch, opener, **options):
     return provider
 
 
-def _native_journal(tmp_path, *, calls=3):
+def _native_journal(tmp_path, *, calls=3, max_output_bytes=32_768):
     private = tmp_path / "native"
     private.mkdir(mode=0o700)
     return DispatchJournal.create(
@@ -99,7 +99,7 @@ def _native_journal(tmp_path, *, calls=3):
         task=TASK,
         max_calls=calls,
         max_input_bytes=32_768,
-        max_output_bytes=32_768,
+        max_output_bytes=max_output_bytes,
     )
 
 
@@ -607,7 +607,7 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
 
 
 @requires_posix_journal
-@pytest.mark.parametrize("pause_at", ["authorization", "opener", "body"])
+@pytest.mark.parametrize("pause_at", ["authorization", "opener", "body", "settlement"])
 def test_live_sender_excludes_direct_settlement_and_recovery(
     tmp_path, monkeypatch, pause_at
 ):
@@ -618,6 +618,15 @@ def test_live_sender_excludes_direct_settlement_and_recovery(
     def wait_for_recovery():
         entered.set()
         assert release.wait(15)
+
+    if pause_at == "settlement":
+        original_settle = journal._settle
+
+        def pause_before_settle(*args, **kwargs):
+            wait_for_recovery()
+            return original_settle(*args, **kwargs)
+
+        monkeypatch.setattr(journal, "_settle", pause_before_settle)
 
     class PausedBody(io.BytesIO):
         def read(self, size=-1, /):
@@ -987,3 +996,64 @@ def test_native_cli_invalid_output_holds_dispatch(
         _send(provider, request, plan, retry)
     assert reopened.observe(retry.grant) == ("unclaimed", None)
     assert calls.read_text().splitlines() == ["launch"]
+
+
+@requires_posix_journal
+@pytest.mark.parametrize("mode", ["journal", "adapted"])
+def test_standalone_claim_is_excluded_while_recovery_verifier_runs(
+    tmp_path, monkeypatch, mode
+):
+    journal = _native_journal(tmp_path)
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    request, plan, adapted = _prepare(provider, journal)
+    grant = adapted.grant
+    entered, release = Event(), Event()
+    receipt = DispatchUsage(
+        grant.task,
+        grant.stage,
+        grant.request,
+        grant.attempt,
+        "ollama",
+        "not_sent",
+        grant_binding=grant.binding,
+    )
+
+    def verify(*args):
+        entered.set()
+        assert release.wait(10)
+        return False
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        recovery = executor.submit(
+            journal.reconcile,
+            grant,
+            receipt,
+            output_bytes=0,
+            verify_native_receipt=verify,
+        )
+        try:
+            assert entered.wait(5)
+            contender = DispatchJournal(journal.path)
+            if mode == "journal":
+                with pytest.raises(ReviewInputError, match="^transport_sender_active$"):
+                    contender.claim(grant, input_bytes=len(plan.wire.body))
+            else:
+                contending_adapted = replace(adapted, journal=contender)
+                with pytest.raises(ReviewInputError, match="^transport_sender_active$"):
+                    contending_adapted.claim(
+                        plan.wire,
+                        provider=provider,
+                        native_request=request,
+                        packet_digest=primary_intent_digest(provider, request, plan),
+                        response_bytes=request.max_response_bytes,
+                        stage=grant.stage,
+                        remaining_seconds=lambda: 5.0,
+                    )
+            assert contender.observe(grant) == ("unclaimed", None)
+        finally:
+            release.set()
+        with pytest.raises(ReviewInputError, match="^transport_receipt_unverified$"):
+            recovery.result(timeout=5)
+    assert DispatchJournal(journal.path).observe(grant) == ("unclaimed", None)
+    assert api.requests == []

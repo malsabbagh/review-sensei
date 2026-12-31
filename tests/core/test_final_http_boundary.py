@@ -595,3 +595,21 @@ def test_accounted_response_is_withheld_if_settlement_exhausts_deadline(
     assert (
         DispatchJournal(journal.path).observe(adapted.grant)[0] == "response_received"
     )
+
+
+def test_privacy_check_rejects_scope_closed_during_verifier():
+    from review_sensei.outbound_privacy import privacy_run, require_outbound_clean
+
+    active_run = None
+
+    def close_during_verify(packet):
+        assert active_run is not None
+        active_run.active = False
+
+    with PrivacyDouble(verify=close_during_verify).scope("http://127.0.0.1:11434"):
+        active_run = privacy_run()
+        assert active_run is not None
+        with pytest.raises(
+            OutboundPrivacyRefused, match="outbound privacy verification refused"
+        ):
+            require_outbound_clean({"ok": True}, surface="report")
