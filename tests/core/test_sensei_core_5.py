@@ -14,14 +14,19 @@ from review_sensei.core_snapshot import MAX_ARTIFACT_BYTES
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.llm_routing import LLMRouteError
 from review_sensei.provider_usage import DispatchUsage
-from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.transport_intent import DispatchJournal
 from review_sensei.workspace_checkpoint import local_session
 from review_sensei.workspace_checkpoint.local_session import (
     prepare_native_evidence_binding,
 )
 from review_sensei.workspace_checkpoint.timeline import inspect_native_dispatch
-from tests.core.test_sensei_core_4 import API, _native_journal, _prepare, _send
+from tests.core.test_sensei_core_4 import (
+    API,
+    _native_journal,
+    _native_ollama,
+    _prepare,
+    _send,
+)
 from tests.support.synthetic_knowledge import commit, encode, fact, init, projection
 
 pytestmark = pytest.mark.skipif(
@@ -31,7 +36,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.fixture
-def checkpoint(tmp_path):
+def checkpoint(tmp_path, monkeypatch):
     app = init(tmp_path / "app")
     pin = commit(app, {"app/worker.py": "def job(): return 1\n"})
     manifest, grant = projection(
@@ -41,7 +46,7 @@ def checkpoint(tmp_path):
     )
     selection = b'{"selection":"only-the-original-commit"}'
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     inputs = dict(
@@ -387,9 +392,11 @@ def test_terminal_debits_are_bound_before_inspection_and_new_admission(
     assert len(api.requests) == 1
 
 
-def test_noncheckpointed_debit_damage_also_blocks_later_accounting(tmp_path):
+def test_noncheckpointed_debit_damage_also_blocks_later_accounting(
+    tmp_path, monkeypatch
+):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     _send(provider, request, plan, adapted)
@@ -417,10 +424,10 @@ def test_noncheckpointed_debit_damage_also_blocks_later_accounting(tmp_path):
     ],
 )
 def test_existing_grant_holds_when_original_journal_settings_change(
-    tmp_path, statement, changed
+    tmp_path, monkeypatch, statement, changed
 ):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path, calls=0)
     request, plan, adapted = _prepare(provider, journal)
     assert journal.observe(adapted.grant) == ("unclaimed", None)
@@ -442,10 +449,12 @@ def test_existing_grant_holds_when_original_journal_settings_change(
 
 
 @pytest.mark.parametrize("state", ["pending", "response_received"])
-def test_missing_uncheckpointed_claim_never_reopens_dispatch_budget(tmp_path, state):
+def test_missing_uncheckpointed_claim_never_reopens_dispatch_budget(
+    tmp_path, monkeypatch, state
+):
     api = API()
     api.lose = state == "pending"
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     grant = adapted.grant
@@ -514,9 +523,9 @@ def test_claim_inventory_and_checkpoint_marker_roll_back_together(
     assert len(api.requests) == 1
 
 
-def test_journal_without_inventory_cannot_recover_an_old_grant(tmp_path):
+def test_journal_without_inventory_cannot_recover_an_old_grant(tmp_path, monkeypatch):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     with closing(sqlite3.connect(journal.path)) as db, db:
@@ -540,9 +549,11 @@ def _approve_options(adapted, options, *, checker=None):
     )
 
 
-def test_checker_cannot_approve_options_different_from_final_http_wire(tmp_path):
+def test_checker_cannot_approve_options_different_from_final_http_wire(
+    tmp_path, monkeypatch
+):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", max_output_tokens=128, opener=api)
+    provider = _native_ollama(monkeypatch, api, max_output_tokens=128)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
 
@@ -583,9 +594,11 @@ def test_checker_cannot_approve_options_different_from_final_http_wire(tmp_path)
     assert journal.observe(exact.grant)[0] == "response_received"
 
 
-def test_adapter_option_changed_after_packing_cannot_consume_grant(tmp_path):
+def test_adapter_option_changed_after_packing_cannot_consume_grant(
+    tmp_path, monkeypatch
+):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", max_output_tokens=128, opener=api)
+    provider = _native_ollama(monkeypatch, api, max_output_tokens=128)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     exact = _approve_options(adapted, (("max_output_tokens", 128),))

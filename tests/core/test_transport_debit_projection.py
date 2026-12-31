@@ -7,11 +7,11 @@ from dataclasses import replace
 import pytest
 
 from review_sensei.errors import ReviewInputError
-from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.workspace_checkpoint.contract import NativeEvidenceBinding
 from tests.core.test_sensei_core_4 import (
     API,
     _native_journal,
+    _native_ollama,
     _prepare,
     _send,
     requires_posix_journal,
@@ -53,7 +53,7 @@ def test_receipt_projection_preserves_null_and_refuses_damaged_debits(
     tmp_path, monkeypatch, settled, damaged_receipt
 ):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     _, _, followup = _prepare(provider, journal, attempt=2)
@@ -90,7 +90,7 @@ def test_receipt_projection_preserves_null_and_refuses_damaged_debits(
 def test_sql_bounds_checkpoint_commitments_on_direct_and_joined_reads(
     tmp_path, monkeypatch, claimed, damaged_commitments
 ):
-    provider = OllamaProvider(model="synthetic:1", opener=API())
+    provider = _native_ollama(monkeypatch, API())
     journal = _native_journal(tmp_path)
     _, _, adapted = _prepare(provider, journal)
     evidence = NativeEvidenceBinding(
