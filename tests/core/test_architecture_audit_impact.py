@@ -587,6 +587,34 @@ def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mut
 
 
 @pytest.mark.parametrize(
+    ("bindings", "call"),
+    [
+        ("from custom import setattr", "setattr(api, 'other', replacement)"),
+        ("setattr = custom", "setattr(api, 'other', replacement)"),
+        ("change = setattr\nchange = custom", "change(api, 'other', replacement)"),
+        (
+            "import builtins as tools\ntools = custom",
+            "tools.setattr(api, 'other', replacement)",
+        ),
+        (
+            "import builtins as tools\ntools.setattr = custom",
+            "tools.setattr(api, 'other', replacement)",
+        ),
+        ("from custom import vars", "vars(api)['other'] = replacement"),
+    ],
+)
+def test_rebound_mutation_helpers_are_receiver_escapes(bindings, call):
+    source = (
+        f"import client as api\nimport peer\n{bindings}\n{call}\n"
+        "api.run()\npeer.run()\n"
+    )
+    assert _references(source, {"client", "client.run", "peer.run"}) == {
+        ("import", "client"): {1},
+        ("call", "peer.run"): {len(source.splitlines())},
+    }
+
+
+@pytest.mark.parametrize(
     "mutation",
     [
         "api.__dict__.update(run=replacement)",
@@ -797,6 +825,65 @@ def test_package_export_shadows_changed_submodule_for_member_import(tmp_path):
     assert result["changed"] == result["required"] == [{"repo": "app", "path": module}]
     assert result["supplemental"] == [{"repo": "peer", "path": direct}]
     assert result["uncorroborated_leads"] == 2
+
+
+def test_parent_package_import_does_not_corroborate_changed_submodule(tmp_path):
+    app, peer = [init(tmp_path / repo) for repo in ("app", "peer")]
+    module, package = "pkg/sub.py", "pkg/__init__.py"
+    base = commit(
+        app,
+        {
+            package: "class Local:\n    def run(self): return 'package export'\nsub = Local()\n",
+            module: "def run(): return 1\n",
+        },
+    )
+    head = commit(app, {module: "def run(): return 2\n"})
+    parent, direct, member = (
+        "bridge/parent.py",
+        "bridge/direct.py",
+        "bridge/member.py",
+    )
+    peer_head = commit(
+        peer,
+        {
+            parent: "import pkg\npkg.sub.run()\n",
+            direct: "import pkg\nimport pkg.sub\npkg.sub.run()\n",
+            member: "from pkg.sub import run\nrun()\n",
+        },
+    )
+    request = {
+        "baseline": {},
+        "repo_id": "app",
+        "snapshot": [{**pin, "repo_id": pin["id"]} for pin in (head, peer_head)],
+    }
+    roots = {"app": app, "peer": peer}
+    native = impact.native_impact(
+        request, roots, impact.inventory(request, roots), base["commit"], base["tree"]
+    )
+    assert native.diff == native.required == {("app", module)}
+    target = "pkg.sub.run"
+    assert native.targets[target] == {("app", module)}
+    facts = [
+        fact(peer, path, "call", "run", target=target, start=line, end=line)
+        for path, line in ((parent, 2), (direct, 3), (member, 2))
+    ]
+    snapshot, grant = projection(
+        [head, peer_head],
+        facts,
+        {"app": [module], "peer": sorted((parent, direct, member))},
+        policy_digest=digest(request["baseline"]),
+    )
+
+    result = impact.audit_impact(request, native, encode(snapshot), grant, roots)
+
+    assert result["status"] == "verified"
+    assert result["coverage"] == "native_inventory"
+    assert result["changed"] == result["required"] == [{"repo": "app", "path": module}]
+    assert result["supplemental"] == [
+        {"repo": "peer", "path": direct},
+        {"repo": "peer", "path": member},
+    ]
+    assert result["uncorroborated_leads"] == 1
 
 
 def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_path):

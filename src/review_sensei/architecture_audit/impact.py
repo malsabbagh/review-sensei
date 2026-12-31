@@ -7,7 +7,7 @@ import hashlib
 import re
 import warnings
 from collections import Counter, defaultdict
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -264,7 +264,9 @@ def _alias_reference(node: ast.expr, *, opaque: bool = False) -> str:
     return receiver if opaque else ""
 
 
-def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
+def _assignment_aliases(
+    nodes: list[ast.AST], assignment_sites: set[ast.Name]
+) -> _AliasEdges | None:
     aliases: _AliasEdges = defaultdict(set)
     opaque_values: set[ast.expr] = set()
     qualified_values: dict[ast.expr, str] = {}
@@ -349,9 +351,12 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
                     if remaining < 0:
                         return None
                     if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                        assignment_sites.add(item)
                         aliases[value].add((item.id, ""))
                         opaque_values.add(value)
             elif isinstance(destination, (str, ast.Name)):
+                if isinstance(destination, ast.Name):
+                    assignment_sites.add(destination)
                 binding = (
                     destination if isinstance(destination, str) else destination.id
                 )
@@ -412,24 +417,24 @@ def _opaque_mutation_sources(
 
 
 def _mutation_helpers(
-    direct: dict[str, set[str]], modules: set[str], aliases: _AliasEdges
+    direct: dict[str, set[str]],
+    modules: set[str],
+    aliases: _AliasEdges,
+    untrusted: set[str],
+    writes: dict[str, set[str]],
 ) -> dict[str, set[str]] | None:
-    """Follow possible aliases of built-in mutation functions and their module."""
-    helpers = {builtin: set(names) for builtin, names in direct.items()}
+    """Resolve builtin aliases only when every observed binding supports them."""
+    origins: dict[_AliasNode, set[str | None]] = defaultdict(set)
     seen: set[tuple[_AliasNode, str | None]] = {
         (name, builtin) for builtin, names in direct.items() for name in names
     }
     seen.update((name, None) for name in modules)
     pending = list(seen)
+    recognized_edges: set[tuple[_AliasNode, _AliasNode, str]] = set()
     remaining = MAX_LEAD_AST_NODES
     while pending:
         node, builtin = pending.pop()
-        if isinstance(node, str):
-            if builtin is None:
-                for member, names in helpers.items():
-                    names.add(f"{node}.{member}")
-            else:
-                helpers[builtin].add(node)
+        origins[node].add(builtin)
         destinations = aliases.get(node, set())
         remaining -= len(destinations)
         if remaining < 0:
@@ -438,12 +443,57 @@ def _mutation_helpers(
             operation = builtin
             if suffix:
                 operation = suffix[1:]
-                if builtin is not None or operation not in helpers:
+                if builtin is not None or operation not in direct:
                     continue
+            # The opaque graph can carry possible values out of arbitrary
+            # expressions. Only simple names and singleton literals can
+            # preserve a known builtin through an indirect assignment.
+            if not isinstance(name, (str, ast.Name)) and not (
+                isinstance(name, (ast.List, ast.Tuple)) and len(name.elts) == 1
+            ):
+                continue
+            recognized_edges.add((node, name, suffix))
             binding = name, operation
             if binding not in seen:
                 seen.add(binding)
                 pending.append(binding)
+
+    uncertain: set[_AliasNode] = set(untrusted)
+    uncertain.update(
+        node for node, operations in origins.items() if len(operations) > 1
+    )
+    uncertain.update(
+        name
+        for node, destinations in aliases.items()
+        for name, suffix in destinations
+        if (node, name, suffix) not in recognized_edges
+    )
+    worklist = list(uncertain)
+    while worklist:
+        for name, _ in aliases.get(worklist.pop(), ()):
+            if name not in uncertain:
+                uncertain.add(name)
+                worklist.append(name)
+
+    module_aliases = {
+        name
+        for name, operations in origins.items()
+        if isinstance(name, str) and operations == {None} and name not in uncertain
+    }
+    helpers: dict[str, set[str]] = {builtin: set() for builtin in direct}
+    for builtin, names in helpers.items():
+        if any(
+            writes.get(name, set()) & {"", "." + builtin} for name in module_aliases
+        ):
+            continue
+        names.update(f"{name}.{builtin}" for name in module_aliases)
+        names.update(
+            name
+            for name, operations in origins.items()
+            if isinstance(name, str)
+            and operations == {builtin}
+            and name not in uncertain
+        )
     return helpers
 
 
@@ -505,14 +555,25 @@ def _mutated_import_paths(
 
 
 def _record_argument_escapes(
-    calls: list[ast.Call], modeled_receivers: set[str], writes: dict[str, set[str]]
+    calls: list[ast.Call],
+    mutators: set[str],
+    accessors: set[str],
+    writes: dict[str, set[str]],
 ) -> bool:
     """Treat imported values passed to unresolved code as possibly mutated."""
     remaining = MAX_LEAD_AST_NODES
     for call in calls:
         args = call.args
-        if _call_name(call.func, follow_assignment=True) in modeled_receivers:
-            # The first argument already has the specific mutation check.
+        name = _call_name(call.func, follow_assignment=True)
+        if (
+            args
+            and _call_name(args[0], follow_assignment=True)
+            and (
+                (name in mutators and len(args) >= 2)
+                or (name in accessors and len(args) == 1 and not call.keywords)
+            )
+        ):
+            # The known builtin and receiver have a specific mutation check.
             args = args[1:]
         pending: list[ast.AST] = [*args, *(keyword.value for keyword in call.keywords)]
         while pending:
@@ -539,7 +600,7 @@ def _references(
     targets: set[str],
     *,
     ambiguous_members: Set[str] = frozenset(),
-    interface_targets: Set[str] = frozenset(),
+    target_modules: Mapping[str, str] | None = None,
 ) -> dict[tuple[str, str], set[int]]:
     """Recognize only simple absolute imports and calls on unambiguous imports."""
     with warnings.catch_warnings():
@@ -548,6 +609,10 @@ def _references(
     nodes = list(islice(ast.walk(tree), MAX_LEAD_AST_NODES + 1))
     if len(nodes) > MAX_LEAD_AST_NODES:
         return {}
+    target_modules = target_modules or {}
+    interface_targets = {
+        target for target, module in target_modules.items() if target != module
+    }
     # Bindings are keyed by their full local spelling and carry the import kind.
     imports: dict[str, dict[tuple[str, bool], tuple[int, int]]] = defaultdict(dict)
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -592,26 +657,34 @@ def _references(
     import_roots: dict[str, set[str]] = defaultdict(set)
     builtin_helpers = {name: {name} for name in ("setattr", "delattr", "vars")}
     builtin_modules = set()
+    untrusted_bindings = set()
     for local, bindings in imports.items():
         root = local.partition(".")[0]
-        for target, _ in bindings:
+        for target, module_import in bindings:
             import_roots[root].add(target if local == root else root)
-            if target == "builtins":
+            if module_import and target == "builtins":
                 builtin_modules.add(local)
             else:
                 module, _, member = target.rpartition(".")
-                if module == "builtins" and member in builtin_helpers:
+                if (
+                    not module_import
+                    and module == "builtins"
+                    and member in builtin_helpers
+                ):
                     builtin_helpers[member].add(local)
+                else:
+                    untrusted_bindings.add(root)
     shadowed.update(name for name, roots in import_roots.items() if len(roots) > 1)
     writes: dict[str, set[str]] = defaultdict(set)
     indexed_values = {node.value for node in nodes if isinstance(node, ast.Subscript)}
     calls_with_arguments = []
-    declared_names = set()
+    name_writes = set()
     helper_uses: list[ast.Call | ast.Subscript] = []
     wildcard = False
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             shadowed.add(node.id)
+            name_writes.add(node)
         elif isinstance(node, ast.Call):
             if node.args or node.keywords:
                 calls_with_arguments.append(node)
@@ -633,16 +706,19 @@ def _references(
             name, dot, suffix = path.partition(".")
             writes[name].add(dot + suffix)
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            declared_names.add(node.name)
+            untrusted_bindings.add(node.name)
             shadowed.add(node.name)
         elif isinstance(node, ast.arg):
+            untrusted_bindings.add(node.arg)
             shadowed.add(node.arg)
         elif (
             isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar))
             and node.name
         ):
+            untrusted_bindings.add(node.name)
             shadowed.add(node.name)
         elif isinstance(node, ast.MatchMapping) and node.rest:
+            untrusted_bindings.add(node.rest)
             shadowed.add(node.rest)
         elif isinstance(node, ast.ImportFrom) and any(
             a.name == "*" for a in node.names
@@ -652,17 +728,27 @@ def _references(
             isinstance(node, (ast.Import, ast.ImportFrom))
             and id(node) not in supported_imports
         ):
-            shadowed.update(
+            names = {
                 alias.asname or alias.name.partition(".")[0] for alias in node.names
-            )
+            }
+            untrusted_bindings.update(names)
+            shadowed.update(names)
 
     if wildcard:
         return dict(lines)
-    aliases = _assignment_aliases(nodes) if writes or calls_with_arguments else {}
+    assignment_sites: set[ast.Name] = set()
+    aliases = (
+        _assignment_aliases(nodes, assignment_sites)
+        if writes or calls_with_arguments
+        else {}
+    )
     if aliases is None:
         return dict(lines)
     if calls_with_arguments:
-        helpers = _mutation_helpers(builtin_helpers, builtin_modules, aliases)
+        untrusted_bindings.update(node.id for node in name_writes - assignment_sites)
+        helpers = _mutation_helpers(
+            builtin_helpers, builtin_modules, aliases, untrusted_bindings, writes
+        )
         if helpers is None:
             return dict(lines)
         mutators = helpers["setattr"] | helpers["delattr"]
@@ -676,7 +762,7 @@ def _references(
                 name, dot, suffix = path.partition(".")
                 writes[name].add(dot + suffix)
         if not _record_argument_escapes(
-            calls_with_arguments, (mutators | helpers["vars"]) - declared_names, writes
+            calls_with_arguments, mutators, helpers["vars"], writes
         ):
             return dict(lines)
     mutated_attributes = _mutated_import_paths(aliases, import_roots, writes, targets)
@@ -697,12 +783,21 @@ def _references(
                 suffix = qualified[len(local) :]
                 for (target, module_import), end in imports.get(local, {}).items():
                     if end <= position:
+                        qualified_target = target + suffix
+                        owner = target_modules.get(qualified_target)
+                        if (
+                            owner is not None
+                            and target != owner
+                            and not target.startswith(owner + ".")
+                        ):
+                            # Importing a parent package does not bind its submodule.
+                            continue
                         # A direct module binding cannot prove a call to a
                         # package interface with the same dotted spelling.
                         module_collision = (
                             module_import and not suffix and target in interface_targets
                         )
-                        matches.add((target + suffix, module_collision))
+                        matches.add((qualified_target, module_collision))
                 local = local.rpartition(".")[0]
             if len(matches) == 1:
                 target, module_collision = matches.pop()
@@ -822,9 +917,6 @@ def _verified_leads(
         pins,
         roots,
     )
-    interface_targets = {
-        target for target, module in resolved.items() if target != module
-    }
     for fact in python_facts:
         if fact["target"] in resolved:
             candidates[fact["repo"]][fact["blob"]].append(fact)
@@ -849,7 +941,7 @@ def _verified_leads(
                     blob.decode(),
                     {fact["target"] for fact in facts},
                     ambiguous_members=ambiguous_members,
-                    interface_targets=interface_targets,
+                    target_modules=resolved,
                 )
             except (ValueError, SyntaxError, RecursionError, MemoryError):
                 continue
