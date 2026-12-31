@@ -101,10 +101,16 @@ def test_adapted_http_uses_only_time_left_after_send_authorization(
 
 @pytest.mark.parametrize("version_probe", ["synthetic", "subprocess"])
 @pytest.mark.parametrize(
-    "authorization_seconds,expected_timeout", [(60, None), (6, 19)]
+    "budget_seconds,authorization_seconds,expected_timeout",
+    [(120, 60, None), (120, 6, 19), (10, 10, None), (10, 6, 4)],
 )
 def test_adapted_native_cli_uses_only_time_left_after_send_authorization(
-    tmp_path, monkeypatch, version_probe, authorization_seconds, expected_timeout
+    tmp_path,
+    monkeypatch,
+    version_probe,
+    budget_seconds,
+    authorization_seconds,
+    expected_timeout,
 ):
     binding, launches, model, effort = _binding(tmp_path, monkeypatch, "codex")
     probes = launches.with_suffix(".probes")
@@ -166,7 +172,9 @@ def test_adapted_native_cli_uses_only_time_left_after_send_authorization(
     monkeypatch.setattr(native_cli, "_wait_leader_unreaped", wait_for_fixture)
     monkeypatch.setattr(native_cli.subprocess, "Popen", watch_model_launch)
     monkeypatch.setattr(native_cli.selectors, "DefaultSelector", ObservedSelector)
-    tracker = ResourceBudgetTracker(ResourceBudget.create(), monotonic=clock)
+    tracker = ResourceBudgetTracker(
+        ResourceBudget.create(timeout_ms=budget_seconds * 1000), monotonic=clock
+    )
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal, current=current)
     with capture_provider_usage() as usage:
