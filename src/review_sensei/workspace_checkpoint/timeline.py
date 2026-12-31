@@ -776,7 +776,12 @@ def inspect_native_dispatch(
     grant: DispatchGrant,
     current_evidence: NativeEvidenceBinding,
 ) -> dict[str, str]:
-    """Redacted read-only lookup. No write, provider, review or selection is available."""
+    """Project a redacted, read-only status from freshly verified commitments.
+
+    Rebuild ``current_evidence`` from the pinned inputs with
+    ``prepare_native_evidence_binding`` for each inspection. This helper
+    compares the resulting binding with the grant before reading the journal.
+    """
     _require(
         grant.checkpoint == current_evidence.digest
         and grant.packet_digest == current_evidence.request_digest,

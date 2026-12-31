@@ -289,16 +289,44 @@ def test_derived_inputs_can_be_restored_but_native_journal_cannot_be_substituted
     tmp_path,
     capsys,
     checkpoint,
+    monkeypatch,
 ):
     api, provider, request, plan, adapted, inputs, evidence = checkpoint
     adapted.journal.bind_checkpoint(adapted.grant, evidence)
     _send(provider, request, plan, adapted)
     args = _inspect_args(tmp_path, adapted, inputs)
-    snapshot = tmp_path / "snapshot"
-    snapshot.unlink()
-    assert main(args) == 2
-    assert json.loads(capsys.readouterr().out)["state"] == "unverified"
-    snapshot.write_bytes(inputs["snapshot"])
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "response_received"
+
+    def unexpected_journal_read(*_args, **_kwargs):
+        raise AssertionError("Unverified checkpoint inputs reached the journal.")
+
+    with monkeypatch.context() as guard:
+        guard.setattr(DispatchJournal, "_connect", unexpected_journal_read)
+        for name, replacement in (
+            ("snapshot", None),
+            ("selection", None),
+            ("selection", b'{"selection":"changed-after-inspection"}'),
+        ):
+            path = tmp_path / name
+            original = path.read_bytes()
+            current_args = list(args)
+            if replacement is None:
+                path.unlink()
+            else:
+                path.write_bytes(replacement)
+                digest_index = current_args.index("--selection-digest") + 1
+                current_args[digest_index] = hashlib.sha256(replacement).hexdigest()
+
+            assert main(current_args) == 2
+            assert json.loads(capsys.readouterr().out) == {
+                "schema": "review-sensei.private-dispatch-status/1",
+                "state": "unverified",
+                "next_action": "hold",
+                "authority": "inspect_only",
+            }
+            path.write_bytes(original)
+
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["next_action"] == "inspect"
 
