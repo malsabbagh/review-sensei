@@ -1031,11 +1031,14 @@ def dispatch_primary(
                 else "initial",
                 stage=stage_limits.scope if adapted else None,
                 local_capture=UsageCapture() if adapted else None,
+                before_send=adapted.require_current if adapted else None,
             )
             if usage_route is not None:
                 admit_provider_usage(usage_route)
         try:
             with observe_usage_route(usage_route):
+                if adapted is not None:
+                    adapted.require_current()
                 response = _complete_primary_sanitized(
                     provider, sanitized, plan, tracker.remaining_seconds
                 )
