@@ -34,9 +34,35 @@ from tests.core.test_sensei_core_4 import (
 
 @requires_posix_journal
 @pytest.mark.parametrize("name", ["ollama", "openrouter"])
-@pytest.mark.parametrize("missing_bytes", [0, 1], ids=["complete", "premature-eof"])
-def test_adapted_review_requires_the_full_declared_response(
-    tmp_path, monkeypatch, name, missing_bytes
+@pytest.mark.parametrize(
+    ("framing", "failure"),
+    [
+        ("Content-Length: {size}\r\n", None),
+        ("", None),
+        ("Transfer-Encoding: chunked\r\n", None),
+        ("Content-Length: {longer}\r\n", "HTTP response was truncated"),
+        ("Content-Length: invalid\r\n", "invalid HTTP Content-Length"),
+        (
+            "Content-Length: {size}\r\nContent-Length: {longer}\r\n",
+            "ambiguous HTTP framing",
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nContent-Length: {size}\r\n",
+            "ambiguous HTTP framing",
+        ),
+    ],
+    ids=[
+        "complete",
+        "unframed",
+        "chunked",
+        "premature-eof",
+        "malformed",
+        "duplicate",
+        "mixed",
+    ],
+)
+def test_adapted_review_requires_valid_response_framing(
+    tmp_path, monkeypatch, name, framing, failure
 ):
     if name == "ollama":
         provider = OllamaProvider(model="synthetic:1")
@@ -61,8 +87,16 @@ def test_adapted_review_requires_the_full_declared_response(
             "choices": [{"finish_reason": "stop", "message": {"content": TEXT}}],
         }
     body = json.dumps(envelope).encode()
-    headers = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body) + missing_bytes}\r\n\r\n"
+    headers = (
+        "HTTP/1.1 200 OK\r\n"
+        + framing.format(size=len(body), longer=len(body) + 1)
+        + "\r\n"
+    )
+    if framing == "Transfer-Encoding: chunked\r\n":
+        body = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
     response = http_response(io.BytesIO(headers.encode() + body))
+    read = Mock(wraps=response.read)
+    monkeypatch.setattr(response, "read", read)
     opener = Mock(return_value=response)
     monkeypatch.setattr(provider._safe_opener, "open", opener)
 
@@ -86,12 +120,12 @@ def test_adapted_review_requires_the_full_declared_response(
     adapted = AdaptedDispatch(policy, route, grant, journal, lambda _: True)
     tracker = ResourceBudgetTracker(ResourceBudget.create())
 
-    if missing_bytes:
-        with pytest.raises(
-            ProviderError, match="HTTP response was truncated"
-        ) as refused:
+    if failure:
+        with pytest.raises(ProviderError, match=failure) as refused:
             dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
         assert not refused.value.transient
+        if failure != "HTTP response was truncated":
+            read.assert_not_called()
         assert journal.observe(grant) == ("pending", None)
         assert tracker.response_bytes_reserved == request.max_response_bytes
         retry = replace(adapted, grant=replace(grant, attempt=2))
