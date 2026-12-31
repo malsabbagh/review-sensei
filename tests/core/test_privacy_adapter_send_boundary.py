@@ -15,6 +15,7 @@ from review_sensei.providers import ollama
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.request_packing import (
     RequestHeld,
+    dispatch,
     dispatch_decision,
     dispatch_primary,
     encode_decision,
@@ -38,6 +39,27 @@ from tests.core.test_sensei_core_4 import (
     _prepare,
     requires_posix_journal,
 )
+
+
+def test_scoped_dispatch_refuses_generic_sender_with_native_adapter(monkeypatch):
+    http = HTTP({"response": TEXT})
+    provider = _ollama(http, monkeypatch)
+    request = ProviderRequest(REFERENCE)
+    remaining = Mock(return_value=1.0)
+    send = Mock(return_value=None)
+
+    with PrivacyDouble().scope(provider.endpoint):
+        plan = pack_primary(provider, request)
+        with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+            dispatch(plan, remaining, send, adapter=provider.complete)
+
+        remaining.assert_not_called()
+        send.assert_not_called()
+        assert http.requests == []
+        tracker = ResourceBudgetTracker(ResourceBudget.create())
+        assert dispatch_primary(provider, request, tracker, plan=plan).text == TEXT
+
+    assert len(http.requests) == 1
 
 
 @requires_posix_journal
