@@ -79,9 +79,10 @@ def ollama(model, wire):
         ("provider", "invalid@fixture"),
         ("stage", "x" * 65),
         ("provider", "x" * 129),
+        ("grant_binding", "invalid"),
     ],
 )
-def test_dispatch_receipt_requires_valid_stage_and_provider(field, value):
+def test_dispatch_receipt_requires_valid_identity(field, value):
     fields = dict(
         task="a" * 64,
         stage="primary",
@@ -100,6 +101,8 @@ def test_dispatch_receipt_requires_valid_stage_and_provider(field, value):
 def test_dispatch_receipt_keeps_unknown_telemetry(state):
     receipt = DispatchUsage("a" * 64, "primary", "b" * 64, 1, "fixture", state)
     row = json.loads(receipt.to_json())
+    assert row["schema"] == "review-sensei.dispatch-usage/1"
+    assert "grant_binding" not in row
     assert (row["stage"], row["provider"], row["state"]) == (
         "primary",
         "fixture",

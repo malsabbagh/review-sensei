@@ -147,6 +147,7 @@ def test_inspector_checks_checkpoint_evidence_without_writes(
             grant.attempt,
             "ollama",
             state,
+            grant_binding=grant.binding,
         )
         journal.reconcile(
             grant, receipt, output_bytes=51, verify_native_receipt=lambda *_: True

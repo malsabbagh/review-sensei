@@ -422,6 +422,7 @@ class DispatchUsage:
     estimate: ProviderCharge | None = None
     price_version: str | None = None
     product: Literal["review"] = "review"
+    grant_binding: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -429,6 +430,11 @@ class DispatchUsage:
             or any(
                 not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
                 for value in (self.task, self.request)
+            )
+            or self.grant_binding is not None
+            and (
+                not isinstance(self.grant_binding, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", self.grant_binding)
             )
             or usage_identifier(self.stage, 64) is None
             or usage_identifier(self.provider, 128) is None
@@ -458,12 +464,19 @@ class DispatchUsage:
             )
 
     @property
-    def identity(self) -> tuple[str, str, str, int]:
+    def identity(self) -> tuple[str, str] | tuple[str, str, str, int]:
+        if self.grant_binding is not None:
+            return self.product, self.grant_binding
         return self.product, self.task, self.request, self.attempt
 
     def to_json(self) -> str:
+        fields = asdict(self)
+        version = 2
+        if self.grant_binding is None:
+            del fields["grant_binding"]
+            version = 1
         return json.dumps(
-            dict(schema="review-sensei.dispatch-usage/1", **asdict(self)),
+            dict(schema=f"review-sensei.dispatch-usage/{version}", **fields),
             sort_keys=True,
             separators=(",", ":"),
             default=str,
@@ -478,6 +491,7 @@ def usage_receipt(
     attempt: int,
     stage: str,
     provider: str,
+    grant_binding: str | None = None,
 ) -> DispatchUsage:
     """Project an observed native transport outcome; no raw payload or provider metadata."""
     if observation.state not in ("not_dispatched", "response_received"):
@@ -496,6 +510,7 @@ def usage_receipt(
         tokens=observation.tokens,
         token_basis="measured" if observation.tokens is not None else None,
         charge=observation.charge,
+        grant_binding=grant_binding,
     )
 
 
@@ -503,7 +518,7 @@ def reconcile_dispatch_usage(
     receipts: Iterable[DispatchUsage],
 ) -> tuple[DispatchUsage, ...]:
     """Retain one native receipt per origin attempt, and reject conflicting replays."""
-    unique: dict[tuple[str, str, str, int], DispatchUsage] = {}
+    unique: dict[tuple[str, str] | tuple[str, str, str, int], DispatchUsage] = {}
     for receipt in receipts:
         existing = unique.setdefault(receipt.identity, receipt)
         if existing != receipt:
