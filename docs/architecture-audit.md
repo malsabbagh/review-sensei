@@ -127,10 +127,13 @@ facts and how many relevant cited leads could not be confirmed. The planner
 uses the old and new native import graphs and source/test grouping. Both
 endpoints of a rename stay in the file inventory. Simple absolute Python
 imports and unambiguous imported calls can corroborate supplemental leads
-in permitted peer files when the pinned root and `src/` layouts identify a
-unique module owner. A competing module or package prefix leaves the citation
-unconfirmed. Ownership is checked against Git tree metadata from the pinned
-repositories. The lead remains advisory even when its citation matches.
+in permitted local and peer files when the pinned root and `src/` layouts
+identify a unique module owner. A competing module or package prefix leaves
+the citation unconfirmed, even when the competitor is unchanged. Ownership is
+checked against Git tree metadata from the pinned repositories. Passing an
+imported receiver to an unresolved call withholds call evidence for that
+receiver and its descendants. Other imports and independent calls can still
+corroborate leads. A corroborated lead remains advisory.
 
 The optional `--plan` reports counts from the native plan. An audit reports
 native execution, coverage and finding counts and retry bounds. Impact output
