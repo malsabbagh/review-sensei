@@ -123,6 +123,14 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
                 "from .replacement import get_item as retrieve\n\n"
                 "def invoke():\n    return retrieve(1)\n"
             ),
+            "bridge/dotted_rebound.py": (
+                "import app.api as api\nimport api.routes\n"
+                "def invoke():\n    return api.get_item(1)\n"
+            ),
+            "bridge/shared_root.py": (
+                "import app.api\nimport app.routes\n"
+                "def invoke():\n    return app.api.get_item(1)\n"
+            ),
             "bridge/replacement.py": "def get_item(item): return 0\n",
             "bridge/hidden.py": "from app.api import get_item\n",
             "bridge/contract.txt": "Stable contract shape\n",
@@ -183,6 +191,12 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
             start=5,
             end=5,
         ),
+        *(
+            fact(
+                peer, path, "call", "invoke", target="app.api.get_item", start=4, end=4
+            )
+            for path in ("bridge/dotted_rebound.py", "bridge/shared_root.py")
+        ),
         fact(app, policy_doc, "rule", "ProducerClaimsAllImportsAllowed"),
     ]
     paths = {
@@ -194,7 +208,13 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
             policy_doc,
             "generated/hidden.py",
         ],
-        "peer": ["bridge/caller.py", "bridge/misquoted.py", "bridge/rebound.py"],
+        "peer": [
+            "bridge/caller.py",
+            "bridge/misquoted.py",
+            "bridge/rebound.py",
+            "bridge/dotted_rebound.py",
+            "bridge/shared_root.py",
+        ],
     }
 
     receipt = tmp_path / "incremental.json"
@@ -214,8 +234,11 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
         "app/consumer.py",
     }
     assert {"repo": "app", "path": "tests/test_api.py"} in impact["required"]
-    assert impact["supplemental"] == [{"repo": "peer", "path": "bridge/caller.py"}]
-    assert impact["uncorroborated_leads"] == 2
+    assert impact["supplemental"] == [
+        {"repo": "peer", "path": "bridge/caller.py"},
+        {"repo": "peer", "path": "bridge/shared_root.py"},
+    ]
+    assert impact["uncorroborated_leads"] == 3
     assert incremental["audit"]["conclusion"] == "drift"
 
     assert main([*args, "--full"]) == 0
@@ -294,6 +317,67 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
     assert "diff_inventory_over_budget" in over_budget["impact"]["gaps"]
     assert over_budget["impact"]["changed"] == impact["changed"]
     assert over_budget["audit"] == full["audit"]
+
+
+@pytest.mark.parametrize(
+    ("budget", "limit"),
+    [
+        ("MAX_LEAD_BLOB_BYTES", 128),
+        ("MAX_LEAD_AST_NODES", 32),
+        ("MAX_LEAD_SOURCE_BYTES", 128),
+    ],
+)
+def test_advisory_corroboration_budget_preserves_native_audit(
+    tmp_path, capsys, monkeypatch, budget, limit
+):
+    app, peer = [init(tmp_path / name) for name in ("app", "peer")]
+    roots = {"app": app, "peer": peer}
+    policy = "docs/policy.md"
+    base = commit(app, {"app/api.py": "def get_item(): pass\n", policy: "# Rule\n"})
+    rule = dict(
+        rule_id="APPS-001",
+        repo_id="app",
+        kind="forbidden_import",
+        scope=["app/api.py"],
+        target="blocked_lib",
+        peer="",
+        document=_policy(app, policy),
+        expected="Avoid the blocked library.",
+    )
+    commit(app, {"app/api.py": "import blocked_lib\ndef get_item(): pass\n"})
+    small, dense = "bridge/small.py", "bridge/dense.py"
+    caller = "from app.api import get_item\nget_item()\n"
+    commit(peer, {small: caller, dense: caller + "get_item()\n" * 30})
+    q = _request(roots, "app", [rule])
+    facts = [
+        fact(peer, path, "call", "get_item", target="app.api.get_item", start=2, end=2)
+        for path in (small, dense)
+    ]
+    args = _cli(
+        tmp_path,
+        q,
+        roots,
+        base,
+        facts,
+        {"app": ["app/api.py", policy], "peer": [small, dense]},
+    )
+    assert main(args) == 0
+    control = json.loads(capsys.readouterr().out)
+    assert {row["path"] for row in control["impact"]["supplemental"]} == {small, dense}
+    assert control["impact"]["uncorroborated_leads"] == 0
+    assert control["audit"]["conclusion"] == "drift"
+
+    monkeypatch.setattr(architecture_impact, budget, limit)
+    assert main(args) == 0
+    limited = json.loads(capsys.readouterr().out)
+    assert limited["audit"] == control["audit"]
+    assert limited["native_run"] == control["native_run"]
+    impact = limited["impact"]
+    assert impact["status"] == "verified"
+    assert impact["coverage"] == control["impact"]["coverage"] == "native_inventory"
+    assert impact["required"] == control["impact"]["required"]
+    assert impact["supplemental"] == [{"repo": "peer", "path": small}]
+    assert impact["uncorroborated_leads"] == 1
 
 
 def test_native_impact_keeps_grouped_tests_for_deleted_sources(tmp_path):

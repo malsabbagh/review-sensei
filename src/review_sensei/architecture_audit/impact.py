@@ -8,6 +8,7 @@ import re
 import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 from ..core_snapshot import SnapshotAdmission, admit_snapshot
@@ -15,7 +16,7 @@ from ..errors import EvidenceBudgetExhausted, ReviewSenseiError
 from ..primary_diff_planner import build_group_keys, impact_diff_paths
 from ..validation import DEFAULT_TOTAL_WORK_BUDGET
 from .contract import Record, digest
-from .git import MAX_TOTAL, GitOutputLimit, git, read_blobs
+from .git import GitOutputLimit, git, read_blobs
 from .inventory import (
     Inventory,
     Key,
@@ -25,6 +26,11 @@ from .inventory import (
     transitive_callers,
 )
 from .retry_amplification import retry_bound_summary
+
+# Advisory work uses a separate source budget and holds one bounded index.
+MAX_LEAD_SOURCE_BYTES = 2 * 1024 * 1024
+MAX_LEAD_BLOB_BYTES = 64 * 1024
+MAX_LEAD_AST_NODES = 8_192
 
 
 @dataclass(frozen=True)
@@ -179,11 +185,14 @@ def _call_name(node: ast.expr) -> str:
     return ""
 
 
-def _references(text: str) -> dict[tuple[str, str], set[int]]:
+def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]:
     """Recognize only simple absolute imports and calls on unambiguous imports."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
         tree = ast.parse(text)
+    nodes = list(islice(ast.walk(tree), MAX_LEAD_AST_NODES + 1))
+    if len(nodes) > MAX_LEAD_AST_NODES:
+        return {}
     imports: dict[str, set[tuple[str, str]]] = defaultdict(set)
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
     supported_imports: set[int] = set()
@@ -193,25 +202,34 @@ def _references(text: str) -> dict[tuple[str, str], set[int]]:
             for alias in statement.names:
                 local = alias.asname or alias.name
                 imports[local.partition(".")[0]].add((local, alias.name))
-                lines["import", alias.name].add(statement.lineno)
+                if alias.name in targets:
+                    lines["import", alias.name].add(statement.lineno)
         elif (
             isinstance(statement, ast.ImportFrom)
             and statement.level == 0
             and statement.module
         ):
             supported_imports.add(id(statement))
-            lines["import", statement.module].add(statement.lineno)
+            if statement.module in targets:
+                lines["import", statement.module].add(statement.lineno)
             for alias in statement.names:
                 if alias.name == "*":
                     continue
                 target = f"{statement.module}.{alias.name}"
                 local = alias.asname or alias.name
                 imports[local].add((local, target))
-                lines["import", target].add(statement.lineno)
+                if target in targets:
+                    lines["import", target].add(statement.lineno)
 
-    shadowed: set[str] = set()
+    # Unaliased dotted imports bind their first component. Resolve ambiguity
+    # at that root before comparing the call's more specific spelling.
+    shadowed = {
+        name
+        for name, bindings in imports.items()
+        if len({target if local == name else name for local, target in bindings}) > 1
+    }
     wildcard = False
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             shadowed.add(node.id)
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -239,65 +257,72 @@ def _references(text: str) -> dict[tuple[str, str], set[int]]:
 
     if wildcard:
         return dict(lines)
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Call):
             qualified = _call_name(node.func)
             name = qualified.partition(".")[0]
-            targets = {
+            if name in shadowed:
+                continue
+            matches = {
                 target + qualified[len(local) :]
                 for local, target in imports.get(name, set())
                 if qualified == local or qualified.startswith(local + ".")
             }
-            if name not in shadowed and len(targets) == 1:
-                lines["call", next(iter(targets))].add(node.lineno)
+            if len(matches) == 1 and (target := next(iter(matches))) in targets:
+                lines["call", target].add(node.lineno)
     return dict(lines)
 
 
 def _verified_leads(
     native: NativeImpact, snapshot: SnapshotAdmission, roots: dict[str, Path]
 ) -> tuple[set[Key], int]:
-    candidates: dict[str, list[Record]] = defaultdict(list)
+    candidates: dict[str, dict[str, list[Record]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    unconfirmed = 0
     for fact in snapshot.facts:
         if (
             fact["kind"] in {"import", "call", "test", "hint"}
             and fact["target"] in native.targets
         ):
-            candidates[fact["repo"]].append(fact)
+            candidates[fact["repo"]][fact["blob"]].append(fact)
+            unconfirmed += 1
     leads: set[Key] = set()
-    rejected = 0
-    remaining = MAX_TOTAL
-    for repo, facts in candidates.items():
-        ids = sorted({fact["blob"] for fact in facts})
+    remaining = MAX_LEAD_SOURCE_BYTES
+    for repo, facts_by_blob in candidates.items():
+        if remaining <= 0:
+            break
         try:
-            blobs = read_blobs(roots[repo], ids, total_limit=remaining)
-        except (ValueError, OSError):
-            blobs = {}
-        remaining -= sum(map(len, blobs.values()))
-        references = {}
-        for oid, blob in blobs.items():
-            try:
-                references[oid] = (
-                    hashlib.sha256(blob).hexdigest(),
-                    _references(blob.decode()),
-                )
-            except (ValueError, SyntaxError, RecursionError):
-                continue
-        for fact in facts:
-            signature, names = references.get(fact["blob"], ("", {}))
-            kinds = (
-                (fact["kind"],)
-                if fact["kind"] in {"import", "call"}
-                else ("import", "call")
+            blobs = read_blobs(
+                roots[repo], sorted(facts_by_blob), total_limit=remaining
             )
-            if signature == fact["evidence_digest"] and any(
-                fact["start"] <= n <= fact["end"]
-                for kind in kinds
-                for n in names.get((kind, fact["target"]), ())
-            ):
-                leads.add((repo, fact["path"]))
-            else:
-                rejected += 1
-    return leads, rejected
+        except (ValueError, OSError):
+            continue
+        remaining -= sum(map(len, blobs.values()))
+        for oid, blob in blobs.items():
+            if len(blob) > MAX_LEAD_BLOB_BYTES:
+                continue
+            facts = facts_by_blob[oid]
+            try:
+                names = _references(blob.decode(), {fact["target"] for fact in facts})
+            except (ValueError, SyntaxError, RecursionError, MemoryError):
+                continue
+            signature = hashlib.sha256(blob).hexdigest()
+            for fact in facts:
+                kinds = (
+                    (fact["kind"],)
+                    if fact["kind"] in {"import", "call"}
+                    else ("import", "call")
+                )
+                if signature == fact["evidence_digest"] and any(
+                    fact["start"] <= n <= fact["end"]
+                    for kind in kinds
+                    for n in names.get((kind, fact["target"]), ())
+                ):
+                    leads.add((repo, fact["path"]))
+                    unconfirmed -= 1
+            del names
+    return leads, unconfirmed
 
 
 def audit_impact(
@@ -316,7 +341,7 @@ def audit_impact(
     result = snapshot.summary()
     if snapshot.status != "verified":
         return result
-    leads, rejected = _verified_leads(native, snapshot, roots)
+    leads, unconfirmed = _verified_leads(native, snapshot, roots)
     allowed = {repo: set(paths) for repo, paths in grant["paths"].items()}
     visible_sources = native.sources | leads
 
@@ -342,7 +367,7 @@ def audit_impact(
         affected=visible(native.required | leads),
         native_required_count=len(native.required),
         native_requirements_without_observed_facts=len(native.required - cited),
-        uncorroborated_leads=rejected,
+        uncorroborated_leads=unconfirmed,
     )
 
 
