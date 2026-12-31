@@ -217,6 +217,34 @@ def test_attribute_mutations_disqualify_affected_calls(
 @pytest.mark.parametrize(
     "mutation",
     [
+        pytest.param("for alias in (api,):\n    alias.run = replacement", id="tuple"),
+        pytest.param(
+            "for alias, marker in [(api, None)]:\n    del alias.run", id="unpacking"
+        ),
+        pytest.param(
+            "[setattr(alias, 'run', replacement) for alias in [api]]",
+            id="comprehension",
+        ),
+        pytest.param(
+            "items = [api]\nfor alias in items:\n    alias.run = replacement",
+            id="opaque-iterator",
+        ),
+    ],
+)
+def test_loop_aliases_do_not_corroborate_replaced_calls(mutation):
+    source = (
+        f"import client as api\nimport separate as peer\n{mutation}\n"
+        "api.run()\npeer.run()\n"
+    )
+    assert _references(source, {"client", "client.run", "separate.run"}) == {
+        ("import", "client"): {1},
+        ("call", "separate.run"): {len(source.splitlines())},
+    }
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
         "setattr(routes, name, replacement)",
         "delattr(routes, name)",
         "setattr(routes, *arguments)",
@@ -449,8 +477,9 @@ def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mut
         "api.__dict__.update(run=replacement)",
         "alias = [api][0]\nalias.run = replacement",
         "vars(api)['run'] = replacement",
+        "for alias in (api,):\n    alias.run = replacement",
     ],
-    ids=["namespace-mutation", "opaque-alias-mutation", "vars-mutation"],
+    ids=["namespace-mutation", "opaque-alias-mutation", "vars-mutation", "iteration"],
 )
 def test_impact_withholds_mutation_citation_and_keeps_native_coverage(
     tmp_path,
@@ -481,7 +510,9 @@ def test_impact_withholds_mutation_citation_and_keeps_native_coverage(
         policy_digest=digest(request["baseline"]),
     )
     native_keys = {("peer", required)}
-    native = impact.NativeImpact(native_keys, native_keys, {target}, native_keys, set())
+    native = impact.NativeImpact(
+        native_keys, native_keys, {target: native_keys}, native_keys, set()
+    )
 
     result = impact.audit_impact(
         request, native, encode(snapshot), grant, {"peer": repo}
@@ -507,7 +538,7 @@ def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkey
         "docs/example.md",
     )
     sources = {python: caller, stub: caller, fixture: caller, prose: caller + "\n"}
-    pin = commit(repo, sources)
+    pin = commit(repo, {**sources, "client.py": "def run(): pass\n"})
     facts = [
         fact(repo, path, "call", "run", target="client.run", start=2, end=2)
         for path in sources
@@ -520,7 +551,9 @@ def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkey
         {"peer": sorted(sources)},
         policy_digest=digest(request["baseline"]),
     )
-    native = impact.NativeImpact(set(), set(), {"client.run"}, set(), set())
+    native = impact.NativeImpact(
+        set(), set(), {"client.run": {("peer", "client.py")}}, set(), set()
+    )
     read_blobs = impact.read_blobs
     requested = []
 
