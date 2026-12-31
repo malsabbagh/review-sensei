@@ -11,6 +11,7 @@ import pytest
 
 from review_sensei.cli import main
 from review_sensei.errors import ProviderError, ReviewInputError
+from review_sensei.llm_routing import LLMRouteError
 from review_sensei.provider_usage import DispatchUsage
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.transport_intent import DispatchJournal
@@ -398,18 +399,27 @@ def test_checker_cannot_approve_options_different_from_final_http_wire(tmp_path)
             return True
 
     checker = Approve()
-    for options in (
+    unsupported = replace(
+        adapted.request, options=(("max_output_tokens", 128), ("unrecognized", True))
+    )
+    with pytest.raises(LLMRouteError, match="unsupported native transport options"):
+        replace(adapted.policy, selection=unsupported).resolve(
+            unsupported, adapter=checker
+        )
+    assert checker.selections == []
+
+    mismatches = (
         (),
         (("max_output_tokens", 64),),
         (("json_mode", False), ("max_output_tokens", 128)),
-        (("max_output_tokens", 128), ("unrecognized", True)),
-    ):
+    )
+    for options in mismatches:
         different = _approve_options(adapted, options, checker=checker)
-        with pytest.raises(ReviewInputError, match="transport_route_denied"):
+        with pytest.raises(ReviewInputError, match="^transport_route_denied$"):
             _send(provider, request, plan, different)
         assert journal.observe(different.grant) == ("unclaimed", None)
     assert api.requests == []
-    assert len(checker.selections) == 4
+    assert checker.selections == list(mismatches)
     exact = _approve_options(adapted, (("max_output_tokens", 128),), checker=checker)
     _send(provider, request, plan, exact)
     assert len(api.requests) == 1
@@ -455,14 +465,15 @@ def test_native_cli_effective_reasoning_is_rechecked_before_claim(
     )
     journal = _native_journal(tmp_path)
     request, plan, exact = _prepare(provider, journal)
-    different = _approve_options(exact, (("reasoning_effort", "unapproved"),))
-    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+    other_effort = "low" if effort != "low" else "high"
+    different = _approve_options(exact, (("reasoning_effort", other_effort),))
+    with pytest.raises(ReviewInputError, match="^transport_route_denied$"):
         _send(provider, request, plan, different)
     assert journal.observe(different.grant) == ("unclaimed", None)
     approved_identity = provider.endpoint
-    provider.reasoning_effort = "unapproved"
+    provider.reasoning_effort = other_effort
     assert provider.endpoint == approved_identity
-    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+    with pytest.raises(ReviewInputError, match="^transport_route_denied$"):
         _send(provider, request, plan, exact)
     assert journal.observe(exact.grant) == ("unclaimed", None)
     assert not calls.exists()
