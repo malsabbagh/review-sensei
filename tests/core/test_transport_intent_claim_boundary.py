@@ -1,5 +1,6 @@
 """Final transport admission checks against the native journal and wire."""
 
+import json
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -230,8 +231,15 @@ def test_same_size_changed_original_body_does_not_consume_grant(
     assert original_wire.digest != stale_wire.digest
     witness = journal.path.with_suffix(".sqlite.continuity")
     before = witness.read_bytes()
+
+    def collapse_label(packet):
+        # Both synthetic labels deliberately project to the same public text.
+        return json.loads(
+            json.dumps(packet).replace("other synthetic item", "first synthetic item")
+        )
+
     scope = (
-        PrivacyDouble().scope(
+        PrivacyDouble(mutate=collapse_label).scope(
             provider.endpoint,
             combined_send_is_current=lambda endpoint, grant: (
                 endpoint == provider.endpoint and grant == adapted.grant
@@ -245,6 +253,9 @@ def test_same_size_changed_original_body_does_not_consume_grant(
         wire = plan.wire
         assert wire is not None
         assert (wire.digest != original_wire.digest) is projected
+        alternate = pack_primary(provider, stale, require_wire=True).wire
+        assert alternate is not None
+        assert (alternate.body == wire.body) is projected
         adapted = replace(
             adapted,
             grant=replace(

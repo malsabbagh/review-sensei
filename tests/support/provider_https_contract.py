@@ -246,6 +246,30 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     ordinary_connect.assert_not_called()
                     self.assertEqual(phases, expected_phases)
 
+    def test_handshake_at_deadline_stops_before_post(self) -> None:
+        for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1"):
+            now = 250.0
+            with (
+                self.subTest(url=url),
+                self.transport() as (sock, _, wrap_socket),
+                patch.object(request_packing, "monotonic", lambda: now),
+                patch.object(http_transport, "monotonic", lambda: now),
+            ):
+                provider = self.providers(url)
+
+                def expire_at_handshake(*_args: object, **_kwargs: object) -> _Socket:
+                    nonlocal now
+                    now += 7.0
+                    return sock
+
+                wrap_socket.side_effect = expire_at_handshake
+                with self.assertRaises(ProviderError):
+                    provider.complete(
+                        ProviderRequest(prompt="synthetic", timeout_seconds=7)
+                    )
+                wrap_socket.assert_called_once()
+                self.assertEqual(sock.sent, [])
+
     def test_https_without_a_request_deadline_uses_the_ordinary_connector(self) -> None:
         base_url = "https://api.openai.com/v1"
         for proxy in (False, True):
