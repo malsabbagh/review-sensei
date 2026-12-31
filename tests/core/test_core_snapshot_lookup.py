@@ -1,7 +1,14 @@
-"""Verify that snapshot evidence reads stay within exact cited Git entries."""
+"""Verify bounded snapshot input and exact cited Git entry reads."""
+
+import errno
+import json
+import os
+
+import pytest
 
 from review_sensei import core_snapshot
 from review_sensei.architecture_audit import git as audit_git
+from review_sensei.cli.knowledge_snapshot import main as snapshot_preview
 from tests.support.synthetic_knowledge import (
     commit,
     encode,
@@ -11,6 +18,80 @@ from tests.support.synthetic_knowledge import (
     projection,
     wire_digest,
 )
+
+
+def _assert_descriptor_closed(fd):
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        os.close(fd)
+        pytest.fail("snapshot file descriptor remained open")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX supports opening directories")
+def test_snapshot_preview_closes_directory_descriptor(tmp_path, monkeypatch, capsys):
+    original_open = os.open
+    opened = []
+
+    def track_open(path, flags):
+        fd = original_open(path, flags)
+        opened.append(fd)
+        return fd
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(core_snapshot.os, "open", track_open)
+            result = snapshot_preview(
+                [
+                    "preview",
+                    "--snapshot",
+                    str(tmp_path),
+                    "--grant",
+                    str(tmp_path / "grant.json"),
+                ]
+            )
+    finally:
+        for fd in opened:
+            _assert_descriptor_closed(fd)
+    assert len(opened) == 1
+    assert result == 2
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "invalid",
+        "reason": "preview_input",
+        "verified_facts": 0,
+        "omissions": 0,
+    }
+
+
+def test_snapshot_read_closes_descriptor_when_fdopen_raises(tmp_path, monkeypatch):
+    source = tmp_path / "snapshot.json"
+    source.write_bytes(b"{}")
+    opened = []
+
+    def fail_fdopen(fd, *args, **kwargs):
+        opened.append(fd)
+        raise OSError(errno.EIO, "synthetic fdopen failure")
+
+    try:
+        monkeypatch.setattr(core_snapshot.os, "fdopen", fail_fdopen)
+        with pytest.raises(OSError, match="synthetic fdopen failure"):
+            core_snapshot.read_snapshot_file(source)
+    finally:
+        for fd in opened:
+            _assert_descriptor_closed(fd)
+    assert len(opened) == 1
+
+
+def test_snapshot_read_enforces_byte_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(core_snapshot, "MAX_ARTIFACT_BYTES", 4)
+    source = tmp_path / "snapshot.json"
+    source.write_bytes(b"1234")
+    assert core_snapshot.read_snapshot_file(source) == b"1234"
+    source.write_bytes(b"12345")
+    with pytest.raises(ValueError, match="input exceeds byte limit"):
+        core_snapshot.read_snapshot_file(source)
 
 
 def test_directory_and_nested_citation_do_not_list_ungranted_descendants(
