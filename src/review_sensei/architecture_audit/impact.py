@@ -7,6 +7,7 @@ import hashlib
 import re
 import warnings
 from collections import Counter, defaultdict
+from collections.abc import Set
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -190,10 +191,25 @@ def _call_name(node: ast.expr, *, follow_assignment: bool = False) -> str:
     return ""
 
 
+def _namespace_receiver(node: ast.expr, accessors: Set[str]) -> str:
+    if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+        return _call_name(node.value, follow_assignment=True)
+    if (
+        isinstance(node, ast.Call)
+        and len(node.args) == 1
+        and not node.keywords
+        and _call_name(node.func, follow_assignment=True) in accessors
+    ):
+        return _call_name(node.args[0], follow_assignment=True)
+    return ""
+
+
 def _written_attribute(
     node: ast.Attribute | ast.Call | ast.Subscript,
-    mutators: set[str],
     indexed_values: set[ast.expr],
+    *,
+    mutators: Set[str] = frozenset(),
+    namespace_accessors: Set[str] = frozenset(),
 ) -> str:
     if isinstance(node, ast.Attribute):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -204,16 +220,13 @@ def _written_attribute(
             return _call_name(node.value, follow_assignment=True)
         return ""
     if isinstance(node, ast.Subscript):
-        namespace = node.value
-        if (
-            not isinstance(node.ctx, (ast.Store, ast.Del))
-            or not isinstance(namespace, ast.Attribute)
-            or namespace.attr != "__dict__"
-        ):
+        if not isinstance(node.ctx, (ast.Store, ast.Del)):
             return ""
-        receiver = _call_name(namespace.value, follow_assignment=True)
+        receiver = _namespace_receiver(node.value, namespace_accessors)
         attribute = node.slice
     else:
+        if len(node.args) == 1 and node not in indexed_values:
+            return _namespace_receiver(node, namespace_accessors)
         if (
             len(node.args) < 2
             or _call_name(node.func, follow_assignment=True) not in mutators
@@ -324,30 +337,35 @@ def _opaque_mutation_sources(
 
 
 def _mutation_helpers(
-    direct: set[str], modules: set[str], aliases: _AliasEdges
-) -> set[str] | None:
+    direct: dict[str, set[str]], modules: set[str], aliases: _AliasEdges
+) -> dict[str, set[str]] | None:
     """Follow possible aliases of built-in mutation functions and their module."""
-    suffixes = (".setattr", ".delattr")
-    helpers = set(direct)
-    seen: set[tuple[_AliasNode, bool]] = {(name, False) for name in direct}
-    seen.update((name, True) for name in modules)
+    helpers = {builtin: set(names) for builtin, names in direct.items()}
+    seen: set[tuple[_AliasNode, str | None]] = {
+        (name, builtin) for builtin, names in direct.items() for name in names
+    }
+    seen.update((name, None) for name in modules)
     pending = list(seen)
     remaining = MAX_LEAD_AST_NODES
     while pending:
-        node, is_module = pending.pop()
+        node, builtin = pending.pop()
         if isinstance(node, str):
-            if is_module:
-                helpers.update(node + suffix for suffix in suffixes)
+            if builtin is None:
+                for member, names in helpers.items():
+                    names.add(f"{node}.{member}")
             else:
-                helpers.add(node)
+                helpers[builtin].add(node)
         destinations = aliases.get(node, set())
         remaining -= len(destinations)
         if remaining < 0:
             return None
         for name, suffix in destinations:
-            if suffix and (not is_module or suffix not in suffixes):
-                continue
-            binding = name, is_module and not suffix
+            operation = builtin
+            if suffix:
+                operation = suffix[1:]
+                if builtin is not None or operation not in helpers:
+                    continue
+            binding = name, operation
             if binding not in seen:
                 seen.add(binding)
                 pending.append(binding)
@@ -457,26 +475,39 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
         name: {target if local == name else name for local, target in bindings}
         for name, bindings in imports.items()
     }
-    mutators = {"setattr", "delattr"}
+    builtin_helpers = {name: {name} for name in ("setattr", "delattr", "vars")}
     builtin_modules = set()
     for bindings in imports.values():
         for local, target in bindings:
             if target == "builtins":
                 builtin_modules.add(local)
-            elif target in {"builtins.setattr", "builtins.delattr"}:
-                mutators.add(local)
+            else:
+                module, _, member = target.rpartition(".")
+                if module == "builtins" and member in builtin_helpers:
+                    builtin_helpers[member].add(local)
     shadowed = {name for name, roots in import_roots.items() if len(roots) > 1}
     writes: dict[str, set[str]] = defaultdict(set)
     indexed_values = {node.value for node in nodes if isinstance(node, ast.Subscript)}
-    helper_calls = []
+    helper_uses: list[ast.Call | ast.Subscript] = []
     wildcard = False
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             shadowed.add(node.id)
-        elif isinstance(node, ast.Call) and len(node.args) >= 2:
-            helper_calls.append(node)
+        elif isinstance(node, ast.Call):
+            if len(node.args) >= 2 or (
+                len(node.args) == 1 and not node.keywords and node not in indexed_values
+            ):
+                helper_uses.append(node)
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+            and isinstance(node.value, ast.Call)
+            and len(node.value.args) == 1
+            and not node.value.keywords
+        ):
+            helper_uses.append(node)
         elif isinstance(node, (ast.Attribute, ast.Subscript)) and (
-            path := _written_attribute(node, mutators, indexed_values)
+            path := _written_attribute(node, indexed_values)
         ):
             name, dot, suffix = path.partition(".")
             writes[name].add(dot + suffix)
@@ -505,15 +536,21 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
 
     if wildcard:
         return dict(lines)
-    aliases = _assignment_aliases(nodes) if writes or helper_calls else {}
+    aliases = _assignment_aliases(nodes) if writes or helper_uses else {}
     if aliases is None:
         return dict(lines)
-    if helper_calls:
-        helpers = _mutation_helpers(mutators, builtin_modules, aliases)
+    if helper_uses:
+        helpers = _mutation_helpers(builtin_helpers, builtin_modules, aliases)
         if helpers is None:
             return dict(lines)
-        for call in helper_calls:
-            if path := _written_attribute(call, helpers, indexed_values):
+        mutators = helpers["setattr"] | helpers["delattr"]
+        for use in helper_uses:
+            if path := _written_attribute(
+                use,
+                indexed_values,
+                mutators=mutators,
+                namespace_accessors=helpers["vars"],
+            ):
                 name, dot, suffix = path.partition(".")
                 writes[name].add(dot + suffix)
     mutated_attributes = _mutated_import_paths(aliases, import_roots, writes, targets)
