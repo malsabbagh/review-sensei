@@ -1,5 +1,6 @@
 """Offline physical dispatch and provider usage fixtures."""
 
+import json
 from contextlib import nullcontext
 from decimal import Decimal
 from urllib.error import HTTPError
@@ -19,6 +20,7 @@ from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import (
     TOKEN_FIELDS,
+    DispatchUsage,
     ProviderCharge,
     capture_provider_usage,
 )
@@ -65,6 +67,47 @@ def ollama(model, wire):
     return OllamaProvider(
         model=model,
         opener=lambda request, timeout, context: wire(request, timeout=timeout),
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("stage", None),
+        ("provider", None),
+        ("stage", ""),
+        ("provider", "invalid@fixture"),
+        ("stage", "x" * 65),
+        ("provider", "x" * 129),
+    ],
+)
+def test_dispatch_receipt_requires_valid_stage_and_provider(field, value):
+    fields = dict(
+        task="a" * 64,
+        stage="primary",
+        request="b" * 64,
+        attempt=1,
+        provider="fixture",
+        state="response_received",
+    )
+    fields[field] = value
+    with pytest.raises(ReviewInputError, match="transport_receipt_invalid") as refused:
+        DispatchUsage(**fields)
+    assert refused.value.diagnostic == "transport_receipt_invalid"
+
+
+@pytest.mark.parametrize("state", ("not_sent", "response_received"))
+def test_dispatch_receipt_keeps_unknown_telemetry(state):
+    receipt = DispatchUsage("a" * 64, "primary", "b" * 64, 1, "fixture", state)
+    row = json.loads(receipt.to_json())
+    assert (row["stage"], row["provider"], row["state"]) == (
+        "primary",
+        "fixture",
+        state,
+    )
+    assert all(
+        row[field] is None
+        for field in ("tokens", "token_basis", "charge", "estimate", "price_version")
     )
 
 
