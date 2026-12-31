@@ -6,6 +6,7 @@ import os
 from contextlib import ExitStack, nullcontext
 from contextvars import copy_context
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -15,9 +16,16 @@ from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers import ollama, transport
 from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+from review_sensei.providers.openrouter import (
+    OpenRouterProvider,
+    OpenRouterRoutingPolicy,
+)
 from review_sensei.request_packing import RequestHeld, dispatch_primary
-from tests.core.test_sensei_core_3 import PrivacyDouble
+from review_sensei.transport_intent import DispatchJournal
+from tests.core.test_sensei_core_3 import AUTH, PrivacyDouble
 from tests.core.test_sensei_core_4 import TEXT, _native_journal, _prepare
+from tests.support.framed_response import framed_response
 
 requires_posix = pytest.mark.skipif(
     os.name != "posix", reason="native dispatch journals require POSIX"
@@ -162,6 +170,88 @@ def test_final_http_boundary_rechecks_privacy_and_sealed_request(
             "dispatch": change != "privacy_revokes_dispatch",
         }
         assert tracker.response_bytes_reserved == 0
+
+
+@requires_posix
+@pytest.mark.parametrize("route", ["openai-compatible", "openrouter"])
+@pytest.mark.parametrize("allowed", [True, False], ids=["approved", "joint-refusal"])
+def test_remote_final_http_boundary_requires_combined_authority(
+    tmp_path, monkeypatch, route, allowed
+):
+    options = (("max_output_tokens", 64),)
+    envelope = {"choices": [{"finish_reason": "stop", "message": {"content": TEXT}}]}
+    if route == "openai-compatible":
+        provider = OpenAICompatibleProvider(
+            model="gpt-4o-mini", api_key=AUTH, max_output_tokens=64
+        )
+    else:
+        provider = OpenRouterProvider(
+            model="openai/gpt-4o-mini",
+            api_key=AUTH,
+            routing_policy=OpenRouterRoutingPolicy("openai"),
+            max_output_tokens=64,
+        )
+        options += (("upstream", "openai"),)
+        envelope["provider"] = "OpenAI"
+    envelope["model"] = provider.model
+    assert provider.name == route
+    response_body = json.dumps(envelope).encode()
+    opener = Mock(side_effect=lambda *_args, **_kwargs: framed_response(response_body))
+    monkeypatch.setattr(provider._safe_opener, "open", opener)
+    journal = _native_journal(tmp_path)
+    tracker = ResourceBudgetTracker(ResourceBudget.create())
+    privacy = PrivacyDouble()
+    destination_is_current = Mock(return_value=True)
+    dispatch_is_current = Mock(return_value=True)
+
+    def combined_send(endpoint, grant):
+        assert journal.observe(grant) == ("pending", None)
+        assert "model_request" in privacy.surfaces
+        assert tracker.response_bytes_reserved == request.max_response_bytes
+        opener.assert_not_called()
+        return allowed
+
+    combined = Mock(side_effect=combined_send)
+    with (
+        privacy.scope(
+            provider.endpoint,
+            grant=destination_is_current,
+            combined_send_is_current=combined,
+        ),
+        capture_provider_usage() as usage,
+    ):
+        request, plan, adapted = _prepare(
+            provider, journal, current=dispatch_is_current, options=options
+        )
+        if allowed:
+            response = dispatch_primary(
+                provider, request, tracker, plan=plan, adapted=adapted
+            )
+            assert response.text == TEXT
+        else:
+            with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+                dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    combined.assert_called_once_with(provider.endpoint, adapted.grant)
+    destination_is_current.assert_called_with(provider.endpoint)
+    dispatch_is_current.assert_called_with(adapted.grant)
+    state, raw = DispatchJournal(journal.path).observe(adapted.grant)
+    assert raw is not None
+    receipt = json.loads(raw)
+    assert receipt["grant_binding"] == adapted.grant.binding
+    assert receipt["state"] == state
+    (observation,) = usage.snapshot()
+    if allowed:
+        opener.assert_called_once()
+        assert state == observation.state == "response_received"
+        assert tracker.response_bytes == len(TEXT.encode())
+    else:
+        opener.assert_not_called()
+        assert state == "not_sent"
+        assert observation.state == "not_dispatched"
+        assert observation.dispatched_at_ms is None
+        assert tracker.response_bytes == 0
+    assert tracker.response_bytes_reserved == 0
 
 
 @requires_posix

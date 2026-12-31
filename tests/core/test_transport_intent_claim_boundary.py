@@ -8,17 +8,20 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 from io import BytesIO
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
 from review_sensei.errors import ReviewInputError
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers import ollama
 from review_sensei.providers.openrouter import (
     OpenRouterProvider,
     OpenRouterRoutingPolicy,
 )
 from review_sensei.request_packing import (
+    RequestHeld,
     dispatch_primary,
     encode_primary,
     pack_primary,
@@ -489,7 +492,7 @@ def test_revoked_privacy_destination_does_not_consume_dispatch_grant(
 
     def combined_send_is_current(endpoint, grant):
         joint_checks.append((endpoint, grant))
-        return allowed
+        return True
 
     with PrivacyDouble().scope(
         provider.endpoint,
@@ -518,6 +521,53 @@ def test_revoked_privacy_destination_does_not_consume_dispatch_grant(
         assert individual_checks == ["unclaimed", "unclaimed"]
         assert joint_checks == [(provider.endpoint, adapted.grant)]
         assert len(api.requests) == 1
+
+
+def test_combined_privacy_refusal_records_no_send_with_individual_grants_current(
+    tmp_path, monkeypatch
+):
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+    tracker = ResourceBudgetTracker(ResourceBudget())
+    destination_is_current = Mock(return_value=True)
+    dispatch_is_current = Mock(return_value=True)
+
+    def refuse_combined(endpoint, grant):
+        assert journal.observe(grant) == ("pending", None)
+        assert tracker.response_bytes_reserved == request.max_response_bytes
+        assert api.requests == []
+        return False
+
+    combined = Mock(side_effect=refuse_combined)
+    with (
+        PrivacyDouble().scope(
+            provider.endpoint,
+            grant=destination_is_current,
+            combined_send_is_current=combined,
+        ),
+        capture_provider_usage() as usage,
+    ):
+        request, plan, adapted = _prepare(
+            provider, journal, current=dispatch_is_current
+        )
+        with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+            dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    destination_is_current.assert_called_with(provider.endpoint)
+    dispatch_is_current.assert_called_with(adapted.grant)
+    combined.assert_called_once_with(provider.endpoint, adapted.grant)
+    assert api.requests == []
+    (observation,) = usage.snapshot()
+    assert observation.state == "not_dispatched"
+    assert observation.dispatched_at_ms is None
+    state, raw = DispatchJournal(journal.path).observe(adapted.grant)
+    assert state == "not_sent"
+    assert raw is not None
+    receipt = json.loads(raw)
+    assert receipt["state"] == "not_sent"
+    assert receipt["grant_binding"] == adapted.grant.binding
+    assert tracker.response_bytes == tracker.response_bytes_reserved == 0
 
 
 def test_reserve_only_claim_uses_host_preflight_and_local_deadline(
