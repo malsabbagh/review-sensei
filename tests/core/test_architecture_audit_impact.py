@@ -222,6 +222,7 @@ def test_attribute_mutations_disqualify_affected_calls(
         "setattr(routes, *arguments)",
         "routes.__dict__[name] = replacement",
         "del routes.__dict__[name]",
+        pytest.param("del vars(routes)[name]", id="vars-dynamic-delete"),
     ],
 )
 def test_dynamic_attribute_mutation_withholds_only_the_receiver_subtree(mutation):
@@ -249,6 +250,11 @@ def test_dynamic_attribute_mutation_withholds_only_the_receiver_subtree(mutation
             id="mapping-alias",
         ),
         pytest.param("change(routes.__dict__)", id="mapping-argument"),
+        pytest.param("vars(routes).update(run=replacement)", id="vars-method"),
+        pytest.param(
+            "namespace = vars(routes)\nnamespace['run'] = replacement",
+            id="vars-mapping-alias",
+        ),
         pytest.param(
             "change((other := routes).__dict__)", id="named-expression-receiver"
         ),
@@ -281,11 +287,12 @@ def test_ambiguous_namespace_use_withholds_calls_only_for_affected_aliases(mutat
     }
 
 
-def test_namespace_reads_and_nonattribute_keys_keep_call_support():
+@pytest.mark.parametrize("namespace", ["api.__dict__", "vars(api)"])
+def test_namespace_reads_and_nonattribute_keys_keep_call_support(namespace):
     source = (
         "import client as api\n"
-        "original = api.__dict__['run']\n"
-        "api.__dict__['routes.run'] = replacement\n"
+        f"original = {namespace}['run']\n"
+        f"{namespace}['routes.run'] = replacement\n"
         "api.routes[key] = replacement\n"
         "api.run()\napi.routes.run()\n"
     )
@@ -416,6 +423,17 @@ def test_imported_builtin_mutators_and_literal_dotted_attribute():
             "change(api, 'run', replacement)",
         ),
         ("", "(change := setattr)(api, 'run', replacement)"),
+        pytest.param("", "vars(api)['run'] = replacement", id="vars-store"),
+        pytest.param(
+            "import builtins as tools\nother = tools",
+            "other.vars(api)['run'] = replacement",
+            id="vars-module-alias",
+        ),
+        pytest.param(
+            "from builtins import vars as namespace\nchange = namespace",
+            "del change(api)['run']",
+            id="vars-function-alias",
+        ),
     ],
 )
 def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mutation):
@@ -430,8 +448,9 @@ def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mut
     [
         "api.__dict__.update(run=replacement)",
         "alias = [api][0]\nalias.run = replacement",
+        "vars(api)['run'] = replacement",
     ],
-    ids=["namespace-mutation", "opaque-alias-mutation"],
+    ids=["namespace-mutation", "opaque-alias-mutation", "vars-mutation"],
 )
 def test_impact_withholds_mutation_citation_and_keeps_native_coverage(
     tmp_path,
