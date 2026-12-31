@@ -45,6 +45,7 @@ from .validation import utf8_size
 if TYPE_CHECKING:
     from .decision_execution import DecisionExecution
     from .models import ProviderRequest, ProviderResponse
+    from .outbound_privacy import _PrivacyRun
     from .outcomes import ResourceBudgetTracker
     from .providers.base import ReviewProvider
     from .review_decision_contract import (
@@ -425,12 +426,58 @@ def consume_transport(actual: EncodedRequest, timeout: float) -> tuple[bytes, fl
         return wire.body, min(timeout, remaining)
 
 
-def verify_http_outbound(request: Request, timeout: float) -> float:
-    """Verify the assembled request immediately before the HTTP opener."""
-    run = privacy_run()
+@dataclass(frozen=True, repr=False)
+class _VerifiedHTTP:
+    request: Request
+    endpoint: str
+    state: tuple[object, ...]
+    timeout: float
+    deadline: float
+    privacy: _PrivacyRun | None
+    attempt: _Attempt | None
+
+
+def _http_request_state(request: Request) -> tuple[object, ...]:
+    return (
+        request.full_url,
+        request.type,
+        request.host,
+        request.selector,
+        request.get_method(),
+        getattr(request, "_tunnel_host", None),
+        request.origin_req_host,
+        request.unverifiable,
+        type(request.data),
+        request.data,
+        tuple(request.headers.items()),
+        tuple(request.unredirected_hdrs.items()),
+    )
+
+
+def _require_http_integrity(outbound: _VerifiedHTTP) -> None:
+    try:
+        changed = _http_request_state(outbound.request) != outbound.state
+    except (AttributeError, TypeError, ValueError):
+        changed = True
+    if changed:
+        raise RequestHeld("request_admission_mismatch")
+
+
+def verify_http_outbound(request: Request, timeout: float) -> _VerifiedHTTP:
+    """Screen the assembled POST under the deadline used at final send."""
+    deadline = monotonic() + timeout
+    run, attempt = privacy_run(), _attempt.get()
+    outbound = _VerifiedHTTP(
+        request,
+        request.full_url,
+        _http_request_state(request),
+        timeout,
+        deadline,
+        run,
+        attempt,
+    )
     if run is None:
-        return timeout
-    attempt = _attempt.get()
+        return outbound
     if attempt is None or not attempt.consumed or attempt.http_verified:
         raise RequestHeld("request_admission_mismatch")
     plan = attempt.plan
@@ -449,7 +496,9 @@ def verify_http_outbound(request: Request, timeout: float) -> float:
         raise RequestHeld("request_admission_mismatch")
     expected = Request(wire.endpoint)
     route = (expected.type, expected.host, expected.selector)
-    if (request.type, request.host, request.selector) != route:
+    if (request.type, request.host, request.selector) != route or getattr(
+        request, "_tunnel_host", None
+    ) is not None:
         raise RequestHeld("request_admission_mismatch")
     headers = request.header_items()
     # Authentication remains in the product's native credential path. All
@@ -473,27 +522,14 @@ def verify_http_outbound(request: Request, timeout: float) -> float:
             wire.privacy_json_strings,
         )
         packet["headers"] = metadata
-        run.check(packet, endpoint=wire.endpoint)
+        run.check(packet)
     except (SanitizationUnavailableError, ValueError, TypeError, KeyError, IndexError):
         raise RequestHeld("sanitization_unavailable") from None
-    if (
-        request.data != wire.body
-        or type(request.data) is not bytes
-        or request.full_url != wire.endpoint
-        or request.get_method() != "POST"
-        or request.header_items() != headers
-        or request.unredirected_hdrs
-        or (request.type, request.host, request.selector) != route
-    ):
-        raise RequestHeld("request_admission_mismatch")
-    remaining = attempt.remaining_seconds()
-    if remaining <= 0:
-        raise RequestHeld("deadline_exceeded")
-    with attempt.lock:
-        if attempt.http_verified:
-            raise RequestHeld("request_admission_mismatch")
-        attempt.http_verified = True
-    return min(timeout, remaining)
+    if privacy_run() is not run or not run.active:
+        raise RequestHeld("sanitization_unavailable")
+    _require_http_integrity(outbound)
+    bound_send_timeout(deadline - monotonic())
+    return outbound
 
 
 def bound_send_timeout(timeout: float) -> float:
@@ -505,12 +541,31 @@ def bound_send_timeout(timeout: float) -> float:
     return timeout
 
 
-def authorize_http_send(timeout: float) -> float:
-    """Authorize the POST and debit any time the authorization callback used."""
-    started = monotonic()
-    if require_provider_send_authorized():
-        return bound_send_timeout(timeout - (monotonic() - started))
-    return timeout
+def authorize_http_send(outbound: _VerifiedHTTP) -> float:
+    """Check live grants, revalidate the POST, and return its remaining timeout."""
+    adapted = require_provider_send_authorized()
+    run, attempt = outbound.privacy, outbound.attempt
+    if run is None:
+        if not adapted:
+            return outbound.timeout
+        _require_http_integrity(outbound)
+        return bound_send_timeout(outbound.deadline - monotonic())
+
+    try:
+        run.check_destination(outbound.endpoint)
+    except SanitizationUnavailableError:
+        raise RequestHeld("sanitization_unavailable") from None
+    if privacy_run() is not run or not run.active:
+        raise RequestHeld("sanitization_unavailable")
+    _require_http_integrity(outbound)
+    if attempt is None or _attempt.get() is not attempt:
+        raise RequestHeld("request_admission_mismatch")
+    with attempt.lock:
+        if attempt.http_verified:
+            raise RequestHeld("request_admission_mismatch")
+        remaining = bound_send_timeout(outbound.deadline - monotonic())
+        attempt.http_verified = True
+    return remaining
 
 
 def check_decision_body(payload: str) -> str:

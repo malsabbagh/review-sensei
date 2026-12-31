@@ -97,12 +97,13 @@ class GeminiAPI:
             headers={"Content-Type": "application/json", "x-goog-api-key": self._key},
             method="POST",
         )
-        timeout = verify_http_outbound(request, timeout)
+        open_response = self._opener.open
+        outbound = verify_http_outbound(request, timeout)
         opened = False
         try:
-            timeout = authorize_http_send(timeout)
+            timeout = authorize_http_send(outbound)
             mark_provider_sent(preauthorized=True)
-            response_ctx = self._opener.open(request, timeout=timeout)
+            response_ctx = open_response(request, timeout=timeout)
             opened = True
             with response_ctx as response:
                 mark_provider_response_received()

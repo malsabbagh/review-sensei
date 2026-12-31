@@ -653,30 +653,28 @@ class OpenAICompatibleProvider:
         timeout: float,
         evidence: ChatEvidence,
     ) -> ProviderResponse:
-        timeout = verify_http_outbound(http_request, timeout)
+        builtin_opener = self._opener is urlopen
+        open_response = (
+            self._safe_opener.open if builtin_opener else self._call_custom_opener
+        )
+        outbound = verify_http_outbound(http_request, timeout)
         opened = False
         verified_head = not self._require_completion_metadata
         try:
-            if self._require_completion_metadata and self._opener is not urlopen:
+            if self._require_completion_metadata and not builtin_opener:
                 raise ProviderError("Hosted Chat requires the built-in HTTPS transport")
-            timeout = authorize_http_send(timeout)
+            timeout = authorize_http_send(outbound)
             with response_read_deadline(
                 timeout if self._require_completion_metadata else None
             ):
                 mark_provider_sent(preauthorized=True)
-                if self._opener is urlopen:
-                    try:
-                        response_ctx = self._safe_opener.open(
-                            http_request, timeout=timeout
-                        )
-                    except HTTPError as error:
+                try:
+                    response_ctx = open_response(http_request, timeout=timeout)
+                except HTTPError as error:
+                    if builtin_opener:
                         # Check the reader while the request deadline is live.
                         verified_head = verified_head or _verified_error_head(error)
-                        raise
-                else:
-                    response_ctx = self._call_custom_opener(
-                        http_request, timeout=timeout
-                    )
+                    raise
                 opened = True
                 evidence.category = "response_read"
                 with response_ctx as response:
