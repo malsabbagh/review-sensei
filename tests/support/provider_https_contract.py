@@ -246,6 +246,51 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     ordinary_connect.assert_not_called()
                     self.assertEqual(phases, expected_phases)
 
+    def test_dns_at_deadline_stops_before_tcp_connect(self) -> None:
+        connect_before = http_transport._connect_before
+        for url, hostname in (
+            ("https://api.openai.com/v1", "api.openai.com"),
+            ("https://openrouter.ai/api/v1", "openrouter.ai"),
+        ):
+            now = 250.0
+
+            def resolve_at_deadline(deadline: float, address: tuple[str, int]):
+                nonlocal now
+                now = deadline
+                return [
+                    (
+                        socket.AF_INET,
+                        socket.SOCK_STREAM,
+                        6,
+                        "",
+                        ("192.0.2.1", address[1]),
+                    )
+                ]
+
+            with (
+                self.subTest(url=url),
+                self.transport() as (sock, ordinary_connect, wrap_socket),
+                patch.object(request_packing, "monotonic", lambda: now),
+                patch.object(http_transport, "monotonic", lambda: now),
+                patch.object(http_transport, "_connect_before", connect_before),
+                patch.object(
+                    http_transport, "_resolve_before", side_effect=resolve_at_deadline
+                ) as resolve,
+                patch(
+                    "socket.socket", side_effect=AssertionError("unexpected TCP socket")
+                ) as tcp_socket,
+            ):
+                provider = self.providers(url)
+                with self.assertRaises(ProviderError):
+                    provider.complete(
+                        ProviderRequest(prompt="synthetic", timeout_seconds=7)
+                    )
+                resolve.assert_called_once_with(257.0, (hostname, 443))
+                ordinary_connect.assert_not_called()
+                tcp_socket.assert_not_called()
+                wrap_socket.assert_not_called()
+                self.assertEqual(sock.sent, [])
+
     def test_handshake_at_deadline_stops_before_post(self) -> None:
         for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1"):
             now = 250.0
