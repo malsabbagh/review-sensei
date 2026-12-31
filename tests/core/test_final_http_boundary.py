@@ -3,7 +3,8 @@
 import io
 import json
 import os
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
+from contextvars import copy_context
 from types import SimpleNamespace
 
 import pytest
@@ -161,6 +162,98 @@ def test_final_http_boundary_rechecks_privacy_and_sealed_request(
             "dispatch": change != "privacy_revokes_dispatch",
         }
         assert tracker.response_bytes_reserved == 0
+
+
+@requires_posix
+@pytest.mark.parametrize("change", ["entered", "replaced", "exited"])
+def test_privacy_proof_scope_mismatch_holds_before_claim(tmp_path, http, change):
+    provider, sent = http
+    journal = _native_journal(tmp_path)
+    tracker = ResourceBudgetTracker(ResourceBudget.create())
+    checks = []
+
+    def private_scope():
+        return PrivacyDouble().scope(
+            provider.endpoint, combined_send_is_current=lambda *_: True
+        )
+
+    def claim_grant_is_current(grant):
+        checks.append(grant)
+        return True
+
+    with private_scope() if change != "entered" else nullcontext():
+        request, plan, adapted = _prepare(
+            provider, journal, current=claim_grant_is_current
+        )
+
+    with (
+        private_scope() if change != "exited" else nullcontext(),
+        capture_provider_usage() as usage,
+        pytest.raises(RequestHeld, match="sanitization_unavailable"),
+    ):
+        dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert checks == []
+    assert sent == []
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert usage.snapshot() == ()
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+
+
+@requires_posix
+def test_privacy_proof_is_rechecked_after_claim_authorization_callback(tmp_path, http):
+    provider, sent = http
+    journal = _native_journal(tmp_path)
+    tracker = ResourceBudgetTracker(ResourceBudget.create())
+    checks = []
+    with ExitStack() as scope:
+        scope.enter_context(
+            PrivacyDouble().scope(
+                provider.endpoint, combined_send_is_current=lambda *_: True
+            )
+        )
+
+        def claim_grant_is_current(grant):
+            checks.append(grant)
+            if len(checks) == 2:
+                scope.close()
+            return True
+
+        request, plan, adapted = _prepare(
+            provider, journal, current=claim_grant_is_current
+        )
+        with (
+            capture_provider_usage() as usage,
+            pytest.raises(RequestHeld, match="sanitization_unavailable"),
+        ):
+            dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert checks == [adapted.grant, adapted.grant]
+    assert sent == []
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert usage.snapshot() == ()
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+
+
+@requires_posix
+def test_retained_closed_privacy_scope_holds_before_claim(tmp_path, http):
+    provider, sent = http
+    journal = _native_journal(tmp_path)
+    tracker = ResourceBudgetTracker(ResourceBudget.create())
+    with PrivacyDouble().scope(
+        provider.endpoint, combined_send_is_current=lambda *_: True
+    ):
+        request, plan, adapted = _prepare(provider, journal)
+        retained = copy_context()
+
+    with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+        retained.run(
+            dispatch_primary, provider, request, tracker, plan=plan, adapted=adapted
+        )
+
+    assert sent == []
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
 
 
 @requires_posix
