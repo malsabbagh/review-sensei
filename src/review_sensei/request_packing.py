@@ -347,10 +347,15 @@ def _pack_primary_sanitized(
     evidence_ids: tuple[str, ...] = (),
     require_wire: bool = False,
     preserve_provider_error: bool = False,
+    encode_native: Callable[[ProviderRequest], EncodedRequest] | None = None,
 ) -> PlannedRequest:
     _require_privacy_http_provider(provider, "complete")
     return pack(
-        lambda: _encode_primary_sanitized(provider, request),
+        lambda: (
+            _encode_primary_sanitized(provider, request)
+            if encode_native is None
+            else encode_native(request)
+        ),
         source_bytes=utf8_size(request.prompt, label="review prompt"),
         window=route_input_ceiling(
             provider,
@@ -1163,6 +1168,9 @@ def dispatch_primary(
         route_digest = (
             adapted._preflight(remaining_for_claim) if adapted is not None else None
         )
+        encode_native = (
+            adapted._bind_native_encoder(provider) if adapted is not None else None
+        )
         with tracker.dispatch_lock:
             stage_limits = provider_stage_limits(provider)
             retry = structural_retry or transport_retry
@@ -1197,11 +1205,13 @@ def dispatch_primary(
                 wire = plan.wire
                 assert wire is not None
                 assert route_digest is not None
+                assert encode_native is not None
                 adapted._claim(
                     wire,
                     route_digest=route_digest,
                     provider=provider,
                     native_request=sanitized,
+                    encode_native=encode_native,
                     packet_digest=payload_sha,
                     response_bytes=sanitized.max_response_bytes,
                     stage=stage_limits.scope,

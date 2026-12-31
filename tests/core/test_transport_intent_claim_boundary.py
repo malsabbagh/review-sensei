@@ -12,6 +12,7 @@ import pytest
 
 from review_sensei.errors import ReviewInputError
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.providers import ollama
 from review_sensei.request_packing import (
     dispatch_primary,
     encode_primary,
@@ -128,19 +129,21 @@ def test_expiry_during_encoder_validation_keeps_unclaimed_journal(
     )
     witness = journal.path.with_suffix(".sqlite.continuity")
     before = witness.read_bytes()
-    encode = provider.encode_request
+    validate = ollama.validate_bounded_text
 
-    def encode_then_expire(message):
+    def validate_then_expire(value, maximum, **kwargs):
         nonlocal now
-        observed = encode(message)
-        if expires == "grant":
-            adapted.fence.revoke()
-        else:
-            now = 1.0
+        observed = validate(value, maximum, **kwargs)
+        if kwargs["label"] == "Ollama model":
+            assert tracker.dispatch_lock.locked()
+            if expires == "grant":
+                adapted.fence.revoke()
+            else:
+                now = 1.0
         return observed
 
     with monkeypatch.context() as patch:
-        patch.setattr(provider, "encode_request", encode_then_expire)
+        patch.setattr(ollama, "validate_bounded_text", validate_then_expire)
         with pytest.raises(ReviewInputError) as refused:
             dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
 
@@ -156,6 +159,97 @@ def test_expiry_during_encoder_validation_keeps_unclaimed_journal(
     _send(provider, request, plan, adapted)
     assert journal.observe(adapted.grant)[0] == "response_received"
     assert len(api.requests) == 1
+
+
+@pytest.mark.parametrize("reserve_only", [False, True])
+@pytest.mark.parametrize("hook", ["encode_request", "_encode_request"])
+def test_host_encoder_is_refused_before_call_or_claim(
+    tmp_path, monkeypatch, reserve_only, hook
+):
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    tracker = ResourceBudgetTracker(ResourceBudget())
+    wire = plan.wire
+    assert wire is not None
+    witness = journal.path.with_suffix(".sqlite.continuity")
+    before = witness.read_bytes()
+    calls = []
+    native = getattr(provider, hook)
+
+    def host_encoder(message):
+        calls.append(tracker.dispatch_lock.locked())
+        return native(message)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, hook, host_encoder)
+        with pytest.raises(ReviewInputError) as refused:
+            if reserve_only:
+                adapted.claim(
+                    wire,
+                    provider=provider,
+                    native_request=request,
+                    packet_digest=adapted.grant.packet_digest,
+                    response_bytes=request.max_response_bytes,
+                    stage=adapted.grant.stage,
+                    remaining_seconds=lambda: 5.0,
+                )
+            else:
+                dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert refused.value.diagnostic == "transport_route_denied"
+    assert calls == api.requests == []
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert witness.read_bytes() == before
+    _send(provider, request, plan, adapted)
+    assert journal.observe(adapted.grant)[0] == "response_received"
+    assert len(api.requests) == 1
+
+
+@pytest.mark.parametrize("hook", ["encode_request", "_encode_request"])
+def test_host_encoder_installed_after_preflight_does_not_run(
+    tmp_path, monkeypatch, hook
+):
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    tracker = ResourceBudgetTracker(ResourceBudget())
+    witness = journal.path.with_suffix(".sqlite.continuity")
+    before = witness.read_bytes()
+    calls = []
+    native = getattr(provider, hook)
+    connect = journal._connect
+    installed = False
+
+    def host_encoder(message):
+        calls.append(tracker.dispatch_lock.locked())
+        return native(message)
+
+    with monkeypatch.context() as patch:
+
+        @contextmanager
+        def install_on_writer(*, readonly=False):
+            nonlocal installed
+            with connect(readonly=readonly) as db:
+                if not readonly and not installed:
+                    assert tracker.dispatch_lock.locked()
+                    patch.setattr(provider, hook, host_encoder)
+                    installed = True
+                yield db
+
+        patch.setattr(journal, "_connect", install_on_writer)
+        with pytest.raises(ReviewInputError) as refused:
+            dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert refused.value.diagnostic == "transport_route_denied"
+    assert installed
+    assert calls == api.requests == []
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert witness.read_bytes() == before
 
 
 def test_grant_approval_returned_after_deadline_leaves_claim_unwritten(
