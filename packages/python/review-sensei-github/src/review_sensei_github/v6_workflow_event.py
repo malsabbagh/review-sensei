@@ -25,6 +25,7 @@ from review_sensei.feedback import (
     FeedbackSelector,
 )
 from review_sensei.outbound_privacy import (
+    OutboundPrivacyRefused,
     refuse_opaque_outbound,
     require_outbound_clean,
 )
@@ -949,6 +950,15 @@ def _assess_fair_turn(
     ), turn.marker(visited, not outcome.provider_calls)
 
 
+def _verify_mention_handoff(payload: object, tracker: ResourceBudgetTracker) -> None:
+    try:
+        require_outbound_clean(payload, surface="hosted_mention_handoff")
+    except OutboundPrivacyRefused:
+        raise V6FreshAnalysisError(
+            "sanitization_unavailable", provider_calls=tracker.provider_calls
+        ) from None
+
+
 def analyze_mention(
     operation: WorkflowOperation,
     configuration: ProductConfiguration,
@@ -1015,7 +1025,7 @@ def analyze_mention(
             model=settings.model,
             tracker=tracker,
         )
-        require_outbound_clean(targeted_payload, surface="hosted_mention_handoff")
+        _verify_mention_handoff(targeted_payload, tracker)
         return targeted_payload, digests
 
     effective_reassessment_ctx: V6ReassessmentContext | None = None
@@ -1152,7 +1162,7 @@ def analyze_mention(
             reassessment_payload["resolved_finding_fingerprints"] = list(
                 outcome.resolved_inline_fingerprints
             )
-        require_outbound_clean(reassessment_payload, surface="hosted_mention_handoff")
+        _verify_mention_handoff(reassessment_payload, tracker)
         return (reassessment_payload,), (operation.source_digest,)
 
     try:
@@ -1180,7 +1190,7 @@ def analyze_mention(
         "resolve": bool(reply.resolve),
         "provider_calls": tracker.provider_calls,
     }
-    require_outbound_clean(payload, surface="hosted_mention_handoff")
+    _verify_mention_handoff(payload, tracker)
     return (payload,), (operation.source_digest,)
 
 
