@@ -1293,7 +1293,9 @@ def _verified_leads(
         if fact["kind"] in {"import", "call", "test", "hint"}
         and fact["target"] in native.targets
     ]
-    head_targets = native.targets if native.head_targets is None else native.head_targets
+    head_targets = (
+        native.targets if native.head_targets is None else native.head_targets
+    )
     unconfirmed = len(relevant)
     python_facts = [
         fact
