@@ -43,6 +43,33 @@ class _Socket:
         pass
 
 
+class _DelayedResponse(io.RawIOBase):
+    def __init__(self, sock, chunks, advance):
+        super().__init__()
+        self.sock = sock
+        self.chunks = chunks
+        self.advance = advance
+        self.receive_timeouts = []
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        if not self.chunks:
+            return 0
+        delay, chunk = self.chunks[0]
+        remaining = self.sock.timeouts[-1]
+        self.receive_timeouts.append(remaining)
+        if delay > remaining:
+            self.advance(remaining)
+            raise TimeoutError("synthetic socket timed out")
+        self.advance(delay)
+        assert len(chunk) <= len(buffer)
+        buffer[: len(chunk)] = chunk
+        self.chunks.pop(0)
+        return len(chunk)
+
+
 class ProviderHTTPSContractTests(unittest.TestCase):
     @contextmanager
     def transport(self, *, proxy=False, redirect=False, certificate_error=False):
@@ -248,6 +275,58 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     ordinary_connect.assert_not_called()
                     self.assertEqual(phases, expected_phases)
 
+    def test_slow_connect_response_chunks_expire_before_tls_or_post(self) -> None:
+        for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1"):
+            now = 250.0
+            chunks = [
+                (1, b"HTTP/1.1 200 "),
+                (2, b"Connection established\r\n"),
+                (2, b"\r\n"),
+            ]
+
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+
+            def clock():
+                return now
+
+            with (
+                self.subTest(url=url),
+                self.transport(proxy=True) as (sock, connect, wrap_socket),
+                patch.object(request_packing, "monotonic", clock),
+                patch.object(http_transport, "monotonic", clock),
+            ):
+                send_all = sock.sendall
+
+                def send(data):
+                    send_all(data)
+                    if data.startswith(b"CONNECT "):
+                        advance(1.0)
+
+                delayed = _DelayedResponse(sock, chunks, advance)
+                with (
+                    io.BufferedReader(delayed) as stream,
+                    patch.object(sock, "makefile", return_value=stream),
+                    patch.object(sock, "sendall", side_effect=send),
+                ):
+                    provider = self.providers(url)
+                    with self.assertRaisesRegex(
+                        ProviderError, "request timed out"
+                    ) as failure:
+                        provider.complete(
+                            ProviderRequest(prompt="synthetic", timeout_seconds=5)
+                        )
+                    self.assertTrue(failure.exception.transient)
+                    self.assertTrue(stream.closed)
+                self.assertEqual(delayed.receive_timeouts, [4.0, 3.0, 1.0])
+                self.assertEqual(now, 255.0)
+                self.assertEqual(chunks, [(2, b"\r\n")])
+                connect.assert_called_once()
+                wrap_socket.assert_not_called()
+                (frame,) = sock.sent
+                self.assertTrue(frame.startswith(b"CONNECT "))
+
     def test_post_headers_at_deadline_prevent_body_write(self) -> None:
         for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1"):
             for proxy in (False, True):
@@ -289,7 +368,11 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                 # The six-second body fits a fresh seven-second timeout, but
                 # exceeds the original deadline after a two-second handshake.
                 chunks = [(0, head), (2, body[:4]), (2, body[4:8]), (2, body[8:])]
-                receive_timeouts = []
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
                 with (
                     self.subTest(url=url, timeout=timeout, tls_seconds=tls_seconds),
                     self.transport() as (sock, _, wrap_socket),
@@ -304,28 +387,9 @@ class ProviderHTTPSContractTests(unittest.TestCase):
 
                     wrap_socket.side_effect = handshake
 
-                    class SlowResponse(io.RawIOBase):
-                        def readable(self) -> bool:
-                            return True
-
-                        def readinto(self, buffer) -> int:
-                            nonlocal now
-                            if not chunks:
-                                return 0
-                            delay, chunk = chunks[0]
-                            remaining = sock.timeouts[-1]
-                            receive_timeouts.append(remaining)
-                            if delay > remaining:
-                                now += remaining
-                                raise TimeoutError("synthetic socket timed out")
-                            now += delay
-                            assert len(chunk) <= len(buffer)
-                            buffer[: len(chunk)] = chunk
-                            chunks.pop(0)
-                            return len(chunk)
-
+                    delayed = _DelayedResponse(sock, chunks, advance)
                     with (
-                        io.BufferedReader(SlowResponse()) as stream,
+                        io.BufferedReader(delayed) as stream,
                         patch.object(sock, "makefile", return_value=stream),
                     ):
                         provider = self.providers(url)
@@ -338,12 +402,12 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                             ) as failure:
                                 provider.complete(request)
                             self.assertTrue(failure.exception.transient)
-                            self.assertEqual(receive_timeouts, [5, 5, 3, 1])
+                            self.assertEqual(delayed.receive_timeouts, [5, 5, 3, 1])
                             self.assertEqual(now, 250.0 + timeout)
                             self.assertEqual(chunks, [(2, body[8:])])
                         else:
                             self.assertEqual(provider.complete(request).text, "ok")
-                            self.assertEqual(receive_timeouts, [7, 7, 5, 3])
+                            self.assertEqual(delayed.receive_timeouts, [7, 7, 5, 3])
                             self.assertEqual(now, 256.0)
                             self.assertEqual(chunks, [])
                         self.assertTrue(stream.closed)
