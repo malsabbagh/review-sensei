@@ -12,7 +12,7 @@ from typing import Any, Literal, Protocol, cast
 from urllib.parse import urlsplit
 
 from .budgets import COMPLETE_TEXT_CONTRACT, ProviderCapabilities
-from .errors import ReviewInputError
+from .errors import ProviderError, ReviewInputError
 from .llm_capability_data import known_first_party_chat_models
 from .provider_usage import usage_identifier
 from .stage_limits import (
@@ -21,6 +21,7 @@ from .stage_limits import (
     TIMEOUT_SECONDS_CEILING,
     StageLimits,
     valid_stage_value,
+    valid_tokens,
 )
 
 SHARED_ROUTING_FILENAME = ".sensei.yml"
@@ -505,6 +506,69 @@ class TransportRequest:
             )
 
 
+def _public_transport_options(request: TransportRequest, endpoint: str) -> bool:
+    """Check the product's allowed route controls before calling an adapter."""
+    if not request.options:
+        return True
+    options = dict(request.options)
+    json_mode = options.pop("json_mode", True)
+    if type(json_mode) is not bool:
+        return False
+    effort = options.pop("reasoning_effort", None)
+    if request.transport == "native-cli":
+        from .providers.native_cli import native_cli_effort
+
+        if not json_mode or request.provider not in {"codex", "muse-cli"} or options:
+            return False
+        if effort is None:
+            return True
+        if not isinstance(effort, str):
+            return False
+        try:
+            native_cli_effort(request.provider, request.model, effort, {})
+        except ProviderError:
+            return False
+        return True
+
+    if request.provider not in {
+        "ollama",
+        "gemini",
+        "openai",
+        "openai-compatible",
+        "openrouter",
+    }:
+        return False
+    output = options.pop("max_output_tokens", None)
+    if output is not None and not valid_tokens(output):
+        return False
+    if effort is not None:
+        from .providers.openai_compatible import supports_first_party_chat_endpoint
+        from .providers.openai_reasoning import openai_chat_reasoning_effort
+
+        if request.provider not in {"openai", "openai-compatible"}:
+            return False
+        try:
+            openai_chat_reasoning_effort(
+                model=request.model,
+                first_party=supports_first_party_chat_endpoint(endpoint),
+                reasoning=None,
+                provider_options={"reasoning_effort": effort},
+            )
+        except (ReviewInputError, ValueError):
+            return False
+    if request.provider == "openrouter" and "upstream" in options:
+        from .providers.openrouter import OpenRouterRoutingPolicy
+
+        upstream = options.pop("upstream")
+        if not isinstance(upstream, str):
+            return False
+        try:
+            OpenRouterRoutingPolicy(upstream_provider=upstream)
+        except ValueError:
+            return False
+    return not options
+
+
 @dataclass(frozen=True)
 class NativeTransportPolicy:
     """Exact route selected and approved by native, credential-free configuration."""
@@ -545,6 +609,10 @@ class NativeTransportPolicy:
         ):
             raise LLMRouteError(
                 "transport_route_denied", "unsupported native destination"
+            )
+        if not _public_transport_options(request, self.endpoint):
+            raise LLMRouteError(
+                "transport_route_denied", "unsupported native transport options"
             )
         if "token-limit" in request.required and (
             self.token_policy is None or not self.token_policy.qualified

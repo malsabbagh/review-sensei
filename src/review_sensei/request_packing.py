@@ -257,7 +257,11 @@ def pack(
     require_wire: bool = False,
     preserve_provider_error: bool = False,
 ) -> PlannedRequest:
-    """Measure one indivisible group with the bound adapter's encoder."""
+    """Admit the native wire body, then independently bound any projection.
+
+    Both representations must fit the route window. Budget accounting uses
+    the admitted outbound bytes.
+    """
     try:
         wire = render()
     except SanitizationUnavailableError:

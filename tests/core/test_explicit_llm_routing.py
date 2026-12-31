@@ -15,8 +15,10 @@ from review_sensei.configuration import (
 )
 from review_sensei.llm_routing import (
     LLMRouteError,
+    NativeTransportPolicy,
     RouteLayer,
     RouteValue,
+    TransportRequest,
     validate_stage_ids,
 )
 
@@ -42,6 +44,66 @@ llm:
         primary-custom-stage:
           model: shared-stage
 """
+
+
+def _native_transport_policy(provider, options):
+    model, transport, endpoint = {
+        "ollama": ("fixture:1", "api", "https://synthetic.example"),
+        "openai": ("gpt-6.2-sol", "api", "https://api.openai.com/v1/chat/completions"),
+        "openrouter": (
+            "openai/fixture",
+            "api",
+            "https://openrouter.ai/api/v1/chat/completions",
+        ),
+        "codex": ("fixture", "native-cli", "native-cli://codex"),
+    }[provider]
+    route = TransportRequest(
+        provider, model, transport, "synthetic", "operator", options=options
+    )
+    return NativeTransportPolicy(route, endpoint)
+
+
+@pytest.mark.parametrize(
+    ("provider", "option"),
+    [
+        ("ollama", ("api_key", "synthetic-canary")),
+        ("ollama", ("max_output_tokens", True)),
+        ("ollama", ("reasoning_effort", "low")),
+        ("ollama", ("json_mode", "true")),
+        ("openai", ("reasoning_effort", "synthetic-canary")),
+        ("openrouter", ("upstream", "https://synthetic.example")),
+        ("codex", ("reasoning_effort", "synthetic-canary")),
+        ("codex", ("max_output_tokens", 32)),
+    ],
+)
+def test_native_transport_policy_refuses_undeclared_public_options(provider, option):
+    policy = _native_transport_policy(provider, (option,))
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    with pytest.raises(LLMRouteError, match="transport_route_denied") as error:
+        policy.resolve(policy.selection, adapter=adapter)
+
+    adapter.is_compatible.assert_not_called()
+    assert "synthetic-canary" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("provider", "options"),
+    [
+        ("ollama", (("json_mode", False), ("max_output_tokens", 32))),
+        ("openai", (("reasoning_effort", "medium"),)),
+        ("openrouter", (("upstream", "openai"),)),
+    ],
+)
+def test_native_transport_policy_accepts_declared_public_options(provider, options):
+    policy = _native_transport_policy(provider, options)
+    route = policy.selection
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    assert policy.resolve(route, adapter=adapter) == policy.resolve(route)
+    adapter.is_compatible.assert_called_once_with(route)
 
 
 def configuration(tmp_path: Path, native: str | None, shared: str | None):
