@@ -74,3 +74,24 @@ once the original evidence has been retained.
 Validate in fresh local wheel environments using a standalone review fixture,
 synthetic route and ledger checks, and an explicitly installed optional snapshot
 producer where available. Record provider and platform cells only when exercised.
+
+## Amendment · Effective options and durable debits
+
+The transport claim compares the approved mode and options with the concrete
+adapter and final packed wire before creating a durable reservation. HTTP routes
+verify their encoded JSON mode and output token allowance. Where applicable,
+they also verify native reasoning effort or the single pinned OpenRouter
+upstream and its existing routing restrictions. Native CLI routes reobserve
+the executable binding's route identity and effective reasoning. In the optional
+transport policy, JSON mode defaults to enabled. Declare a nondefault mode and
+each effective token limit, reasoning effort, or OpenRouter upstream. An
+unsupported adapter or option holds before the transport is entered.
+
+An attempt commits its request identity, binding, state, receipt, and input
+and output byte debits as one accounting record. A checkpoint terminal
+commitment includes those debits. Verify accounting records before counting
+them toward a new claim as well as before replay or settlement. Retain the
+original private journal on a hold. Earlier private sidecars that lack debit
+commitments hold under this format. Retain their original tooling and sidecar
+for native reconciliation before issuing a fresh grant.
+Workspace v1 still uses the existing checkpoint format.

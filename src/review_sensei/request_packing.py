@@ -960,6 +960,8 @@ def dispatch_primary(
                 assert wire is not None
                 adapted.claim(
                     wire,
+                    provider=provider,
+                    native_request=sanitized,
                     packet_digest=payload_sha,
                     response_bytes=sanitized.max_response_bytes,
                     stage=stage_limits.scope,
