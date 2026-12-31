@@ -788,7 +788,8 @@ def inspect_native_dispatch(
         "unclaimed": "inspect",
         "pending": "hold",
         "not_sent": "inspect",
-        "response_received": "replay",
+        # A settled usage receipt verifies accounting only.
+        "response_received": "inspect",
     }.get(status)
     _require(
         next_action is not None,
