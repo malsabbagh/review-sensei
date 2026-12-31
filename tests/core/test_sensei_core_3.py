@@ -610,18 +610,19 @@ def test_opaque_completion_with_builtin_encoder_is_never_entered(direct, monkeyp
     provider = OpaqueCompletion()
     request = ProviderRequest(REFERENCE)
     tracker = ResourceBudgetTracker(ResourceBudget.create())
-    with (
-        PrivacyDouble().scope(provider.endpoint),
-        pytest.raises(RequestHeld, match="sanitization_unavailable"),
-    ):
+    with PrivacyDouble().scope(provider.endpoint):
         if direct:
-            provider.complete(request)
+            with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+                provider.complete(request)
         else:
-            plan = pack_primary(provider, request, require_wire=True)
-            dispatch_primary(provider, request, tracker, plan=plan)
+            with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+                pack_primary(provider, request, require_wire=True)
+            plan = pack_primary(native, request, require_wire=True)
+            with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+                dispatch_primary(provider, request, tracker, plan=plan)
 
     assert entered == http.requests == []
-    assert tracker.provider_calls == 0
+    assert tracker.provider_calls == tracker.charged_input_bytes == 0
 
 
 def test_opaque_decision_with_builtin_encoder_is_never_entered(monkeypatch):
