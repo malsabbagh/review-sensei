@@ -302,13 +302,17 @@ def read_snapshot_file(path: Path) -> bytes:
     flags = os.O_RDONLY
     for flag in ("O_BINARY", "O_NOFOLLOW", "O_NONBLOCK"):
         flags |= getattr(os, flag, 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("expected regular file")
-        raw = stream.read(MAX_ARTIFACT_BYTES + 1)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            raw = stream.read(MAX_ARTIFACT_BYTES + 1)
         if len(raw) > MAX_ARTIFACT_BYTES:
             raise ValueError("input exceeds byte limit")
         return raw
+    finally:
+        os.close(fd)
 
 
 def read_snapshot_grant(path: Path) -> Record:
