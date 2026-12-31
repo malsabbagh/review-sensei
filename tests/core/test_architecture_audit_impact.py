@@ -441,6 +441,8 @@ def test_namespace_member_alias_withholds_calls_only_when_mutated(key):
         "alias.run = replacement",
         f"api.__dict__[{key}].run = replacement",
         f"del api.__dict__[{key}].run",
+        f"vars(api)[{key}].run = replacement",
+        f"del vars(api)[{key}].run",
     ):
         assert set(_references(prefix + mutation + "\n" + calls, targets)) == expected
 
@@ -726,6 +728,60 @@ def test_impact_withholds_mutation_citation_and_keeps_native_coverage(
     assert result["uncorroborated_leads"] == 1
 
 
+def test_impact_relative_mutation_is_specific_to_the_cited_package(tmp_path):
+    repo = init(tmp_path / "peer")
+    module = "pkg/client.py"
+    mutated, control, sibling = "pkg/caller.py", "other/caller.py", "pkg/sibling.py"
+    prefix = (
+        "import pkg.client as api\n"
+        "from . import client as other\n"
+        "other.run = replacement\n"
+    )
+    caller = prefix + "api.run()\nother.run()\n"
+    pin = commit(
+        repo,
+        {
+            "pkg/__init__.py": "",
+            "other/__init__.py": "",
+            "other/client.py": "def run(): pass\n",
+            module: "def run(): pass\ndef status(): pass\n",
+            mutated: caller,
+            control: caller,
+            sibling: prefix + "api.status()\n",
+        },
+    )
+    facts = [
+        fact(repo, mutated, "call", "run", target="pkg.client.run", start=4, end=4),
+        fact(repo, mutated, "call", "run", target="pkg.client.run", start=5, end=5),
+        fact(repo, control, "call", "run", target="pkg.client.run", start=4, end=4),
+        fact(
+            repo, sibling, "call", "status", target="pkg.client.status", start=4, end=4
+        ),
+    ]
+    request = {"baseline": {}, "snapshot": [{**pin, "repo_id": "peer"}]}
+    snapshot, grant = projection(
+        [pin],
+        facts,
+        {"peer": sorted((module, mutated, control, sibling))},
+        policy_digest=digest(request["baseline"]),
+    )
+    required = {("peer", module)}
+    targets = {"pkg.client.run": required, "pkg.client.status": required}
+    native = impact.NativeImpact(required, required, targets, required, set())
+
+    result = impact.audit_impact(
+        request, native, encode(snapshot), grant, {"peer": repo}
+    )
+
+    assert result["coverage"] == "native_inventory"
+    assert result["required"] == [{"repo": "peer", "path": module}]
+    assert result["supplemental"] == [
+        {"repo": "peer", "path": control},
+        {"repo": "peer", "path": sibling},
+    ]
+    assert result["uncorroborated_leads"] == 2
+
+
 def test_impact_withholds_call_through_aliased_namespace_member(tmp_path):
     app, peer = [init(tmp_path / repo) for repo in ("app", "peer")]
     module = "client/routes.py"
@@ -970,6 +1026,9 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
     lookup_after = "bridge/lookup_after.py"
     captured_after = "bridge/captured_after.py"
     definition_default = "bridge/definition_default.py"
+    transitive = "bridge/transitive.py"
+    transitive_after = "bridge/transitive_after.py"
+    helpers = "import pkg\ndef load():\n    import pkg.run as runner\ndef start():\n    load()\n"
     peer_head = commit(
         peer,
         {
@@ -987,6 +1046,8 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
             lookup_after: "import pkg\ndef invoke():\n    pkg.run()\nimport pkg.run as runner\ninvoke()\n",
             captured_after: "from pkg import run\ndef invoke():\n    run()\nimport pkg.run as runner\ninvoke()\n",
             definition_default: "import pkg\ndef invoke(value=pkg.run()): pass\nimport pkg.run as runner\n",
+            transitive: helpers + "start()\npkg.run()\n",
+            transitive_after: helpers + "pkg.run()\nstart()\n",
         },
     )
     request = {
@@ -1021,6 +1082,8 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
             (lookup_after, "call", 3),
             (captured_after, "call", 3),
             (definition_default, "call", 2),
+            (transitive, "call", 7),
+            (transitive_after, "call", 6),
         )
     ]
     snapshot, grant = projection(
@@ -1044,6 +1107,8 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
                     lookup_after,
                     captured_after,
                     definition_default,
+                    transitive,
+                    transitive_after,
                 )
             ),
         },
@@ -1063,8 +1128,9 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
         {"repo": "peer", "path": member},
         {"repo": "peer", "path": nested_retained},
         {"repo": "peer", "path": retained},
+        {"repo": "peer", "path": transitive_after},
     ]
-    assert result["uncorroborated_leads"] == 10
+    assert result["uncorroborated_leads"] == 11
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):

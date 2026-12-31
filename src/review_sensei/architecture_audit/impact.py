@@ -6,10 +6,10 @@ import ast
 import hashlib
 import re
 import warnings
-from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Set
 from dataclasses import dataclass
+from heapq import heapify, heappop, heappush
 from itertools import islice
 from pathlib import Path, PurePosixPath
 
@@ -184,7 +184,10 @@ def native_impact(
 
 
 def _call_name(
-    node: ast.expr, *, follow_assignment: bool = False, follow_namespace: bool = False
+    node: ast.expr,
+    *,
+    follow_assignment: bool = False,
+    namespace_accessors: Set[str] | None = None,
 ) -> str:
     parts = []
     while isinstance(node, ast.Attribute):
@@ -194,11 +197,13 @@ def _call_name(
         node = node.target
     if isinstance(node, ast.Name):
         return ".".join([node.id, *reversed(parts)])
-    if follow_namespace and isinstance(node, ast.Subscript):
-        if member := _alias_reference(node):
+    if namespace_accessors is not None and isinstance(node, ast.Subscript):
+        if member := _alias_reference(node, namespace_accessors=namespace_accessors):
             return ".".join([member, *reversed(parts)])
         # An unknown member could be any object in the namespace.
-        return _alias_reference(node, opaque=True)
+        return _alias_reference(
+            node, opaque=True, namespace_accessors=namespace_accessors
+        )
     return ""
 
 
@@ -224,7 +229,9 @@ def _written_attribute(
 ) -> str:
     if isinstance(node, ast.Attribute):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
-            return _call_name(node, follow_assignment=True, follow_namespace=True)
+            return _call_name(
+                node, follow_assignment=True, namespace_accessors=namespace_accessors
+            )
         if node.attr == "__dict__" and node not in indexed_values:
             # Indexing does not expose the namespace itself. Other uses can
             # mutate it directly or hand it to code we cannot analyze here.
@@ -254,10 +261,12 @@ def _written_attribute(
     return ""
 
 
-def _alias_reference(node: ast.expr, *, opaque: bool = False) -> str:
+def _alias_reference(
+    node: ast.expr, *, opaque: bool = False, namespace_accessors: Set[str] = frozenset()
+) -> str:
     if not isinstance(node, ast.Subscript):
         return _call_name(node, follow_assignment=True)
-    receiver = _namespace_receiver(node.value, frozenset())
+    receiver = _namespace_receiver(node.value, namespace_accessors)
     if not receiver:
         return ""
     key = node.slice
@@ -638,8 +647,10 @@ def _possible_interface_loads(
     if not interface_targets:
         return loads
     imports: list[tuple[ast.Import | ast.ImportFrom, tuple[int, int]]] = []
-    functions: list[ast.FunctionDef] = []
-    calls: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    functions: dict[str, list[tuple[tuple[int, int], ast.FunctionDef]]] = defaultdict(
+        list
+    )
+    calls: list[tuple[tuple[int, int], str]] = []
     for node, module_scope in _eager_nodes(tree.body):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             imports.append(
@@ -652,27 +663,33 @@ def _possible_interface_loads(
                 )
             )
         elif isinstance(node, ast.FunctionDef) and module_scope:
-            functions.append(node)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            calls[node.func.id].append((node.lineno, node.col_offset))
-
-    # Scan each directly called helper once and attribute its imports to its
-    # first possible call after definition. The caller already bounded the AST.
-    for positions in calls.values():
-        positions.sort()
-    for function in functions:
-        positions = calls.get(function.name, [])
-        defined = (
-            function.end_lineno or function.lineno,
-            function.end_col_offset or function.col_offset,
-        )
-        first = bisect_left(positions, defined)
-        if first < len(positions):
-            imports.extend(
-                (node, positions[first])
-                for node, _ in _eager_nodes(function.body)
-                if isinstance(node, (ast.Import, ast.ImportFrom))
+            defined = (
+                node.end_lineno or node.lineno,
+                node.end_col_offset or node.col_offset,
             )
+            functions[node.name].append((defined, node))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            calls.append(((node.lineno, node.col_offset), node.func.id))
+
+    # Attribute reachable imports to the earliest module call. Consume each
+    # definition once so recursive helper calls stay within the AST bound.
+    for candidates in functions.values():
+        candidates.sort(key=lambda item: item[0], reverse=True)
+    heapify(calls)
+    while calls:
+        position, name = heappop(calls)
+        definitions = functions.get(name)
+        while definitions and definitions[-1][0] <= position:
+            _, function = definitions.pop()
+            for node, _ in _eager_nodes(function.body):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    imports.append((node, position))
+                elif (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and functions.get(node.func.id)
+                ):
+                    heappush(calls, (position, node.func.id))
 
     for node, position in imports:
         if isinstance(node, ast.Import):
@@ -712,6 +729,7 @@ def _references(
     *,
     ambiguous_members: Set[str] = frozenset(),
     target_modules: Mapping[str, str] | None = None,
+    source_package: tuple[str, ...] = (),
 ) -> dict[tuple[str, str], set[int]]:
     """Recognize only simple absolute imports and calls on unambiguous imports."""
     with warnings.catch_warnings():
@@ -797,7 +815,7 @@ def _references(
     indexed_values = {node.value for node in nodes if isinstance(node, ast.Subscript)}
     calls_with_arguments = []
     name_writes = set()
-    helper_uses: list[ast.Call | ast.Subscript] = []
+    helper_uses: list[ast.Attribute | ast.Call | ast.Subscript] = []
     wildcard = False
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -823,6 +841,11 @@ def _references(
         ):
             name, dot, suffix = path.partition(".")
             writes[name].add(dot + suffix)
+        elif isinstance(node, ast.Attribute) and isinstance(
+            node.ctx, (ast.Store, ast.Del)
+        ):
+            # A namespace member can depend on a validated vars() helper.
+            helper_uses.append(node)
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             untrusted_bindings.add(node.name)
             shadowed.add(node.name)
@@ -855,6 +878,10 @@ def _references(
                     import_roots[local].add(alias.name if alias.asname else local)
                 elif node.level == 0 and node.module:
                     import_roots[local].add(f"{node.module}.{alias.name}")
+                elif 0 < node.level <= len(source_package):
+                    package = source_package[: len(source_package) - node.level + 1]
+                    target = ".".join(filter(None, (*package, node.module, alias.name)))
+                    import_roots[local].add(target)
 
     if wildcard:
         return dict(lines)
@@ -1072,31 +1099,44 @@ def _verified_leads(
         for oid, blob in blobs.items():
             if len(blob) > MAX_LEAD_BLOB_BYTES:
                 continue
-            facts = facts_by_blob[oid]
-            try:
-                names = _references(
-                    blob.decode(),
-                    {fact["target"] for fact in facts},
-                    ambiguous_members=ambiguous_members,
-                    target_modules=resolved,
-                )
-            except (ValueError, SyntaxError, RecursionError, MemoryError):
-                continue
+            facts_by_package: dict[tuple[str, ...], list[Record]] = defaultdict(list)
+            for fact in facts_by_blob[oid]:
+                package = PurePosixPath(fact["path"]).parent.parts
+                if package[:1] == ("src",):
+                    package = package[1:]
+                facts_by_package[package].append(fact)
             signature = hashlib.sha256(blob).hexdigest()
-            for fact in facts:
-                kinds = (
-                    (fact["kind"],)
-                    if fact["kind"] in {"import", "call"}
-                    else ("import", "call")
-                )
-                if signature == fact["evidence_digest"] and any(
-                    fact["start"] <= n <= fact["end"]
-                    for kind in kinds
-                    for n in names.get((kind, fact["target"]), ())
-                ):
-                    leads.add((repo, fact["path"]))
-                    unconfirmed -= 1
-            del names
+            for index, (package, facts) in enumerate(facts_by_package.items()):
+                # Identical blobs in different packages have different relative
+                # bindings. Charge each additional scan to the advisory budget.
+                if index:
+                    if len(blob) > remaining:
+                        break
+                    remaining -= len(blob)
+                try:
+                    names = _references(
+                        blob.decode(),
+                        {fact["target"] for fact in facts},
+                        ambiguous_members=ambiguous_members,
+                        target_modules=resolved,
+                        source_package=package,
+                    )
+                except (ValueError, SyntaxError, RecursionError, MemoryError):
+                    continue
+                for fact in facts:
+                    kinds = (
+                        (fact["kind"],)
+                        if fact["kind"] in {"import", "call"}
+                        else ("import", "call")
+                    )
+                    if signature == fact["evidence_digest"] and any(
+                        fact["start"] <= n <= fact["end"]
+                        for kind in kinds
+                        for n in names.get((kind, fact["target"]), ())
+                    ):
+                        leads.add((repo, fact["path"]))
+                        unconfirmed -= 1
+                del names
     return leads, unconfirmed
 
 
