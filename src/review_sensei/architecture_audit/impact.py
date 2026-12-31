@@ -227,15 +227,25 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
 
     # Unaliased dotted imports bind their first component. Resolve ambiguity
     # at that root before comparing the call's more specific spelling.
-    shadowed = {
-        name
+    import_roots = {
+        name: {target if local == name else name for local, target in bindings}
         for name, bindings in imports.items()
-        if len({target if local == name else name for local, target in bindings}) > 1
     }
+    shadowed = {name for name, roots in import_roots.items() if len(roots) > 1}
+    mutated_attributes: set[str] = set()
     wildcard = False
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             shadowed.add(node.id)
+        elif isinstance(node, ast.Attribute) and isinstance(
+            node.ctx, (ast.Store, ast.Del)
+        ):
+            name, _, suffix = _call_name(node).partition(".")
+            # A mutation through one import spelling also affects other aliases.
+            # The scan has no execution ordering for attribute mutations.
+            mutated_attributes.update(
+                f"{root}.{suffix}" for root in import_roots.get(name, ())
+            )
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             shadowed.add(node.name)
         elif isinstance(node, ast.arg):
@@ -277,7 +287,11 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
                 and (qualified == local or qualified.startswith(local + "."))
             }
             if len(matches) == 1 and (target := next(iter(matches))) in targets:
-                lines["call", target].add(node.lineno)
+                prefix = target
+                while prefix and prefix not in mutated_attributes:
+                    prefix = prefix.rpartition(".")[0]
+                if not prefix:
+                    lines["call", target].add(node.lineno)
     return dict(lines)
 
 
