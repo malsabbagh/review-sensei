@@ -10,7 +10,7 @@ import pytest
 from review_sensei import request_packing
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
-from review_sensei.providers import native_cli
+from review_sensei.providers import native_cli, ollama
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.request_packing import RequestHeld, dispatch_primary
 from tests.core.test_native_cli_provider import _binding
@@ -39,16 +39,25 @@ def test_adapted_http_uses_only_time_left_after_send_authorization(
     expected_timeout,
 ):
     now = 100.0
-    checks = 0
+    outbound_verified = False
+    send_checks = 0
     timeouts = []
 
     def clock():
         return now
 
+    verify = ollama.verify_http_outbound
+
+    def observe_verification(*args, **kwargs):
+        nonlocal outbound_verified
+        timeout = verify(*args, **kwargs)
+        outbound_verified = True
+        return timeout
+
     def current(_grant):
-        nonlocal checks, now
-        checks += 1
-        if checks == 3:  # After claim-time and adapter-entry checks.
+        nonlocal send_checks, now
+        if outbound_verified:
+            send_checks += 1
             now += authorization_seconds
         return True
 
@@ -57,6 +66,7 @@ def test_adapted_http_uses_only_time_left_after_send_authorization(
         return io.BytesIO(json.dumps({"response": TEXT}).encode())
 
     monkeypatch.setattr(request_packing, "monotonic", clock)
+    monkeypatch.setattr(ollama, "verify_http_outbound", observe_verification)
     tracker = ResourceBudgetTracker(
         ResourceBudget.create(timeout_ms=budget_seconds * 1000), monotonic=clock
     )
@@ -81,7 +91,7 @@ def test_adapted_http_uses_only_time_left_after_send_authorization(
             assert response.text == TEXT
             assert timeouts == [expected_timeout]
             assert journal.observe(adapted.grant)[0] == "response_received"
-    assert checks == 3
+    assert send_checks == 1
     assert tracker.response_bytes_reserved == 0
 
 
