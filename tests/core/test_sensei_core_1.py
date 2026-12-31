@@ -1,5 +1,6 @@
 """Standalone admission through the public reader and normal CLI."""
 
+import json
 from copy import deepcopy
 from hashlib import sha256
 
@@ -177,12 +178,18 @@ def test_preflight_refuses_without_touching_repositories(
     elif case == "grant_digest":
         grant["snapshot_digest"] = "0" * 64
 
-    raw = {
-        "oversized": b"x" * (core_snapshot.MAX_ARTIFACT_BYTES + 1),
-        "invalid_encoding": b"\xff",
-        "duplicate": b'{"schema":"sensei.knowledge/1","schema":"sensei.knowledge/1"}',
-        "bom": b"\xef\xbb\xbf" + encode(manifest),
-    }.get(case, encode(manifest))
+    raw = encode(manifest)
+    if case == "oversized":
+        raw = raw.ljust(core_snapshot.MAX_ARTIFACT_BYTES + 1)
+        assert json.loads(raw) == manifest
+    elif case == "duplicate":
+        schema = encode({"schema": manifest["schema"]})
+        raw = schema[:-1] + b"," + raw[1:]
+        assert json.loads(raw) == manifest
+    elif case == "invalid_encoding":
+        raw = b"\xff"
+    elif case == "bom":
+        raw = b"\xef\xbb\xbf" + raw
 
     def unexpected(*args, **kwargs):
         pytest.fail("the rejected snapshot reached Git")
@@ -197,6 +204,8 @@ def test_preflight_refuses_without_touching_repositories(
         "fact_digest": "fact_digest",
         "snapshot_digest": "snapshot_digest",
         "grant_digest": "snapshot_digest",
+        "oversized": "artifact_size",
+        "duplicate": "artifact_encoding",
     }
     if case in expected_reasons:
         assert result["reason"] == expected_reasons[case]

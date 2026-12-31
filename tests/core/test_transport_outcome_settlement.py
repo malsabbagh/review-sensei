@@ -30,14 +30,13 @@ from tests.core.test_sensei_core_4 import (
 )
 from tests.support.framed_response import framed_response
 
-pytestmark = requires_posix_journal
-
 
 class _TimeoutAfterHeaders(io.BytesIO):
     def read(self, size=-1):
         raise TimeoutError("synthetic response body deadline")
 
 
+@requires_posix_journal
 @pytest.mark.parametrize(
     ("response", "error"),
     [
@@ -78,6 +77,7 @@ def test_uncertain_http_body_keeps_durable_dispatch_pending(
     assert len(requests) == 1
 
 
+@requires_posix_journal
 @pytest.mark.parametrize("adapter", ("chat", "ollama"))
 @pytest.mark.parametrize("status", (503, 504))
 def test_server_error_keeps_durable_dispatch_pending(
@@ -174,6 +174,7 @@ def rejecting_provider(monkeypatch):
     return _native_ollama(monkeypatch, opener), requests
 
 
+@requires_posix_journal
 def test_definitive_http_rejection_settles_and_allows_another_claim(
     tmp_path, rejecting_provider
 ):
@@ -229,6 +230,7 @@ def test_definitive_http_rejection_settles_and_allows_another_claim(
     assert tracker.response_bytes_reserved == 0
 
 
+@requires_posix_journal
 @pytest.mark.parametrize(
     ("max_calls", "input_shortfall"),
     [(2, 1), (1, 0), (2, 0)],
