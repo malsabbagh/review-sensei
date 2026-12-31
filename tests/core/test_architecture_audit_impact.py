@@ -244,6 +244,29 @@ def test_loop_aliases_do_not_corroborate_replaced_calls(mutation):
 
 
 @pytest.mark.parametrize(
+    "mutation",
+    [
+        "match api.routes:\n    case alias:\n        alias.run = replacement",
+        "match (api.routes,):\n    case (alias,):\n        alias.run = replacement",
+    ],
+    ids=["subject", "opaque-pattern"],
+)
+def test_match_captures_withhold_calls_only_for_mutated_source(mutation):
+    source = (
+        f"import client as api\nimport separate as peer\n{mutation}\n"
+        "api.routes.run()\napi.status()\npeer.run()\n"
+    )
+    last = len(source.splitlines())
+    assert _references(
+        source, {"client", "client.routes.run", "client.status", "separate.run"}
+    ) == {
+        ("import", "client"): {1},
+        ("call", "client.status"): {last - 1},
+        ("call", "separate.run"): {last},
+    }
+
+
+@pytest.mark.parametrize(
     "invocation",
     [
         "replace(api.routes)",
@@ -508,6 +531,7 @@ def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mut
         "alias = [api][0]\nalias.run = replacement",
         "vars(api)['run'] = replacement",
         "for alias in (api,):\n    alias.run = replacement",
+        "match api:\n    case alias:\n        alias.run = replacement",
         "def replace(module):\n    module.run = replacement\nreplace(api)",
     ],
     ids=[
@@ -515,6 +539,7 @@ def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mut
         "opaque-alias-mutation",
         "vars-mutation",
         "iteration",
+        "match-capture",
         "local-helper",
     ],
 )
@@ -612,6 +637,57 @@ def test_local_impact_withholds_unchanged_competing_package(tmp_path):
     assert result["uncorroborated_leads"] == 1
     assert {"repo": "app", "path": caller} not in result["supplemental"]
     assert {"repo": "app", "path": independent} in result["affected"]
+
+
+def test_package_export_shadows_changed_submodule_for_member_import(tmp_path):
+    app, peer = [init(tmp_path / repo) for repo in ("app", "peer")]
+    module, package = "pkg/run.py", "pkg/__init__.py"
+    base = commit(
+        app,
+        {
+            package: "def run(): return 'package export'\n",
+            module: "def execute(): return 1\n",
+        },
+    )
+    head = commit(app, {module: "def execute(): return 2\n"})
+    ambiguous, direct = "bridge/ambiguous.py", "bridge/direct.py"
+    peer_head = commit(
+        peer,
+        {
+            ambiguous: "from pkg import run\nrun()\n",
+            direct: "import pkg.run as runner\nrunner.execute()\n",
+        },
+    )
+    request = {
+        "baseline": {},
+        "repo_id": "app",
+        "snapshot": [{**pin, "repo_id": pin["id"]} for pin in (head, peer_head)],
+    }
+    roots = {"app": app, "peer": peer}
+    native = impact.native_impact(
+        request, roots, impact.inventory(request, roots), base["commit"], base["tree"]
+    )
+    assert native.diff == native.required == {("app", module)}
+    assert native.targets["pkg.run"] == {("app", module)}
+    facts = [
+        fact(peer, ambiguous, "import", "run", target="pkg.run", start=1, end=1),
+        fact(peer, ambiguous, "call", "run", target="pkg.run", start=2, end=2),
+        fact(peer, direct, "call", "execute", target="pkg.run.execute", start=2, end=2),
+    ]
+    snapshot, grant = projection(
+        [head, peer_head],
+        facts,
+        {"app": [module], "peer": [ambiguous, direct]},
+        policy_digest=digest(request["baseline"]),
+    )
+
+    result = impact.audit_impact(request, native, encode(snapshot), grant, roots)
+
+    assert result["status"] == "verified"
+    assert result["coverage"] == "native_inventory"
+    assert result["changed"] == result["required"] == [{"repo": "app", "path": module}]
+    assert result["supplemental"] == [{"repo": "peer", "path": direct}]
+    assert result["uncorroborated_leads"] == 2
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
