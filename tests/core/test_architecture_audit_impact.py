@@ -19,6 +19,7 @@ from tests.support.synthetic_knowledge import commit, encode, fact, init, projec
         ),
         ("api.run(); import client as api\n", "client.run", set()),
         ("import client as api; api.run()\n", "client.run", {1}),
+        ("import client as api\npublish(api.run())\n", "client.run", {2}),
         ("from client import run as go\ngo()\n", "client.run", {2}),
         (
             "import pkg.routes\npkg.api.run()\nimport pkg.api\n"
@@ -243,6 +244,35 @@ def test_loop_aliases_do_not_corroborate_replaced_calls(mutation):
 
 
 @pytest.mark.parametrize(
+    "invocation",
+    [
+        "replace(api.routes)",
+        "replace(module=api.routes)",
+        "replace(*[api.routes])",
+        "replace(**{'module': api.routes})",
+        "alias, = replace(api.routes)",
+        "bundle = replace(api.routes)",
+    ],
+)
+def test_local_helper_arguments_withhold_call_support_only_for_escaped_subtree(
+    invocation,
+):
+    source = (
+        "import client as api\nimport peer\n"
+        "def replace(module):\n    module.run = replacement\n"
+        f"{invocation}\n"
+        "api.routes.run()\napi.status()\npeer.run()\n"
+    )
+    assert _references(
+        source, {"client", "client.routes.run", "client.status", "peer.run"}
+    ) == {
+        ("import", "client"): {1},
+        ("call", "client.status"): {7},
+        ("call", "peer.run"): {8},
+    }
+
+
+@pytest.mark.parametrize(
     "mutation",
     [
         "setattr(routes, name, replacement)",
@@ -334,11 +364,11 @@ def test_namespace_reads_and_nonattribute_keys_keep_call_support(namespace):
 @pytest.mark.parametrize(
     "assignment",
     [
-        "alias, = pick(api.routes)",
+        "alias, = ((api.routes,) if flag else ())",
         "[alias, *rest] = [*api.routes]",
         "bundle = [api.routes]\nalias, = bundle",
         "(bundle := [api.routes])\nalias, = bundle",
-        "bundle = pick(api.routes)\nalias, = bundle",
+        "bundle = {'routes': [api.routes]}\nalias, = bundle['routes']",
     ],
 )
 def test_unresolved_unpacking_withholds_calls_only_for_mutated_sources(assignment):
@@ -478,8 +508,15 @@ def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mut
         "alias = [api][0]\nalias.run = replacement",
         "vars(api)['run'] = replacement",
         "for alias in (api,):\n    alias.run = replacement",
+        "def replace(module):\n    module.run = replacement\nreplace(api)",
     ],
-    ids=["namespace-mutation", "opaque-alias-mutation", "vars-mutation", "iteration"],
+    ids=[
+        "namespace-mutation",
+        "opaque-alias-mutation",
+        "vars-mutation",
+        "iteration",
+        "local-helper",
+    ],
 )
 def test_impact_withholds_mutation_citation_and_keeps_native_coverage(
     tmp_path,
@@ -526,6 +563,55 @@ def test_impact_withholds_mutation_citation_and_keeps_native_coverage(
     assert result["native_required_count"] == 1
     assert result["supplemental"] == [{"repo": "peer", "path": control}]
     assert result["uncorroborated_leads"] == 1
+
+
+def test_local_impact_withholds_unchanged_competing_package(tmp_path):
+    repo = init(tmp_path / "app")
+    module, package, control = "client.py", "client/__init__.py", "other.py"
+    caller, independent = "bridge/caller.py", "bridge/independent.py"
+    original = "def run(): return 1\n"
+    base = commit(
+        repo,
+        {
+            "pyproject.toml": "[project]\nname = 'fixture'\n",
+            module: original,
+            package: original,
+            control: original,
+            caller: "import client\nclient.run()\n",
+            independent: "import other\nother.run()\n",
+        },
+    )
+    pin = commit(
+        repo, {module: "def run(): return 2\n", control: "def run(): return 3\n"}
+    )
+    request = {
+        "baseline": {},
+        "repo_id": "app",
+        "snapshot": [{**pin, "repo_id": "app"}],
+    }
+    roots = {"app": repo}
+    native = impact.native_impact(
+        request, roots, impact.inventory(request, roots), base["commit"], base["tree"]
+    )
+    assert native.diff == {("app", module), ("app", control)}
+    assert native.targets["client.run"] == {("app", module)}
+    facts = [
+        fact(repo, path, "call", "run", target=target, start=2, end=2)
+        for path, target in ((caller, "client.run"), (independent, "other.run"))
+    ]
+    snapshot, grant = projection(
+        [pin],
+        facts,
+        {"app": sorted((module, control, caller, independent))},
+        policy_digest=digest(request["baseline"]),
+    )
+
+    result = impact.audit_impact(request, native, encode(snapshot), grant, roots)
+
+    assert result["status"] == "verified"
+    assert result["uncorroborated_leads"] == 1
+    assert {"repo": "app", "path": caller} not in result["supplemental"]
+    assert {"repo": "app", "path": independent} in result["affected"]
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):

@@ -448,6 +448,36 @@ def _mutated_import_paths(
     return mutated
 
 
+def _record_argument_escapes(
+    calls: list[ast.Call], modeled_receivers: set[str], writes: dict[str, set[str]]
+) -> bool:
+    """Treat imported values passed to unresolved code as possibly mutated."""
+    remaining = MAX_LEAD_AST_NODES
+    for call in calls:
+        args = call.args
+        if _call_name(call.func, follow_assignment=True) in modeled_receivers:
+            # The first argument already has the specific mutation check.
+            args = args[1:]
+        pending: list[ast.AST] = [*args, *(keyword.value for keyword in call.keywords)]
+        while pending:
+            node = pending.pop()
+            remaining -= 1
+            if remaining < 0:
+                return False
+            if isinstance(node, ast.Call):
+                # Its arguments are checked separately. Do not equate a
+                # function or receiver with the result of calling it.
+                continue
+            if isinstance(node, (ast.Name, ast.Attribute)) and (
+                path := _call_name(node, follow_assignment=True)
+            ):
+                name, dot, suffix = path.partition(".")
+                writes[name].add(dot + suffix)
+            else:
+                pending.extend(ast.iter_child_nodes(node))
+    return True
+
+
 def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]:
     """Recognize only simple absolute imports and calls on unambiguous imports."""
     with warnings.catch_warnings():
@@ -507,12 +537,16 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
     shadowed = {name for name, roots in import_roots.items() if len(roots) > 1}
     writes: dict[str, set[str]] = defaultdict(set)
     indexed_values = {node.value for node in nodes if isinstance(node, ast.Subscript)}
+    calls_with_arguments = []
+    declared_names = set()
     helper_uses: list[ast.Call | ast.Subscript] = []
     wildcard = False
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             shadowed.add(node.id)
         elif isinstance(node, ast.Call):
+            if node.args or node.keywords:
+                calls_with_arguments.append(node)
             if len(node.args) >= 2 or (
                 len(node.args) == 1 and not node.keywords and node not in indexed_values
             ):
@@ -531,6 +565,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
             name, dot, suffix = path.partition(".")
             writes[name].add(dot + suffix)
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            declared_names.add(node.name)
             shadowed.add(node.name)
         elif isinstance(node, ast.arg):
             shadowed.add(node.arg)
@@ -555,10 +590,10 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
 
     if wildcard:
         return dict(lines)
-    aliases = _assignment_aliases(nodes) if writes or helper_uses else {}
+    aliases = _assignment_aliases(nodes) if writes or calls_with_arguments else {}
     if aliases is None:
         return dict(lines)
-    if helper_uses:
+    if calls_with_arguments:
         helpers = _mutation_helpers(builtin_helpers, builtin_modules, aliases)
         if helpers is None:
             return dict(lines)
@@ -572,6 +607,10 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
             ):
                 name, dot, suffix = path.partition(".")
                 writes[name].add(dot + suffix)
+        if not _record_argument_escapes(
+            calls_with_arguments, (mutators | helpers["vars"]) - declared_names, writes
+        ):
+            return dict(lines)
     mutated_attributes = _mutated_import_paths(aliases, import_roots, writes, targets)
     if mutated_attributes is None:
         return dict(lines)
@@ -599,7 +638,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
     return dict(lines)
 
 
-def _cross_repo_targets(
+def _unique_module_targets(
     targets: dict[str, set[Key]], pins: list[Record], roots: dict[str, Path]
 ) -> set[str]:
     """Resolve unique module ownership within the pinned root/src layouts."""
@@ -684,20 +723,17 @@ def _verified_leads(
         and fact["target"] in native.targets
     ]
     unconfirmed = len(relevant)
-    cross_repo = []
-    for fact in relevant:
-        if PurePosixPath(fact["path"]).suffix not in {".py", ".pyi"}:
-            continue
-        if any(repo == fact["repo"] for repo, _ in native.targets[fact["target"]]):
-            candidates[fact["repo"]][fact["blob"]].append(fact)
-        else:
-            cross_repo.append(fact)
-    resolved = _cross_repo_targets(
-        {fact["target"]: native.targets[fact["target"]] for fact in cross_repo},
+    python_facts = [
+        fact
+        for fact in relevant
+        if PurePosixPath(fact["path"]).suffix in {".py", ".pyi"}
+    ]
+    resolved = _unique_module_targets(
+        {fact["target"]: native.targets[fact["target"]] for fact in python_facts},
         pins,
         roots,
     )
-    for fact in cross_repo:
+    for fact in python_facts:
         if fact["target"] in resolved:
             candidates[fact["repo"]][fact["blob"]].append(fact)
     leads: set[Key] = set()
