@@ -10,7 +10,7 @@ from review_sensei.errors import ProviderError, ProviderHTTPRejected, ReviewInpu
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers.ollama import OllamaProvider
-from review_sensei.request_packing import dispatch_primary
+from review_sensei.request_packing import RequestHeld, dispatch_primary
 from review_sensei.transport_intent import DispatchJournal
 from tests.core.test_sensei_core_4 import (
     TEXT,
@@ -78,7 +78,11 @@ def test_definitive_http_rejection_settles_and_allows_another_claim(tmp_path):
     provider = OllamaProvider(model="synthetic:1", opener=opener)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
-    tracker = ResourceBudgetTracker(ResourceBudget())
+    tracker = ResourceBudgetTracker(
+        ResourceBudget(
+            max_provider_calls=2, max_output_bytes=request.max_response_bytes
+        )
+    )
     with pytest.raises(ProviderHTTPRejected, match="HTTP 429"):
         dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
 
@@ -86,8 +90,38 @@ def test_definitive_http_rejection_settles_and_allows_another_claim(tmp_path):
     state, receipt = reopened.observe(adapted.grant)
     assert state == "response_received"
     assert receipt is not None and json.loads(receipt)["state"] == "response_received"
-    assert tracker.response_bytes_reserved == 0
+    assert len(requests) == tracker.provider_calls == 1
+    assert tracker.charged_input_bytes == plan.input_bytes == len(requests[0].data)
+    assert tracker.response_bytes == tracker.response_bytes_reserved == 0
+
     next_request, next_plan, next_dispatch = _prepare(provider, reopened, attempt=2)
-    assert _send(provider, next_request, next_plan, next_dispatch).text == TEXT
+    total_input_bytes = plan.input_bytes + next_plan.input_bytes
+    with pytest.raises(RequestHeld, match="prompt_budget"):
+        dispatch_primary(
+            provider,
+            next_request,
+            tracker,
+            plan=next_plan,
+            adapted=next_dispatch,
+            transport_retry=True,
+            max_total_input_bytes=total_input_bytes - 1,
+        )
+    assert reopened.observe(next_dispatch.grant) == ("unclaimed", None)
+    assert len(requests) == tracker.provider_calls == 1
+    assert tracker.charged_input_bytes == plan.input_bytes
+
+    response = dispatch_primary(
+        provider,
+        next_request,
+        tracker,
+        plan=next_plan,
+        adapted=next_dispatch,
+        transport_retry=True,
+        max_total_input_bytes=total_input_bytes,
+    )
+    assert response.text == TEXT
     assert reopened.observe(next_dispatch.grant)[0] == "response_received"
-    assert len(requests) == 2
+    assert len(requests) == tracker.provider_calls == 2
+    assert tracker.charged_input_bytes == total_input_bytes
+    assert tracker.response_bytes == len(TEXT.encode())
+    assert tracker.response_bytes_reserved == 0
