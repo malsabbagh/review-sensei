@@ -14,6 +14,7 @@ from review_sensei.core_snapshot import MAX_ARTIFACT_BYTES
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.llm_routing import LLMRouteError
 from review_sensei.provider_usage import DispatchUsage
+from review_sensei.request_packing import pack_primary, primary_intent_digest
 from review_sensei.transport_intent import DispatchJournal
 from review_sensei.workspace_checkpoint import local_session
 from review_sensei.workspace_checkpoint.local_session import (
@@ -366,19 +367,45 @@ def test_terminal_debits_are_bound_before_inspection_and_new_admission(
     assert json.loads(capsys.readouterr().out)["next_action"] == "inspect"
 
     journal = adapted.journal
-    followups = []
-    for request_id, attempt in (("d" * 64, 1), (adapted.grant.request, 2)):
-        request, plan, followup = _prepare(provider, journal, attempt=attempt)
-        grant = replace(followup.grant, request=request_id, checkpoint=evidence.digest)
-        journal.bind_checkpoint(grant, evidence)
-        assert journal.observe(grant) == ("unclaimed", None)
-        followups.append((request, plan, replace(followup, grant=grant)))
+    new_request = replace(request, prompt="Check the synthetic worker's return value.")
+    new_plan = pack_primary(provider, new_request, require_wire=True)
+    new_digest = primary_intent_digest(provider, new_request, new_plan)
+    assert new_digest != adapted.grant.packet_digest
+    new_selection = b'{"selection":"check-worker-return-value"}'
+    new_evidence = prepare_native_evidence_binding(
+        **{
+            **inputs,
+            "selection": new_selection,
+            "selection_digest": hashlib.sha256(new_selection).hexdigest(),
+            "request_digest": new_digest,
+        }
+    )
+    assert new_evidence.digest != evidence.digest
+    new_grant = replace(
+        adapted.grant,
+        request="d" * 64,
+        packet_digest=new_digest,
+        checkpoint=new_evidence.digest,
+    )
+
+    retry_request, retry_plan, retry = _prepare(provider, journal, attempt=2)
+    assert retry.grant.packet_digest == adapted.grant.packet_digest
+    retry = replace(retry, grant=replace(retry.grant, checkpoint=evidence.digest))
+    followups = (
+        (new_request, new_plan, replace(adapted, grant=new_grant), new_evidence),
+        (retry_request, retry_plan, retry, evidence),
+    )
+    for _, _, followup, binding in followups:
+        journal.bind_checkpoint(followup.grant, binding)
+        assert journal.observe(followup.grant) == ("unclaimed", None)
 
     if damage is None:
-        for request, plan, followup in followups:
+        for request, plan, followup, _ in followups:
             _send(provider, request, plan, followup)
             assert journal.observe(followup.grant)[0] == "response_received"
         assert len(api.requests) == 3
+        assert api.requests[1].data != api.requests[0].data
+        assert api.requests[2].data == api.requests[0].data
         return
 
     with closing(sqlite3.connect(journal.path)) as db, db:
@@ -412,7 +439,7 @@ def test_terminal_debits_are_bound_before_inspection_and_new_admission(
     saved_witness = witness.read_bytes()
     assert main(args) == 2
     assert json.loads(capsys.readouterr().out)["state"] == "unverified"
-    for request, plan, followup in followups:
+    for request, plan, followup, _ in followups:
         with pytest.raises(ReviewInputError, match="^transport_checkpoint_missing$"):
             _send(provider, request, plan, followup)
     assert journal.path.read_bytes() == saved
