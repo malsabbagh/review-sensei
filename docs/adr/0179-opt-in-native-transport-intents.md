@@ -107,19 +107,21 @@ commitment, the private journal nonce and the original file identity. The
 journal validates the retained settings and their commitment before admitting
 or recovering a grant.
 
-A separate commitment records the complete inventory of request, attempt and
-grant-binding identities, including claims without an evidence checkpoint.
-Each debit commits to whether a checkpoint was required and to its identity.
+A version 3 inventory commits to every debit in the journal, including claims
+without an evidence checkpoint. Each debit includes its request, attempt, grant
+binding, checkpoint identity, state, receipt, and input and output bytes.
 Removing or replacing a settled attempt's checkpoint therefore blocks a later
 claim, even when the new grant has a different request and binding.
-The reservation, inventory update and any checkpoint claim marker commit in
-one SQLite transaction. Settlement preserves the claimed identity. A missing
-attempt or inventory blocks inspection, settlement and new admission.
+Each reservation or settlement commits its debit, inventory update and any
+checkpoint marker in one SQLite transaction. An exact settlement replay leaves
+the database and witness untouched.
 
 At journal creation, ReviewSensei also creates an owner-only
 `<journal>.continuity` file beside the database. It contains the original
-journal identity and the latest claim inventory digest. Each claim syncs this
-witness before committing the SQLite transaction and entering the adapter.
+journal identity and the latest inventory digest. Each claim and settlement
+syncs the witness before committing the SQLite transaction. A claim also
+requires that commit before entering the adapter. The original sender or
+recovery operation holds the witness lock throughout settlement and commit.
 Inspection only reads the witness. A missing witness or a mismatch, including an
 interruption between the two durable writes, holds the journal.
 
@@ -130,11 +132,11 @@ of the database. Treat this as a continuity hold even if the original
 process reported a pre-send refusal. Preserve both files. Do not rewrite
 the witness, reissue that grant, or retry through the held journal.
 
-Keep the witness under host control and exclude it from database restores. A
-database-only rollback then leaves a mismatch even when the database inode is
-unchanged. If a host or volume restore may have rolled back both files, suspend
-grant use and reconcile the original attempts against independent native evidence
-before issuing fresh grants.
+Keep the witness under host control and exclude it from database restores.
+Restoring version 3 SQLite to a copy from before a claim or settlement leaves a
+mismatch even when the database inode is unchanged. If a host or volume restore
+may have rolled back both files, suspend grant use and reconcile the original
+attempts against independent native evidence before issuing fresh grants.
 
 The sender lock belongs to the original witness inode. Never replace, rename,
 or restore the witness while a sender or recovery operation might still be
@@ -143,10 +145,13 @@ suspected, stop all senders and independently reconcile before using a new
 journal. A successful lock on the replacement cannot establish that the
 previous sender stopped.
 
-Retain the original private journal on a hold. Journals with valid earlier
-commitments and a witness can still settle and inspect existing attempts.
-If they lack per-debit checkpoint identities, new claims and new bindings
-stop with `transport_checkpoint_history_unverified`. Reconcile the existing
-attempts before creating a fresh journal. For older sidecars missing the
-commitments or witness, retain the original tooling for reconciliation.
-Workspace v1 still uses the existing checkpoint format.
+Retain the original private journal on a hold. Older journals with a valid
+claim-only witness can still inspect existing attempts and settle them against
+independently verified native receipts in their original format. Their witness
+cannot detect a restore between claim and settlement, so verify the original
+terminal evidence independently if a restore may have occurred. New claims and
+new bindings stop with `transport_settlement_history_unverified` in version 2
+or `transport_checkpoint_history_unverified` in the original unversioned
+schema. Reconcile the existing attempts before creating a fresh version 3
+journal. Older sidecars missing commitments or a witness need their original
+reconciliation tooling. Workspace v1 still uses the existing checkpoint format.

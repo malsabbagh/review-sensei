@@ -40,8 +40,10 @@ _MAX_JOURNAL_DOCUMENT_BYTES = 4096
 # A projected row can include both a receipt and checkpoint commitments.
 # Leave room for both documents, the other fields and SQLite record headers.
 _MAX_JOURNAL_ROW_BYTES = 16 * 1024
+_JOURNAL_VERSION = 3
 _CONTINUITY_INVALID = "transport_continuity_invalid"
 _CHECKPOINT_HISTORY_UNVERIFIED = "transport_checkpoint_history_unverified"
+_SETTLEMENT_HISTORY_UNVERIFIED = "transport_settlement_history_unverified"
 
 
 def _require(value: object, code: str) -> None:
@@ -248,17 +250,20 @@ class _Debit:
         return debit
 
 
-def _inventory_digest(debits: list[_Debit], *, legacy: bool = False) -> str:
-    if legacy:
+def _inventory_digest(debits: list[_Debit], *, version: int) -> str:
+    if version == 0:
         claims = sorted((row.request, row.attempt, row.binding) for row in debits)
         return digest(["review-sensei.transport-inventory/1", claims])
+    if version == 2:
+        claims_with_checkpoints = sorted(
+            (row.request, row.attempt, row.binding, row.checkpoint_digest)
+            for row in debits
+        )
+        return digest(["review-sensei.transport-inventory/2", claims_with_checkpoints])
     return digest(
         [
-            "review-sensei.transport-inventory/2",
-            sorted(
-                (row.request, row.attempt, row.binding, row.checkpoint_digest)
-                for row in debits
-            ),
+            "review-sensei.transport-inventory/3",
+            sorted(row.commitment() for row in debits),
         ]
     )
 
@@ -348,9 +353,9 @@ class DispatchJournal:
         try:
             with journal._connect() as db:
                 db.executescript(
-                    """
+                    f"""
                     BEGIN IMMEDIATE;
-                    PRAGMA user_version = 2;
+                    PRAGMA user_version = {_JOURNAL_VERSION};
                     CREATE TABLE settings (nonce TEXT, task TEXT, calls INTEGER, input INTEGER, output INTEGER);
                     CREATE TABLE journal_state (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -380,7 +385,7 @@ class DispatchJournal:
                     "INSERT INTO journal_state VALUES (1, ?, ?)",
                     (
                         digest(["review-sensei.transport-settings/1", settings]),
-                        _inventory_digest([]),
+                        _inventory_digest([], version=_JOURNAL_VERSION),
                     ),
                 )
                 identity, _, _, _, _, inventory = journal._settings(db)
@@ -520,12 +525,27 @@ class DispatchJournal:
             return journal
 
     @staticmethod
-    def _legacy_format(db: sqlite3.Connection) -> bool:
-        # The original schema left user_version unset and could not attest that
-        # an absent checkpoint had never been required by a prior debit.
+    def _format_version(db: sqlite3.Connection) -> int:
         version = db.execute("PRAGMA user_version").fetchone()[0]
-        _require(version in (0, 2), "transport_journal_unavailable")
-        return version == 0
+        _require(version in (0, 2, _JOURNAL_VERSION), "transport_journal_unavailable")
+        return version
+
+    @staticmethod
+    def _require_current_format(version: int) -> None:
+        if version == 0:
+            raise ReviewInputError(
+                _CHECKPOINT_HISTORY_UNVERIFIED,
+                diagnostic=_CHECKPOINT_HISTORY_UNVERIFIED,
+            )
+        _require(version == _JOURNAL_VERSION, _SETTLEMENT_HISTORY_UNVERIFIED)
+
+    @staticmethod
+    def _update_inventory(db: sqlite3.Connection, next_inventory: str) -> None:
+        updated = db.execute(
+            "UPDATE journal_state SET inventory_digest = ? WHERE id = 1",
+            (next_inventory,),
+        )
+        _require(updated.rowcount == 1, "transport_accounting_invalid")
 
     def bind_checkpoint(
         self, grant: DispatchGrant, evidence: NativeEvidenceBinding
@@ -547,8 +567,8 @@ class DispatchJournal:
                 "transport_grant_changed",
             )
             self._check_continuity(journal, inventory)
-            legacy = self._legacy_format(db)
-            debits = self._read_debits(db, inventory, legacy=legacy)
+            version = self._format_version(db)
+            debits = self._read_debits(db, inventory, version=version)
             existing = db.execute(
                 f"SELECT {_CHECKPOINT_COMMITMENTS} FROM checkpoints AS c WHERE c.binding = ?",
                 (grant.binding,),
@@ -558,7 +578,7 @@ class DispatchJournal:
                     existing[0] == evidence.canonical(), "transport_checkpoint_changed"
                 )
                 return
-            _require(not legacy, _CHECKPOINT_HISTORY_UNVERIFIED)
+            self._require_current_format(version)
             _require(
                 not any(
                     (row.request, row.attempt) == (grant.request, grant.attempt)
@@ -633,7 +653,8 @@ class DispatchJournal:
                 "transport_grant_changed",
             )
             self._check_continuity(journal, inventory)
-            _require(not self._legacy_format(db), _CHECKPOINT_HISTORY_UNVERIFIED)
+            version = self._format_version(db)
+            self._require_current_format(version)
             checkpoint = self._verify_checkpoint(db, grant)
             _require(
                 checkpoint is None or not checkpoint[0], "transport_grant_consumed"
@@ -643,7 +664,7 @@ class DispatchJournal:
                    WHERE c.claimed = 1 AND a.binding IS NULL LIMIT 1"""
             ).fetchone()
             _require(overlap is None, "transport_checkpoint_missing")
-            debits = self._read_debits(db, inventory)
+            debits = self._read_debits(db, inventory, version=version)
             _require(len(debits) < _MAX_ATTEMPTS, "transport_budget_exhausted")
             previous = max(
                 (row.attempt for row in debits if row.request == grant.request),
@@ -683,12 +704,8 @@ class DispatchJournal:
                     (grant.binding,),
                 )
                 _require(marker.rowcount == 1, "transport_checkpoint_missing")
-            next_inventory = _inventory_digest([*debits, pending])
-            recorded = db.execute(
-                "UPDATE journal_state SET inventory_digest = ? WHERE id = 1",
-                (next_inventory,),
-            )
-            _require(recorded.rowcount == 1, "transport_accounting_invalid")
+            next_inventory = _inventory_digest([*debits, pending], version=version)
+            self._update_inventory(db, next_inventory)
             if validate_admission is not None:
                 validate_admission()
             # Advance the witness before SQLite can commit or the adapter can send.
@@ -701,8 +718,9 @@ class DispatchJournal:
 
     @staticmethod
     def _read_debits(
-        db: sqlite3.Connection, inventory: str, *, legacy: bool = False
+        db: sqlite3.Connection, inventory: str, *, version: int
     ) -> list[_Debit]:
+        legacy = version == 0
         checkpoint = "NULL" if legacy else _bounded_text("a.checkpoint_digest")
         rows = db.execute(
             f"""
@@ -721,7 +739,7 @@ class DispatchJournal:
         _require(len(rows) <= _MAX_ATTEMPTS, "transport_accounting_invalid")
         debits = [_Debit.read(row, legacy=legacy) for row in rows]
         _require(
-            _inventory_digest(debits, legacy=legacy) == inventory,
+            _inventory_digest(debits, version=version) == inventory,
             "transport_accounting_invalid",
         )
         return debits
@@ -746,7 +764,8 @@ class DispatchJournal:
             self._check_continuity(journal, inventory)
             checkpoint = self._verify_checkpoint(db, grant)
             debit = self._find_debit(
-                self._read_debits(db, inventory, legacy=self._legacy_format(db)), grant
+                self._read_debits(db, inventory, version=self._format_version(db)),
+                grant,
             )
             if debit is None:
                 _require(
@@ -759,6 +778,7 @@ class DispatchJournal:
     def _settle(
         self, grant: DispatchGrant, receipt: DispatchUsage, *, output_bytes: int | None
     ) -> None:
+        _require(self._active_sender is not None, "transport_sender_required")
         binding = grant.binding
         _require(
             (receipt.task, receipt.stage, receipt.request, receipt.attempt)
@@ -781,14 +801,13 @@ class DispatchJournal:
                 "transport_grant_changed",
             )
             self._check_continuity(journal, inventory)
-            legacy = self._legacy_format(db)
+            version = self._format_version(db)
             checkpoint = self._verify_checkpoint(db, grant)
             _require(
                 checkpoint is None or checkpoint[0], "transport_checkpoint_missing"
             )
-            debit = self._find_debit(
-                self._read_debits(db, inventory, legacy=legacy), grant
-            )
+            debits = self._read_debits(db, inventory, version=version)
+            debit = self._find_debit(debits, grant)
             _require(debit is not None, "transport_grant_changed")
             assert debit is not None
             sent = receipt.state != "not_sent"
@@ -820,7 +839,7 @@ class DispatchJournal:
                 serialized,
                 debit.checkpoint_digest,
             )
-            settled_commitment = settled.commitment(legacy=legacy)
+            settled_commitment = settled.commitment(legacy=version == 0)
             updated = db.execute(
                 "UPDATE attempts SET state = ?, input = ?, output = ?, receipt = ?, debit_digest = ? WHERE request = ? AND attempt = ?",
                 (
@@ -841,6 +860,17 @@ class DispatchJournal:
                     (settled_commitment, grant.binding),
                 )
                 _require(marker.rowcount == 1, "transport_checkpoint_missing")
+
+            if version == _JOURNAL_VERSION:
+                next_inventory = _inventory_digest(
+                    [settled if row is debit else row for row in debits],
+                    version=version,
+                )
+                self._update_inventory(db, next_inventory)
+                # Keep the old database held if settlement cannot commit after the sync.
+                self._check_continuity(
+                    journal, inventory, next_inventory=next_inventory
+                )
 
     def reconcile(
         self,
