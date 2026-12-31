@@ -1243,6 +1243,10 @@ def dispatch_primary(
     )
 
     def _admit_and_send() -> ProviderResponse:
+        # Host callbacks can reenter while the outer native send is still armed.
+        if _attempt.get() is not None:
+            raise RequestHeld("request_admission_mismatch")
+
         def remaining_for_claim() -> float:
             _require_current_privacy_proof(plan)
             return tracker.remaining_seconds()
