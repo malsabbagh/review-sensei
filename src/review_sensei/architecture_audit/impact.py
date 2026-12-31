@@ -709,24 +709,72 @@ def _eager_calls(node: ast.AST) -> Iterator[tuple[tuple[int, int], str]]:
         for decorator in node.decorator_list:
             if isinstance(decorator, ast.Name):
                 yield position, decorator.id
+    elif isinstance(node, ast.ClassDef):
+        # Applying a bare class decorator calls it after the class body executes.
+        last_statement = node.body[-1]
+        position = (
+            last_statement.end_lineno or last_statement.lineno,
+            last_statement.end_col_offset or last_statement.col_offset,
+        )
+        for decorator in node.decorator_list:
+            if isinstance(decorator, ast.Name):
+                yield position, decorator.id
 
 
-def _record_return_aliases(body: list[ast.stmt], aliases: _AliasEdges) -> set[str]:
+def _record_return_aliases(
+    body: list[ast.stmt], aliases: _AliasEdges
+) -> set[str] | None:
     """Link a local helper's possible returned names to its result."""
     recorded: set[str] = set()
+    remaining = MAX_LEAD_AST_NODES
     for function, module_scope in _eager_nodes(body, eager_annotations=False):
         if not module_scope or not isinstance(function, ast.FunctionDef):
             continue
         result = f"{function.name}()"
         for node, _ in _eager_nodes(function.body, eager_annotations=False):
-            if (
-                isinstance(node, ast.Return)
-                and node.value is not None
-                and (path := _call_name(node.value, follow_local_returns=True))
-            ):
-                name, dot, suffix = path.partition(".")
-                aliases.setdefault(name, set()).add((result, dot + suffix))
-                recorded.add(result)
+            if not isinstance(node, ast.Return) or node.value is None:
+                continue
+            pending: list[ast.expr] = [node.value]
+            while pending:
+                value = pending.pop()
+                remaining -= 1
+                if remaining < 0:
+                    return None
+                if isinstance(value, ast.IfExp):
+                    pending.extend((value.body, value.orelse))
+                    continue
+                if isinstance(value, ast.BoolOp):
+                    pending.extend(value.values)
+                    continue
+                if path := _call_name(value, follow_local_returns=True):
+                    name, dot, suffix = path.partition(".")
+                    aliases.setdefault(name, set()).add((result, dot + suffix))
+                    recorded.add(result)
+                    continue
+                if isinstance(value, ast.Constant):
+                    continue
+                # Preserve possible receivers inside unresolved return expressions.
+                linked = False
+                opaque: list[ast.AST] = [value]
+                while opaque:
+                    item = opaque.pop()
+                    remaining -= 1
+                    if remaining < 0:
+                        return None
+                    if isinstance(
+                        item, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)
+                    ) and (qualified := _alias_reference(item, opaque=True)):
+                        name = qualified.partition(".")[0]
+                        aliases.setdefault(name, set()).add(
+                            (value, qualified[len(name) :])
+                        )
+                        linked = True
+                        if not isinstance(item, ast.Call):
+                            continue
+                    opaque.extend(ast.iter_child_nodes(item))
+                if linked:
+                    aliases.setdefault(value, set()).add((result, ""))
+                    recorded.add(result)
     return recorded
 
 
@@ -1013,7 +1061,7 @@ def _references(
                     import_roots[local].add(f"{module}.{alias.name}")
 
     def _with_member_imports(
-        mutated: Set[str] = frozenset(),
+        mutated: Set[str],
     ) -> dict[tuple[str, str], set[int]]:
         for target, lineno in member_imports:
             prefix = target
@@ -1024,7 +1072,7 @@ def _references(
         return dict(lines)
 
     if wildcard:
-        return _with_member_imports()
+        return dict(lines)
     assignment_sites: set[ast.Name] = set()
     stored_values: set[ast.expr] = set()
     has_object_store = any(
@@ -1038,7 +1086,7 @@ def _references(
         else {}
     )
     if aliases is None:
-        return _with_member_imports()
+        return dict(lines)
     return_aliases: set[str] | None = None
     if calls_with_arguments or stored_values or helper_uses:
         untrusted_bindings.update(node.id for node in name_writes - assignment_sites)
@@ -1046,7 +1094,7 @@ def _references(
             builtin_helpers, builtin_modules, aliases, untrusted_bindings, writes
         )
         if helpers is None:
-            return _with_member_imports()
+            return dict(lines)
         mutators = helpers["setattr"] | helpers["delattr"]
         for use in helper_uses:
             if path := _written_attribute(
@@ -1065,6 +1113,8 @@ def _references(
                     # Any value reachable through the container may be mutated.
                     stored_values.add(receiver.value)
         return_aliases = _record_return_aliases(tree.body, aliases)
+        if return_aliases is None:
+            return dict(lines)
         if not _record_escapes(
             calls_with_arguments,
             stored_values,
@@ -1073,12 +1123,13 @@ def _references(
             writes,
             return_aliases,
         ):
-            return _with_member_imports()
+            return dict(lines)
     if writes and return_aliases is None:
-        _record_return_aliases(tree.body, aliases)
+        if _record_return_aliases(tree.body, aliases) is None:
+            return dict(lines)
     mutated_attributes = _mutated_import_paths(aliases, import_roots, writes, targets)
     if mutated_attributes is None:
-        return _with_member_imports()
+        return dict(lines)
     deferred = _deferred_function_nodes(nodes) if interface_loads else set()
     for node in nodes:
         if isinstance(node, ast.Call):

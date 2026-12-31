@@ -523,13 +523,16 @@ def test_revoked_privacy_destination_does_not_consume_dispatch_grant(
         assert len(api.requests) == 1
 
 
+@pytest.mark.parametrize("case", ["sufficient", "call_cap", "input_cap"])
 def test_combined_privacy_refusal_records_no_send_with_individual_grants_current(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, case
 ):
     api = API()
     provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path, max_output_bytes=1024)
-    tracker = ResourceBudgetTracker(ResourceBudget())
+    tracker = ResourceBudgetTracker(
+        ResourceBudget(max_provider_calls=1) if case == "call_cap" else ResourceBudget()
+    )
     destination_is_current = Mock(return_value=True)
     dispatch_is_current = Mock(return_value=True)
 
@@ -573,9 +576,32 @@ def test_combined_privacy_refusal_records_no_send_with_individual_grants_current
 
     reopened = DispatchJournal(journal.path)
     next_request, next_plan, next_adapted = _prepare(provider, reopened, attempt=2)
-    assert _send(provider, next_request, next_plan, next_adapted).text == TEXT
-    assert reopened.observe(next_adapted.grant)[0] == "response_received"
-    assert len(api.requests) == 1
+    if case == "sufficient":
+        assert _send(provider, next_request, next_plan, next_adapted).text == TEXT
+        assert reopened.observe(next_adapted.grant)[0] == "response_received"
+        assert len(api.requests) == 1
+    else:
+        max_total_input_bytes = (
+            plan.input_bytes + next_plan.input_bytes - 1
+            if case == "input_cap"
+            else None
+        )
+        expected_diagnostic = (
+            "provider_call_limit" if case == "call_cap" else "prompt_budget"
+        )
+        with pytest.raises(RequestHeld) as refused:
+            dispatch_primary(
+                provider,
+                next_request,
+                tracker,
+                max_total_input_bytes=max_total_input_bytes,
+                plan=next_plan,
+                adapted=next_adapted,
+                transport_retry=True,
+            )
+        assert refused.value.diagnostic == expected_diagnostic
+        assert reopened.observe(next_adapted.grant) == ("unclaimed", None)
+        assert api.requests == []
 
 
 def test_reserve_only_claim_uses_host_preflight_and_local_deadline(

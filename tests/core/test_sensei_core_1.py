@@ -92,7 +92,9 @@ def test_fixture_fact_hashes_committed_blob_after_line_ending_normalization(tmp_
 
 def test_reader_pins_immutable_contents_and_cli_is_read_only(example, tmp_path, capsys):
     manifest, grant, roots = example
-    (roots["app"] / "app/service.py").write_text("# Dirty local override\n")
+    dirty_file = roots["app"] / "app/service.py"
+    dirty_bytes = b"# Dirty local override\n"
+    dirty_file.write_bytes(dirty_bytes)
     before = {key: git(path, "status", "--porcelain") for key, path in roots.items()}
     assert core_snapshot.verify_snapshot(
         encode(manifest), grant=grant, roots=roots
@@ -128,6 +130,7 @@ def test_reader_pins_immutable_contents_and_cli_is_read_only(example, tmp_path, 
     assert before == {
         key: git(path, "status", "--porcelain") for key, path in roots.items()
     }
+    assert dirty_file.read_bytes() == dirty_bytes
 
 
 @pytest.mark.parametrize(

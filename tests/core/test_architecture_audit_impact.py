@@ -1328,6 +1328,79 @@ def test_bare_decorator_load_follows_default_evaluation():
     }
 
 
+def test_bare_class_decorator_load_follows_class_body():
+    source = (
+        "import pkg\ndef decorate(cls):\n"
+        "    from pkg.run import execute\n    return cls\n"
+        "@decorate\nclass Box:\n    before = pkg.run()\npkg.run()\n"
+    )
+    assert _references(source, {"pkg.run"}, target_modules={"pkg.run": "pkg"}) == {
+        ("call", "pkg.run"): {7},
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["wildcard", "aliases", "helpers", "escapes", "returns", "mutated"],
+)
+def test_incomplete_mutation_analysis_leaves_member_imports_uncorroborated(
+    monkeypatch, case
+):
+    extra = "from helpers import *\n" if case == "wildcard" else ""
+    source = (
+        f"import client as api\n{extra}"
+        "api.run = replacement\n"
+        "from client import run\n"
+        "from client import status\n"
+    )
+    if case == "aliases":
+        monkeypatch.setattr(impact, "_assignment_aliases", lambda *_: None)
+    elif case == "helpers":
+        monkeypatch.setattr(impact, "_mutation_helpers", lambda *_: None)
+    elif case == "escapes":
+        monkeypatch.setattr(impact, "_record_escapes", lambda *_: False)
+    elif case == "returns":
+        monkeypatch.setattr(impact, "_record_return_aliases", lambda *_: None)
+    elif case == "mutated":
+        monkeypatch.setattr(impact, "_mutated_import_paths", lambda *_: None)
+    if case in {"helpers", "escapes"}:
+        source += "touch(api)\n"
+    member_start = 4 if case == "wildcard" else 3
+    assert _references(source, {"client", "client.run", "client.status"}) == {
+        ("import", "client"): {1, member_start, member_start + 1}
+    }
+
+
+@pytest.mark.parametrize(
+    ("expr", "keeps_status"),
+    [
+        ("api if enabled else peer", True),
+        ("api or peer", True),
+        ("[api, peer][0]", False),
+    ],
+)
+def test_unresolved_return_expression_tracks_possible_imported_receivers(
+    expr, keeps_status
+):
+    source = (
+        "import client as api\nimport peer\nimport other\n"
+        f"def get_api(): return {expr}\n"
+        "get_api().run = replacement\n"
+        "api.run()\napi.status()\npeer.run()\npeer.status()\nother.run()\n"
+    )
+    expected = {("call", "other.run"): {10}}
+    if keeps_status:
+        expected[("call", "client.status")] = {7}
+        expected[("call", "peer.status")] = {9}
+    assert (
+        _references(
+            source,
+            {"client.run", "client.status", "peer.run", "peer.status", "other.run"},
+        )
+        == expected
+    )
+
+
 def test_future_annotations_do_not_load_submodule_at_definition():
     source = (
         "from __future__ import annotations\nimport pkg\ndef load():\n"

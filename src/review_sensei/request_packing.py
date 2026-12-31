@@ -645,6 +645,8 @@ def authorize_http_send(outbound: _VerifiedHTTP) -> float:
         remaining = bound_send_timeout(outbound.deadline - monotonic())
         if fence is not None:
             fence._require_current()
+        if privacy_run() is not run or not run.active:
+            raise RequestHeld("sanitization_unavailable")
         attempt.http_verified = True
     return remaining
 
@@ -1258,6 +1260,7 @@ def dispatch_primary(
     )
     if require_wire and plan.wire is None:
         raise RequestHeld("request_encoding_unavailable")
+    _require_current_privacy_proof(plan)
     route_ceiling = route_input_ceiling(provider, window)
     if plan.input_bytes > route_ceiling:
         raise RequestHeld("prompt_budget")

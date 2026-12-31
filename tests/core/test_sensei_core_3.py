@@ -687,6 +687,27 @@ def test_admission_cannot_escape_privacy_scope_or_change_source(monkeypatch):
     assert not http.requests
 
 
+def test_cached_response_does_not_bypass_privacy_proof_mismatch(monkeypatch):
+    http = HTTP({"response": REVIEW})
+    provider = _ollama(http, monkeypatch)
+    cache = BoundedInMemoryRequestCache()
+    request = ProviderRequest("benign review")
+    with with_request_cache(cache):
+        dispatch_primary(
+            provider, request, ResourceBudgetTracker(ResourceBudget.create())
+        )
+        before = cache.stats()
+        assert before["entries"] == 1
+        with PrivacyDouble().scope(provider.endpoint):
+            plan = pack_primary(provider, request)
+        tracker = ResourceBudgetTracker(ResourceBudget.create())
+        with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+            dispatch_primary(provider, request, tracker, plan=plan)
+    assert cache.stats() == before
+    assert len(http.requests) == 1
+    assert tracker.provider_calls == 0
+
+
 def test_hosted_prior_finding_reaches_guarded_http_with_original_inventory(monkeypatch):
     http = HTTP({"response": '{"assessments":[]}'})
     provider = _ollama(http, monkeypatch)

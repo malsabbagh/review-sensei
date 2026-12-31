@@ -613,3 +613,31 @@ def test_privacy_check_rejects_scope_closed_during_verifier():
             OutboundPrivacyRefused, match="outbound privacy verification refused"
         ):
             require_outbound_clean({"ok": True}, surface="report")
+
+
+def test_authorize_http_send_rechecks_privacy_scope_inside_attempt_lock(
+    monkeypatch, http
+):
+    provider, sent = http
+    original_bound = request_packing.bound_send_timeout
+    captured = []
+
+    with ExitStack() as scope:
+        scope.enter_context(PrivacyDouble().scope(provider.endpoint))
+
+        def close_inside_lock(timeout):
+            remaining = original_bound(timeout)
+            attempt = request_packing._attempt.get()
+            if attempt is not None and attempt.lock.locked():
+                captured.append(attempt)
+                scope.close()
+            return remaining
+
+        monkeypatch.setattr(request_packing, "bound_send_timeout", close_inside_lock)
+        with pytest.raises(RequestHeld) as refused:
+            provider.complete(ProviderRequest("Synthetic review"))
+
+    assert refused.value.diagnostic == "sanitization_unavailable"
+    assert len(captured) == 1
+    assert captured[0].http_verified is False
+    assert sent == []

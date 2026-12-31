@@ -681,6 +681,7 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     lookup.assert_called_once_with(hostname, 443, 0, socket.SOCK_STREAM)
                     wait_for_dns.assert_called_once_with(timeout=0.25)
                     self.assertEqual(len(workers), 1)
+                    self.assertTrue(workers[0].daemon)
                     self.assertTrue(workers[0].is_alive())
                     self.assertFalse(result.done())
                 finally:

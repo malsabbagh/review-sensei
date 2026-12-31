@@ -1024,6 +1024,25 @@ def test_standalone_claim_is_excluded_while_recovery_verifier_runs(
         assert release.wait(10)
         return False
 
+    claim_script = """
+import json
+import sys
+from pathlib import Path
+
+from review_sensei.errors import ReviewInputError
+from review_sensei.transport_intent import DispatchGrant, DispatchJournal
+
+grant_data, input_bytes = json.load(sys.stdin)
+grant = DispatchGrant(**grant_data)
+journal = DispatchJournal(Path(sys.argv[1]))
+try:
+    journal.claim(grant, input_bytes=input_bytes)
+except ReviewInputError as error:
+    print(error.diagnostic)
+else:
+    raise AssertionError("Claim unexpectedly succeeded while recovery verifier ran")
+assert journal.observe(grant) == ("unclaimed", None)
+"""
     with ThreadPoolExecutor(max_workers=1) as executor:
         recovery = executor.submit(
             journal.reconcile,
@@ -1034,6 +1053,8 @@ def test_standalone_claim_is_excluded_while_recovery_verifier_runs(
         )
         try:
             assert entered.wait(5)
+            witness = journal.path.with_suffix(".sqlite.continuity")
+            before_files = journal.path.read_bytes(), witness.read_bytes()
             contender = DispatchJournal(journal.path)
             if mode == "journal":
                 with pytest.raises(ReviewInputError, match="^transport_sender_active$"):
@@ -1050,7 +1071,24 @@ def test_standalone_claim_is_excluded_while_recovery_verifier_runs(
                         stage=grant.stage,
                         remaining_seconds=lambda: 5.0,
                     )
+            child = subprocess.run(
+                [sys.executable, "-B", "-c", claim_script, str(journal.path)],
+                input=json.dumps((asdict(grant), len(plan.wire.body))),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+                env={
+                    **os.environ,
+                    "PYTHONPATH": str(
+                        Path(transport_intent.__file__).resolve().parents[1]
+                    ),
+                },
+            )
+            assert child.returncode == 0, child.stderr
+            assert child.stdout.strip() == "transport_sender_active"
             assert contender.observe(grant) == ("unclaimed", None)
+            assert (journal.path.read_bytes(), witness.read_bytes()) == before_files
         finally:
             release.set()
         with pytest.raises(ReviewInputError, match="^transport_receipt_unverified$"):
