@@ -444,6 +444,7 @@ def test_derived_inputs_can_be_restored_but_native_journal_cannot_be_substituted
         "output",
         "checkpoint-missing",
         "checkpoint-changed",
+        "checkpoint-transplanted",
     ],
 )
 def test_terminal_debits_are_bound_before_inspection_and_new_admission(
@@ -513,11 +514,18 @@ def test_terminal_debits_are_bound_before_inspection_and_new_admission(
                 ).rowcount
                 == 1
             )
-        elif damage == "checkpoint-changed":
+        elif damage in ("checkpoint-changed", "checkpoint-transplanted"):
+            commitments = b"{}"
+            if damage == "checkpoint-transplanted":
+                (commitments,) = db.execute(
+                    "SELECT commitments FROM checkpoints WHERE binding = ?",
+                    (new_grant.binding,),
+                ).fetchone()
+                assert commitments == new_evidence.canonical()
             assert (
                 db.execute(
                     "UPDATE checkpoints SET commitments = ? WHERE binding = ?",
-                    (b"{}", adapted.grant.binding),
+                    (commitments, adapted.grant.binding),
                 ).rowcount
                 == 1
             )
