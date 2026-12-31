@@ -48,7 +48,7 @@ def http(monkeypatch):
         ("proxy", "request_admission_mismatch"),
         ("final_privacy_mutation", "request_admission_mismatch"),
         ("final_privacy_closure", "sanitization_unavailable"),
-        ("opener", None),
+        ("opener", "sanitization_unavailable"),
         ("none", None),
     ],
 )

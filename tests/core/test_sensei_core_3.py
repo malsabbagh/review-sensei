@@ -33,7 +33,7 @@ from review_sensei.outbound_privacy import (
     outbound_privacy_scope,
 )
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
-from review_sensei.providers import native_cli, ollama
+from review_sensei.providers import decision, native_cli, ollama
 from review_sensei.providers.decision import OllamaDecisionProvider
 from review_sensei.providers.gemini import GeminiProvider
 from review_sensei.providers.ollama import OllamaProvider
@@ -59,7 +59,12 @@ from review_sensei.sanitization import (
     sanitization_scope,
 )
 from tests.core.test_native_cli_provider import _binding
-from tests.core.test_review_decision_adapters import request_for, response_for, settings
+from tests.core.test_review_decision_adapters import (
+    HTTP_DECISION_ADAPTERS,
+    request_for,
+    response_for,
+    settings,
+)
 
 REFERENCE = "synthetic-patient-Moonstone"
 HALVES = ("split-synthetic-left", "split-synthetic-right")
@@ -153,8 +158,15 @@ def _assert_clean(text):
         assert value not in text
 
 
-def _ollama(http):
-    return OllamaProvider(model="fixture:1", opener=http)
+def _ollama(http, monkeypatch):
+    provider = OllamaProvider(model="fixture:1")
+    monkeypatch.setattr(provider._safe_opener, "open", http)
+    return provider
+
+
+def _ollama_decision(configuration, http, monkeypatch):
+    monkeypatch.setattr(decision, "build_opener", lambda *_: SimpleNamespace(open=http))
+    return OllamaDecisionProvider(configuration)
 
 
 @pytest.mark.parametrize("route", ["ollama", "openai", "openrouter", "gemini"])
@@ -162,7 +174,7 @@ def test_final_http_payload_includes_only_filtered_content(route, monkeypatch, c
     caplog.set_level(logging.DEBUG)
     if route == "ollama":
         http = HTTP({"response": REVIEW})
-        provider = _ollama(http)
+        provider = _ollama(http, monkeypatch)
     elif route == "gemini":
         http = HTTP(
             {
@@ -172,7 +184,7 @@ def test_final_http_payload_includes_only_filtered_content(route, monkeypatch, c
             }
         )
         provider = GeminiProvider(model="gemini-3.8-flash", api_key=AUTH)
-        monkeypatch.setattr(provider._api, "_opener", SimpleNamespace(open=http))
+        monkeypatch.setattr(provider._api._opener, "open", http)
     else:
         http = HTTP({"choices": [{"message": {"content": REVIEW}}]})
         provider = (
@@ -180,16 +192,15 @@ def test_final_http_payload_includes_only_filtered_content(route, monkeypatch, c
                 base_url="https://api.openai.com/v1",
                 api_key=AUTH,
                 model="gpt-4o-mini",
-                opener=http,
             )
             if route == "openai"
             else OpenRouterProvider(
                 model="openai/gpt-4o-mini",
                 api_key=AUTH,
-                _test_opener=http,
                 routing_policy=OpenRouterRoutingPolicy(upstream_provider="openai"),
             )
         )
+        monkeypatch.setattr(provider._safe_opener, "open", http)
     request = ProviderRequest(
         f"return old + 1\n{REFERENCE} and {REFERENCE}\n{EMAIL}\n{PHONE}\n{TOKEN}\n{PEM}"
     )
@@ -213,24 +224,100 @@ def test_final_http_payload_includes_only_filtered_content(route, monkeypatch, c
     assert AUTH not in first + second
 
 
-def test_sensitive_header_after_body_assembly_is_refused():
+def test_sensitive_header_after_body_assembly_is_refused(monkeypatch):
     http = HTTP({"choices": [{"message": {"content": REVIEW}}]})
     provider = OpenRouterProvider(
         model="openai/gpt-4o-mini",
         api_key=AUTH,
-        _test_opener=http,
         app_title=REFERENCE,
         routing_policy=OpenRouterRoutingPolicy(upstream_provider="openai"),
     )
+    monkeypatch.setattr(provider._safe_opener, "open", http)
     with PrivacyDouble().scope(provider.endpoint), pytest.raises(RequestHeld):
         provider.complete(ProviderRequest("benign review"))
     assert not http.requests
 
 
-def test_decision_filters_nested_split_state_and_meters_projected_bytes():
+@pytest.mark.parametrize("route", ["ollama", "openai", "openrouter"])
+def test_privacy_refuses_injected_primary_openers(route):
+    if route == "ollama":
+        http = HTTP({"response": REVIEW})
+        provider = OllamaProvider(model="fixture:1", opener=http)
+    else:
+        http = HTTP({"choices": [{"message": {"content": REVIEW}}]})
+        provider = (
+            OpenAICompatibleProvider(
+                base_url="https://api.openai.com/v1",
+                api_key=AUTH,
+                model="gpt-4o-mini",
+                opener=http,
+            )
+            if route == "openai"
+            else OpenRouterProvider(
+                model="openai/gpt-4o-mini",
+                api_key=AUTH,
+                _test_opener=http,
+                routing_policy=OpenRouterRoutingPolicy(upstream_provider="openai"),
+            )
+        )
+    request = ProviderRequest("Synthetic review")
+    tracker = ResourceBudgetTracker(ResourceBudget.create())
+    with PrivacyDouble().scope(provider.endpoint):
+        with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+            dispatch_primary(provider, request, tracker)
+        with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+            provider.complete(request)
+    assert http.requests == []
+    assert tracker.provider_calls == 0
+
+    assert provider.complete(request).text == REVIEW
+    assert len(http.requests) == 1
+
+
+@pytest.mark.parametrize(("name", "model", "adapter"), HTTP_DECISION_ADAPTERS)
+def test_privacy_refuses_injected_decision_openers(name, model, adapter):
+    remote = name != "ollama"
+    configuration = settings(
+        name,
+        model=model,
+        allow_remote=remote,
+        api_key_env="DECISION_TEST_KEY" if remote else None,
+    )
+    http = HTTP(response_for(configuration))
+    provider = adapter(configuration, opener=http, key=AUTH if remote else None)
+    work = DecisionExecution(
+        ResourceBudgetTracker(ResourceBudget.create()), configuration, 3
+    )
+    with (
+        PrivacyDouble().scope(provider.endpoint),
+        pytest.raises(DecisionUnavailable, match="decision request held"),
+    ):
+        provider.evaluate(request_for(configuration), work)
+    assert http.requests == []
+    assert work.calls == 0
+
+
+def test_privacy_refuses_opener_replaced_during_final_verification(monkeypatch):
+    native, custom = HTTP({"response": REVIEW}), HTTP({"response": REVIEW})
+    provider = _ollama(native, monkeypatch)
+
+    def replace_opener(packet):
+        if packet["surface"] == "model_request" and "headers" in packet:
+            monkeypatch.setattr(provider, "_opener", custom)
+
+    with (
+        PrivacyDouble(verify=replace_opener).scope(provider.endpoint),
+        pytest.raises(RequestHeld, match="sanitization_unavailable"),
+    ):
+        provider.complete(ProviderRequest("Synthetic review"))
+    assert provider._opener is custom
+    assert native.requests == custom.requests == []
+
+
+def test_decision_filters_nested_split_state_and_meters_projected_bytes(monkeypatch):
     configuration = settings()
     http = HTTP(response_for(configuration))
-    provider = OllamaDecisionProvider(configuration, opener=http)
+    provider = _ollama_decision(configuration, http, monkeypatch)
     request = replace(
         request_for(configuration),
         state=json.dumps({"identifiers": list(HALVES), "contact": EMAIL}),
@@ -249,9 +336,9 @@ def test_decision_filters_nested_split_state_and_meters_projected_bytes():
     assert HALVES[0] in request.state
 
 
-def test_native_wire_must_fit_before_a_shrinking_privacy_projection():
+def test_native_wire_must_fit_before_a_shrinking_privacy_projection(monkeypatch):
     http = HTTP({"response": REVIEW})
-    provider = _ollama(http)
+    provider = _ollama(http, monkeypatch)
     request = ProviderRequest("Synthetic line to review. " * 25)
     native_bytes = len(provider.encode_request(request).body)
     projections = []
@@ -281,9 +368,9 @@ def test_native_wire_must_fit_before_a_shrinking_privacy_projection():
 @pytest.mark.parametrize(
     "failure", ["recognizer", "verification", "expansion", "control", "opaque"]
 )
-def test_refused_packets_send_nothing(failure, caplog):
+def test_refused_packets_send_nothing(failure, caplog, monkeypatch):
     http = HTTP({"response": REVIEW})
-    provider = _ollama(http)
+    provider = _ollama(http, monkeypatch)
 
     def mutate(packet):
         if failure == "recognizer":
@@ -309,12 +396,26 @@ def test_refused_packets_send_nothing(failure, caplog):
     assert REFERENCE not in str(error.value) + caplog.text
 
 
-@pytest.mark.parametrize("mutation", ["body", "host", "verifier", "grant"])
-def test_no_send_on_mutation_after_filter_or_revoked_grant(mutation, monkeypatch):
+@pytest.mark.parametrize(
+    ("mutation", "diagnostic"),
+    [
+        ("body", "request_admission_mismatch"),
+        ("host", "request_admission_mismatch"),
+        ("verifier", "sanitization_unavailable"),
+        ("grant", "sanitization_unavailable"),
+    ],
+)
+def test_no_send_on_mutation_after_filter_or_revoked_grant(
+    mutation, diagnostic, monkeypatch
+):
     http = HTTP({"response": REVIEW})
-    provider = _ollama(http)
+    provider = _ollama(http, monkeypatch)
     requests = []
+    verified_packets = []
     grants = []
+    changed_body = b'{"prompt":"changed since verification"}'
+    changed_host = "unapproved.synthetic.example"
+    changed_prompt = "mutated verifier input"
 
     def new_request(*args, **kwargs):
         request = Request(*args, **kwargs)
@@ -322,23 +423,39 @@ def test_no_send_on_mutation_after_filter_or_revoked_grant(mutation, monkeypatch
         return request
 
     def verify(packet):
+        if packet["surface"] != "model_request" or "headers" not in packet:
+            return
+        verified_packets.append(packet)
         if mutation == "body":
-            requests[-1].data = b'{"prompt":"changed since verification"}'
+            requests[-1].data = changed_body
         elif mutation == "host":
-            requests[-1].host = "unapproved.synthetic.example"
+            requests[-1].host = changed_host
         elif mutation == "verifier":
-            packet["body"]["prompt"] = "mutated verifier input"
+            packet["body"]["prompt"] = changed_prompt
 
     def grant(endpoint):
-        grants.append(endpoint)
-        return mutation != "grant" or len(grants) == 1
+        verified = bool(verified_packets)
+        allowed = mutation != "grant" or not verified
+        grants.append((endpoint, verified, allowed))
+        return allowed
 
     monkeypatch.setattr(ollama, "Request", new_request)
     with (
         PrivacyDouble(verify=verify).scope(provider.endpoint, grant=grant),
-        pytest.raises(RequestHeld),
+        pytest.raises(RequestHeld) as refusal,
     ):
         provider.complete(ProviderRequest(REFERENCE))
+    assert refusal.value.diagnostic == diagnostic
+    assert verified_packets
+    if mutation == "body":
+        assert requests[-1].data == changed_body
+    elif mutation == "host":
+        assert requests[-1].host == changed_host
+    elif mutation == "verifier":
+        assert verified_packets[-1]["body"]["prompt"] == changed_prompt
+    else:
+        assert (provider.endpoint, False, True) in grants
+        assert (provider.endpoint, True, False) in grants
     assert not http.requests
 
 
@@ -369,7 +486,7 @@ def test_privacy_refuses_runnable_native_cli_before_launch(tmp_path, monkeypatch
     assert calls.read_text().splitlines() == ["launch"]
 
 
-def test_native_sanitizer_refusal_precedes_optional_projection():
+def test_native_sanitizer_refusal_precedes_optional_projection(monkeypatch):
     class RefusingNative:
         version = "test-v1"
         policy_id = "closed"
@@ -378,7 +495,7 @@ def test_native_sanitizer_refusal_precedes_optional_projection():
             raise SanitizationUnavailableError("native test refusal")
 
     http = HTTP({"response": REVIEW})
-    api = _ollama(http)
+    api = _ollama(http, monkeypatch)
     sanitized = []
     with (
         sanitization_scope(sanitizer=RefusingNative()),
@@ -392,9 +509,9 @@ def test_native_sanitizer_refusal_precedes_optional_projection():
     assert not http.requests
 
 
-def test_cache_is_bypassed_and_sensitive_response_is_refused():
+def test_cache_is_bypassed_and_sensitive_response_is_refused(monkeypatch):
     http = HTTP({"response": REVIEW})
-    provider = _ollama(http)
+    provider = _ollama(http, monkeypatch)
     cache = BoundedInMemoryRequestCache()
     request = ProviderRequest("benign review")
     with with_request_cache(cache):
@@ -419,7 +536,7 @@ def test_cache_is_bypassed_and_sensitive_response_is_refused():
     assert before["entries"] == 1
 
 
-def test_structural_retry_rechecks_assembled_pr_context():
+def test_structural_retry_rechecks_assembled_pr_context(monkeypatch):
     class RepairingHTTP(HTTP):
         def __call__(self, request, **kwargs):
             if self.requests:
@@ -427,7 +544,7 @@ def test_structural_retry_rechecks_assembled_pr_context():
             return super().__call__(request, **kwargs)
 
     http = RepairingHTTP({"response": "{"})
-    provider = _ollama(http)
+    provider = _ollama(http, monkeypatch)
     backend = PrivacyDouble()
     context = ConversationContext(
         pull_request_number=7,
@@ -446,7 +563,9 @@ def test_structural_retry_rechecks_assembled_pr_context():
     assert b"conversation-output-correction" in http.requests[1].data
 
 
-def test_opaque_attachment_already_on_wire_refuses_before_recognition(tmp_path):
+def test_opaque_attachment_already_on_wire_refuses_before_recognition(
+    tmp_path, monkeypatch
+):
     origin = tmp_path / "unavailable.attachment"
 
     class UnknownPayload(OllamaProvider):
@@ -457,7 +576,8 @@ def test_opaque_attachment_already_on_wire_refuses_before_recognition(tmp_path):
             return replace(encoded, body=json.dumps(payload).encode())
 
     http = HTTP({"response": REVIEW})
-    provider = UnknownPayload(model="fixture:1", opener=http)
+    provider = UnknownPayload(model="fixture:1")
+    monkeypatch.setattr(provider._safe_opener, "open", http)
     backend = PrivacyDouble(
         mutate=lambda _: pytest.fail("opaque packet reached recognizer")
     )
@@ -468,9 +588,9 @@ def test_opaque_attachment_already_on_wire_refuses_before_recognition(tmp_path):
 
 
 @pytest.mark.parametrize("direct", [False, True])
-def test_opaque_completion_with_builtin_encoder_is_never_entered(direct):
+def test_opaque_completion_with_builtin_encoder_is_never_entered(direct, monkeypatch):
     http = HTTP({"response": REVIEW})
-    native = _ollama(http)
+    native = _ollama(http, monkeypatch)
     entered = []
 
     class OpaqueCompletion:
@@ -502,10 +622,10 @@ def test_opaque_completion_with_builtin_encoder_is_never_entered(direct):
     assert tracker.provider_calls == 0
 
 
-def test_opaque_decision_with_builtin_encoder_is_never_entered():
+def test_opaque_decision_with_builtin_encoder_is_never_entered(monkeypatch):
     configuration = settings()
     http = HTTP(response_for(configuration))
-    native = OllamaDecisionProvider(configuration, opener=http)
+    native = _ollama_decision(configuration, http, monkeypatch)
     entered = []
 
     class OpaqueDecision:
@@ -532,9 +652,9 @@ def test_opaque_decision_with_builtin_encoder_is_never_entered():
     assert work.calls == 0
 
 
-def test_admission_cannot_escape_privacy_scope_or_change_source():
+def test_admission_cannot_escape_privacy_scope_or_change_source(monkeypatch):
     http = HTTP({"response": REVIEW})
-    provider = _ollama(http)
+    provider = _ollama(http, monkeypatch)
     request = ProviderRequest(REFERENCE)
     tracker = ResourceBudgetTracker(ResourceBudget.create())
     with PrivacyDouble().scope(provider.endpoint):
@@ -551,9 +671,9 @@ def test_admission_cannot_escape_privacy_scope_or_change_source():
     assert not http.requests
 
 
-def test_hosted_prior_finding_reaches_guarded_http_with_original_inventory():
+def test_hosted_prior_finding_reaches_guarded_http_with_original_inventory(monkeypatch):
     http = HTTP({"response": '{"assessments":[]}'})
-    provider = _ollama(http)
+    provider = _ollama(http, monkeypatch)
     prior = PriorFinding(
         fingerprint="1" * 64,
         path="app.py",
@@ -600,7 +720,7 @@ def test_cli_screens_rendered_export_before_write_and_leaves_diff_untouched(
             "eval_count": 8,
         }
     )
-    provider = _ollama(http)
+    provider = _ollama(http, monkeypatch)
     monkeypatch.setattr(
         cli, "default_registry", lambda: SimpleNamespace(create=lambda *_: provider)
     )

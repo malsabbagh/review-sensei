@@ -20,7 +20,7 @@ import certifi
 
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
-from ..outbound_privacy import require_model_response_clean
+from ..outbound_privacy import privacy_run, require_model_response_clean
 from ..provider_usage import (
     mark_provider_response_received,
     mark_provider_sent,
@@ -29,6 +29,7 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    RequestHeld,
     authorize_http_send,
     consume_transport,
     observes_provider_transport,
@@ -308,7 +309,8 @@ class OllamaProvider:
             method="POST",
         )
 
-        if self._opener is urlopen:
+        builtin_opener = self._opener is urlopen
+        if builtin_opener:
             assert self._safe_opener is not None
             open_response = self._safe_opener.open
         else:
@@ -317,6 +319,10 @@ class OllamaProvider:
         opened = False
         try:
             timeout = authorize_http_send(outbound)
+            if privacy_run() is not None and (
+                not builtin_opener or self._opener is not urlopen
+            ):
+                raise RequestHeld("sanitization_unavailable")
             mark_provider_sent(preauthorized=True)
             response_ctx = open_response(http_request, timeout=timeout)
             opened = True

@@ -118,9 +118,11 @@ retain their selected policy until completion or grant revocation.
 | Native CLI providers, opaque callbacks, tool and attachment requests | Refuse before a provider process or request. The HTTP contract admits inline text and structured Decision state. |
 | Hosted publication, persisted journals, workspace and transactional CLI paths | Refuse early when selected under the opt-in scope. |
 
-The final HTTP check tests the exact admitted bytes and destination again
-after verification. A changed grant, unsupported field, recognizer error,
-mutated projection or over-budget result stops the affected attempt.
+The privacy scope requires the HTTP adapter's built-in opener. Injected
+openers are refused before dispatch. The final HTTP check tests the exact
+admitted bytes and destination again after verification. A changed grant,
+unsupported field, recognizer error, mutated projection or over-budget result
+stops the affected attempt.
 Authentication remains in the native transport. Responses are screened before
 use and outbound exports are independently refused if a verifier cannot clear
 them. Provider-response cache reads and writes are bypassed in the scope.

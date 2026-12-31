@@ -12,7 +12,7 @@ from threading import Lock
 from time import monotonic
 from types import MethodType
 from typing import TYPE_CHECKING, TypeVar
-from urllib.request import Request
+from urllib.request import Request, urlopen
 
 from .errors import (
     ProviderError,
@@ -605,6 +605,7 @@ def _require_privacy_http_adapter(adapter: object) -> None:
         OllamaDecisionProvider,
         OpenAIDecisionProvider,
         OpenRouterDecisionProvider,
+        _DecisionHTTP,
     )
     from .providers.gemini import GeminiProvider
     from .providers.gemini_decision import GeminiDecisionProvider
@@ -626,6 +627,19 @@ def _require_privacy_http_adapter(adapter: object) -> None:
     if not isinstance(adapter, MethodType) or not any(
         type(adapter.__self__) is provider_type and adapter.__func__ is method
         for provider_type, method in supported
+    ):
+        raise RequestHeld("sanitization_unavailable")
+    provider = adapter.__self__
+    if (
+        (
+            isinstance(provider, (OllamaProvider, OpenAICompatibleProvider))
+            and provider._opener is not urlopen
+        )
+        or (
+            isinstance(provider, OpenRouterProvider)
+            and provider._test_opener is not None
+        )
+        or (isinstance(provider, _DecisionHTTP) and provider._opener is not None)
     ):
         raise RequestHeld("sanitization_unavailable")
 

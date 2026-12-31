@@ -36,7 +36,7 @@ from ..models import (
     ProviderRequest,
     ProviderResponse,
 )
-from ..outbound_privacy import require_model_response_clean
+from ..outbound_privacy import privacy_run, require_model_response_clean
 from ..provider_usage import (
     ProviderCharge,
     chat_token_usage,
@@ -47,6 +47,7 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    RequestHeld,
     authorize_http_send,
     consume_transport,
     observes_provider_transport,
@@ -481,15 +482,18 @@ class OpenRouterProvider:
             method="POST",
         )
 
+        builtin_opener = self._test_opener is None
         open_response = (
-            self._safe_opener.open
-            if self._test_opener is None
-            else self._call_test_opener
+            self._safe_opener.open if builtin_opener else self._call_test_opener
         )
         outbound = verify_http_outbound(http_request, timeout)
         opened = False
         try:
             timeout = authorize_http_send(outbound)
+            if privacy_run() is not None and (
+                not builtin_opener or self._test_opener is not None
+            ):
+                raise RequestHeld("sanitization_unavailable")
             mark_provider_sent(preauthorized=True)
             response_ctx = open_response(http_request, timeout=timeout)
             opened = True
