@@ -34,10 +34,19 @@ integrity and the deadline before sending.
 
 ## Consequences
 
-An uncertain attempt holds the original reservation. Later observations need
-independent native verification before they can settle it. Replaying the same
-usage receipt is neutral. Estimated prices and provider charges retain their
-own provenance, and absent pricing remains unknown.
+An uncertain attempt holds the original reservation. To settle a pending
+attempt, provide an independently verified native receipt carrying the exact
+`DispatchGrant.binding`. A recorded legacy receipt can replay byte-for-byte.
+Estimated prices and provider charges retain their own provenance, and absent
+pricing remains unknown.
+
+The native sender holds a nonblocking lock on the original continuity witness
+from before claim through settlement. Recovery takes the same lock before
+verifying native evidence and returns `transport_sender_active` if a sender
+still owns it. Complete local sender shutdown before reconciling, including
+any writer from an older version. A `not_sent` observation must prove that the
+original writer never sent and can no longer send. Read-only inspection can
+observe a pending row while a sender owns the lock.
 
 ## Alternatives considered
 
