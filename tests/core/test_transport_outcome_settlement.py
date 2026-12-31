@@ -7,12 +7,15 @@ from urllib.error import HTTPError
 import pytest
 
 from review_sensei.errors import ProviderError, ProviderHTTPRejected, ReviewInputError
+from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers.ollama import OllamaProvider
-from review_sensei.request_packing import RequestHeld, dispatch_primary
+from review_sensei.request_packing import RequestHeld, dispatch_primary, pack_primary
 from review_sensei.transport_intent import DispatchJournal
 from tests.core.test_sensei_core_4 import (
+    PROMPT,
+    TASK,
     TEXT,
     _native_journal,
     _prepare,
@@ -66,7 +69,8 @@ def test_uncertain_http_body_keeps_durable_dispatch_pending(tmp_path, response, 
     assert len(requests) == 1
 
 
-def test_definitive_http_rejection_settles_and_allows_another_claim(tmp_path):
+@pytest.fixture
+def rejecting_provider():
     requests = []
 
     def opener(request, *, timeout, context=None):
@@ -75,7 +79,13 @@ def test_definitive_http_rejection_settles_and_allows_another_claim(tmp_path):
             raise HTTPError(request.full_url, 429, "synthetic rate limit", {}, None)
         return io.BytesIO(json.dumps({"response": TEXT}).encode())
 
-    provider = OllamaProvider(model="synthetic:1", opener=opener)
+    return OllamaProvider(model="synthetic:1", opener=opener), requests
+
+
+def test_definitive_http_rejection_settles_and_allows_another_claim(
+    tmp_path, rejecting_provider
+):
+    provider, requests = rejecting_provider
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     tracker = ResourceBudgetTracker(
@@ -125,3 +135,52 @@ def test_definitive_http_rejection_settles_and_allows_another_claim(tmp_path):
     assert tracker.charged_input_bytes == total_input_bytes
     assert tracker.response_bytes == len(TEXT.encode())
     assert tracker.response_bytes_reserved == 0
+
+
+@pytest.mark.parametrize(
+    ("input_shortfall", "output_shortfall"),
+    [(1, 0), (0, 1), (0, 0)],
+    ids=("input-one-byte-short", "output-one-byte-short", "exact-fit"),
+)
+def test_reopened_http_rejection_enforces_input_and_output_debits(
+    tmp_path, rejecting_provider, input_shortfall, output_shortfall
+):
+    provider, requests = rejecting_provider
+    response_limit = 1024
+    fixture_request = ProviderRequest(PROMPT, max_response_bytes=response_limit)
+    input_bytes = pack_primary(provider, fixture_request, require_wire=True).input_bytes
+    private = tmp_path / "native"
+    private.mkdir(mode=0o700)
+    journal = DispatchJournal.create(
+        private / "dispatch.sqlite",
+        task=TASK,
+        max_calls=2,
+        max_input_bytes=2 * input_bytes - input_shortfall,
+        max_output_bytes=2 * response_limit - output_shortfall,
+    )
+    request, plan, adapted = _prepare(provider, journal)
+    assert (plan.input_bytes, request.max_response_bytes) == (
+        input_bytes,
+        response_limit,
+    )
+    with pytest.raises(ProviderHTTPRejected, match="HTTP 429"):
+        _send(provider, request, plan, adapted)
+
+    reopened = DispatchJournal(journal.path)
+    assert reopened.observe(adapted.grant)[0] == "response_received"
+    next_request, next_plan, next_dispatch = _prepare(provider, reopened, attempt=2)
+    assert (next_plan.input_bytes, next_request.max_response_bytes) == (
+        input_bytes,
+        response_limit,
+    )
+    # The error body was unread, so the durable output debit is the full
+    # reservation. The fresh tracker in _send has no previous byte charges.
+    if input_shortfall or output_shortfall:
+        with pytest.raises(ReviewInputError, match="^transport_budget_exhausted$"):
+            _send(provider, next_request, next_plan, next_dispatch)
+        assert reopened.observe(next_dispatch.grant) == ("unclaimed", None)
+        assert len(requests) == 1
+    else:
+        assert _send(provider, next_request, next_plan, next_dispatch).text == TEXT
+        assert reopened.observe(next_dispatch.grant)[0] == "response_received"
+        assert len(requests) == 2
