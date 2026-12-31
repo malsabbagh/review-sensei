@@ -818,7 +818,7 @@ def _wire_options(
     from .providers.native_cli import NativeCLIProvider
     from .providers.ollama import OllamaProvider
     from .providers.openai_compatible import OpenAICompatibleProvider
-    from .providers.openrouter import OpenRouterProvider
+    from .providers.openrouter import OpenRouterProvider, OpenRouterRoutingPolicy
     from .review_decision_contract import strict_json
 
     denied = "transport_route_denied"
@@ -902,7 +902,9 @@ def _wire_options(
             if type(provider) is OpenRouterProvider:
                 routing = provider.routing_policy
                 _require(
-                    payload.get("provider") == routing.to_request_provider(), denied
+                    type(routing) is OpenRouterRoutingPolicy
+                    and payload.get("provider") == routing.to_request_provider(),
+                    denied,
                 )
                 fields.add("provider")
                 effective["upstream"] = routing.upstream_provider
@@ -987,7 +989,7 @@ class AdaptedDispatch:
         from .providers.native_cli import NativeCLIProvider
         from .providers.ollama import OllamaProvider
         from .providers.openai_compatible import OpenAICompatibleProvider
-        from .providers.openrouter import OpenRouterProvider
+        from .providers.openrouter import OpenRouterProvider, OpenRouterRoutingPolicy
 
         denied = "transport_route_denied"
         provider_type = type(provider)
@@ -999,6 +1001,8 @@ class AdaptedDispatch:
             OpenRouterProvider: (),
         }
         _require(provider_type in supported, denied)
+        if type(provider) is OpenRouterProvider:
+            _require(type(provider.routing_policy) is OpenRouterRoutingPolicy, denied)
         encoder = provider_type.__dict__.get("encode_request")
         hooks = ("encode_request", *supported[provider_type])
         _require(
@@ -1018,6 +1022,11 @@ class AdaptedDispatch:
             # installed after this point cannot intercept native encoding.
             settings = vars(provider).copy()
             _require(all(hook not in settings for hook in hooks), denied)
+            if provider_type is OpenRouterProvider:
+                _require(
+                    type(settings.get("routing_policy")) is OpenRouterRoutingPolicy,
+                    denied,
+                )
             native = object.__new__(provider_type)
             vars(native).update(settings)
             return MethodType(encoder, native)(request)

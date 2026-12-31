@@ -6,6 +6,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
+from io import BytesIO
 from threading import Event
 
 import pytest
@@ -13,6 +14,10 @@ import pytest
 from review_sensei.errors import ReviewInputError
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers import ollama
+from review_sensei.providers.openrouter import (
+    OpenRouterProvider,
+    OpenRouterRoutingPolicy,
+)
 from review_sensei.request_packing import (
     dispatch_primary,
     encode_primary,
@@ -23,6 +28,7 @@ from review_sensei.transport_intent import DispatchGrantFence, DispatchJournal
 from tests.core.test_sensei_core_3 import REFERENCE, PrivacyDouble
 from tests.core.test_sensei_core_4 import (
     API,
+    TEXT,
     _native_journal,
     _native_ollama,
     _prepare,
@@ -303,6 +309,108 @@ def test_host_encoder_installed_after_preflight_does_not_run(
     assert tracker.provider_calls == tracker.response_bytes_reserved == 0
     assert journal.observe(adapted.grant) == ("unclaimed", None)
     assert witness.read_bytes() == before
+
+
+@pytest.mark.parametrize("phase", ["dispatch", "reserve_only", "tracker", "writer"])
+def test_adapted_openrouter_refuses_subclass_policy_before_callback(
+    tmp_path, monkeypatch, phase
+):
+    tracker = ResourceBudgetTracker(ResourceBudget())
+    policy_calls = []
+    sends = []
+    refuse_hook = False
+
+    class HostPolicy(OpenRouterRoutingPolicy):
+        def to_request_provider(self):
+            policy_calls.append(tracker.dispatch_lock.locked())
+            if refuse_hook:
+                raise RuntimeError("fixture entered host routing policy")
+            return super().to_request_provider()
+
+    native_policy = OpenRouterRoutingPolicy("anthropic")
+    host_policy = HostPolicy("anthropic")
+    provider = OpenRouterProvider(
+        model="anthropic/synthetic",
+        api_key="fixture-key",
+        routing_policy=host_policy,
+        max_output_tokens=None,
+    )
+    journal = _native_journal(tmp_path)
+    options = (("upstream", "anthropic"),)
+
+    def opener(request, **kwargs):
+        sends.append(request)
+        return BytesIO(
+            json.dumps(
+                {
+                    "provider": "Anthropic",
+                    "choices": [
+                        {"finish_reason": "stop", "message": {"content": TEXT}},
+                    ],
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(provider._safe_opener, "open", opener)
+    request, plan, _ = _prepare(provider, journal, options=options)
+    assert _send(provider, request, plan).text == TEXT
+    assert policy_calls and len(sends) == 1
+
+    provider.routing_policy = native_policy
+    request, plan, adapted = _prepare(provider, journal, options=options)
+    wire = plan.wire
+    assert wire is not None
+    policy_calls.clear()
+    sends.clear()
+    refuse_hook = True
+    witness = journal.path.with_suffix(".sqlite.continuity")
+    before = journal.path.read_bytes(), witness.read_bytes()
+
+    with monkeypatch.context() as patch:
+        if phase in ("dispatch", "reserve_only"):
+            patch.setattr(provider, "routing_policy", host_policy)
+        elif phase == "tracker":
+            admit_call = tracker.admit_call
+
+            def install_on_tracker(*args, **kwargs):
+                assert tracker.dispatch_lock.locked()
+                patch.setattr(provider, "routing_policy", host_policy)
+                return admit_call(*args, **kwargs)
+
+            patch.setattr(tracker, "admit_call", install_on_tracker)
+        else:
+            connect = journal._connect
+
+            @contextmanager
+            def install_on_writer(*, readonly=False):
+                with connect(readonly=readonly) as db:
+                    if not readonly:
+                        patch.setattr(provider, "routing_policy", host_policy)
+                    yield db
+
+            patch.setattr(journal, "_connect", install_on_writer)
+
+        with pytest.raises(ReviewInputError, match="^transport_route_denied$"):
+            if phase == "reserve_only":
+                adapted.claim(
+                    wire,
+                    provider=provider,
+                    native_request=request,
+                    packet_digest=adapted.grant.packet_digest,
+                    response_bytes=request.max_response_bytes,
+                    stage=adapted.grant.stage,
+                    remaining_seconds=lambda: 5.0,
+                )
+            else:
+                dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert policy_calls == sends == []
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert (journal.path.read_bytes(), witness.read_bytes()) == before
+    _send(provider, request, plan, adapted)
+    assert journal.observe(adapted.grant)[0] == "response_received"
+    assert len(sends) == 1
 
 
 def test_grant_approval_returned_after_deadline_leaves_claim_unwritten(
