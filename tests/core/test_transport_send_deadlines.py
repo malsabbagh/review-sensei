@@ -11,10 +11,15 @@ from review_sensei import request_packing
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers import native_cli, ollama
-from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.providers import transport as http_transport
 from review_sensei.request_packing import RequestHeld, dispatch_primary
 from tests.core.test_native_cli_provider import _binding
-from tests.core.test_sensei_core_4 import TEXT, _native_journal, _prepare
+from tests.core.test_sensei_core_4 import (
+    TEXT,
+    _native_journal,
+    _native_ollama,
+    _prepare,
+)
 
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="native dispatch journals require POSIX"
@@ -66,13 +71,12 @@ def test_adapted_http_uses_only_time_left_after_send_authorization(
         return io.BytesIO(json.dumps({"response": TEXT}).encode())
 
     monkeypatch.setattr(request_packing, "monotonic", clock)
+    monkeypatch.setattr(http_transport, "monotonic", clock)
     monkeypatch.setattr(ollama, "verify_http_outbound", observe_verification)
     tracker = ResourceBudgetTracker(
         ResourceBudget.create(timeout_ms=budget_seconds * 1000), monotonic=clock
     )
-    provider = OllamaProvider(
-        model="synthetic:1", timeout_seconds=transport_seconds, opener=opener
-    )
+    provider = _native_ollama(monkeypatch, opener, timeout_seconds=transport_seconds)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal, current=current)
     with capture_provider_usage() as usage:

@@ -10,7 +10,6 @@ from review_sensei.errors import ProviderError, ProviderHTTPRejected, ReviewInpu
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
-from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.request_packing import RequestHeld, dispatch_primary, pack_primary
 from review_sensei.transport_intent import DispatchJournal
 from tests.core.test_sensei_core_4 import (
@@ -18,6 +17,7 @@ from tests.core.test_sensei_core_4 import (
     TASK,
     TEXT,
     _native_journal,
+    _native_ollama,
     _prepare,
     _send,
     requires_posix_journal,
@@ -43,14 +43,16 @@ class _TimeoutAfterHeaders(io.BytesIO):
     ],
     ids=("body-timeout", "truncated-json", "unclassified-error"),
 )
-def test_uncertain_http_body_keeps_durable_dispatch_pending(tmp_path, response, error):
+def test_uncertain_http_body_keeps_durable_dispatch_pending(
+    tmp_path, monkeypatch, response, error
+):
     requests = []
 
     def opener(request, *, timeout, context=None):
         requests.append(request)
         return response()
 
-    provider = OllamaProvider(model="synthetic:1", opener=opener)
+    provider = _native_ollama(monkeypatch, opener)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal)
     tracker = ResourceBudgetTracker(ResourceBudget())
@@ -70,7 +72,7 @@ def test_uncertain_http_body_keeps_durable_dispatch_pending(tmp_path, response, 
 
 
 @pytest.fixture
-def rejecting_provider():
+def rejecting_provider(monkeypatch):
     requests = []
 
     def opener(request, *, timeout, context=None):
@@ -79,7 +81,7 @@ def rejecting_provider():
             raise HTTPError(request.full_url, 429, "synthetic rate limit", {}, None)
         return io.BytesIO(json.dumps({"response": TEXT}).encode())
 
-    return OllamaProvider(model="synthetic:1", opener=opener), requests
+    return _native_ollama(monkeypatch, opener), requests
 
 
 def test_definitive_http_rejection_settles_and_allows_another_claim(

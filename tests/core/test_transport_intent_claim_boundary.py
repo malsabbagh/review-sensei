@@ -11,7 +11,6 @@ import pytest
 
 from review_sensei.errors import ReviewInputError
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
-from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.request_packing import (
     dispatch_primary,
     encode_primary,
@@ -23,6 +22,7 @@ from tests.core.test_sensei_core_3 import REFERENCE, PrivacyDouble
 from tests.core.test_sensei_core_4 import (
     API,
     _native_journal,
+    _native_ollama,
     _prepare,
     _send,
     requires_posix_journal,
@@ -39,7 +39,7 @@ def test_expiry_waiting_for_writer_keeps_unclaimed_journal(
     tmp_path, monkeypatch, expires, diagnostic
 ):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     grant_live = Event()
     grant_live.set()
@@ -105,7 +105,7 @@ def test_expiry_during_encoder_validation_keeps_unclaimed_journal(
     tmp_path, monkeypatch, expires, diagnostic
 ):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     now = 0.0
     grant_live = True
@@ -158,7 +158,7 @@ def test_expiry_during_witness_sync_rolls_back_and_holds_the_journal(
     tmp_path, monkeypatch, expires, diagnostic
 ):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     now, grant_live = 0.0, True
     tracker = ResourceBudgetTracker(
@@ -217,11 +217,7 @@ def test_same_size_changed_original_body_does_not_consume_grant(
     tmp_path, projected, monkeypatch
 ):
     api = API()
-    if projected:
-        provider = OllamaProvider(model="synthetic:1")
-        monkeypatch.setattr(provider._safe_opener, "open", api)
-    else:
-        provider = OllamaProvider(model="synthetic:1", opener=api)
+    provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     request, _, adapted = _prepare(provider, journal)
     request = replace(request, prompt=f"Review first synthetic item {REFERENCE}")

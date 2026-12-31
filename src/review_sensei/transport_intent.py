@@ -13,6 +13,7 @@ from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.request import urlopen
 from uuid import uuid4
 
 from .errors import ProviderError, ReviewInputError
@@ -806,6 +807,11 @@ def _wire_options(
         ),
         denied,
     )
+    # The encoded route only binds sends through the built-in HTTP transport.
+    if isinstance(provider, (OllamaProvider, OpenAICompatibleProvider)):
+        _require(provider._opener is urlopen, denied)
+    if isinstance(provider, OpenRouterProvider):
+        _require(provider._test_opener is None, denied)
     try:
         payload = strict_json(wire.body.decode("utf-8"))
     except (UnicodeError, ReviewInputError):
