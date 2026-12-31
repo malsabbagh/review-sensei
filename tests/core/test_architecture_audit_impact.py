@@ -368,6 +368,33 @@ def test_ambiguous_namespace_use_withholds_calls_only_for_affected_aliases(mutat
     }
 
 
+@pytest.mark.parametrize("key", ["'routes'", "member"])
+def test_namespace_member_alias_withholds_calls_only_when_mutated(key):
+    prefix = f"import client as api\nimport independent\nalias = api.__dict__[{key}]\n"
+    calls = "api.routes.run()\napi.routes.status()\napi.status()\nindependent.run()\n"
+    targets = {
+        "client",
+        "client.routes.run",
+        "client.routes.status",
+        "client.status",
+        "independent.run",
+    }
+    assert set(_references(prefix + calls, targets)) == {
+        ("import", "client"),
+        ("call", "client.routes.run"),
+        ("call", "client.routes.status"),
+        ("call", "client.status"),
+        ("call", "independent.run"),
+    }
+    expected = {("import", "client"), ("call", "independent.run")}
+    if key == "'routes'":
+        expected.update({("call", "client.routes.status"), ("call", "client.status")})
+    assert (
+        set(_references(prefix + "alias.run = replacement\n" + calls, targets))
+        == expected
+    )
+
+
 @pytest.mark.parametrize("namespace", ["api.__dict__", "vars(api)"])
 def test_namespace_reads_and_nonattribute_keys_keep_call_support(namespace):
     source = (
@@ -586,6 +613,51 @@ def test_impact_withholds_mutation_citation_and_keeps_native_coverage(
         result["changed"] == result["required"] == [{"repo": "peer", "path": required}]
     )
     assert result["native_required_count"] == 1
+    assert result["supplemental"] == [{"repo": "peer", "path": control}]
+    assert result["uncorroborated_leads"] == 1
+
+
+def test_impact_withholds_call_through_aliased_namespace_member(tmp_path):
+    app, peer = [init(tmp_path / repo) for repo in ("app", "peer")]
+    module = "client/routes.py"
+    base = commit(app, {"client/__init__.py": "", module: "def run(): return 1\n"})
+    head = commit(app, {module: "def run(): return 2\n"})
+    mutated, control = "bridge/rebound.py", "bridge/unmodified.py"
+    prefix = "import client.routes\nalias = client.__dict__['routes']\n"
+    peer_head = commit(
+        peer,
+        {
+            mutated: prefix + "alias.run = replacement\nclient.routes.run()\n",
+            control: prefix + "client.routes.run()\n",
+        },
+    )
+    request = {
+        "baseline": {},
+        "repo_id": "app",
+        "snapshot": [{**pin, "repo_id": pin["id"]} for pin in (head, peer_head)],
+    }
+    roots = {"app": app, "peer": peer}
+    native = impact.native_impact(
+        request, roots, impact.inventory(request, roots), base["commit"], base["tree"]
+    )
+    target = "client.routes.run"
+    assert native.targets[target] == {("app", module)}
+    facts = [
+        fact(peer, path, "call", "run", target=target, start=line, end=line)
+        for path, line in ((mutated, 4), (control, 3))
+    ]
+    snapshot, grant = projection(
+        [head, peer_head],
+        facts,
+        {"app": [module], "peer": [mutated, control]},
+        policy_digest=digest(request["baseline"]),
+    )
+
+    result = impact.audit_impact(request, native, encode(snapshot), grant, roots)
+
+    assert result["status"] == "verified"
+    assert result["coverage"] == "native_inventory"
+    assert result["changed"] == result["required"] == [{"repo": "app", "path": module}]
     assert result["supplemental"] == [{"repo": "peer", "path": control}]
     assert result["uncorroborated_leads"] == 1
 
