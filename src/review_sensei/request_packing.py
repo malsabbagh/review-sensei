@@ -1222,6 +1222,19 @@ def dispatch_primary(
         encode_native = (
             adapted._bind_native_encoder(provider) if adapted is not None else None
         )
+        if (
+            adapted is not None
+            and (run := _require_current_privacy_proof(plan)) is not None
+        ):
+            wire = plan.wire
+            assert wire is not None
+            # Sample the individual destination grant before taking native
+            # locks. The final HTTP send still requires joint authorization.
+            try:
+                run.check_destination(wire.endpoint)
+            except SanitizationUnavailableError:
+                raise RequestHeld("sanitization_unavailable") from None
+            adapted._require_local(remaining_for_claim)
         with tracker.dispatch_lock:
             stage_limits = provider_stage_limits(provider)
             retry = structural_retry or transport_retry

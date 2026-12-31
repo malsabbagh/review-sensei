@@ -466,6 +466,60 @@ def test_host_grant_check_can_observe_journal_without_holding_dispatch_lock(
     assert journal.observe(adapted.grant)[0] == "response_received"
 
 
+def test_revoked_privacy_destination_does_not_consume_dispatch_grant(
+    tmp_path, monkeypatch
+):
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+    tracker = ResourceBudgetTracker(ResourceBudget())
+    allowed = True
+    admitted_grant = None
+    individual_checks = []
+    joint_checks = []
+
+    def destination_is_current(endpoint):
+        assert endpoint == provider.endpoint
+        assert tracker.dispatch_lock.acquire(blocking=False)
+        tracker.dispatch_lock.release()
+        if admitted_grant is not None:
+            state, _ = DispatchJournal(journal.path).observe(admitted_grant)
+            individual_checks.append(state)
+        return allowed
+
+    def combined_send_is_current(endpoint, grant):
+        joint_checks.append((endpoint, grant))
+        return allowed
+
+    with PrivacyDouble().scope(
+        provider.endpoint,
+        grant=destination_is_current,
+        combined_send_is_current=combined_send_is_current,
+    ):
+        request, plan, adapted = _prepare(provider, journal)
+        admitted_grant = adapted.grant
+        witness = journal.path.with_suffix(".sqlite.continuity")
+        before = journal.path.read_bytes(), witness.read_bytes()
+
+        allowed = False
+        with pytest.raises(ReviewInputError) as refusal:
+            dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+        assert refusal.value.diagnostic == "sanitization_unavailable"
+        assert journal.observe(adapted.grant) == ("unclaimed", None)
+        assert (journal.path.read_bytes(), witness.read_bytes()) == before
+        assert tracker.provider_calls == tracker.charged_input_bytes == 0
+        assert tracker.response_bytes_reserved == 0
+        assert individual_checks == ["unclaimed"]
+        assert joint_checks == api.requests == []
+
+        allowed = True
+        dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+        assert journal.observe(adapted.grant)[0] == "response_received"
+        assert individual_checks == ["unclaimed", "unclaimed"]
+        assert joint_checks == [(provider.endpoint, adapted.grant)]
+        assert len(api.requests) == 1
+
+
 def test_reserve_only_claim_uses_host_preflight_and_local_deadline(
     tmp_path, monkeypatch
 ):
