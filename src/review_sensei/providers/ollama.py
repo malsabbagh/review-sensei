@@ -29,6 +29,7 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    authorize_http_send,
     consume_transport,
     observes_provider_transport,
     primary_adapter,
@@ -310,7 +311,8 @@ class OllamaProvider:
         timeout = verify_http_outbound(http_request, timeout)
         opened = False
         try:
-            mark_provider_sent()
+            timeout = authorize_http_send(timeout)
+            mark_provider_sent(preauthorized=True)
             if self._opener is urlopen:
                 assert self._safe_opener is not None
                 response_ctx = self._safe_opener.open(http_request, timeout=timeout)

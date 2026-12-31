@@ -47,6 +47,7 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    authorize_http_send,
     consume_transport,
     observes_provider_transport,
     primary_adapter,
@@ -483,7 +484,8 @@ class OpenRouterProvider:
         timeout = verify_http_outbound(http_request, timeout)
         opened = False
         try:
-            mark_provider_sent()
+            timeout = authorize_http_send(timeout)
+            mark_provider_sent(preauthorized=True)
             if self._test_opener is None:
                 response_ctx = self._safe_opener.open(http_request, timeout=timeout)
             else:

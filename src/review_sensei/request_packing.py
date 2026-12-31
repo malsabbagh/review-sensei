@@ -37,6 +37,7 @@ from .provider_usage import (
     observe_usage_route,
     report_primary_response,
     report_provider_usage,
+    require_provider_send_authorized,
 )
 from .stage_limits import provider_stage_limits
 from .validation import utf8_size
@@ -493,6 +494,23 @@ def verify_http_outbound(request: Request, timeout: float) -> float:
             raise RequestHeld("request_admission_mismatch")
         attempt.http_verified = True
     return min(timeout, remaining)
+
+
+def bound_send_timeout(timeout: float) -> float:
+    """Intersect the remaining transport timeout with the review deadline."""
+    if (attempt := _attempt.get()) is not None:
+        timeout = min(timeout, attempt.remaining_seconds())
+    if timeout <= 0:
+        raise RequestHeld("deadline_exceeded")
+    return timeout
+
+
+def authorize_http_send(timeout: float) -> float:
+    """Authorize the POST and debit any time the authorization callback used."""
+    started = monotonic()
+    if require_provider_send_authorized():
+        return bound_send_timeout(timeout - (monotonic() - started))
+    return timeout
 
 
 def check_decision_body(payload: str) -> str:

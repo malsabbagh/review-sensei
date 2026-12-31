@@ -24,6 +24,7 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    authorize_http_send,
     consume_transport,
     observes_provider_transport,
     primary_adapter,
@@ -99,7 +100,8 @@ class GeminiAPI:
         timeout = verify_http_outbound(request, timeout)
         opened = False
         try:
-            mark_provider_sent()
+            timeout = authorize_http_send(timeout)
+            mark_provider_sent(preauthorized=True)
             response_ctx = self._opener.open(request, timeout=timeout)
             opened = True
             with response_ctx as response:

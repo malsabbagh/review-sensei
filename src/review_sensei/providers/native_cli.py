@@ -34,6 +34,7 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    bound_send_timeout,
     consume_transport,
     observes_provider_transport,
     primary_adapter,
@@ -510,8 +511,9 @@ def _execute(
     """Drain and cap the process streams concurrently, then stop group before reap."""
     if deadline <= monotonic():
         raise ProviderError("native CLI time allowance was exhausted")
-    if body:
-        require_provider_send_authorized()
+    if body and require_provider_send_authorized():
+        now = monotonic()
+        deadline = now + bound_send_timeout(deadline - now)
     try:
         process = subprocess.Popen(
             args,
