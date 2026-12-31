@@ -32,6 +32,7 @@ _MAX_CALLS = 64
 _MAX_ATTEMPTS = 256
 _MAX_BYTES = 128 * 1024 * 1024
 _CONTINUITY_INVALID = "transport_continuity_invalid"
+_CHECKPOINT_HISTORY_UNVERIFIED = "transport_checkpoint_history_unverified"
 
 
 def _require(value: object, code: str) -> None:
@@ -125,7 +126,8 @@ def _private(
 # Bind the exact accounting row, not only the terminal usage observation.
 _ATTEMPTS = """
     SELECT a.request, a.attempt, a.binding, a.input, a.output, a.state,
-           a.receipt, a.debit_digest, c.binding, c.claimed, c.receipt_digest
+           a.receipt, {checkpoint_column}, a.debit_digest, c.binding, c.claimed,
+           c.receipt_digest, CASE WHEN length(c.commitments) <= 4096 THEN c.commitments END
     FROM attempts AS a LEFT JOIN checkpoints AS c ON a.binding = c.binding
 """
 
@@ -139,18 +141,23 @@ class _Debit:
     output_bytes: int
     state: str
     receipt: str | None
+    checkpoint_digest: str | None
 
-    @property
-    def commitment(self) -> str:
-        return digest(["review-sensei.transport-debit/1", *asdict(self).values()])
+    def commitment(self, *, legacy: bool = False) -> str:
+        fields = asdict(self)
+        if legacy:
+            fields.pop("checkpoint_digest")
+        return digest(
+            [f"review-sensei.transport-debit/{1 if legacy else 2}", *fields.values()]
+        )
 
     @classmethod
-    def read(cls, row: tuple) -> _Debit:
-        debit = cls(*row[:7])
-        accounting, checkpoint, claimed, settlement = row[7:]
+    def read(cls, row: tuple, *, legacy: bool) -> _Debit:
+        debit = cls(*row[:8])
+        accounting, checkpoint_binding, claimed, settlement, commitments = row[8:]
         code = (
             "transport_checkpoint_missing"
-            if checkpoint is not None
+            if debit.checkpoint_digest is not None or checkpoint_binding is not None
             else "transport_accounting_invalid"
         )
         _require(
@@ -174,11 +181,23 @@ class _Debit:
             ),
             code,
         )
-        expected = debit.commitment
+        expected = debit.commitment(legacy=legacy)
         _require(accounting == expected, code)
-        if checkpoint is not None:
+        if not legacy:
+            # Check independently retained presence and the digest of the exact bound bytes.
             _require(
-                checkpoint == debit.binding
+                (debit.checkpoint_digest is None) == (checkpoint_binding is None)
+                and (
+                    checkpoint_binding is None
+                    or isinstance(commitments, bytes)
+                    and hashlib.sha256(commitments).hexdigest()
+                    == debit.checkpoint_digest
+                ),
+                code,
+            )
+        if checkpoint_binding is not None:
+            _require(
+                checkpoint_binding == debit.binding
                 and claimed == 1
                 and settlement == (None if debit.state == "pending" else expected),
                 code,
@@ -186,9 +205,19 @@ class _Debit:
         return debit
 
 
-def _inventory_digest(debits: list[_Debit]) -> str:
-    claims = sorted((row.request, row.attempt, row.binding) for row in debits)
-    return digest(["review-sensei.transport-inventory/1", claims])
+def _inventory_digest(debits: list[_Debit], *, legacy: bool = False) -> str:
+    if legacy:
+        claims = sorted((row.request, row.attempt, row.binding) for row in debits)
+        return digest(["review-sensei.transport-inventory/1", claims])
+    return digest(
+        [
+            "review-sensei.transport-inventory/2",
+            sorted(
+                (row.request, row.attempt, row.binding, row.checkpoint_digest)
+                for row in debits
+            ),
+        ]
+    )
 
 
 def _continuity_record(journal: str, inventory: str) -> bytes:
@@ -236,6 +265,7 @@ class DispatchJournal:
                 db.executescript(
                     """
                     BEGIN IMMEDIATE;
+                    PRAGMA user_version = 2;
                     CREATE TABLE settings (nonce TEXT, task TEXT, calls INTEGER, input INTEGER, output INTEGER);
                     CREATE TABLE journal_state (
                         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -247,7 +277,8 @@ class DispatchJournal:
                     );
                     CREATE TABLE attempts (
                         request TEXT, attempt INTEGER, binding TEXT, input INTEGER,
-                        output INTEGER, state TEXT, receipt TEXT, debit_digest TEXT NOT NULL,
+                        output INTEGER, state TEXT, receipt TEXT, checkpoint_digest TEXT,
+                        debit_digest TEXT NOT NULL,
                         PRIMARY KEY (request, attempt)
                     );
                     """
@@ -392,6 +423,14 @@ class DispatchJournal:
             self._check_continuity(journal, inventory)
             return journal
 
+    @staticmethod
+    def _legacy_format(db: sqlite3.Connection) -> bool:
+        # The original schema left user_version unset and could not attest that
+        # an absent checkpoint had never been required by a prior debit.
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        _require(version in (0, 2), "transport_journal_unavailable")
+        return version == 0
+
     def bind_checkpoint(
         self, grant: DispatchGrant, evidence: NativeEvidenceBinding
     ) -> None:
@@ -412,7 +451,8 @@ class DispatchJournal:
                 "transport_grant_changed",
             )
             self._check_continuity(journal, inventory)
-            debits = self._read_debits(db, inventory)
+            legacy = self._legacy_format(db)
+            debits = self._read_debits(db, inventory, legacy=legacy)
             existing = db.execute(
                 "SELECT commitments FROM checkpoints WHERE binding = ?",
                 (grant.binding,),
@@ -422,6 +462,7 @@ class DispatchJournal:
                     existing[0] == evidence.canonical(), "transport_checkpoint_changed"
                 )
                 return
+            _require(not legacy, _CHECKPOINT_HISTORY_UNVERIFIED)
             _require(
                 not any(
                     (row.request, row.attempt) == (grant.request, grant.attempt)
@@ -485,6 +526,7 @@ class DispatchJournal:
                 "transport_grant_changed",
             )
             self._check_continuity(journal, inventory)
+            _require(not self._legacy_format(db), _CHECKPOINT_HISTORY_UNVERIFIED)
             checkpoint = self._verify_checkpoint(db, grant)
             _require(
                 checkpoint is None or not checkpoint[0], "transport_grant_consumed"
@@ -520,10 +562,11 @@ class DispatchJournal:
                 grant.response_bytes,
                 "pending",
                 None,
+                grant.checkpoint,
             )
             reservation = db.execute(
-                "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (*asdict(pending).values(), pending.commitment),
+                "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*asdict(pending).values(), pending.commitment()),
             )
             _require(reservation.rowcount == 1, "transport_accounting_invalid")
 
@@ -546,11 +589,19 @@ class DispatchJournal:
             self._check_continuity(journal, inventory, next_inventory=next_inventory)
 
     @staticmethod
-    def _read_debits(db: sqlite3.Connection, inventory: str) -> list[_Debit]:
-        rows = db.execute(_ATTEMPTS + " LIMIT ?", (_MAX_ATTEMPTS + 1,)).fetchall()
+    def _read_debits(
+        db: sqlite3.Connection, inventory: str, *, legacy: bool = False
+    ) -> list[_Debit]:
+        query = _ATTEMPTS.format(
+            checkpoint_column="NULL" if legacy else "a.checkpoint_digest"
+        )
+        rows = db.execute(query + " LIMIT ?", (_MAX_ATTEMPTS + 1,)).fetchall()
         _require(len(rows) <= _MAX_ATTEMPTS, "transport_accounting_invalid")
-        debits = [_Debit.read(row) for row in rows]
-        _require(_inventory_digest(debits) == inventory, "transport_accounting_invalid")
+        debits = [_Debit.read(row, legacy=legacy) for row in rows]
+        _require(
+            _inventory_digest(debits, legacy=legacy) == inventory,
+            "transport_accounting_invalid",
+        )
         return debits
 
     @staticmethod
@@ -572,7 +623,9 @@ class DispatchJournal:
             )
             self._check_continuity(journal, inventory)
             checkpoint = self._verify_checkpoint(db, grant)
-            debit = self._find_debit(self._read_debits(db, inventory), grant)
+            debit = self._find_debit(
+                self._read_debits(db, inventory, legacy=self._legacy_format(db)), grant
+            )
             if debit is None:
                 _require(
                     checkpoint is None or not checkpoint[0],
@@ -604,11 +657,14 @@ class DispatchJournal:
                 "transport_grant_changed",
             )
             self._check_continuity(journal, inventory)
+            legacy = self._legacy_format(db)
             checkpoint = self._verify_checkpoint(db, grant)
             _require(
                 checkpoint is None or checkpoint[0], "transport_checkpoint_missing"
             )
-            debit = self._find_debit(self._read_debits(db, inventory), grant)
+            debit = self._find_debit(
+                self._read_debits(db, inventory, legacy=legacy), grant
+            )
             _require(debit is not None, "transport_grant_changed")
             assert debit is not None
             sent = receipt.state != "not_sent"
@@ -632,7 +688,9 @@ class DispatchJournal:
                 spent,
                 receipt.state,
                 serialized,
+                debit.checkpoint_digest,
             )
+            settled_commitment = settled.commitment(legacy=legacy)
             updated = db.execute(
                 "UPDATE attempts SET state = ?, input = ?, output = ?, receipt = ?, debit_digest = ? WHERE request = ? AND attempt = ?",
                 (
@@ -640,7 +698,7 @@ class DispatchJournal:
                     settled.input_bytes,
                     settled.output_bytes,
                     settled.receipt,
-                    settled.commitment,
+                    settled_commitment,
                     grant.request,
                     grant.attempt,
                 ),
@@ -650,7 +708,7 @@ class DispatchJournal:
             if checkpoint is not None:
                 marker = db.execute(
                     "UPDATE checkpoints SET receipt_digest = ? WHERE binding = ?",
-                    (settled.commitment, grant.binding),
+                    (settled_commitment, grant.binding),
                 )
                 _require(marker.rowcount == 1, "transport_checkpoint_missing")
 

@@ -197,10 +197,17 @@ def test_derived_inputs_can_be_restored_but_native_journal_cannot_be_substituted
 
 
 @pytest.mark.parametrize(
-    "column", [pytest.param(None, id="undamaged"), "input", "output"]
+    "damage",
+    [
+        pytest.param(None, id="undamaged"),
+        "input",
+        "output",
+        "checkpoint-missing",
+        "checkpoint-changed",
+    ],
 )
 def test_terminal_debits_are_bound_before_replay_and_new_admission(
-    tmp_path, capsys, checkpoint, column
+    tmp_path, capsys, checkpoint, damage
 ):
     api, provider, request, plan, adapted, inputs, evidence = checkpoint
     adapted.journal.bind_checkpoint(adapted.grant, evidence)
@@ -211,14 +218,14 @@ def test_terminal_debits_are_bound_before_replay_and_new_admission(
 
     journal = adapted.journal
     followups = []
-    for request_id, attempt in ((adapted.grant.request, 2), ("d" * 64, 1)):
+    for request_id, attempt in (("d" * 64, 1), (adapted.grant.request, 2)):
         request, plan, followup = _prepare(provider, journal, attempt=attempt)
         grant = replace(followup.grant, request=request_id, checkpoint=evidence.digest)
         journal.bind_checkpoint(grant, evidence)
         assert journal.observe(grant) == ("unclaimed", None)
         followups.append((request, plan, replace(followup, grant=grant)))
 
-    if column is None:
+    if damage is None:
         for request, plan, followup in followups:
             _send(provider, request, plan, followup)
             assert journal.observe(followup.grant)[0] == "response_received"
@@ -228,19 +235,39 @@ def test_terminal_debits_are_bound_before_replay_and_new_admission(
     with closing(sqlite3.connect(journal.path)) as db, db:
         before = db.execute("SELECT input, output FROM attempts").fetchone()
         assert min(before) > 1
-        # Reduce a valid debit without touching the terminal receipt or commitment.
-        db.execute(
-            "UPDATE attempts SET input = input - ?, output = output - ?",
-            (int(column == "input"), int(column == "output")),
-        )
+        if damage == "checkpoint-missing":
+            assert (
+                db.execute(
+                    "DELETE FROM checkpoints WHERE binding = ?",
+                    (adapted.grant.binding,),
+                ).rowcount
+                == 1
+            )
+        elif damage == "checkpoint-changed":
+            assert (
+                db.execute(
+                    "UPDATE checkpoints SET commitments = ? WHERE binding = ?",
+                    (b"{}", adapted.grant.binding),
+                ).rowcount
+                == 1
+            )
+        else:
+            # Reduce a valid debit without touching the terminal receipt or commitment.
+            db.execute(
+                "UPDATE attempts SET input = input - ?, output = output - ?",
+                (int(damage == "input"), int(damage == "output")),
+            )
 
     saved = journal.path.read_bytes()
+    witness = journal.path.with_suffix(".sqlite.continuity")
+    saved_witness = witness.read_bytes()
     assert main(args) == 2
     assert json.loads(capsys.readouterr().out)["state"] == "unverified"
     for request, plan, followup in followups:
         with pytest.raises(ReviewInputError, match="^transport_checkpoint_missing$"):
             _send(provider, request, plan, followup)
     assert journal.path.read_bytes() == saved
+    assert witness.read_bytes() == saved_witness
     assert len(api.requests) == 1
 
 
