@@ -14,7 +14,6 @@ from time import monotonic
 from types import MethodType
 from typing import TYPE_CHECKING, TypeGuard, TypeVar
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from .errors import (
@@ -484,20 +483,16 @@ def _is_durable_http_rejection(
     http_error = error.__cause__ or error.__context__
     if not isinstance(http_error, HTTPError) or http_error.code != 429:
         return False
-    from .provider_config import LOCAL_LOOPBACK_HOSTS
     from .providers.gemini import GeminiProvider
-    from .providers.ollama import OllamaProvider
     from .providers.openai_compatible import (
         OpenAICompatibleProvider,
         supports_first_party_chat_endpoint,
     )
 
-    if type(provider) is OllamaProvider:
-        return urlsplit(wire.endpoint).hostname in LOCAL_LOOPBACK_HOSTS
     if type(provider) is OpenAICompatibleProvider:
         return supports_first_party_chat_endpoint(wire.endpoint)
-    # Gemini fixes its API destination. A forwarding gateway's 429 cannot
-    # settle the upstream request.
+    # Gemini fixes its API destination. A configurable Ollama endpoint,
+    # including loopback, can forward requests to an upstream service.
     return type(provider) is GeminiProvider
 
 
