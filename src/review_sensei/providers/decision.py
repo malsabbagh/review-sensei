@@ -8,7 +8,7 @@ import ssl
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from decimal import Decimal, InvalidOperation, localcontext
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -61,7 +61,7 @@ from .systemone import (
 from .transport import (
     CancellationSafeHTTPHandler,
     DestinationBoundHTTPSHandler,
-    read_bounded_body,
+    read_bounded_http_body,
     response_read_deadline,
 )
 
@@ -177,12 +177,9 @@ class _DecisionHTTP:
                                 DecisionReason.HTTP_ERROR,
                                 "decision HTTP response was unsuccessful",
                             )
-                        raw = read_bounded_body(
-                            response, maximum, label="decision response"
+                        raw = read_bounded_http_body(
+                            response, maximum, label="decision"
                         )
-                        # Sized HTTPResponse reads can return EOF with declared bytes outstanding.
-                        if isinstance(response, HTTPResponse) and response.length:
-                            raise ProviderError("decision HTTP response was truncated")
                         return raw.decode("utf-8", errors="strict")
             except HTTPError as exc:
                 mark_provider_response_received()
