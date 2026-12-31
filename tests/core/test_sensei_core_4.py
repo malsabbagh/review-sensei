@@ -12,7 +12,7 @@ import pytest
 from review_sensei import transport_intent
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.llm_routing import NativeTransportPolicy, TransportRequest
-from review_sensei.models import ProviderRequest
+from review_sensei.models import ProviderRequest, ProviderTokenUsage
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import (
     DispatchUsage,
@@ -220,7 +220,13 @@ def test_api_equivalence_one_use_and_usage(tmp_path, monkeypatch):
     obs = adapted_usage.snapshot()[0]
     assert obs.tokens == original.tokens
     receipt = usage_receipt(
-        obs, task=TASK, request=REQUEST, attempt=1, stage="primary", provider="ollama"
+        obs,
+        task=TASK,
+        request=REQUEST,
+        attempt=1,
+        stage="primary",
+        provider="ollama",
+        grant_binding=adapted.grant.binding,
     )
     assert journal.observe(adapted.grant) == ("response_received", receipt.to_json())
     assert receipt.charge is None
@@ -240,12 +246,77 @@ def test_api_equivalence_one_use_and_usage(tmp_path, monkeypatch):
         attempt=2,
         stage="primary",
         provider="ollama",
+        grant_binding=retry.grant.binding,
     )
     charge = ProviderCharge.from_report("0.0123", "USD")
     paid_retry = replace(second, charge=charge)
     unique = reconcile_dispatch_usage([paid_retry, receipt, paid_retry, receipt])
     assert sum(row.charge.amount for row in unique if row.charge) == charge.amount
     assert len(api.requests) == 3
+
+
+@requires_posix_journal
+@pytest.mark.parametrize("second_prompt_tokens", [11, 17])
+def test_usage_replay_distinguishes_attempts_from_separate_journals(
+    tmp_path, monkeypatch, second_prompt_tokens
+):
+    requests = []
+    usage_counts = iter((11, second_prompt_tokens))
+
+    def opener(request, *, timeout):
+        requests.append(request)
+        response = dict(
+            response=TEXT, prompt_eval_count=next(usage_counts), eval_count=7
+        )
+        return io.BytesIO(json.dumps(response).encode())
+
+    provider = _native_ollama(monkeypatch, opener)
+    receipts = []
+    claims = []
+    for index in range(2):
+        root = tmp_path / str(index)
+        root.mkdir()
+        journal = _native_journal(root)
+        request, plan, adapted = _prepare(provider, journal)
+        assert _send(provider, request, plan, adapted).text == TEXT
+        journal = DispatchJournal(journal.path)
+        status, raw = journal.observe(adapted.grant)
+        assert status == "response_received" and raw is not None
+        fields = json.loads(raw)
+        assert fields.pop("schema") == "review-sensei.dispatch-usage/2"
+        assert fields["grant_binding"] == adapted.grant.binding
+        assert adapted.grant.journal not in raw
+        fields["tokens"] = ProviderTokenUsage(**fields["tokens"])
+        receipt = DispatchUsage(**fields)
+        assert receipt.to_json() == raw
+        before = journal.path.read_bytes()
+        journal.reconcile(
+            adapted.grant,
+            receipt,
+            output_bytes=len(TEXT.encode()),
+            verify_native_receipt=lambda *_: True,
+        )
+        assert journal.path.read_bytes() == before
+        receipts.append(receipt)
+        claims.append((journal, adapted.grant))
+
+    first, second = receipts
+    assert requests[0].data == requests[1].data
+    assert replace(claims[0][1], journal=claims[1][1].journal) == claims[1][1]
+    unique = reconcile_dispatch_usage([first, second, first, second])
+    assert len(unique) == 2 and set(unique) == {first, second}
+    assert reconcile_dispatch_usage([first, first]) == (first,)
+    with pytest.raises(ReviewInputError, match="transport_receipt_conflict"):
+        reconcile_dispatch_usage([first, replace(first, provider="different")])
+    journal, grant = claims[1]
+    with pytest.raises(ReviewInputError, match="transport_receipt_invalid"):
+        journal.reconcile(
+            grant,
+            first,
+            output_bytes=len(TEXT.encode()),
+            verify_native_receipt=lambda *_: True,
+        )
+    assert journal.observe(grant) == ("response_received", second.to_json())
 
 
 @requires_posix_journal
@@ -455,7 +526,10 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
 
 
 @requires_posix_journal
-def test_lost_response_holds_until_verified_native_receipt(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_settlement", [False, True])
+def test_lost_response_holds_until_verified_native_receipt(
+    tmp_path, monkeypatch, legacy_settlement
+):
     api = API()
     api.lose = True
     provider = _native_ollama(monkeypatch, api)
@@ -498,6 +572,24 @@ def test_lost_response_holds_until_verified_native_receipt(tmp_path, monkeypatch
     assert journal.observe(next_attempt.grant) == ("unclaimed", None)
     assert len(api.requests) == 1
 
+    expected_receipt = replace(receipt, grant_binding=adapted.grant.binding)
+    if legacy_settlement:
+        # Write a settled v1 receipt as the previous implementation did.
+        encode = DispatchUsage.to_json
+        with monkeypatch.context() as old_writer:
+            old_writer.setattr(
+                DispatchUsage,
+                "to_json",
+                lambda value: encode(replace(value, grant_binding=None)),
+            )
+            journal.reconcile(
+                adapted.grant,
+                receipt,
+                output_bytes=51,
+                verify_native_receipt=lambda *_: True,
+            )
+        expected_receipt = receipt
+
     for _ in range(2):
         journal.reconcile(
             adapted.grant,
@@ -505,7 +597,10 @@ def test_lost_response_holds_until_verified_native_receipt(tmp_path, monkeypatch
             output_bytes=51,
             verify_native_receipt=lambda *args: True,
         )
-    assert journal.observe(adapted.grant) == ("response_received", receipt.to_json())
+    assert journal.observe(adapted.grant) == (
+        "response_received",
+        expected_receipt.to_json(),
+    )
     assert receipt.tokens.cached_prompt_tokens == 5
     assert receipt.tokens.reasoning_tokens == 2
     assert receipt.charge is None
@@ -523,6 +618,7 @@ def test_lost_response_holds_until_verified_native_receipt(tmp_path, monkeypatch
         attempt=2,
         stage="primary",
         provider="ollama",
+        grant_binding=next_attempt.grant.binding,
     )
     assert len(api.requests) == 2
 
@@ -531,7 +627,10 @@ def test_lost_response_holds_until_verified_native_receipt(tmp_path, monkeypatch
         "response_received",
         second_receipt.to_json(),
     )
-    assert reopened.observe(adapted.grant) == ("response_received", receipt.to_json())
+    assert reopened.observe(adapted.grant) == (
+        "response_received",
+        expected_receipt.to_json(),
+    )
 
 
 @requires_posix_journal

@@ -10,7 +10,7 @@ import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from sys import float_info
 from threading import Event
@@ -717,9 +717,11 @@ class DispatchJournal:
     def _settle(
         self, grant: DispatchGrant, receipt: DispatchUsage, *, output_bytes: int | None
     ) -> None:
+        binding = grant.binding
         _require(
             (receipt.task, receipt.stage, receipt.request, receipt.attempt)
             == (grant.task, grant.stage, grant.request, grant.attempt)
+            and receipt.grant_binding in (None, binding)
             and receipt.state in {"not_sent", "response_received"}
             and (
                 output_bytes is None
@@ -728,7 +730,7 @@ class DispatchJournal:
             ),
             "transport_receipt_invalid",
         )
-        serialized = receipt.to_json()
+        serialized = replace(receipt, grant_binding=binding).to_json()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             journal, task, _, _, _, inventory = self._settings(db)
@@ -754,16 +756,21 @@ class DispatchJournal:
                 else 0
             )
             if debit.state != "pending":
+                # Earlier settlements remain immutable and can still be replayed.
                 _require(
-                    (debit.state, debit.output_bytes, debit.receipt)
-                    == (receipt.state, spent, serialized),
+                    (debit.state, debit.output_bytes) == (receipt.state, spent)
+                    and (
+                        debit.receipt == serialized
+                        or debit.receipt
+                        == replace(receipt, grant_binding=None).to_json()
+                    ),
                     "transport_receipt_conflict",
                 )
                 return
             settled = _Debit(
                 grant.request,
                 grant.attempt,
-                grant.binding,
+                binding,
                 debit.input_bytes if sent else 0,
                 spent,
                 receipt.state,
@@ -1179,5 +1186,6 @@ class AdaptedDispatch:
                 attempt=self.grant.attempt,
                 stage=self.grant.stage,
                 provider=self.request.provider,
+                grant_binding=self.grant.binding,
             )
             self.journal._settle(self.grant, receipt, output_bytes=output_bytes)
