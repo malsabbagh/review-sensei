@@ -536,6 +536,27 @@ def test_opaque_assignment_withholds_calls_only_for_mutated_sources(
 
 
 @pytest.mark.parametrize(
+    "mutation",
+    (
+        "refs[0].run = replacement",
+        "del refs[0].run",
+        "refs[index].routes.run = replacement",
+    ),
+)
+def test_indexed_receiver_mutation_withholds_only_possible_aliases(mutation):
+    prefix = "import client as api\nimport peer\nrefs = [api]\n"
+    calls = "api.run()\npeer.run()\n"
+    targets = {"client.run", "peer.run"}
+    assert _references(prefix + "original = refs[0].run\n" + calls, targets) == {
+        ("call", "client.run"): {5},
+        ("call", "peer.run"): {6},
+    }
+    assert _references(prefix + mutation + "\n" + calls, targets) == {
+        ("call", "peer.run"): {6},
+    }
+
+
+@pytest.mark.parametrize(
     ("stored", "mutation"),
     [
         ("refs['module'] = api", "alias = refs['module']\nalias.run = replacement"),
@@ -1131,6 +1152,27 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
         {"repo": "peer", "path": transitive_after},
     ]
     assert result["uncorroborated_leads"] == 11
+
+
+@pytest.mark.parametrize(
+    ("source_package", "import_line", "corroborated"),
+    (
+        (("pkg",), "from .run import execute", set()),
+        (("pkg", "nested"), "from ..run import execute", set()),
+        (("pkg",), "from pkg.run import execute", set()),
+        (("other",), "from .run import execute", {3}),
+    ),
+)
+def test_package_interface_observes_relative_submodule_loads(
+    source_package, import_line, corroborated
+):
+    refs = _references(
+        f"import pkg\n{import_line}\npkg.run()\n",
+        {"pkg.run"},
+        target_modules={"pkg.run": "pkg"},
+        source_package=source_package,
+    )
+    assert refs.get(("call", "pkg.run"), set()) == corroborated
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
