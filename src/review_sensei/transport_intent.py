@@ -376,7 +376,12 @@ class DispatchJournal:
 
     def _settings(self, db: sqlite3.Connection) -> tuple[str, str, int, int, int, str]:
         row = db.execute(
-            "SELECT nonce, task, calls, input, output FROM settings LIMIT 2"
+            f"""
+            SELECT {_bounded_text("nonce", 32)}, {_bounded_text("task")},
+                   {_integer_column("calls")}, {_integer_column("input")},
+                   {_integer_column("output")}
+            FROM settings LIMIT 2
+            """
         ).fetchall()
         _require(len(row) == 1, "transport_journal_unavailable")
         nonce, task, calls, maximum_in, maximum_out = row[0]
@@ -390,7 +395,10 @@ class DispatchJournal:
         )
         commitment = digest(["review-sensei.transport-settings/1", row[0]])
         state = db.execute(
-            "SELECT settings_digest, inventory_digest FROM journal_state WHERE id = 1"
+            f"""
+            SELECT {_bounded_text("settings_digest")}, {_bounded_text("inventory_digest")}
+            FROM journal_state WHERE id = 1
+            """
         ).fetchone()
         _require(
             state is not None

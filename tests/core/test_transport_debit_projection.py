@@ -1,4 +1,4 @@
-"""The native journal projects only bounded debit values into Python."""
+"""The native journal projects only bounded values into Python."""
 
 import sqlite3
 from contextlib import closing, contextmanager
@@ -38,6 +38,45 @@ def _check_sql_projection(monkeypatch, journal):
             yield db
 
     monkeypatch.setattr(journal, "_connect", connect_with_bounded_rows)
+
+
+@pytest.mark.parametrize(
+    ("statement", "damaged_value"),
+    [
+        pytest.param("UPDATE settings SET nonce = ?", "x" * 4097, id="nonce-text"),
+        pytest.param("UPDATE settings SET task = ?", b"x" * 4097, id="task-blob"),
+        pytest.param("UPDATE settings SET calls = ?", "x" * 4097, id="calls-text"),
+        pytest.param("UPDATE settings SET input = ?", b"x" * 4097, id="input-blob"),
+        pytest.param("UPDATE settings SET output = ?", "x" * 4097, id="output-text"),
+        pytest.param(
+            "UPDATE journal_state SET settings_digest = ?",
+            "é" * 2049,
+            id="settings-digest-multibyte",
+        ),
+        pytest.param(
+            "UPDATE journal_state SET inventory_digest = ?",
+            b"\0" * 4097,
+            id="inventory-digest-blob",
+        ),
+    ],
+)
+def test_sql_bounds_journal_settings_and_state(
+    tmp_path, monkeypatch, statement, damaged_value
+):
+    provider = _native_ollama(monkeypatch, API())
+    journal = _native_journal(tmp_path)
+    _, _, adapted = _prepare(provider, journal)
+    _check_sql_projection(monkeypatch, journal)
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        assert db.execute(statement, (damaged_value,)).rowcount == 1
+    before = journal.path.read_bytes()
+    with pytest.raises(ReviewInputError, match="^transport_journal_unavailable$"):
+        journal.observe(adapted.grant)
+    with pytest.raises(ReviewInputError, match="^transport_journal_unavailable$"):
+        journal.claim(adapted.grant, input_bytes=42)
+    assert journal.path.read_bytes() == before
 
 
 @pytest.mark.parametrize(
