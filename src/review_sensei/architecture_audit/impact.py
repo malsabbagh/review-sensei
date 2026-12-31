@@ -6,8 +6,9 @@ import ast
 import hashlib
 import re
 import warnings
+from bisect import bisect_left
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Set
+from collections.abc import Iterator, Mapping, Set
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -611,6 +612,17 @@ def _record_escapes(
     return True
 
 
+def _eager_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, bool]]:
+    """Walk eager code and distinguish definitions inside class namespaces."""
+    pending: list[tuple[ast.AST, bool]] = [(node, True) for node in body]
+    while pending:
+        node, module_scope = pending.pop()
+        yield node, module_scope
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            child_scope = module_scope and not isinstance(node, ast.ClassDef)
+            pending.extend((child, child_scope) for child in ast.iter_child_nodes(node))
+
+
 def _possible_interface_loads(
     tree: ast.Module, interface_targets: Set[str]
 ) -> dict[str, tuple[int, int]]:
@@ -618,24 +630,50 @@ def _possible_interface_loads(
     loads: dict[str, tuple[int, int]] = {}
     if not interface_targets:
         return loads
-    # The caller already bounded this AST. Traverse control flow and class
-    # bodies while leaving deferred function bodies out of module execution.
-    pending: list[ast.AST] = list(tree.body)
-    while pending:
-        node = pending.pop()
+    imports: list[tuple[ast.Import | ast.ImportFrom, tuple[int, int]]] = []
+    functions: list[ast.FunctionDef] = []
+    calls: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for node, module_scope in _eager_nodes(tree.body):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imports.append(
+                (
+                    node,
+                    (
+                        node.end_lineno or node.lineno,
+                        node.end_col_offset or node.col_offset,
+                    ),
+                )
+            )
+        elif isinstance(node, ast.FunctionDef) and module_scope:
+            functions.append(node)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            calls[node.func.id].append((node.lineno, node.col_offset))
+
+    # Scan each directly called helper once and attribute its imports to its
+    # first possible call after definition. The caller already bounded the AST.
+    for positions in calls.values():
+        positions.sort()
+    for function in functions:
+        positions = calls.get(function.name, [])
+        defined = (
+            function.end_lineno or function.lineno,
+            function.end_col_offset or function.col_offset,
+        )
+        first = bisect_left(positions, defined)
+        if first < len(positions):
+            imports.extend(
+                (node, positions[first])
+                for node, _ in _eager_nodes(function.body)
+                if isinstance(node, (ast.Import, ast.ImportFrom))
+            )
+
+    for node, position in imports:
         if isinstance(node, ast.Import):
             modules = tuple(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+        elif node.level == 0 and node.module:
             modules = (node.module,)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
         else:
-            pending.extend(ast.iter_child_nodes(node))
             continue
-        position = (
-            node.end_lineno or node.lineno,
-            node.end_col_offset or node.col_offset,
-        )
         for module in modules:
             while module:
                 if module in interface_targets:
@@ -784,11 +822,15 @@ def _references(
             isinstance(node, (ast.Import, ast.ImportFrom))
             and id(node) not in supported_imports
         ):
-            names = {
-                alias.asname or alias.name.partition(".")[0] for alias in node.names
-            }
-            untrusted_bindings.update(names)
-            shadowed.update(names)
+            for alias in node.names:
+                local = alias.asname or alias.name.partition(".")[0]
+                untrusted_bindings.add(local)
+                shadowed.add(local)
+                # These bindings can carry mutations without proving a call.
+                if isinstance(node, ast.Import):
+                    import_roots[local].add(alias.name if alias.asname else local)
+                elif node.level == 0 and node.module:
+                    import_roots[local].add(f"{node.module}.{alias.name}")
 
     if wildcard:
         return dict(lines)
