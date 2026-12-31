@@ -42,25 +42,54 @@ _CRLF = b"\r\n"
 _CHUNKED = "Transfer-Encoding: chunked\r\n"
 
 
+class _ResponseStream(io.BytesIO):
+    def __init__(self, head, body):
+        super().__init__(head + body)
+        self.head_bytes = len(head)
+        self.body_bytes_read = 0
+
+    def readinto1(self, buffer):
+        head_remaining = self.head_bytes - self.tell()
+        if head_remaining > 0:
+            # Deliver the head separately so buffering cannot prefetch body bytes.
+            return super().readinto1(memoryview(buffer)[:head_remaining])
+        received = super().readinto1(buffer)
+        self.body_bytes_read += received
+        return received
+
+
 @requires_posix_journal
 @pytest.mark.parametrize("name", ["ollama", "openrouter"])
 @pytest.mark.parametrize(
-    ("framing", "trailers", "invalid_chunk", "failure"),
+    ("framing", "trailers", "invalid_chunk", "failure", "reads_body"),
     [
-        pytest.param("Content-Length: {size}\r\n", None, None, None, id="complete"),
-        pytest.param("", None, None, None, id="unframed"),
-        pytest.param(_CHUNKED, _CRLF, None, None, id="chunked"),
         pytest.param(
-            _CHUNKED, b"X-Fixture: complete\r\n\r\n", None, None, id="complete-trailers"
+            "Content-Length: {size}\r\n", None, None, None, True, id="complete"
+        ),
+        pytest.param("", None, None, None, True, id="unframed"),
+        pytest.param(_CHUNKED, _CRLF, None, None, True, id="chunked"),
+        pytest.param(
+            _CHUNKED,
+            b"X-Fixture: complete\r\n\r\n",
+            None,
+            None,
+            True,
+            id="complete-trailers",
         ),
         pytest.param(
-            "Transfer-Encoding: \tChUnKeD \t\r\n", _CRLF, None, None, id="chunked-ows"
+            "Transfer-Encoding: \tChUnKeD \t\r\n",
+            _CRLF,
+            None,
+            None,
+            True,
+            id="chunked-ows",
         ),
         pytest.param(
             _CHUNKED,
             b"",
             None,
             "HTTP response was truncated",
+            True,
             id="missing-trailer-terminator",
         ),
         pytest.param(
@@ -68,6 +97,7 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             b"X-Fixture: incomplete\r\n",
             None,
             "HTTP response was truncated",
+            True,
             id="unterminated-trailers",
         ),
         pytest.param(
@@ -75,6 +105,7 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             b"\n",
             None,
             "HTTP response was truncated",
+            True,
             id="lf-only-trailer-terminator",
         ),
         pytest.param(
@@ -82,6 +113,7 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             _CRLF,
             0,
             "invalid HTTP chunk delimiter",
+            True,
             id="invalid-first-chunk-delimiter",
         ),
         pytest.param(
@@ -89,6 +121,7 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             _CRLF,
             1,
             "invalid HTTP chunk delimiter",
+            True,
             id="invalid-final-chunk-delimiter",
         ),
         pytest.param(
@@ -96,6 +129,7 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             None,
             None,
             "HTTP response was truncated",
+            True,
             id="premature-eof",
         ),
         pytest.param(
@@ -103,6 +137,7 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             None,
             None,
             "invalid HTTP Content-Length",
+            False,
             id="malformed",
         ),
         pytest.param(
@@ -110,6 +145,7 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             None,
             None,
             "ambiguous HTTP framing",
+            False,
             id="duplicate",
         ),
         pytest.param(
@@ -117,6 +153,7 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             None,
             None,
             "ambiguous HTTP framing",
+            False,
             id="mixed",
         ),
         pytest.param(
@@ -124,6 +161,7 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             _CRLF,
             None,
             "ambiguous HTTP framing",
+            False,
             id="duplicate-transfer",
         ),
         pytest.param(
@@ -131,6 +169,7 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             None,
             None,
             "unsupported HTTP Transfer-Encoding",
+            False,
             id="unsupported-transfer",
         ),
         pytest.param(
@@ -138,12 +177,13 @@ _CHUNKED = "Transfer-Encoding: chunked\r\n"
             None,
             None,
             "unsupported HTTP Transfer-Encoding",
+            False,
             id="stacked-transfer",
         ),
     ],
 )
 def test_adapted_review_requires_valid_response_framing(
-    tmp_path, monkeypatch, name, framing, trailers, invalid_chunk, failure
+    tmp_path, monkeypatch, name, framing, trailers, invalid_chunk, failure, reads_body
 ):
     if name == "ollama":
         provider = OllamaProvider(model="synthetic:1")
@@ -187,17 +227,15 @@ def test_adapted_review_requires_valid_response_framing(
         )
 
     responses = []
-    read = Mock()
+    stream = _ResponseStream(headers.encode(), body)
 
     def open_response(*args, **kwargs):
         sock = Mock()
-        sock.makefile.return_value = io.BytesIO(headers.encode() + body)
+        sock.makefile.return_value = stream
         response = _CancellationSafeHTTPResponse(sock)
         response.begin()
         assert has_request_deadline(response)
         responses.append(response)
-        read.side_effect = response.read
-        monkeypatch.setattr(response, "read", read)
         return response
 
     opener = Mock(side_effect=open_response)
@@ -231,8 +269,6 @@ def test_adapted_review_requires_valid_response_framing(
         with pytest.raises(ProviderError, match=failure) as refused:
             dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
         assert not refused.value.transient
-        if failure != "HTTP response was truncated":
-            read.assert_not_called()
         assert journal.observe(grant) == ("pending", None)
         assert tracker.response_bytes_reserved == request.max_response_bytes
         retry_grant = replace(grant, attempt=2)
@@ -261,3 +297,4 @@ def test_adapted_review_requires_valid_response_framing(
     opener.assert_called_once()
     (response,) = responses
     assert response.isclosed()
+    assert (stream.body_bytes_read > 0) == reads_body
