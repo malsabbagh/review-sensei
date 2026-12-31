@@ -122,6 +122,34 @@ def read_bounded_body(response: Any, maximum: int, *, label: str) -> bytearray:
     return body
 
 
+def read_bounded_http_body(response: Any, maximum: int, *, label: str) -> bytearray:
+    """Check declared HTTP lengths before accepting a bounded response body."""
+    if not isinstance(response, http.client.HTTPResponse):
+        return read_bounded_body(response, maximum, label=f"{label} response")
+
+    if response.headers.defects:
+        raise ProviderError(f"{label} response has malformed HTTP headers")
+    lengths = response.headers.get_all("Content-Length", [])
+    if len(lengths) > 1 or (lengths and response.headers.get_all("Transfer-Encoding")):
+        raise ProviderError(f"{label} response has ambiguous HTTP framing")
+
+    length = None
+    if lengths:
+        declared = lengths[0].strip(" \t")
+        if not declared.isascii() or not declared.isdecimal():
+            raise ProviderError(f"{label} response has an invalid HTTP Content-Length")
+        length = declared.lstrip("0") or "0"
+        ceiling = str(maximum)
+        # Bound the declaration without converting arbitrary header digits to int.
+        if (len(length), length) > (len(ceiling), ceiling):
+            raise ProviderError(f"{label} response exceeded the configured size limit")
+
+    body = read_bounded_body(response, maximum, label=f"{label} response")
+    if response.length or (length is not None and length != str(len(body))):
+        raise ProviderError(f"{label} HTTP response was truncated")
+    return body
+
+
 _RESPONSE_DEADLINE: ContextVar[float | None] = ContextVar(
     "provider_response_deadline", default=None
 )

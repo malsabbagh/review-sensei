@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -68,7 +68,7 @@ from .transport import (
     DestinationBoundHTTPSHandler,
     bounded_transport_timeout,
     parse_retry_after_seconds,
-    read_bounded_body,
+    read_bounded_http_body,
     response_read_deadline,
     urllib_error_is_transient,
 )
@@ -508,13 +508,11 @@ class OpenRouterProvider:
                 opened = True
                 with response_ctx as response:
                     mark_provider_response_received()
-                    body = read_bounded_body(
+                    body = read_bounded_http_body(
                         response,
                         request.max_response_bytes,
-                        label="OpenRouter response",
+                        label="OpenRouter",
                     )
-                    if isinstance(response, HTTPResponse) and response.length:
-                        raise ProviderError("OpenRouter HTTP response was truncated")
         except ProviderError:
             raise
         except HTTPError as exc:

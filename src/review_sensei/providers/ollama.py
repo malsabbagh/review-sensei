@@ -7,7 +7,7 @@ import ssl
 import unicodedata
 from collections.abc import Callable
 from contextlib import suppress
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -46,7 +46,7 @@ from .transport import (
     CancellationSafeHTTPSHandler,
     bounded_transport_timeout,
     parse_retry_after_seconds,
-    read_bounded_body,
+    read_bounded_http_body,
     response_read_deadline,
     urllib_error_is_transient,
 )
@@ -337,13 +337,11 @@ class OllamaProvider:
                 opened = True
                 with response_ctx as response:
                     mark_provider_response_received()
-                    body = read_bounded_body(
+                    body = read_bounded_http_body(
                         response,
                         request.max_response_bytes,
-                        label="Ollama response",
+                        label="Ollama",
                     )
-                    if isinstance(response, HTTPResponse) and response.length:
-                        raise ProviderError("Ollama HTTP response was truncated")
         except HTTPError as exc:
             mark_provider_response_received()
             transient = exc.code == 429 or 500 <= exc.code < 600
