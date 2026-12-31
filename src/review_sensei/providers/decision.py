@@ -23,7 +23,7 @@ from ..decision_diagnostics import (
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
-from ..outbound_privacy import Path
+from ..outbound_privacy import Path, privacy_run
 from ..provider_usage import (
     ProviderCharge,
     mark_provider_response_received,
@@ -34,6 +34,7 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    RequestHeld,
     authorize_http_send,
     consume_transport,
     decision_adapter,
@@ -119,6 +120,8 @@ class _DecisionHTTP:
 
         def send(timeout: float, maximum: int) -> str:
             opener = self._opener
+            if opener is not None and privacy_run() is not None:
+                raise RequestHeld("sanitization_unavailable")
             if opener is None:
                 if self.name == "ollama":
                     # Environment proxy variables cannot turn local-only into egress.

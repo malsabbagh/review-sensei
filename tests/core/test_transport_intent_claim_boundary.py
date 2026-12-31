@@ -79,9 +79,15 @@ def test_grant_that_expires_waiting_for_writer_keeps_unclaimed_journal(
 
 
 @pytest.mark.parametrize("projected", [False, True])
-def test_same_size_changed_original_body_does_not_consume_grant(tmp_path, projected):
+def test_same_size_changed_original_body_does_not_consume_grant(
+    tmp_path, projected, monkeypatch
+):
     api = API()
-    provider = OllamaProvider(model="synthetic:1", opener=api)
+    if projected:
+        provider = OllamaProvider(model="synthetic:1")
+        monkeypatch.setattr(provider._safe_opener, "open", api)
+    else:
+        provider = OllamaProvider(model="synthetic:1", opener=api)
     journal = _native_journal(tmp_path)
     request, _, adapted = _prepare(provider, journal)
     request = replace(request, prompt=f"Review first synthetic item {REFERENCE}")

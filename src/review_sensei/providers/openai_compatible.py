@@ -35,10 +35,11 @@ import certifi
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
-from ..outbound_privacy import require_model_response_clean
+from ..outbound_privacy import privacy_run, require_model_response_clean
 from ..provider_usage import mark_provider_response_received, mark_provider_sent
 from ..request_packing import (
     EncodedRequest,
+    RequestHeld,
     authorize_http_send,
     consume_transport,
     observes_provider_transport,
@@ -654,17 +655,20 @@ class OpenAICompatibleProvider:
         evidence: ChatEvidence,
     ) -> ProviderResponse:
         timeout = verify_http_outbound(http_request, timeout)
+        native_opener = self._opener is urlopen
+        if not native_opener and privacy_run() is not None:
+            raise RequestHeld("sanitization_unavailable")
         opened = False
         verified_head = not self._require_completion_metadata
         try:
-            if self._require_completion_metadata and self._opener is not urlopen:
+            if self._require_completion_metadata and not native_opener:
                 raise ProviderError("Hosted Chat requires the built-in HTTPS transport")
             timeout = authorize_http_send(timeout)
             with response_read_deadline(
                 timeout if self._require_completion_metadata else None
             ):
                 mark_provider_sent(preauthorized=True)
-                if self._opener is urlopen:
+                if native_opener:
                     try:
                         response_ctx = self._safe_opener.open(
                             http_request, timeout=timeout

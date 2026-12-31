@@ -36,7 +36,7 @@ from ..models import (
     ProviderRequest,
     ProviderResponse,
 )
-from ..outbound_privacy import require_model_response_clean
+from ..outbound_privacy import privacy_run, require_model_response_clean
 from ..provider_usage import (
     ProviderCharge,
     chat_token_usage,
@@ -47,6 +47,7 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    RequestHeld,
     authorize_http_send,
     consume_transport,
     observes_provider_transport,
@@ -482,11 +483,14 @@ class OpenRouterProvider:
         )
 
         timeout = verify_http_outbound(http_request, timeout)
+        native_opener = self._test_opener is None
+        if not native_opener and privacy_run() is not None:
+            raise RequestHeld("sanitization_unavailable")
         opened = False
         try:
             timeout = authorize_http_send(timeout)
             mark_provider_sent(preauthorized=True)
-            if self._test_opener is None:
+            if native_opener:
                 response_ctx = self._safe_opener.open(http_request, timeout=timeout)
             else:
                 response_ctx = self._call_test_opener(http_request, timeout=timeout)

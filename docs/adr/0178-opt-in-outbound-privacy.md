@@ -23,7 +23,8 @@ Only declared content cells may change. Native policy, destination, model,
 wire controls, question identities and original evidence retain their existing
 authority. The request packer binds both the original and projected bytes and
 charges the projected wire size. The HTTP adapter checks it after request
-assembly, immediately before the opener. The verifier receives JSON and
+assembly, immediately before the built-in opener. Injected openers are opaque
+callbacks and are refused in a privacy scope. The verifier receives JSON and
 non-authentication headers. Credentials remain on the existing native route.
 
 Provider responses and opted-in reports and handoffs are screened separately.
