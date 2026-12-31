@@ -45,12 +45,16 @@ def test_expiry_waiting_for_writer_keeps_unclaimed_journal(
     grant_live = Event()
     grant_live.set()
     now = 0.0
+    checked_grants = []
+
+    def current(grant):
+        checked_grants.append(grant)
+        return grant_live.is_set()
+
     tracker = ResourceBudgetTracker(
         ResourceBudget(timeout_ms=1000), monotonic=lambda: now
     )
-    request, plan, adapted = _prepare(
-        provider, journal, current=lambda _: grant_live.is_set()
-    )
+    request, plan, adapted = _prepare(provider, journal, current=current)
     witness = journal.path.with_suffix(".sqlite.continuity")
     before = witness.read_bytes()
     reached_lock = Event()
@@ -92,6 +96,7 @@ def test_expiry_waiting_for_writer_keeps_unclaimed_journal(
     assert journal.observe(adapted.grant) == ("unclaimed", None)
     assert witness.read_bytes() == before
     assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+    assert checked_grants == [adapted.grant] * (2 if expires == "grant" else 1)
     grant_live.set()
     _send(provider, request, plan, adapted)
     assert journal.observe(adapted.grant)[0] == "response_received"
@@ -143,12 +148,44 @@ def test_expiry_during_encoder_validation_keeps_unclaimed_journal(
     assert journal.observe(adapted.grant) == ("unclaimed", None)
     assert witness.read_bytes() == before
     assert tracker.provider_calls == tracker.response_bytes_reserved == 0
-    assert len(checked_grants) == 2
+    assert len(checked_grants) == (2 if expires == "grant" else 1)
     assert all(grant is adapted.grant for grant in checked_grants)
     grant_live = True
     _send(provider, request, plan, adapted)
     assert journal.observe(adapted.grant)[0] == "response_received"
     assert len(api.requests) == 1
+
+
+def test_grant_approval_returned_after_deadline_leaves_claim_unwritten(
+    tmp_path, monkeypatch
+):
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+    now = 0.0
+    checked_grants = []
+    tracker = ResourceBudgetTracker(
+        ResourceBudget(timeout_ms=1000), monotonic=lambda: now
+    )
+
+    def current(grant):
+        nonlocal now
+        checked_grants.append(grant)
+        if len(checked_grants) == 2:
+            now = 1.0
+        return True
+
+    request, plan, adapted = _prepare(provider, journal, current=current)
+    witness = journal.path.with_suffix(".sqlite.continuity")
+    before = witness.read_bytes()
+    with pytest.raises(ReviewInputError, match="deadline_exceeded"):
+        dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert checked_grants == [adapted.grant] * 2
+    assert api.requests == []
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert witness.read_bytes() == before
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
 
 
 @pytest.mark.parametrize(
