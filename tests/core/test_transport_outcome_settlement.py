@@ -10,6 +10,7 @@ from review_sensei.errors import ProviderError, ProviderHTTPRejected, ReviewInpu
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
+from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
 from review_sensei.request_packing import RequestHeld, dispatch_primary, pack_primary
 from review_sensei.transport_intent import DispatchJournal
 from tests.core.test_sensei_core_4 import (
@@ -22,6 +23,7 @@ from tests.core.test_sensei_core_4 import (
     _send,
     requires_posix_journal,
 )
+from tests.support.framed_response import framed_response
 
 pytestmark = requires_posix_journal
 
@@ -69,6 +71,53 @@ def test_uncertain_http_body_keeps_durable_dispatch_pending(
         _send(provider, next_request, next_plan, next_dispatch)
     assert reopened.observe(next_dispatch.grant) == ("unclaimed", None)
     assert len(requests) == 1
+
+
+def test_http_504_gateway_timeout_keeps_durable_dispatch_pending(tmp_path, monkeypatch):
+    requests = []
+    max_output_tokens = 128
+    options = (("max_output_tokens", max_output_tokens),)
+    provider = OpenAICompatibleProvider(
+        base_url="https://gateway.example.invalid/v1",
+        model="synthetic-model",
+        api_key="fixture-key",
+        max_output_tokens=max_output_tokens,
+        allow_custom_endpoint=True,
+        require_completion_metadata=True,
+    )
+
+    def opener(request, *, timeout):
+        requests.append(request)
+        response = framed_response(b"synthetic gateway error", status=504)
+        raise HTTPError(
+            request.full_url, 504, "Gateway Timeout", response.headers, response
+        )
+
+    monkeypatch.setattr(provider._safe_opener, "open", opener)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal, options=options)
+    tracker = ResourceBudgetTracker(ResourceBudget())
+    with (
+        capture_provider_usage() as usage,
+        pytest.raises(ProviderError, match="HTTP 504") as failure,
+    ):
+        dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert not isinstance(failure.value, ProviderHTTPRejected)
+    assert not failure.value.transient
+    (observation,) = usage.snapshot()
+    assert observation.state == "response_received"
+    assert tracker.response_bytes_reserved == request.max_response_bytes
+    reopened = DispatchJournal(journal.path)
+    assert reopened.observe(adapted.grant) == ("pending", None)
+    next_request, next_plan, next_dispatch = _prepare(
+        provider, reopened, attempt=2, options=options
+    )
+    with pytest.raises(ReviewInputError, match="^transport_outcome_unsettled$"):
+        _send(provider, next_request, next_plan, next_dispatch)
+    assert reopened.observe(next_dispatch.grant) == ("unclaimed", None)
+    (sent,) = requests
+    assert sent.get_method() == "POST"
 
 
 @pytest.fixture
