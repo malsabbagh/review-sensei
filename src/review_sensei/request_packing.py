@@ -11,7 +11,7 @@ from hashlib import sha256
 from threading import Lock
 from time import monotonic
 from types import MethodType
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeGuard, TypeVar
 from urllib.request import Request, urlopen
 
 from .errors import (
@@ -606,6 +606,48 @@ def _require_privacy_http_provider(provider: object, operation: str) -> None:
         )
 
 
+def _primary_http_completions() -> tuple[tuple[type, object], ...]:
+    # The adapters import the request packer, so resolve them at runtime.
+    from .providers.gemini import GeminiProvider
+    from .providers.ollama import OllamaProvider
+    from .providers.openai_compatible import OpenAICompatibleProvider
+    from .providers.openrouter import OpenRouterProvider
+
+    return (
+        (GeminiProvider, GeminiProvider.complete),
+        (OllamaProvider, OllamaProvider.complete),
+        (OpenAICompatibleProvider, OpenAICompatibleProvider.complete),
+        (OpenRouterProvider, OpenRouterProvider.complete),
+    )
+
+
+def _is_bound_native_adapter(
+    adapter: object,
+    supported: tuple[tuple[type, object], ...],
+    *,
+    owner: object | None,
+) -> TypeGuard[MethodType]:
+    return (
+        isinstance(adapter, MethodType)
+        and (owner is None or adapter.__self__ is owner)
+        and any(
+            type(adapter.__self__) is provider_type and adapter.__func__ is method
+            for provider_type, method in supported
+        )
+    )
+
+
+def _require_adapted_primary_adapter(adapter: object, *, owner: object) -> None:
+    from .providers.native_cli import NativeCLIProvider
+
+    supported = (
+        *_primary_http_completions(),
+        (NativeCLIProvider, NativeCLIProvider.complete),
+    )
+    if not _is_bound_native_adapter(adapter, supported, owner=owner):
+        raise RequestHeld("transport_route_denied")
+
+
 def _require_privacy_http_adapter(
     adapter: object, *, owner: object | None = None
 ) -> None:
@@ -622,31 +664,20 @@ def _require_privacy_http_adapter(
         OpenRouterDecisionProvider,
         _DecisionHTTP,
     )
-    from .providers.gemini import GeminiProvider
     from .providers.gemini_decision import GeminiDecisionProvider
     from .providers.ollama import OllamaProvider
     from .providers.openai_compatible import OpenAICompatibleProvider
     from .providers.openrouter import OpenRouterProvider
 
     supported = (
-        (GeminiProvider, GeminiProvider.complete),
-        (OllamaProvider, OllamaProvider.complete),
-        (OpenAICompatibleProvider, OpenAICompatibleProvider.complete),
-        (OpenRouterProvider, OpenRouterProvider.complete),
+        *_primary_http_completions(),
         (GeminiDecisionProvider, GeminiDecisionProvider.evaluate),
         (OllamaCloudDecisionProvider, OllamaCloudDecisionProvider.evaluate),
         (OllamaDecisionProvider, OllamaDecisionProvider.evaluate),
         (OpenAIDecisionProvider, OpenAIDecisionProvider.evaluate),
         (OpenRouterDecisionProvider, OpenRouterDecisionProvider.evaluate),
     )
-    if (
-        not isinstance(adapter, MethodType)
-        or (owner is not None and adapter.__self__ is not owner)
-        or not any(
-            type(adapter.__self__) is provider_type and adapter.__func__ is method
-            for provider_type, method in supported
-        )
-    ):
+    if not _is_bound_native_adapter(adapter, supported, owner=owner):
         raise RequestHeld("sanitization_unavailable")
     provider = adapter.__self__
     encoder = getattr(provider, "encode_request", None)
@@ -718,21 +749,25 @@ def _complete_primary_sanitized(
     remaining_seconds: Callable[[], float],
     *,
     dispatch_grant: DispatchGrant | None = None,
+    bound_complete: Callable[[ProviderRequest], ProviderResponse] | None = None,
 ) -> ProviderResponse:
     if plan.input_bytes > route_input_ceiling(provider, plan.window):
         raise RequestHeld("prompt_budget")
-    complete = provider.complete
+    complete = provider.complete if bound_complete is None else bound_complete
 
     def send(remaining: float) -> ProviderResponse:
         bounded = replace(
             request,
             timeout_seconds=min(remaining, request.timeout_seconds or remaining),
         )
-        mark_opaque_dispatch()
+        # An adapted completion observes its own native transport.
+        if dispatch_grant is None:
+            mark_opaque_dispatch()
         try:
             response = complete(bounded)
         except RequestHeld:
-            mark_opaque_dispatch(preflight_refused=True)
+            if dispatch_grant is None:
+                mark_opaque_dispatch(preflight_refused=True)
             raise
         _screen_primary_response(response)
         report_primary_response(response)
@@ -1039,7 +1074,8 @@ def dispatch_primary(
     adapted: AdaptedDispatch | None = None,
 ) -> ProviderResponse:
     """Meter a completed inline response or conservatively retain unknown usage."""
-    _require_privacy_http_adapter(provider.complete, owner=provider)
+    complete = provider.complete
+    _require_privacy_http_adapter(complete, owner=provider)
     if adapted is not None:
         run = privacy_run()
         if run is not None and run.combined_send_is_current is None:
@@ -1048,10 +1084,11 @@ def dispatch_primary(
             legacy_callback
             or plan is None
             or plan.wire is None
-            or not getattr(provider.complete, "observes_provider_transport", False)
+            or not getattr(complete, "observes_provider_transport", False)
             or (adapted.grant.attempt > 1) != (structural_retry or transport_retry)
         ):
             raise RequestHeld("transport_route_denied")
+        _require_adapted_primary_adapter(complete, owner=provider)
         require_wire = True
     window = tracker.input_window(request.max_prompt_bytes)
     try:
@@ -1185,6 +1222,7 @@ def dispatch_primary(
                     plan,
                     tracker.remaining_seconds,
                     dispatch_grant=adapted.grant if adapted else None,
+                    bound_complete=complete if adapted is not None else None,
                 )
         except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
             rejected_http = plan.wire is not None and isinstance(

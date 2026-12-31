@@ -4,7 +4,6 @@ import io
 import json
 import os
 from dataclasses import replace
-from functools import wraps
 from types import SimpleNamespace
 from urllib.error import URLError
 
@@ -405,16 +404,15 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
     journal = _native_journal(tmp_path)
     current = True
     request, plan, adapted = _prepare(provider, journal, current=lambda _: current)
-    adapter_entries = 0
-    complete = provider.complete
+    wire_consumptions = 0
+    consume = ollama.consume_transport
 
-    @wraps(complete)
-    def observe_entry(request):
-        nonlocal adapter_entries
-        adapter_entries += 1
-        return complete(request)
+    def observe_consumption(encoded, timeout):
+        nonlocal wire_consumptions
+        wire_consumptions += 1
+        return consume(encoded, timeout)
 
-    monkeypatch.setattr(provider, "complete", observe_entry)
+    monkeypatch.setattr(ollama, "consume_transport", observe_consumption)
     if revoke_at == "claim":
         claim = journal.claim
 
@@ -439,7 +437,7 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
 
     with pytest.raises(ReviewInputError, match="^transport_grant_changed$"):
         _send(provider, request, plan, adapted)
-    assert adapter_entries == (0 if revoke_at == "claim" else 1)
+    assert wire_consumptions == (0 if revoke_at == "claim" else 1)
     assert api.requests == []
     reopened = DispatchJournal(journal.path)
     state, receipt = reopened.observe(adapted.grant)
