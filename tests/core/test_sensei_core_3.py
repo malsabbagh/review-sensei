@@ -770,6 +770,68 @@ def test_cli_screens_rendered_export_before_write_and_leaves_diff_untouched(
     assert diff.read_bytes() == diff_bytes
 
 
+@pytest.mark.parametrize("ledger_source", ["flag", "environment"])
+def test_cli_refuses_legacy_session_ledger_in_privacy_scope(
+    tmp_path, monkeypatch, capsys, ledger_source
+):
+    http = HTTP(
+        {"response": REVIEW, "model": "fixture:1", "done": True, "done_reason": "stop"}
+    )
+    provider = _ollama(http, monkeypatch)
+    monkeypatch.setattr(
+        cli, "default_registry", lambda: SimpleNamespace(create=lambda *_: provider)
+    )
+    monkeypatch.chdir(tmp_path)
+    for key in tuple(os.environ):
+        if key.startswith("REVIEWSENSEI_") or key == "SENSEI_DIR":
+            monkeypatch.delenv(key)
+    config = tmp_path / ".reviewsensei.yml"
+    config.write_text("schema: 1\ndecision:\n  enabled: false\n", encoding="utf-8")
+    diff = tmp_path / "review.patch"
+    diff.write_text(PATCH, encoding="utf-8")
+    output = tmp_path / "review.json"
+    ledger = tmp_path / "ledger"
+    args = [
+        "--diff",
+        str(diff),
+        "--config",
+        str(config),
+        "--format",
+        "json",
+        "--output",
+        str(output),
+        "--provider",
+        "local-ollama",
+        "--model",
+        provider.model,
+        "--no-learning-proposals",
+        "--repository",
+        "example/project",
+        "--pull-request",
+        "7",
+        "--base-sha",
+        "a" * 40,
+        "--head-sha",
+        "b" * 40,
+    ]
+    if ledger_source == "flag":
+        args.extend(("--session-ledger", str(ledger)))
+    else:
+        monkeypatch.setenv("REVIEWSENSEI_SESSION_LEDGER", str(ledger))
+    with PrivacyDouble().scope(provider.endpoint):
+        status = cli.main(args)
+    assert status == 2
+    assert "outbound privacy verification refused" in capsys.readouterr().err
+    assert not ledger.exists()
+    assert not output.exists()
+    assert not http.requests
+
+    assert cli.main(args) == 0
+    assert any(path.is_file() for path in ledger.rglob("*"))
+    assert output.is_file()
+    assert http.requests
+
+
 def test_unqualified_hosted_writer_stops_at_entry(monkeypatch):
     calls = []
     runner = V6PilotRunner.__new__(V6PilotRunner)
