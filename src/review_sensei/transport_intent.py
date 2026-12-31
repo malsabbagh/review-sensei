@@ -12,7 +12,9 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from sys import float_info
 from threading import Event
+from time import monotonic
 from typing import TYPE_CHECKING, final
 from urllib.request import urlopen
 from uuid import uuid4
@@ -969,6 +971,59 @@ class AdaptedDispatch:
         route_digest = self.policy.resolve(self.request, adapter=self.adapter)
         self.require_current(remaining_seconds)
         return route_digest
+
+    def claim(
+        self,
+        wire: EncodedRequest,
+        *,
+        provider: ReviewProvider,
+        native_request: ProviderRequest,
+        packet_digest: str,
+        response_bytes: int,
+        stage: str,
+        remaining_seconds: Callable[[], float],
+    ) -> None:
+        """Reserve an unprojected native request without dispatching it."""
+        from .request_packing import (
+            RequestHeld,
+            _pack_primary_sanitized,
+            _primary_payload_digest,
+        )
+        from .sanitization import SanitizationUnavailableError, sanitize_primary_request
+
+        # Sample the host budget before admission. Only the local clock and
+        # revocation fence may be consulted while the journal is locked.
+        started = monotonic()
+        seconds = remaining_seconds()
+        if type(seconds) not in (int, float) or not 0 < seconds <= float_info.max:
+            raise RequestHeld("deadline_exceeded")
+
+        def remaining() -> float:
+            return seconds - (monotonic() - started)
+
+        route_digest = self._preflight(remaining)
+        try:
+            sanitized, _ = sanitize_primary_request(native_request)
+        except SanitizationUnavailableError:
+            raise RequestHeld("sanitization_unavailable") from None
+        plan = _pack_primary_sanitized(provider, sanitized, require_wire=True)
+        _require(
+            plan._privacy is None
+            and response_bytes == sanitized.max_response_bytes
+            and packet_digest
+            == _primary_payload_digest(sanitized, plan, provider=provider),
+            "transport_route_denied",
+        )
+        self._claim(
+            wire,
+            route_digest=route_digest,
+            provider=provider,
+            native_request=sanitized,
+            packet_digest=packet_digest,
+            response_bytes=response_bytes,
+            stage=stage,
+            remaining_seconds=remaining,
+        )
 
     def _claim(
         self,

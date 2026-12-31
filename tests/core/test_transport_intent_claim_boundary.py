@@ -211,6 +211,44 @@ def test_host_grant_check_can_observe_journal_without_holding_dispatch_lock(
     assert journal.observe(adapted.grant)[0] == "response_received"
 
 
+def test_reserve_only_claim_uses_host_preflight_and_local_deadline(
+    tmp_path, monkeypatch
+):
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+    states = []
+
+    def current(grant):
+        states.append(DispatchJournal(journal.path).observe(grant)[0])
+        return True
+
+    request, plan, adapted = _prepare(provider, journal, current=current)
+
+    def claim(seconds, native_request=request):
+        adapted.claim(
+            plan.wire,
+            provider=provider,
+            native_request=native_request,
+            packet_digest=primary_intent_digest(provider, request, plan),
+            response_bytes=request.max_response_bytes,
+            stage=adapted.grant.stage,
+            remaining_seconds=lambda: seconds,
+        )
+
+    for seconds in (0.0, float("inf"), float("nan")):
+        with pytest.raises(ReviewInputError, match="deadline_exceeded"):
+            claim(seconds)
+    assert states == []
+    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+        claim(5.0, replace(request, prompt="a different original"))
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    claim(5.0)
+    assert states == ["unclaimed", "unclaimed"]
+    assert journal.observe(adapted.grant)[0] == "pending"
+    assert api.requests == []
+
+
 def test_revocation_during_host_check_overrides_returned_approval(
     tmp_path, monkeypatch
 ):
