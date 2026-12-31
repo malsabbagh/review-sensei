@@ -1482,6 +1482,8 @@ def dispatch_primary(
                     # do not turn a returned malformed string into a zero charge.
                     tracker.response_bytes += len(text.encode("utf-8", "surrogatepass"))
                     raise
+        if completion.refusal is None and tracker.remaining_seconds() <= 0:
+            raise RequestHeld("deadline_exceeded")
         return completion.release()
 
     with ExitStack() as active_sender:

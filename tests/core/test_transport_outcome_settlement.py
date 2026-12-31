@@ -83,6 +83,7 @@ def test_uncertain_http_body_keeps_durable_dispatch_pending(
 @pytest.mark.parametrize(
     ("adapter", "status"),
     (
+        ("chat-gateway", 429),
         ("chat-gateway", 503),
         ("chat-gateway", 504),
         ("chat-first-party", 408),

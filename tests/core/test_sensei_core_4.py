@@ -607,7 +607,7 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
 
 
 @requires_posix_journal
-@pytest.mark.parametrize("pause_at", ["authorization", "opener"])
+@pytest.mark.parametrize("pause_at", ["authorization", "opener", "body"])
 def test_live_sender_excludes_direct_settlement_and_recovery(
     tmp_path, monkeypatch, pause_at
 ):
@@ -619,13 +619,20 @@ def test_live_sender_excludes_direct_settlement_and_recovery(
         entered.set()
         assert release.wait(15)
 
-    def pause_in_opener(request, *, timeout):
+    class PausedBody(io.BytesIO):
+        def read(self, size=-1, /):
+            wait_for_recovery()
+            return super().read(size)
+
+    def open_response(request, *, timeout):
         with api(request, timeout=timeout) as response:
+            if pause_at == "body":
+                return PausedBody(response.read())
             wait_for_recovery()
             return io.BytesIO(response.read())
 
     provider = _native_ollama(
-        monkeypatch, pause_in_opener if pause_at == "opener" else api
+        monkeypatch, api if pause_at == "authorization" else open_response
     )
 
     def current(grant):
@@ -688,7 +695,7 @@ assert journal.observe(grant) == ("pending", None)
         sender = executor.submit(_send, provider, request, plan, adapted)
         try:
             assert entered.wait(5)
-            assert len(api.requests) == (1 if pause_at == "opener" else 0)
+            assert len(api.requests) == (0 if pause_at == "authorization" else 1)
             original_requests = list(api.requests)
             witness = journal.path.with_suffix(".sqlite.continuity")
             pending_files = journal.path.read_bytes(), witness.read_bytes()

@@ -567,6 +567,8 @@ def test_combined_privacy_refusal_records_no_send_with_individual_grants_current
     receipt = json.loads(raw)
     assert receipt["state"] == "not_sent"
     assert receipt["grant_binding"] == adapted.grant.binding
+    assert tracker.provider_calls == 1
+    assert tracker.charged_input_bytes == plan.input_bytes
     assert tracker.response_bytes == tracker.response_bytes_reserved == 0
 
 

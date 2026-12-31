@@ -578,6 +578,31 @@ def test_augmented_name_assignment_tracks_indexed_aliases(operation, keeps_clien
 
 
 @pytest.mark.parametrize(
+    ("operation", "keeps_run"),
+    [
+        ("get_api().run = replacement", False),
+        ("del get_api().run", False),
+        ("receiver = get_api()\nreceiver.run = replacement", False),
+        ("setattr(get_api(), 'run', replacement)", False),
+        ("get_api().__dict__['run'] = replacement", False),
+        ("original = get_api().run", True),
+    ],
+)
+def test_returned_receiver_mutation_withholds_only_the_affected_call(
+    operation, keeps_run
+):
+    source = (
+        "import client as api\nimport peer\ndef get_api(): return api\n"
+        f"{operation}\napi.run()\napi.status()\npeer.run()\n"
+    )
+    line = len(source.splitlines())
+    expected = {("call", "client.status"): {line - 1}, ("call", "peer.run"): {line}}
+    if keeps_run:
+        expected["call", "client.run"] = {line - 2}
+    assert _references(source, {"client.run", "client.status", "peer.run"}) == expected
+
+
+@pytest.mark.parametrize(
     ("stored", "mutation"),
     [
         ("refs['module'] = api", "alias = refs['module']\nalias.run = replacement"),
@@ -1198,6 +1223,40 @@ def test_package_interface_observes_relative_submodule_loads(
         source_package=source_package,
     )
     assert refs.get(("call", "pkg.run"), set()) == corroborated
+
+
+@pytest.mark.parametrize(
+    ("inner_import", "assignment"),
+    [
+        ("import pkg.run as runner", "loader = load"),
+        ("from pkg.run import execute", "alias = load\nloader = alias"),
+        ("from .run import execute", "loader: object = load"),
+    ],
+)
+def test_package_interface_observes_aliased_helper_loads(inner_import, assignment):
+    source = (
+        f"import pkg\nimport peer\ndef load():\n    {inner_import}\n"
+        f"{assignment}\npkg.run()\nloader()\npkg.run()\npeer.run()\n"
+    )
+    line = len(source.splitlines())
+    assert _references(
+        source,
+        {"pkg.run", "peer.run"},
+        target_modules={"pkg.run": "pkg"},
+        source_package=("pkg",),
+    ) == {("call", "pkg.run"): {line - 3}, ("call", "peer.run"): {line}}
+
+
+def test_package_interface_uses_whole_components_for_dotted_prefixes():
+    suffix = ".node" * 512
+    source = (
+        f"import pkg\nimport peer\nimport pkg.runner{suffix} as sibling\n"
+        f"pkg.run()\nimport pkg.run{suffix} as child\npkg.run()\npeer.run()\n"
+    )
+    assert len(source.encode()) < impact.MAX_LEAD_BLOB_BYTES
+    assert _references(
+        source, {"pkg.run", "peer.run"}, target_modules={"pkg.run": "pkg"}
+    ) == {("call", "pkg.run"): {4}, ("call", "peer.run"): {7}}
 
 
 @pytest.mark.parametrize(

@@ -12,6 +12,7 @@ import pytest
 
 from review_sensei import request_packing
 from review_sensei.models import ProviderRequest
+from review_sensei.outbound_privacy import OutboundPrivacyRefused
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers import ollama, transport
@@ -482,3 +483,115 @@ def test_privacy_only_debits_screening_from_the_provider_timeout(monkeypatch, ht
     [(_, timeout, deadline)] = sent
     assert timeout == 4
     assert deadline == start + provider.timeout_seconds
+
+
+@pytest.mark.parametrize(
+    "journaled",
+    (False, pytest.param(True, marks=requires_posix)),
+    ids=("standalone", "journaled"),
+)
+@pytest.mark.parametrize(
+    ("screening_seconds", "refuse", "error", "message"),
+    [
+        pytest.param(1, False, None, "", id="timely"),
+        pytest.param(3, False, RequestHeld, "deadline_exceeded", id="late"),
+        pytest.param(
+            3,
+            True,
+            OutboundPrivacyRefused,
+            "outbound privacy verification refused",
+            id="late-refusal",
+        ),
+    ],
+)
+def test_response_verification_obeys_review_deadline(
+    tmp_path, monkeypatch, http, journaled, screening_seconds, refuse, error, message
+):
+    provider, sent = http
+    start = now = 100.0
+
+    def clock():
+        return now
+
+    def verify(packet):
+        nonlocal now
+        if packet["surface"] == "review_response":
+            assert len(sent) == 1
+            assert tracker.remaining_seconds() == 2
+            now += screening_seconds
+            if refuse:
+                raise ValueError("synthetic privacy refusal")
+
+    _use_clock(monkeypatch, clock)
+    tracker = ResourceBudgetTracker(
+        ResourceBudget.create(timeout_ms=2000), monotonic=clock
+    )
+    with (
+        PrivacyDouble(verify=verify).scope(
+            provider.endpoint, combined_send_is_current=lambda *_: True
+        ),
+        capture_provider_usage() as usage,
+    ):
+        if journaled:
+            journal = _native_journal(tmp_path)
+            request, plan, adapted = _prepare(provider, journal)
+        else:
+            request, plan, adapted = ProviderRequest("Synthetic review"), None, None
+        if error is None:
+            result = dispatch_primary(
+                provider, request, tracker, plan=plan, adapted=adapted
+            )
+            assert result.text == TEXT
+        else:
+            with pytest.raises(error, match=message):
+                dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    [(outbound, _, _)] = sent
+    assert now == start + screening_seconds
+    (observation,) = usage.snapshot()
+    assert observation.state == "response_received"
+    assert tracker.provider_calls == 1
+    assert tracker.charged_input_bytes == len(outbound.data)
+    assert tracker.response_bytes == len(TEXT.encode())
+    assert tracker.response_bytes_reserved == 0
+    if adapted is not None:
+        assert (
+            DispatchJournal(adapted.journal.path).observe(adapted.grant)[0]
+            == "response_received"
+        )
+
+
+@requires_posix
+def test_accounted_response_is_withheld_if_settlement_exhausts_deadline(
+    tmp_path, monkeypatch, http
+):
+    provider, sent = http
+    journal = _native_journal(tmp_path)
+    now = 100.0
+
+    def clock():
+        return now
+
+    settle = journal._settle
+
+    def settle_at_deadline(*args, **kwargs):
+        nonlocal now
+        settle(*args, **kwargs)
+        now += 2
+
+    _use_clock(monkeypatch, clock)
+    monkeypatch.setattr(journal, "_settle", settle_at_deadline)
+    tracker = ResourceBudgetTracker(
+        ResourceBudget.create(timeout_ms=2000), monotonic=clock
+    )
+    request, plan, adapted = _prepare(provider, journal)
+
+    with pytest.raises(RequestHeld, match="deadline_exceeded"):
+        dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert len(sent) == tracker.provider_calls == 1
+    assert tracker.response_bytes == len(TEXT.encode())
+    assert tracker.response_bytes_reserved == 0
+    assert (
+        DispatchJournal(journal.path).observe(adapted.grant)[0] == "response_received"
+    )

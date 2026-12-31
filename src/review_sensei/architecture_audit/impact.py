@@ -9,7 +9,7 @@ import sys
 import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Set
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from heapq import heapify, heappop, heappush
 from itertools import islice
 from pathlib import Path, PurePosixPath
@@ -38,6 +38,12 @@ MAX_LEAD_OWNER_LOOKUPS = 8_192
 
 _AliasNode = str | ast.expr
 _AliasEdges = dict[_AliasNode, set[tuple[_AliasNode, str]]]
+
+
+@dataclass
+class _ModulePrefix:
+    children: dict[str, _ModulePrefix] = field(default_factory=dict)
+    target: str = ""
 
 
 @dataclass(frozen=True)
@@ -188,6 +194,7 @@ def _call_name(
     node: ast.expr,
     *,
     follow_assignment: bool = False,
+    follow_local_returns: bool = False,
     namespace_accessors: Set[str] | None = None,
 ) -> str:
     parts = []
@@ -198,6 +205,12 @@ def _call_name(
         node = node.target
     if isinstance(node, ast.Name):
         return ".".join([node.id, *reversed(parts)])
+    if (
+        follow_local_returns
+        and isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+    ):
+        return ".".join([f"{node.func.id}()", *reversed(parts)])
     if namespace_accessors is not None and isinstance(node, ast.Subscript):
         if member := _alias_reference(node, namespace_accessors=namespace_accessors):
             return ".".join([member, *reversed(parts)])
@@ -210,14 +223,16 @@ def _call_name(
 
 def _namespace_receiver(node: ast.expr, accessors: Set[str]) -> str:
     if isinstance(node, ast.Attribute) and node.attr == "__dict__":
-        return _call_name(node.value, follow_assignment=True)
+        return _call_name(node.value, follow_assignment=True, follow_local_returns=True)
     if (
         isinstance(node, ast.Call)
         and len(node.args) == 1
         and not node.keywords
         and _call_name(node.func, follow_assignment=True) in accessors
     ):
-        return _call_name(node.args[0], follow_assignment=True)
+        return _call_name(
+            node.args[0], follow_assignment=True, follow_local_returns=True
+        )
     return ""
 
 
@@ -231,12 +246,17 @@ def _written_attribute(
     if isinstance(node, ast.Attribute):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             return _call_name(
-                node, follow_assignment=True, namespace_accessors=namespace_accessors
+                node,
+                follow_assignment=True,
+                follow_local_returns=True,
+                namespace_accessors=namespace_accessors,
             )
         if node.attr == "__dict__" and node not in indexed_values:
             # Indexing does not expose the namespace itself. Other uses can
             # mutate it directly or hand it to code we cannot analyze here.
-            return _call_name(node.value, follow_assignment=True)
+            return _call_name(
+                node.value, follow_assignment=True, follow_local_returns=True
+            )
         return ""
     if isinstance(node, ast.Subscript):
         if not isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -251,7 +271,9 @@ def _written_attribute(
             or _call_name(node.func, follow_assignment=True) not in mutators
         ):
             return ""
-        receiver = _call_name(node.args[0], follow_assignment=True)
+        receiver = _call_name(
+            node.args[0], follow_assignment=True, follow_local_returns=True
+        )
         attribute = node.args[1]
     if not receiver or not isinstance(attribute, ast.Constant):
         # A dynamic name can change any attribute of this receiver.
@@ -266,7 +288,7 @@ def _alias_reference(
     node: ast.expr, *, opaque: bool = False, namespace_accessors: Set[str] = frozenset()
 ) -> str:
     if not isinstance(node, ast.Subscript):
-        return _call_name(node, follow_assignment=True)
+        return _call_name(node, follow_assignment=True, follow_local_returns=True)
     receiver = _namespace_receiver(node.value, namespace_accessors)
     if not receiver:
         return ""
@@ -417,13 +439,14 @@ def _assignment_aliases(
             remaining -= 1
             if remaining < 0:
                 return None
-            if isinstance(item, (ast.Name, ast.Attribute, ast.Subscript)) and (
-                qualified := _alias_reference(item, opaque=True)
-            ):
+            if isinstance(
+                item, (ast.Name, ast.Attribute, ast.Subscript, ast.Call)
+            ) and (qualified := _alias_reference(item, opaque=True)):
                 name = qualified.partition(".")[0]
                 aliases[name].add((value, qualified[len(name) :]))
-            else:
-                pending.extend(ast.iter_child_nodes(item))
+                if not isinstance(item, ast.Call):
+                    continue
+            pending.extend(ast.iter_child_nodes(item))
     return aliases
 
 
@@ -666,6 +689,22 @@ def _eager_calls(node: ast.AST) -> Iterator[tuple[tuple[int, int], str]]:
                 yield position, decorator.id
 
 
+def _record_return_aliases(body: list[ast.stmt], aliases: _AliasEdges) -> None:
+    """Link a local helper's possible returned names to its result."""
+    for function, module_scope in _eager_nodes(body, eager_annotations=False):
+        if not module_scope or not isinstance(function, ast.FunctionDef):
+            continue
+        result = f"{function.name}()"
+        for node, _ in _eager_nodes(function.body, eager_annotations=False):
+            if (
+                isinstance(node, ast.Return)
+                and node.value is not None
+                and (path := _call_name(node.value, follow_local_returns=True))
+            ):
+                name, dot, suffix = path.partition(".")
+                aliases.setdefault(name, set()).add((result, dot + suffix))
+
+
 def _from_module(node: ast.ImportFrom, source_package: tuple[str, ...]) -> str:
     if node.level == 0:
         return node.module or ""
@@ -689,8 +728,8 @@ def _possible_interface_loads(
         for node in tree.body
     )
     imports: list[tuple[ast.Import | ast.ImportFrom, tuple[int, int]]] = []
-    functions: dict[str, list[tuple[tuple[int, int], ast.FunctionDef]]] = defaultdict(
-        list
+    bindings: dict[str, list[tuple[tuple[int, int], ast.FunctionDef | str]]] = (
+        defaultdict(list)
     )
     calls: list[tuple[tuple[int, int], str]] = []
     for node, module_scope in _eager_nodes(
@@ -706,43 +745,69 @@ def _possible_interface_loads(
                     ),
                 )
             )
-        elif isinstance(node, ast.FunctionDef) and module_scope:
-            defined = (
+        elif module_scope and isinstance(
+            node, (ast.FunctionDef, ast.Assign, ast.AnnAssign, ast.NamedExpr)
+        ):
+            assigned = (
                 node.end_lineno or node.lineno,
                 node.end_col_offset or node.col_offset,
             )
-            functions[node.name].append((defined, node))
+            if isinstance(node, ast.FunctionDef):
+                bindings[node.name].append((assigned, node))
+            elif isinstance(node.value, ast.Name):
+                destinations = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                for destination in destinations:
+                    if isinstance(destination, ast.Name):
+                        bindings[destination.id].append((assigned, node.value.id))
         calls.extend(_eager_calls(node))
 
     # Attribute reachable imports to the earliest module call. Consume each
-    # definition once so recursive helper calls stay within the AST bound.
-    for candidates in functions.values():
-        candidates.sort(key=lambda item: item[0], reverse=True)
+    # possible binding once so recursive calls and alias cycles stay bounded.
+    for entries in bindings.values():
+        entries.sort(key=lambda item: item[0], reverse=True)
     heapify(calls)
     while calls:
         position, name = heappop(calls)
-        definitions = functions.get(name)
-        while definitions and definitions[-1][0] <= position:
-            _, function = definitions.pop()
+        candidates = bindings.get(name)
+        while candidates and candidates[-1][0] <= position:
+            _, binding = candidates.pop()
+            if isinstance(binding, str):
+                if bindings.get(binding):
+                    heappush(calls, (position, binding))
+                continue
             for node, _ in _eager_nodes(
-                function.body, eager_annotations=eager_annotations
+                binding.body, eager_annotations=eager_annotations
             ):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     imports.append((node, position))
                 for _, callee in _eager_calls(node):
-                    if functions.get(callee):
+                    if bindings.get(callee):
                         heappush(calls, (position, callee))
 
+    prefixes = _ModulePrefix()
+    for target in interface_targets:
+        prefix = prefixes
+        for part in target.split("."):
+            prefix = prefix.children.setdefault(part, _ModulePrefix())
+        prefix.target = target
     for node, position in imports:
         if isinstance(node, ast.Import):
             modules = tuple(alias.name for alias in node.names)
         else:
             modules = (_from_module(node, source_package),)
         for module in modules:
-            while module:
-                if module in interface_targets:
-                    loads[module] = min(loads.get(module, position), position)
-                module = module.rpartition(".")[0]
+            prefix = prefixes
+            for part in module.split("."):
+                child = prefix.children.get(part)
+                if child is None:
+                    break
+                if child.target:
+                    loads[child.target] = min(
+                        loads.get(child.target, position), position
+                    )
+                prefix = child
     return loads
 
 
@@ -784,7 +849,9 @@ def _references(
             return {}
     target_modules = target_modules or {}
     interface_targets = {
-        target for target, module in target_modules.items() if target != module
+        target
+        for target in targets
+        if (owner := target_modules.get(target)) is not None and target != owner
     }
     interface_loads = _possible_interface_loads(tree, interface_targets, source_package)
     # Bindings are keyed by their full local spelling and carry the import kind.
@@ -963,6 +1030,8 @@ def _references(
             calls_with_arguments, stored_values, mutators, helpers["vars"], writes
         ):
             return dict(lines)
+    if writes:
+        _record_return_aliases(tree.body, aliases)
     mutated_attributes = _mutated_import_paths(aliases, import_roots, writes, targets)
     if mutated_attributes is None:
         return dict(lines)
