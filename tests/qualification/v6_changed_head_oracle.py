@@ -35,6 +35,10 @@ from tests.support.v6_fixture_identity import (
 _USAGE_PREFIX = "<!-- reviewsensei:usage:v1 sha256="
 
 
+def _standalone_marker(body):
+    return body.partition(" -->")[0] + " -->"
+
+
 def _usage_part(case, line, head):
     digest, separator, payload = line.removeprefix(_USAGE_PREFIX).partition(" payload=")
     case.assertTrue(separator and payload.endswith(" -->"))
@@ -105,12 +109,13 @@ def assert_packed_head(
             "wrong App or bot on a new comment",
         )
         body = c["body"]
-        first_line = body.partition("\n")[0]
-        if first_line.startswith("<!-- reviewsensei:usage-append:v1 "):
-            usage_intents.append((e, first_line))
+        if body.startswith("<!-- reviewsensei:usage-append:v1 "):
+            usage_intents.append((e, _standalone_marker(body)))
             continue
-        if first_line.startswith(_USAGE_PREFIX):
-            detached_usage.append((e, _usage_part(case, first_line, head)))
+        if body.startswith(_USAGE_PREFIX):
+            detached_usage.append(
+                (e, _usage_part(case, _standalone_marker(body), head))
+            )
             continue
         markers = extract_v6_record_markers(body)
         case.assertEqual(
@@ -166,7 +171,7 @@ def assert_packed_head(
             case.assertEqual(fresh[saved_at]["body"], format_v6_record_comment(saved))
             case.assertEqual(posted[-2], intent_event)
             case.assertEqual(posted[-1], event)
-            part_marker = fresh[-1]["body"].partition("\n")[0]
+            part_marker = _standalone_marker(fresh[-1]["body"])
             case.assertEqual(
                 intent_body,
                 f"<!-- reviewsensei:usage-append:v1 repo={REPO_ID} pr={PR_NUMBER} head={head} "

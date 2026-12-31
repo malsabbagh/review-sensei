@@ -1400,7 +1400,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     self.assertIsNotNone(previous_comments)
                     for body in previous_comments:
                         if mode == "legacy_capacity_exhausted":
-                            body = body.partition("\n")[0]
+                            body = body.partition(" --> ")[0] + " -->"
                         h.pr.add_comment(body, is_app=True)
                 original = h.pr.handle_app
                 original_read = h.pr.handle_wf
@@ -1589,17 +1589,31 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     state_on_usage_write, [["COMMENTED", "APPROVED"]] * expected_posts
                 )
                 self.assertEqual(len(intent_attempts), expected_intents)
+                # This is the retention predicate from the rollback writer.
+                for body in intent_attempts + usage_attempts:
+                    self.assertTrue(
+                        body.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX))
+                    )
+                    self.assertNotIn("\n", body)
                 if intent_attempts:
-                    _, _, intent_summary = intent_attempts[0].partition("\n\n")
-                    self.assertIn("**ReviewSensei usage tracking**", intent_summary)
-                    self.assertIn(f"`{HEAD_A[:12]}` (part 1 of 1)", intent_summary)
+                    _, _, intent_summary = intent_attempts[0].partition(" --> ")
+                    self.assertIn(
+                        "<strong>ReviewSensei usage tracking</strong>", intent_summary
+                    )
+                    self.assertIn(
+                        f"<code>{HEAD_A[:12]}</code> (part 1 of 1)", intent_summary
+                    )
                 if mode == "summary_exceeds_limit":
                     (part_body,) = usage_attempts
-                    self.assertNotIn("\n", part_body)
+                    self.assertTrue(part_body.endswith(" -->"))
                 elif usage_attempts:
-                    _, _, part_summary = usage_attempts[0].partition("\n\n")
-                    self.assertIn("**ReviewSensei provider usage**", part_summary)
-                    self.assertIn(f"`{HEAD_A[:12]}` (part 1 of 1)", part_summary)
+                    _, _, part_summary = usage_attempts[0].partition(" --> ")
+                    self.assertIn(
+                        "<strong>ReviewSensei provider usage</strong>", part_summary
+                    )
+                    self.assertIn(
+                        f"<code>{HEAD_A[:12]}</code> (part 1 of 1)", part_summary
+                    )
                     self.assertIn("23 reported prompt tokens", part_summary)
                     self.assertIn("7 reported completion tokens", part_summary)
                 if mode == "intent_not_committed":

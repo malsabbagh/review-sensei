@@ -21,6 +21,7 @@ from review_sensei_github.v6_provider_usage import (
     UsageSource,
     UsageSubject,
     source_digest,
+    standalone_usage_marker,
     summarize_usage,
     usage_journal,
 )
@@ -101,7 +102,8 @@ def row(number, stage, **kwargs):
 def read_detached(journal, marker):
     comments = journal.subject.append_comments(marker)
     assert comments is not None
-    intent = comments[0].partition("\n")[0]
+    intent = standalone_usage_marker(comments[0])
+    assert intent is not None
     previous = max(
         (position for ids in journal.standalone.values() for position in ids),
         default=1,
@@ -408,7 +410,8 @@ def test_usage_requires_exact_standalone_intent_or_inline_source():
     comments = subject.append_comments(correct)
     assert comments is not None
     visible_intent, visible_part = comments
-    intent = visible_intent.partition("\n")[0]
+    intent = standalone_usage_marker(visible_intent)
+    assert intent is not None
     substituted_body = visible_part.replace(correct, substitute)
     inline = format_v6_record_marker(origin) + "\n" + correct
     usage_first_inline = correct + "\n\n" + format_v6_record_marker(origin)
@@ -425,7 +428,7 @@ def test_usage_requires_exact_standalone_intent_or_inline_source():
         (((4, intent), (5, visible_part)), 7, True),
         (((4, visible_intent), (5, correct)), 7, True),
         (((4, visible_intent), (5, visible_part)), 7, True),
-        (((4, visible_intent), (5, visible_part.replace("\n", "\r\n"))), 7, True),
+        (((4, visible_intent), (5, visible_part + "\r\n")), None, False),
         (((4, visible_intent), (5, substituted_body)), None, False),
         (((4, visible_part), (5, visible_intent)), None, False),
         (((4, visible_intent), (5, correct + "\nUnframed text")), None, False),
@@ -457,8 +460,8 @@ def test_usage_comment_reports_only_measured_tokens_in_its_part(monkeypatch):
     first = subject.append_comments(first_marker)
     second = subject.append_comments(second_marker)
     assert first is not None and second is not None
-    _, _, first_summary = first[1].partition("\n\n")
-    _, _, second_summary = second[1].partition("\n\n")
+    _, _, first_summary = first[1].partition(" --> ")
+    _, _, second_summary = second[1].partition(" --> ")
     assert "(part 1 of 2)" in first_summary
     assert "1,200 reported prompt tokens (1 of 2 records)" in first_summary
     assert "0 reported completion tokens (1 of 2 records)" in first_summary

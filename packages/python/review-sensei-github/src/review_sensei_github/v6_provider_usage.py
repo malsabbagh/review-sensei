@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
+from html import escape
 from typing import Any, cast
 
 from review_sensei.errors import ReviewInputError
@@ -39,8 +40,6 @@ from .v6_recovery_ledger import (
 
 USAGE_PREFIX = "<!-- reviewsensei:usage:v1 "
 USAGE_APPEND_PREFIX = "<!-- reviewsensei:usage-append:v1 "
-_USAGE_HEADING = "**ReviewSensei provider usage**"
-_USAGE_APPEND_HEADING = "**ReviewSensei usage tracking**"
 SUMMARY_SCHEMA = "reviewsensei:usage-summary:v1"
 _MARKER = re.compile(
     re.escape(USAGE_PREFIX) + r"sha256=([0-9a-f]{64}) payload=(\{.*\}) -->"
@@ -95,14 +94,14 @@ _ROW_FIELDS = {
 }
 
 
-def _is_standalone_comment(body: str, marker: str) -> bool:
-    if body == marker:
-        return True
-    lines = iter_v6_ledger_lines(body)
-    if next(lines, None) != marker or next(lines, None) != "":
-        return False
-    summary = next(lines, "")
-    return bool(summary.strip()) and "<!--" not in summary and next(lines, None) is None
+def standalone_usage_marker(body: str) -> str | None:
+    """Recognize the single-line bodies that older writers count toward the cap."""
+    if "\n" in body or not body.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX)):
+        return None
+    marker, _, summary = body.partition(" --> ")
+    if summary.startswith("<strong>") and "<!--" not in summary:
+        return f"{marker} -->"
+    return body
 
 
 def source_digest(record: V6LedgerRecord) -> str:
@@ -384,7 +383,7 @@ class UsageSubject:
         )
 
     def append_comments(self, line: str) -> tuple[str, str] | None:
-        """Render the intent and usage part with their marker on the first line."""
+        """Render single-line comments so rollback writers still count them."""
         part = self.parse(line)
         if part is None:
             return None
@@ -394,17 +393,19 @@ class UsageSubject:
             f"sha256={canonical_sha256(line)} -->"
         )
         context = (
-            f"for commit `{self.head[:12]}` (part {part.index + 1} of {part.parts})."
+            f"for commit <code>{escape(self.head[:12])}</code> "
+            f"(part {part.index + 1} of {part.parts})."
         )
+        # GitHub renders the trailing text as HTML on the HTML comment's line.
         intent_body = (
-            f"{intent_marker}\n\n{_USAGE_APPEND_HEADING} {context} "
+            f"{intent_marker} <strong>ReviewSensei usage tracking</strong> {context} "
             "This entry records the attempt to save usage for this part."
         )
         totals = _Totals()
         for row in part.rows:
             totals.add(row, None)
         part_body = (
-            f"{line}\n\n{_USAGE_HEADING} {context} "
+            f"{line} <strong>ReviewSensei provider usage</strong> {context} "
             f"{totals.describe_reported_tokens('prompt')} "
             f"{totals.describe_reported_tokens('completion')}"
         )
@@ -457,6 +458,12 @@ class UsageJournal:
 
     def read_body(self, body: str, *, comment_id: int | None = None) -> bool:
         """Read an authenticated comment and return whether it is standalone."""
+        if (marker := standalone_usage_marker(body)) is not None:
+            self.lines.add(marker)
+            positions = self.standalone.setdefault(marker, set())
+            if comment_id is not None:
+                positions.add(comment_id)
+            return True
         lines = tuple(
             line
             for line in iter_v6_ledger_lines(body)
@@ -465,11 +472,6 @@ class UsageJournal:
         if not lines:
             return False
         self.lines.update(lines)
-        if len(lines) == 1 and _is_standalone_comment(body, lines[0]):
-            positions = self.standalone.setdefault(lines[0], set())
-            if comment_id is not None:
-                positions.add(comment_id)
-            return True
         records = extract_v6_record_markers(body, strict=False)
         if len(records) == 1:
             origin = source_digest(records[0])

@@ -34,6 +34,7 @@ from ..v6_pagination import (
 from ..v6_provider_usage import (
     UsageJournal,
     UsageSubject,
+    standalone_usage_marker,
     usage_journal,
 )
 from ..v6_reassessment_parts import (
@@ -1113,7 +1114,7 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 if len(line.encode("utf-8")) > MAX_MARKER_ENCODED_BYTES:
                     continue
                 part_body = line
-            intent_marker = intent_body.partition("\n")[0]
+            intent_marker = standalone_usage_marker(intent_body)
             try:
                 if intent_marker in journal.standalone:
                     return
