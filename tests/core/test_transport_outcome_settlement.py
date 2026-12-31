@@ -2,6 +2,7 @@
 
 import io
 import json
+from contextlib import nullcontext
 from urllib.error import HTTPError
 
 import pytest
@@ -18,6 +19,7 @@ from review_sensei.providers.openrouter import (
 )
 from review_sensei.request_packing import RequestHeld, dispatch_primary, pack_primary
 from review_sensei.transport_intent import DispatchJournal
+from tests.core.test_sensei_core_3 import PrivacyDouble
 from tests.core.test_sensei_core_4 import (
     PROMPT,
     TASK,
@@ -78,9 +80,20 @@ def test_uncertain_http_body_keeps_durable_dispatch_pending(
 
 
 @requires_posix_journal
-@pytest.mark.parametrize("adapter", ("chat", "ollama"))
-@pytest.mark.parametrize("status", (503, 504))
-def test_server_error_keeps_durable_dispatch_pending(
+@pytest.mark.parametrize(
+    ("adapter", "status"),
+    (
+        ("chat-gateway", 503),
+        ("chat-gateway", 504),
+        ("chat-first-party", 408),
+        ("ollama", 408),
+        ("ollama", 503),
+        ("ollama", 504),
+        ("openrouter", 408),
+        ("openrouter", 429),
+    ),
+)
+def test_uncertain_http_status_keeps_durable_dispatch_pending(
     tmp_path, monkeypatch, adapter, status
 ):
     requests = []
@@ -99,15 +112,29 @@ def test_server_error_keeps_durable_dispatch_pending(
     if adapter == "ollama":
         provider = _native_ollama(monkeypatch, opener)
         options = ()
+    elif adapter == "openrouter":
+        provider = OpenRouterProvider(
+            model="anthropic/claude-3.5-sonnet",
+            api_key="fixture-key",
+            max_output_tokens=128,
+            routing_policy=OpenRouterRoutingPolicy(upstream_provider="anthropic"),
+        )
+        options = (("max_output_tokens", 128), ("upstream", "anthropic"))
+        monkeypatch.setattr(provider._safe_opener, "open", opener)
     else:
+        gateway = adapter == "chat-gateway"
         options = (("max_output_tokens", 128),)
         provider = OpenAICompatibleProvider(
-            base_url="https://gateway.example.invalid/v1",
+            base_url=(
+                "https://gateway.example.invalid/v1"
+                if gateway
+                else "https://api.openai.com/v1"
+            ),
             model="synthetic-model",
             api_key="fixture-key",
             max_output_tokens=128,
-            allow_custom_endpoint=True,
-            require_completion_metadata=True,
+            allow_custom_endpoint=gateway,
+            require_completion_metadata=gateway,
         )
         monkeypatch.setattr(provider._safe_opener, "open", opener)
     journal = _native_journal(tmp_path)
@@ -123,6 +150,8 @@ def test_server_error_keeps_durable_dispatch_pending(
     assert not failure.value.transient
     (observation,) = usage.snapshot()
     assert observation.state == "response_received"
+    assert tracker.provider_calls == 1
+    assert tracker.charged_input_bytes == plan.input_bytes
     assert tracker.response_bytes_reserved == request.max_response_bytes
     reopened = DispatchJournal(journal.path)
     assert reopened.observe(adapted.grant) == ("pending", None)
@@ -134,6 +163,86 @@ def test_server_error_keeps_durable_dispatch_pending(
     assert reopened.observe(next_dispatch.grant) == ("unclaimed", None)
     (sent,) = requests
     assert sent.get_method() == "POST"
+
+
+@requires_posix_journal
+def test_first_party_chat_rate_limit_settles_durable_dispatch(tmp_path, monkeypatch):
+    def rate_limit(request, *, timeout):
+        response = framed_response(b"", status=429)
+        raise HTTPError(
+            request.full_url, 429, "Synthetic rate limit", response.headers, response
+        )
+
+    provider = OpenAICompatibleProvider(
+        model="synthetic-model",
+        api_key="fixture-key",
+        max_output_tokens=128,
+        require_completion_metadata=True,
+    )
+    monkeypatch.setattr(provider._safe_opener, "open", rate_limit)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(
+        provider, journal, options=(("max_output_tokens", 128),)
+    )
+    tracker = ResourceBudgetTracker(ResourceBudget.create())
+    with pytest.raises(ProviderHTTPRejected, match="HTTP 429"):
+        dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+    assert (
+        DispatchJournal(journal.path).observe(adapted.grant)[0] == "response_received"
+    )
+    assert tracker.provider_calls == 1
+    assert tracker.charged_input_bytes == plan.input_bytes
+    assert tracker.response_bytes == tracker.response_bytes_reserved == 0
+
+
+@pytest.mark.parametrize("capture", (False, True), ids=("local-usage", "caller-usage"))
+def test_scoped_final_refusal_releases_only_unused_output(monkeypatch, capture):
+    requests = []
+    assembled = allow = False
+
+    def opener(request, *, timeout):
+        requests.append(request)
+        return framed_response(json.dumps({"response": TEXT}).encode())
+
+    def verify(packet):
+        nonlocal assembled
+        if packet["surface"] == "model_request" and "headers" in packet:
+            assembled = True
+
+    provider = _native_ollama(monkeypatch, opener)
+    request = ProviderRequest(PROMPT, max_response_bytes=1024)
+    tracker = ResourceBudgetTracker(ResourceBudget.create(max_provider_calls=2))
+    ceiling = request.max_response_bytes
+    with (
+        PrivacyDouble(verify=verify).scope(
+            provider.endpoint, grant=lambda _: allow or not assembled
+        ),
+        capture_provider_usage() if capture else nullcontext() as usage,
+    ):
+        plan = pack_primary(provider, request, require_wire=True)
+        with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+            dispatch_primary(
+                provider, request, tracker, plan=plan, max_total_output_bytes=ceiling
+            )
+        assert assembled
+        assert requests == []
+        assert tracker.provider_calls == 1
+        assert tracker.charged_input_bytes == plan.input_bytes
+        assert tracker.response_bytes == tracker.response_bytes_reserved == 0
+        if usage is not None:
+            (refusal,) = usage.snapshot()
+            assert (refusal.state, refusal.dispatched_at_ms) == ("not_dispatched", None)
+
+        allow = True
+        result = dispatch_primary(
+            provider, request, tracker, max_total_output_bytes=ceiling
+        )
+
+    assert result.text == TEXT
+    assert len(requests) == 1
+    assert tracker.provider_calls == 2
+    assert tracker.charged_input_bytes == 2 * plan.input_bytes
+    assert tracker.response_bytes == len(TEXT.encode())
 
 
 @pytest.mark.parametrize("adapter", ("gemini", "openrouter"))
