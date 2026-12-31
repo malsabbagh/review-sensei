@@ -430,8 +430,8 @@ class DispatchUsage:
                 not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
                 for value in (self.task, self.request)
             )
-            or usage_identifier(self.stage, 64) != self.stage
-            or usage_identifier(self.provider, 128) != self.provider
+            or usage_identifier(self.stage, 64) is None
+            or usage_identifier(self.provider, 128) is None
             or self.state not in ("not_sent", "response_received")
             or type(self.attempt) is not int
             or not 1 <= self.attempt <= 64
