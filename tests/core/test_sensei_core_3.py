@@ -248,6 +248,35 @@ def test_decision_filters_nested_split_state_and_meters_projected_bytes():
     assert HALVES[0] in request.state
 
 
+def test_native_wire_must_fit_before_a_shrinking_privacy_projection():
+    http = HTTP({"response": REVIEW})
+    provider = _ollama(http)
+    request = ProviderRequest("Synthetic line to review. " * 25)
+    native_bytes = len(provider.encode_request(request).body)
+    projections = []
+
+    def shrink(packet):
+        projections.append(packet["surface"])
+        packet["body"]["prompt"] = "Short synthetic review"
+        return packet
+
+    with PrivacyDouble(mutate=shrink).scope(provider.endpoint):
+        with pytest.raises(RequestHeld, match="prompt_budget"):
+            provider.complete(replace(request, max_prompt_bytes=native_bytes - 1))
+        assert projections == []
+        assert http.requests == []
+
+        assert (
+            provider.complete(replace(request, max_prompt_bytes=native_bytes)).text
+            == REVIEW
+        )
+
+    (sent,) = http.requests
+    assert projections == ["model_request"]
+    assert len(sent.data) < native_bytes
+    assert json.loads(sent.data)["prompt"] == "Short synthetic review"
+
+
 @pytest.mark.parametrize(
     "failure", ["recognizer", "verification", "expansion", "control", "opaque"]
 )
