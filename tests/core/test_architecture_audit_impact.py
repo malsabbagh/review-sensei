@@ -54,6 +54,10 @@ def test_calls_require_a_preceding_qualified_import(source, target, lines):
     [
         pytest.param("{attribute} = replacement", id="store"),
         pytest.param("del {attribute}", id="delete"),
+        pytest.param(
+            "{receiver}.__dict__[{member!r}] = replacement", id="namespace-store"
+        ),
+        pytest.param("del {receiver}.__dict__[{member!r}]", id="namespace-delete"),
         pytest.param("setattr({receiver}, {member!r}, replacement)", id="setattr"),
         pytest.param("delattr({receiver}, {member!r})", id="delattr"),
     ],
@@ -216,6 +220,8 @@ def test_attribute_mutations_disqualify_affected_calls(
         "setattr(routes, name, replacement)",
         "delattr(routes, name)",
         "setattr(routes, *arguments)",
+        "routes.__dict__[name] = replacement",
+        "del routes.__dict__[name]",
     ],
 )
 def test_dynamic_attribute_mutation_withholds_only_the_receiver_subtree(mutation):
@@ -227,6 +233,21 @@ def test_dynamic_attribute_mutation_withholds_only_the_receiver_subtree(mutation
     assert _references(source, targets) == {
         ("import", "client"): {1},
         ("call", "client.status"): {6},
+    }
+
+
+def test_namespace_reads_and_nonattribute_keys_keep_call_support():
+    source = (
+        "import client as api\n"
+        "original = api.__dict__['run']\n"
+        "api.__dict__['routes.run'] = replacement\n"
+        "api.routes[key] = replacement\n"
+        "api.run()\napi.routes.run()\n"
+    )
+    targets = {"client.run", "client.routes.run"}
+    assert _references(source, targets) == {
+        ("call", "client.run"): {5},
+        ("call", "client.routes.run"): {6},
     }
 
 
