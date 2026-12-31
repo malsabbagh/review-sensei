@@ -660,6 +660,7 @@ def test_rebound_mutation_helpers_are_receiver_escapes(bindings, call):
         "api.__dict__.update(run=replacement)",
         "alias = [api][0]\nalias.run = replacement",
         "vars(api)['run'] = replacement",
+        "if enabled:\n    import client as other\n    other.run = replacement",
         "for alias in (api,):\n    alias.run = replacement",
         "match api:\n    case alias:\n        alias.run = replacement",
         "def replace(module):\n    module.run = replacement\nreplace(api)",
@@ -669,6 +670,7 @@ def test_rebound_mutation_helpers_are_receiver_escapes(bindings, call):
         "namespace-mutation",
         "opaque-alias-mutation",
         "vars-mutation",
+        "conditional-import",
         "iteration",
         "match-capture",
         "local-helper",
@@ -942,6 +944,8 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
     nested_retained = "bridge/nested_retained.py"
     nested_member = "bridge/nested_member.py"
     deferred = "bridge/deferred.py"
+    invoked = "bridge/invoked.py"
+    invoked_after = "bridge/invoked_after.py"
     peer_head = commit(
         peer,
         {
@@ -954,6 +958,8 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
             nested_retained: "from pkg import run\nif flag:\n    import pkg.run as runner\nrun()\n",
             nested_member: "if flag:\n    from pkg.run import execute\nfrom pkg import run\nrun()\n",
             deferred: "import pkg\ndef later():\n    import pkg.run as runner\npkg.run()\n",
+            invoked: "import pkg\ndef load():\n    import pkg.run as runner\nload()\npkg.run()\n",
+            invoked_after: "import pkg\ndef load():\n    import pkg.run as runner\npkg.run()\nload()\n",
         },
     )
     request = {
@@ -983,6 +989,8 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
             (nested_member, "import", 3),
             (nested_member, "call", 4),
             (deferred, "call", 4),
+            (invoked, "call", 5),
+            (invoked_after, "call", 4),
         )
     ]
     snapshot, grant = projection(
@@ -1001,6 +1009,8 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
                     nested_retained,
                     nested_member,
                     deferred,
+                    invoked,
+                    invoked_after,
                 )
             ),
         },
@@ -1014,11 +1024,12 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
     assert result["changed"] == result["required"] == [{"repo": "app", "path": package}]
     assert result["supplemental"] == [
         {"repo": "peer", "path": deferred},
+        {"repo": "peer", "path": invoked_after},
         {"repo": "peer", "path": member},
         {"repo": "peer", "path": nested_retained},
         {"repo": "peer", "path": retained},
     ]
-    assert result["uncorroborated_leads"] == 8
+    assert result["uncorroborated_leads"] == 9
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
