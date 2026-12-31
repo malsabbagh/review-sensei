@@ -569,6 +569,33 @@ def _public_transport_options(request: TransportRequest, endpoint: str) -> bool:
     return not options
 
 
+def _valid_native_destination(endpoint: str, transport: str) -> bool:
+    """Validate the bounded endpoint before consulting transport compatibility."""
+    if (
+        not isinstance(endpoint, str)
+        or not 0 < len(endpoint) <= 1024
+        or any(not 33 <= ord(char) <= 126 for char in endpoint)
+    ):
+        return False
+
+    allowed_schemes = {"http", "https"} if transport == "api" else {"native-cli"}
+    try:
+        parts = urlsplit(endpoint)
+        return (
+            parts.scheme in allowed_schemes
+            and bool(parts.hostname)
+            and parts.username is None
+            and parts.password is None
+            and not parts.query
+            and not parts.fragment
+            # Accessing .port validates its numeric range. A bare colon
+            # also parses as None, so distinguish it from an absent port.
+            and (parts.port is not None or not parts.netloc.endswith(":"))
+        )
+    except ValueError:
+        return False
+
+
 @dataclass(frozen=True)
 class NativeTransportPolicy:
     """Exact route selected and approved by native, credential-free configuration."""
@@ -593,20 +620,7 @@ class NativeTransportPolicy:
                 "transport_route_denied",
                 "route or capability differs from native policy",
             )
-        parts = urlsplit(self.endpoint)
-        allowed_schemes = (
-            {"http", "https"} if request.transport == "api" else {"native-cli"}
-        )
-        if (
-            parts.scheme not in allowed_schemes
-            or not parts.hostname
-            or parts.username is not None
-            or parts.password is not None
-            or parts.query
-            or parts.fragment
-            or len(self.endpoint) > 1024
-            or any(ord(char) < 33 or ord(char) > 126 for char in self.endpoint)
-        ):
+        if not _valid_native_destination(self.endpoint, request.transport):
             raise LLMRouteError(
                 "transport_route_denied", "unsupported native destination"
             )
