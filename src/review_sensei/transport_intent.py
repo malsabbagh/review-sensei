@@ -37,6 +37,9 @@ _MAX_CALLS = 64
 _MAX_ATTEMPTS = 256
 _MAX_BYTES = 128 * 1024 * 1024
 _MAX_JOURNAL_DOCUMENT_BYTES = 4096
+# A projected row can include both a receipt and checkpoint commitments.
+# Leave room for both documents, the other fields and SQLite record headers.
+_MAX_JOURNAL_ROW_BYTES = 16 * 1024
 _CONTINUITY_INVALID = "transport_continuity_invalid"
 _CHECKPOINT_HISTORY_UNVERIFIED = "transport_checkpoint_history_unverified"
 
@@ -169,18 +172,6 @@ def _integer_column(column: str) -> str:
 
 _CHECKPOINT_COMMITMENTS = f"""CASE WHEN typeof(c.commitments) = 'blob'
     AND length(c.commitments) <= {_MAX_JOURNAL_DOCUMENT_BYTES} THEN c.commitments END"""
-
-# Bound the full accounting row before SQLite returns it to the journal reader.
-_ATTEMPTS = f"""
-    SELECT {_bounded_text("a.request")}, {_integer_column("a.attempt")},
-           {_bounded_text("a.binding")}, {_integer_column("a.input")},
-           {_integer_column("a.output")}, {_bounded_text("a.state")},
-           {_bounded_text("a.receipt", _MAX_JOURNAL_DOCUMENT_BYTES)},
-           {{checkpoint_column}}, {_bounded_text("a.debit_digest")},
-           {_bounded_text("c.binding")}, {_integer_column("c.claimed")},
-           {_bounded_text("c.receipt_digest")}, {_CHECKPOINT_COMMITMENTS}
-    FROM attempts AS a LEFT JOIN checkpoints AS c ON a.binding = c.binding
-"""
 
 
 @dataclass(frozen=True)
@@ -386,6 +377,9 @@ class DispatchJournal:
                     self.path.as_uri() + f"?mode={mode}", uri=True, timeout=1
                 )
             ) as db:
+                # Older SQLite must read a TEXT value to measure its byte
+                # length. Bound the engine's value and row sizes first.
+                db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _MAX_JOURNAL_ROW_BYTES)
                 db.execute("PRAGMA trusted_schema = OFF")
                 if not readonly:
                     db.execute("PRAGMA synchronous = FULL")
@@ -667,10 +661,21 @@ class DispatchJournal:
     def _read_debits(
         db: sqlite3.Connection, inventory: str, *, legacy: bool = False
     ) -> list[_Debit]:
-        query = _ATTEMPTS.format(
-            checkpoint_column="NULL" if legacy else _bounded_text("a.checkpoint_digest")
-        )
-        rows = db.execute(query + " LIMIT ?", (_MAX_ATTEMPTS + 1,)).fetchall()
+        checkpoint = "NULL" if legacy else _bounded_text("a.checkpoint_digest")
+        rows = db.execute(
+            f"""
+            SELECT {_bounded_text("a.request")}, {_integer_column("a.attempt")},
+                   {_bounded_text("a.binding")}, {_integer_column("a.input")},
+                   {_integer_column("a.output")}, {_bounded_text("a.state")},
+                   {_bounded_text("a.receipt", _MAX_JOURNAL_DOCUMENT_BYTES)},
+                   {checkpoint}, {_bounded_text("a.debit_digest")},
+                   {_bounded_text("c.binding")}, {_integer_column("c.claimed")},
+                   {_bounded_text("c.receipt_digest")}, {_CHECKPOINT_COMMITMENTS}
+            FROM attempts AS a LEFT JOIN checkpoints AS c ON a.binding = c.binding
+            LIMIT ?
+            """,
+            (_MAX_ATTEMPTS + 1,),
+        ).fetchall()
         _require(len(rows) <= _MAX_ATTEMPTS, "transport_accounting_invalid")
         debits = [_Debit.read(row, legacy=legacy) for row in rows]
         _require(

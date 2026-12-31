@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from _thread import LockType
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
@@ -225,6 +226,24 @@ class EncodedRequest:
 class _DispatchUse:
     claimed: bool = False
     lock: LockType = field(default_factory=Lock)
+
+    def claim(self) -> None:
+        with self.lock:
+            if self.claimed:
+                raise RequestHeld("request_admission_mismatch")
+            self.claimed = True
+
+    @contextmanager
+    def reserve_for_journal(self) -> Iterator[None]:
+        self.claim()
+        try:
+            yield
+        except BaseException:
+            # No transport can run inside the durable claim. Return the plan
+            # to the caller if the claim raises, preserving journal holds.
+            with self.lock:
+                self.claimed = False
+            raise
 
 
 @dataclass(frozen=True)
@@ -734,6 +753,21 @@ def dispatch(
     dispatch_fence: DispatchGrantFence | None = None,
 ) -> T:
     """Arm one transport admission after the original caller's budget debit."""
+
+    return _dispatch(
+        plan, remaining_seconds, send, adapter=adapter, dispatch_fence=dispatch_fence
+    )
+
+
+def _dispatch(
+    plan: PlannedRequest,
+    remaining_seconds: Callable[[], float],
+    send: Callable[[float], T],
+    *,
+    adapter: object,
+    dispatch_fence: DispatchGrantFence | None,
+    plan_reserved: bool = False,
+) -> T:
     _require_privacy_http_adapter(adapter)
     if plan.input_bytes > plan.window:
         raise RequestHeld("prompt_budget")
@@ -743,10 +777,8 @@ def dispatch(
         raise RequestHeld("deadline_exceeded")
     if _attempt.get() is not None:
         raise RequestHeld("request_admission_mismatch")
-    with plan._use.lock:
-        if plan._use.claimed:
-            raise RequestHeld("request_admission_mismatch")
-        plan._use.claimed = True
+    if not plan_reserved:
+        plan._use.claim()
     if plan.wire is None:
         return send(remaining)
     attempt = _Attempt(plan, remaining_seconds, dispatch_fence=dispatch_fence)
@@ -768,6 +800,7 @@ def _complete_primary_sanitized(
     *,
     dispatch_fence: DispatchGrantFence | None = None,
     bound_complete: Callable[[ProviderRequest], ProviderResponse] | None = None,
+    plan_reserved: bool = False,
 ) -> ProviderResponse:
     if plan.input_bytes > route_input_ceiling(provider, plan.window):
         raise RequestHeld("prompt_budget")
@@ -791,8 +824,13 @@ def _complete_primary_sanitized(
         report_primary_response(response)
         return response
 
-    return dispatch(
-        plan, remaining_seconds, send, adapter=complete, dispatch_fence=dispatch_fence
+    return _dispatch(
+        plan,
+        remaining_seconds,
+        send,
+        adapter=complete,
+        dispatch_fence=dispatch_fence,
+        plan_reserved=plan_reserved,
     )
 
 
@@ -1206,22 +1244,23 @@ def dispatch_primary(
                 assert wire is not None
                 assert route_digest is not None
                 assert encode_native is not None
-                adapted._claim(
-                    wire,
-                    route_digest=route_digest,
-                    provider=provider,
-                    native_request=sanitized,
-                    encode_native=encode_native,
-                    packet_digest=payload_sha,
-                    response_bytes=sanitized.max_response_bytes,
-                    stage=stage_limits.scope,
-                    remaining_seconds=remaining_for_claim,
-                    original_body_sha256=(
-                        plan._privacy.original_sha256
-                        if plan._privacy is not None
-                        else None
-                    ),
-                )
+                with plan._use.reserve_for_journal():
+                    adapted._claim(
+                        wire,
+                        route_digest=route_digest,
+                        provider=provider,
+                        native_request=sanitized,
+                        encode_native=encode_native,
+                        packet_digest=payload_sha,
+                        response_bytes=sanitized.max_response_bytes,
+                        stage=stage_limits.scope,
+                        remaining_seconds=remaining_for_claim,
+                        original_body_sha256=(
+                            plan._privacy.original_sha256
+                            if plan._privacy is not None
+                            else None
+                        ),
+                    )
             tracker.record_packed_request(
                 plan.source_bytes, plan.input_bytes if plan.wire is not None else None
             )
@@ -1256,6 +1295,7 @@ def dispatch_primary(
                     tracker.remaining_seconds,
                     dispatch_fence=adapted.fence if adapted else None,
                     bound_complete=complete if adapted is not None else None,
+                    plan_reserved=adapted is not None,
                 )
         except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
             rejected_http = plan.wire is not None and isinstance(

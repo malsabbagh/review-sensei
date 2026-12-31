@@ -33,6 +33,59 @@ from tests.core.test_sensei_core_4 import (
 pytestmark = requires_posix_journal
 
 
+def test_used_plan_leaves_fresh_grant_unclaimed(tmp_path, monkeypatch):
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    _send(provider, request, plan)
+    witness = journal.path.with_suffix(".sqlite.continuity")
+    before = journal.path.read_bytes(), witness.read_bytes()
+    tracker = ResourceBudgetTracker(ResourceBudget())
+
+    with pytest.raises(ReviewInputError, match="request_admission_mismatch"):
+        dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert (journal.path.read_bytes(), witness.read_bytes()) == before
+    assert len(api.requests) == 1
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+
+    fresh_plan = pack_primary(provider, request, require_wire=True)
+    _send(provider, request, fresh_plan, adapted)
+    assert journal.observe(adapted.grant)[0] == "response_received"
+    assert len(api.requests) == 2
+
+
+def test_adapted_claim_reserves_plan_against_concurrent_dispatch(tmp_path, monkeypatch):
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    entered, release = Event(), Event()
+    claim = journal._claim
+
+    def pause_before_claim(*args, **kwargs):
+        entered.set()
+        assert release.wait(timeout=5)
+        return claim(*args, **kwargs)
+
+    monkeypatch.setattr(journal, "_claim", pause_before_claim)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        sending = executor.submit(_send, provider, request, plan, adapted)
+        try:
+            assert entered.wait(timeout=5)
+            with pytest.raises(ReviewInputError, match="request_admission_mismatch"):
+                _send(provider, request, plan)
+            assert api.requests == []
+        finally:
+            release.set()
+        sending.result(timeout=5)
+
+    assert journal.observe(adapted.grant)[0] == "response_received"
+    assert len(api.requests) == 1
+
+
 @pytest.mark.parametrize(
     ("expires", "diagnostic"),
     [("grant", "transport_grant_changed"), ("deadline", "deadline_exceeded")],

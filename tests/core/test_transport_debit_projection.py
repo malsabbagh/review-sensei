@@ -118,6 +118,37 @@ def test_receipt_projection_preserves_null_and_refuses_damaged_debits(
     assert len(api.requests) == int(settled)
 
 
+def test_older_sqlite_rejects_single_overlong_value_at_connection_limit(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 42, 0))
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    _, _, followup = _prepare(provider, journal, attempt=2)
+    _send(provider, request, plan, adapted)
+    assert journal.observe(adapted.grant)[0] == "response_received"
+
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        changed = db.execute(
+            "UPDATE attempts SET receipt = CAST(zeroblob(?) AS TEXT)", (256 * 1024,)
+        )
+        assert changed.rowcount == 1
+    witness = journal.path.with_suffix(".sqlite.continuity")
+    before = journal.path.read_bytes(), witness.read_bytes()
+
+    # The connection rejects the fallback CAST with SQLITE_TOOBIG. A
+    # Python-side field check would instead report invalid accounting.
+    with pytest.raises(ReviewInputError, match="^transport_journal_unavailable$"):
+        journal.observe(adapted.grant)
+    with pytest.raises(ReviewInputError, match="^transport_journal_unavailable$"):
+        journal.claim(followup.grant, input_bytes=42)
+
+    assert (journal.path.read_bytes(), witness.read_bytes()) == before
+    assert len(api.requests) == 1
+
+
 @pytest.mark.parametrize("claimed", [False, True], ids=["direct", "joined"])
 @pytest.mark.parametrize(
     "damaged_commitments",
