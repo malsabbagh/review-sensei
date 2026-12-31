@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import re
+import sys
 import warnings
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Set
@@ -296,10 +297,14 @@ def _assignment_aliases(
         opaque_iterator = None
         if isinstance(node, ast.Assign):
             pairs = [(target, node.value) for target in node.targets]
-        elif isinstance(node, ast.AugAssign) and isinstance(
-            node.target, (ast.Attribute, ast.Subscript)
-        ):
-            stored_values.add(node.value)
+        elif isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name):
+                # In-place operations may retain RHS values without yielding
+                # the RHS itself or establishing a trusted helper alias.
+                aliases[node.value].add((node.target.id, ""))
+                opaque_values.add(node.value)
+            else:
+                stored_values.add(node.value)
             continue
         elif (
             isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None
@@ -628,15 +633,37 @@ def _record_escapes(
     return True
 
 
-def _eager_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, bool]]:
+def _eager_nodes(
+    body: list[ast.stmt], *, eager_annotations: bool
+) -> Iterator[tuple[ast.AST, bool]]:
     """Walk eager code and distinguish definitions inside class namespaces."""
     pending: list[tuple[ast.AST, bool]] = [(node, True) for node in body]
     while pending:
         node, module_scope = pending.pop()
         yield node, module_scope
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            child_scope = module_scope and not isinstance(node, ast.ClassDef)
-            pending.extend((child, child_scope) for child in ast.iter_child_nodes(node))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            pending.append((node.args, module_scope))
+            if not isinstance(node, ast.Lambda):
+                pending.extend((expr, module_scope) for expr in node.decorator_list)
+                if eager_annotations and node.returns is not None:
+                    pending.append((node.returns, module_scope))
+            continue
+        if isinstance(node, ast.arg) and not eager_annotations:
+            continue
+        child_scope = module_scope and not isinstance(node, ast.ClassDef)
+        pending.extend((child, child_scope) for child in ast.iter_child_nodes(node))
+
+
+def _eager_calls(node: ast.AST) -> Iterator[tuple[tuple[int, int], str]]:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        yield (node.lineno, node.col_offset), node.func.id
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        # Applying a bare decorator calls it after evaluating the defaults.
+        first_statement = node.body[0]
+        position = first_statement.lineno, first_statement.col_offset
+        for decorator in node.decorator_list:
+            if isinstance(decorator, ast.Name):
+                yield position, decorator.id
 
 
 def _from_module(node: ast.ImportFrom, source_package: tuple[str, ...]) -> str:
@@ -655,12 +682,20 @@ def _possible_interface_loads(
     loads: dict[str, tuple[int, int]] = {}
     if not interface_targets:
         return loads
+    eager_annotations = sys.version_info < (3, 14) and not any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "__future__"
+        and any(alias.name == "annotations" for alias in node.names)
+        for node in tree.body
+    )
     imports: list[tuple[ast.Import | ast.ImportFrom, tuple[int, int]]] = []
     functions: dict[str, list[tuple[tuple[int, int], ast.FunctionDef]]] = defaultdict(
         list
     )
     calls: list[tuple[tuple[int, int], str]] = []
-    for node, module_scope in _eager_nodes(tree.body):
+    for node, module_scope in _eager_nodes(
+        tree.body, eager_annotations=eager_annotations
+    ):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             imports.append(
                 (
@@ -677,8 +712,7 @@ def _possible_interface_loads(
                 node.end_col_offset or node.col_offset,
             )
             functions[node.name].append((defined, node))
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            calls.append(((node.lineno, node.col_offset), node.func.id))
+        calls.extend(_eager_calls(node))
 
     # Attribute reachable imports to the earliest module call. Consume each
     # definition once so recursive helper calls stay within the AST bound.
@@ -690,15 +724,14 @@ def _possible_interface_loads(
         definitions = functions.get(name)
         while definitions and definitions[-1][0] <= position:
             _, function = definitions.pop()
-            for node, _ in _eager_nodes(function.body):
+            for node, _ in _eager_nodes(
+                function.body, eager_annotations=eager_annotations
+            ):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     imports.append((node, position))
-                elif (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and functions.get(node.func.id)
-                ):
-                    heappush(calls, (position, node.func.id))
+                for _, callee in _eager_calls(node):
+                    if functions.get(callee):
+                        heappush(calls, (position, callee))
 
     for node, position in imports:
         if isinstance(node, ast.Import):
