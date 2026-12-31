@@ -23,6 +23,7 @@ import re
 import stat
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -234,6 +235,41 @@ def canonical_json_bytes(value: Any) -> bytes:
 
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+@dataclass(frozen=True)
+class NativeEvidenceBinding:
+    """Private checkpoint commitments. These are not shared workspace v1 fields."""
+
+    grant_digest: str
+    scope_digest: str
+    policy_digest: str
+    snapshot_digest: str
+    selection_digest: str
+    revisions_digest: str
+    request_digest: str
+    role: str = "review"
+    schema: str = "review-sensei.private-evidence-binding/1"
+
+    def __post_init__(self) -> None:
+        _require(
+            self.role == "review"
+            and self.schema == "review-sensei.private-evidence-binding/1"
+            and all(
+                isinstance(value, str) and HEX64_RE.fullmatch(value)
+                for field, value in asdict(self).items()
+                if field.endswith("_digest")
+            ),
+            "transport_checkpoint_invalid",
+            "Invalid native evidence binding.",
+        )
+
+    def canonical(self) -> bytes:
+        return canonical_json_bytes(asdict(self))
+
+    @property
+    def digest(self) -> str:
+        return sha256_hex(self.canonical())
 
 
 def utc_now_iso() -> str:

@@ -56,3 +56,21 @@ for recovery, then purge them after the independent operator retention window.
 
 [#942](https://github.com/malsabbagh/review-sensei/issues/942) binds private
 evidence checkpoints to these intents and exercises installed qualification.
+
+## Amendment · Private evidence checkpoint
+
+For [#942](https://github.com/malsabbagh/review-sensei/issues/942), bind the
+approved scope, policy, selected bytes, snapshot, repository revision vector,
+review role and screened packet to a private native checkpoint. Retain only
+canonical commitments, the irreversible claim marker and the terminal usage
+receipt digest. Workspace v1 remains unchanged.
+
+The inspector verifies the supplied original evidence and reads the native
+journal without obtaining writer authority. Changed or damaged evidence holds
+even after a terminal response. A crash after a claim retains the original
+reservation and requires native reconciliation. A derived cache can be removed
+once the original evidence has been retained.
+
+Validate in fresh local wheel environments using a standalone review fixture,
+synthetic route and ledger checks, and an explicitly installed optional snapshot
+producer where available. Record provider and platform cells only when exercised.

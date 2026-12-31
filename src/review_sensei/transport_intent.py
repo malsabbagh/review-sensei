@@ -21,6 +21,7 @@ from .provider_usage import DispatchUsage, ProviderUsageObservation, usage_recei
 
 if TYPE_CHECKING:
     from .request_packing import EncodedRequest
+    from .workspace_checkpoint.contract import NativeEvidenceBinding
 
 _HEX = re.compile(r"[0-9a-f]{64}")
 _STAGE = re.compile(r"[a-z][a-z0-9._-]{0,63}")
@@ -138,6 +139,10 @@ class DispatchJournal:
                 db.executescript(
                     """
                     CREATE TABLE settings (nonce TEXT, task TEXT, calls INTEGER, input INTEGER, output INTEGER);
+                    CREATE TABLE checkpoints (
+                        binding TEXT PRIMARY KEY, commitments BLOB NOT NULL,
+                        claimed INTEGER NOT NULL DEFAULT 0, receipt_digest TEXT
+                    );
                     CREATE TABLE attempts (
                         request TEXT, attempt INTEGER, binding TEXT, input INTEGER,
                         output INTEGER, state TEXT, receipt TEXT,
@@ -160,15 +165,19 @@ class DispatchJournal:
         return journal
 
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
         try:
             _private(self.path.parent, directory=True)
             _private(self.path, directory=False)
+            mode = "ro" if readonly else "rw"
             with closing(
-                sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=1)
+                sqlite3.connect(
+                    self.path.as_uri() + f"?mode={mode}", uri=True, timeout=1
+                )
             ) as db:
                 db.execute("PRAGMA trusted_schema = OFF")
-                db.execute("PRAGMA synchronous = FULL")
+                if not readonly:
+                    db.execute("PRAGMA synchronous = FULL")
                 with db:
                     yield db
         except (OSError, sqlite3.Error, RuntimeError):
@@ -194,8 +203,68 @@ class DispatchJournal:
 
     @property
     def identity(self) -> str:
-        with self._connect() as db:
+        with self._connect(readonly=True) as db:
             return self._settings(db)[0]
+
+    def bind_checkpoint(
+        self, grant: DispatchGrant, evidence: NativeEvidenceBinding
+    ) -> None:
+        """Commit independently verified, digest-only evidence before the attempt."""
+        from .workspace_checkpoint.contract import NativeEvidenceBinding
+
+        _require(
+            type(evidence) is NativeEvidenceBinding
+            and grant.checkpoint == evidence.digest
+            and grant.packet_digest == evidence.request_digest,
+            "transport_checkpoint_changed",
+        )
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            journal, task, *_ = self._settings(db)
+            _require(
+                (grant.journal, grant.task) == (journal, task),
+                "transport_grant_changed",
+            )
+            existing = db.execute(
+                "SELECT commitments FROM checkpoints WHERE binding = ?",
+                (grant.binding,),
+            ).fetchone()
+            if existing is not None:
+                _require(
+                    existing[0] == evidence.canonical(), "transport_checkpoint_changed"
+                )
+                return
+            attempt = db.execute(
+                "SELECT 1 FROM attempts WHERE request = ? AND attempt = ?",
+                (grant.request, grant.attempt),
+            ).fetchone()
+            _require(attempt is None, "transport_checkpoint_missing")
+            count = db.execute("SELECT COUNT(*) FROM checkpoints").fetchone()[0]
+            _require(count < _MAX_ATTEMPTS, "transport_budget_exhausted")
+            db.execute(
+                "INSERT INTO checkpoints (binding, commitments) VALUES (?, ?)",
+                (grant.binding, evidence.canonical()),
+            )
+
+    @staticmethod
+    def _verify_checkpoint(
+        db: sqlite3.Connection, grant: DispatchGrant
+    ) -> tuple[bool, str | None] | None:
+        if grant.checkpoint is None:
+            return None
+        row = db.execute(
+            "SELECT commitments, claimed, receipt_digest FROM checkpoints WHERE binding = ?",
+            (grant.binding,),
+        ).fetchone()
+        _require(
+            row is not None
+            and isinstance(row[0], bytes)
+            and len(row[0]) <= 4096
+            and hashlib.sha256(row[0]).hexdigest() == grant.checkpoint,
+            "transport_checkpoint_missing",
+        )
+        assert row is not None
+        return bool(row[1]), row[2]
 
     def claim(self, grant: DispatchGrant, *, input_bytes: int) -> None:
         _require(
@@ -208,6 +277,10 @@ class DispatchJournal:
             _require(
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
+            )
+            checkpoint = self._verify_checkpoint(db, grant)
+            _require(
+                checkpoint is None or not checkpoint[0], "transport_grant_consumed"
             )
             count, pending, calls, spent_in, spent_out = db.execute(
                 """SELECT COUNT(*), COUNT(CASE WHEN state = 'pending' THEN 1 END),
@@ -237,21 +310,40 @@ class DispatchJournal:
                 ),
             )
 
+            if grant.checkpoint is not None:
+                db.execute(
+                    "UPDATE checkpoints SET claimed = 1 WHERE binding = ?",
+                    (grant.binding,),
+                )
+
     def observe(self, grant: DispatchGrant) -> tuple[str, str | None]:
         """Read a result or a crash hold. A missing grant in an intact journal is unclaimed."""
-        with self._connect() as db:
+        with self._connect(readonly=True) as db:
             journal, task, *_ = self._settings(db)
             _require(
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
             )
+            checkpoint = self._verify_checkpoint(db, grant)
             row = db.execute(
                 "SELECT binding, state, receipt FROM attempts WHERE request = ? AND attempt = ?",
                 (grant.request, grant.attempt),
             ).fetchone()
             if row is None:
+                _require(
+                    checkpoint is None or not checkpoint[0],
+                    "transport_checkpoint_missing",
+                )
                 return "unclaimed", None
             _require(row[0] == grant.binding, "transport_grant_changed")
+            if checkpoint is not None:
+                _require(checkpoint[0], "transport_checkpoint_missing")
+                if row[1] != "pending":
+                    _require(
+                        isinstance(row[2], str)
+                        and digest([row[1], row[2]]) == checkpoint[1],
+                        "transport_checkpoint_missing",
+                    )
             return row[1], row[2]
 
     def _settle(
@@ -276,6 +368,10 @@ class DispatchJournal:
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
             )
+            checkpoint = self._verify_checkpoint(db, grant)
+            _require(
+                checkpoint is None or checkpoint[0], "transport_checkpoint_missing"
+            )
             row = db.execute(
                 "SELECT binding, state, input, output, receipt FROM attempts WHERE request = ? AND attempt = ?",
                 (grant.request, grant.attempt),
@@ -295,6 +391,10 @@ class DispatchJournal:
                     (row[1], row[3], row[4]) == (receipt.state, spent, serialized),
                     "transport_receipt_conflict",
                 )
+                _require(
+                    checkpoint is None or digest([row[1], row[4]]) == checkpoint[1],
+                    "transport_checkpoint_missing",
+                )
                 return
             db.execute(
                 "UPDATE attempts SET state = ?, input = ?, output = ?, receipt = ? WHERE request = ? AND attempt = ?",
@@ -307,6 +407,12 @@ class DispatchJournal:
                     grant.attempt,
                 ),
             )
+
+            if checkpoint is not None:
+                db.execute(
+                    "UPDATE checkpoints SET receipt_digest = ? WHERE binding = ?",
+                    (digest([receipt.state, serialized]), grant.binding),
+                )
 
     def reconcile(
         self,

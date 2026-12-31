@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..core_snapshot import MAX_ARTIFACT_BYTES, verify_snapshot
 from ..session.local_ledger import LocalSessionLedger
 from ..session.record import SessionIdentity, SessionRecord, _safe_ledger_name
 from .contract import (
@@ -22,6 +23,7 @@ from .contract import (
     SCHEMA_RUN_MANIFEST,
     WORKSPACE_LAYOUT_VERSION,
     WORKSPACE_ROOT_FILENAME,
+    NativeEvidenceBinding,
     WorkspaceContractError,
     _atomic_write_bytes,
     _load_json_no_symlink,
@@ -943,3 +945,44 @@ def verify_read_only_export(
         "causal_order_status": derived["causal_order_status"],
         "timeline_event_count": len(derived["timeline"]),
     }
+
+
+def prepare_native_evidence_binding(
+    *,
+    snapshot: bytes,
+    snapshot_grant: Mapping[str, Any],
+    roots: Mapping[str, str | Path],
+    selection: bytes,
+    selection_digest: str,
+    approved_policy: str,
+    request_digest: str,
+) -> NativeEvidenceBinding:
+    """Revalidate immutable input and keep only its commitments in private state."""
+    _require(
+        isinstance(selection, bytes)
+        and 0 < len(selection) <= MAX_ARTIFACT_BYTES
+        and sha256_hex(selection) == selection_digest,
+        "transport_checkpoint_changed",
+        "The pinned selection is unavailable.",
+    )
+    grant = dict(snapshot_grant)
+    _require(
+        grant.get("policy_digest") == approved_policy,
+        "transport_checkpoint_changed",
+        "The pinned policy has changed.",
+    )
+    result = verify_snapshot(snapshot, grant=grant, roots=roots)
+    _require(
+        result["status"] == "verified",
+        "transport_checkpoint_unverified",
+        "The pinned snapshot is unavailable or unverified.",
+    )
+    return NativeEvidenceBinding(
+        grant_digest=sha256_hex(canonical_json_bytes(grant)),
+        scope_digest=grant["scope_digest"],
+        policy_digest=approved_policy,
+        snapshot_digest=grant["snapshot_digest"],
+        selection_digest=selection_digest,
+        revisions_digest=sha256_hex(canonical_json_bytes(grant["repositories"])),
+        request_digest=request_digest,
+    )

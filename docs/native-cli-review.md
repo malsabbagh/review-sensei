@@ -123,3 +123,36 @@ Omit the adapted context for new calls to select the standalone route. Retain
 the original journal and immutable grant for outstanding attempts. This local
 API does not change the hosted workflow or add a route activation flag to the
 command line.
+
+## Inspect a checkpointed transport attempt
+
+A host that requires snapshot-backed evidence calls
+`prepare_native_evidence_binding` with the original snapshot, independent
+grant, pinned roots, selection bytes and digest, approved policy digest and
+screened request digest. Put the binding digest in `DispatchGrant.checkpoint`
+and call `DispatchJournal.bind_checkpoint` before the attempt. The private
+journal stores only commitments. It retains a claim marker and checks the
+terminal receipt's digest on replay. Shared workspace v1 stays frozen.
+
+```sh
+review-sensei workspace inspect-transport --journal "$journal" \
+  --dispatch-grant "$dispatch_grant" --snapshot "$snapshot" \
+  --snapshot-grant "$snapshot_grant" --selection "$selection" \
+  --selection-digest "$selection_digest" --approved-policy "$policy_digest" \
+  --repo "app=$app_dir"
+```
+
+The command checks the supplied evidence again and returns a redacted status.
+An unchanged terminal attempt reports `replay` with inspect-only authority.
+Pending, missing and damaged records hold. A known launch refusal stays
+visible separately. Snapshot scope, tree, policy and selection changes require
+new native admission for a new operation. Restore the original immutable
+inputs to inspect a retained attempt after discarding a derived cache.
+
+A copied or re-created journal has a different local identity. Preserve the
+original authoritative file while attempts remain outstanding. After native
+reconciliation and retention, operators can purge the discarded projections
+and their corresponding private grants and journal together. Omit the
+checkpointed route for new invocations while continuing to inspect previously
+admitted attempts. The inspector has no transport, approval or publication
+entry point.
