@@ -9,8 +9,10 @@ from threading import Event
 import pytest
 
 from review_sensei.errors import ReviewInputError
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.request_packing import (
+    dispatch_primary,
     encode_primary,
     pack_primary,
     primary_intent_digest,
@@ -27,14 +29,22 @@ from tests.core.test_sensei_core_4 import (
 pytestmark = requires_posix_journal
 
 
-def test_grant_that_expires_waiting_for_writer_keeps_unclaimed_journal(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize(
+    ("expires", "diagnostic"),
+    [("grant", "transport_grant_changed"), ("deadline", "deadline_exceeded")],
+)
+def test_expiry_waiting_for_writer_keeps_unclaimed_journal(
+    tmp_path, monkeypatch, expires, diagnostic
 ):
     api = API()
     provider = OllamaProvider(model="synthetic:1", opener=api)
     journal = _native_journal(tmp_path)
     grant_live = Event()
     grant_live.set()
+    now = 0.0
+    tracker = ResourceBudgetTracker(
+        ResourceBudget(timeout_ms=1000), monotonic=lambda: now
+    )
     request, plan, adapted = _prepare(
         provider, journal, current=lambda _: grant_live.is_set()
     )
@@ -61,18 +71,78 @@ def test_grant_that_expires_waiting_for_writer_keeps_unclaimed_journal(
     ):
         blocker.execute("BEGIN IMMEDIATE")
         try:
-            sending = executor.submit(_send, provider, request, plan, adapted)
+            sending = executor.submit(
+                dispatch_primary, provider, request, tracker, plan=plan, adapted=adapted
+            )
             assert reached_lock.wait(timeout=5)
-            grant_live.clear()
+            if expires == "grant":
+                grant_live.clear()
+            else:
+                now = 1.0
         finally:
             blocker.rollback()
-        with pytest.raises(ReviewInputError, match="^transport_grant_changed$"):
+        with pytest.raises(ReviewInputError) as refused:
             sending.result(timeout=5)
 
+    assert refused.value.diagnostic == diagnostic
     assert api.requests == []
     assert journal.observe(adapted.grant) == ("unclaimed", None)
     assert witness.read_bytes() == before
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
     grant_live.set()
+    _send(provider, request, plan, adapted)
+    assert journal.observe(adapted.grant)[0] == "response_received"
+    assert len(api.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("expires", "diagnostic"),
+    [("grant", "transport_grant_changed"), ("deadline", "deadline_exceeded")],
+)
+def test_expiry_during_encoder_validation_keeps_unclaimed_journal(
+    tmp_path, monkeypatch, expires, diagnostic
+):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    now = 0.0
+    grant_live = True
+    checked_grants = []
+
+    def current(grant):
+        checked_grants.append(grant)
+        return grant_live
+
+    request, plan, adapted = _prepare(provider, journal, current=current)
+    tracker = ResourceBudgetTracker(
+        ResourceBudget(timeout_ms=1000), monotonic=lambda: now
+    )
+    witness = journal.path.with_suffix(".sqlite.continuity")
+    before = witness.read_bytes()
+    encode = provider.encode_request
+
+    def encode_then_expire(message):
+        nonlocal now, grant_live
+        observed = encode(message)
+        if expires == "grant":
+            grant_live = False
+        else:
+            now = 1.0
+        return observed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "encode_request", encode_then_expire)
+        with pytest.raises(ReviewInputError) as refused:
+            dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert refused.value.diagnostic == diagnostic
+    assert api.requests == []
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert witness.read_bytes() == before
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+    assert len(checked_grants) == 2
+    assert all(grant is adapted.grant for grant in checked_grants)
+    grant_live = True
     _send(provider, request, plan, adapted)
     assert journal.observe(adapted.grant)[0] == "response_received"
     assert len(api.requests) == 1
