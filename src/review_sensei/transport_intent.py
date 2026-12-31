@@ -31,6 +31,7 @@ _STAGE = re.compile(r"[a-z][a-z0-9._-]{0,63}")
 _MAX_CALLS = 64
 _MAX_ATTEMPTS = 256
 _MAX_BYTES = 128 * 1024 * 1024
+_MAX_JOURNAL_DOCUMENT_BYTES = 4096
 _CONTINUITY_INVALID = "transport_continuity_invalid"
 _CHECKPOINT_HISTORY_UNVERIFIED = "transport_checkpoint_history_unverified"
 
@@ -123,11 +124,37 @@ def _private(
     return st
 
 
-# Bind the exact accounting row, not only the terminal usage observation.
-_ATTEMPTS = """
-    SELECT a.request, a.attempt, a.binding, a.input, a.output, a.state,
-           a.receipt, {checkpoint_column}, a.debit_digest, c.binding, c.claimed,
-           c.receipt_digest, CASE WHEN length(c.commitments) <= 4096 THEN c.commitments END
+def _bounded_text(column: str, max_bytes: int = 64) -> str:
+    # Newer SQLite can get a column's byte length from metadata alone.
+    size = (
+        f"octet_length({column})"
+        if sqlite3.sqlite_version_info >= (3, 43, 0)
+        else f"length(CAST({column} AS BLOB))"
+    )
+    # Invalid values must fail text validation, including for nullable columns.
+    return (
+        f"CASE WHEN {column} IS NULL THEN NULL "
+        f"WHEN typeof({column}) = 'text' AND {size} <= {max_bytes} "
+        f"THEN {column} ELSE 0 END"
+    )
+
+
+def _integer_column(column: str) -> str:
+    return f"CASE WHEN typeof({column}) = 'integer' THEN {column} END"
+
+
+_CHECKPOINT_COMMITMENTS = f"""CASE WHEN typeof(c.commitments) = 'blob'
+    AND length(c.commitments) <= {_MAX_JOURNAL_DOCUMENT_BYTES} THEN c.commitments END"""
+
+# Bound the full accounting row before SQLite returns it to the journal reader.
+_ATTEMPTS = f"""
+    SELECT {_bounded_text("a.request")}, {_integer_column("a.attempt")},
+           {_bounded_text("a.binding")}, {_integer_column("a.input")},
+           {_integer_column("a.output")}, {_bounded_text("a.state")},
+           {_bounded_text("a.receipt", _MAX_JOURNAL_DOCUMENT_BYTES)},
+           {{checkpoint_column}}, {_bounded_text("a.debit_digest")},
+           {_bounded_text("c.binding")}, {_integer_column("c.claimed")},
+           {_bounded_text("c.receipt_digest")}, {_CHECKPOINT_COMMITMENTS}
     FROM attempts AS a LEFT JOIN checkpoints AS c ON a.binding = c.binding
 """
 
@@ -177,7 +204,8 @@ class _Debit:
             and (
                 debit.receipt is None
                 if debit.state == "pending"
-                else isinstance(debit.receipt, str) and len(debit.receipt) <= 4096
+                else isinstance(debit.receipt, str)
+                and len(debit.receipt.encode()) <= _MAX_JOURNAL_DOCUMENT_BYTES
             ),
             code,
         )
@@ -454,7 +482,7 @@ class DispatchJournal:
             legacy = self._legacy_format(db)
             debits = self._read_debits(db, inventory, legacy=legacy)
             existing = db.execute(
-                "SELECT commitments FROM checkpoints WHERE binding = ?",
+                f"SELECT {_CHECKPOINT_COMMITMENTS} FROM checkpoints AS c WHERE c.binding = ?",
                 (grant.binding,),
             ).fetchone()
             if existing is not None:
@@ -484,13 +512,15 @@ class DispatchJournal:
         if grant.checkpoint is None:
             return None
         row = db.execute(
-            "SELECT commitments, claimed, receipt_digest FROM checkpoints WHERE binding = ?",
+            f"""SELECT {_CHECKPOINT_COMMITMENTS}, {_integer_column("c.claimed")},
+                       {_bounded_text("c.receipt_digest")}
+                FROM checkpoints AS c WHERE c.binding = ?""",
             (grant.binding,),
         ).fetchone()
         _require(
             row is not None
             and isinstance(row[0], bytes)
-            and len(row[0]) <= 4096
+            and len(row[0]) <= _MAX_JOURNAL_DOCUMENT_BYTES
             and hashlib.sha256(row[0]).hexdigest() == grant.checkpoint
             and type(row[1]) is int
             and row[1] in (0, 1)
@@ -597,7 +627,7 @@ class DispatchJournal:
         db: sqlite3.Connection, inventory: str, *, legacy: bool = False
     ) -> list[_Debit]:
         query = _ATTEMPTS.format(
-            checkpoint_column="NULL" if legacy else "a.checkpoint_digest"
+            checkpoint_column="NULL" if legacy else _bounded_text("a.checkpoint_digest")
         )
         rows = db.execute(query + " LIMIT ?", (_MAX_ATTEMPTS + 1,)).fetchall()
         _require(len(rows) <= _MAX_ATTEMPTS, "transport_accounting_invalid")
