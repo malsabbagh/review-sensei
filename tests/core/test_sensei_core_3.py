@@ -477,9 +477,14 @@ def test_privacy_refuses_runnable_native_cli_before_launch(tmp_path, monkeypatch
     def unexpected_launch(*args, **kwargs):
         pytest.fail("privacy refusal must precede subprocess launch")
 
+    def unexpected_projection(*args, **kwargs):
+        pytest.fail("privacy refusal must precede optional projection")
+
+    backend = PrivacyDouble()
+    monkeypatch.setattr(backend, "sanitize", unexpected_projection)
     monkeypatch.setattr(native_cli.subprocess, "Popen", unexpected_launch)
     with (
-        PrivacyDouble().scope(provider.endpoint),
+        backend.scope(provider.endpoint),
         pytest.raises(RequestHeld) as refusal,
     ):
         provider.complete(request)
