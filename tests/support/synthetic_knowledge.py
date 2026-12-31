@@ -52,7 +52,7 @@ def git(root: Path, *args: str) -> str:
 
 def init(root: Path) -> Path:
     root.mkdir()
-    git(root, "init", "-b", "main")
+    git(root, "init", "--template=", "-b", "main")
     git(root, "config", "user.name", "Synthetic fixture")
     git(root, "config", "user.email", "synthetic@example.invalid")
     git(root, "config", "commit.gpgSign", "false")

@@ -8,6 +8,7 @@ import pytest
 
 from review_sensei import core_snapshot
 from review_sensei.cli import main
+from tests.support import synthetic_knowledge
 from tests.support.synthetic_knowledge import (
     commit,
     encode,
@@ -36,6 +37,17 @@ def example(tmp_path):
         {"app": ["app/service.py"], "peer": ["peer/spec.py"]},
     )
     return manifest, grant, {"app": app, "peer": peer}
+
+
+def test_fixture_git_init_disables_default_templates(tmp_path, monkeypatch):
+    calls = []
+
+    def record(root, *args):
+        calls.append((root, args))
+
+    monkeypatch.setattr(synthetic_knowledge, "git", record)
+    root = init(tmp_path / "fixture")
+    assert calls[0] == (root, ("init", "--template=", "-b", "main"))
 
 
 def test_fixture_git_ignores_inherited_repository_and_index(tmp_path, monkeypatch):
