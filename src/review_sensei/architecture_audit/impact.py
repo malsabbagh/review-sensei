@@ -279,6 +279,21 @@ def _assignment_aliases(nodes: list[ast.AST]) -> _AliasEdges | None:
             isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None
         ):
             pairs = [(node.target, node.value)]
+        elif isinstance(node, ast.arguments):
+            positional = node.posonlyargs + node.args
+            pairs = [
+                (arg.arg, value)
+                for arg, value in zip(
+                    positional[len(positional) - len(node.defaults) :],
+                    node.defaults,
+                    strict=True,
+                )
+            ]
+            pairs.extend(
+                (arg.arg, value)
+                for arg, value in zip(node.kwonlyargs, node.kw_defaults, strict=True)
+                if value is not None
+            )
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
             if isinstance(node.iter, sequences) and not any(
                 isinstance(item, ast.Starred) for item in node.iter.elts
@@ -520,7 +535,11 @@ def _record_argument_escapes(
 
 
 def _references(
-    text: str, targets: set[str], *, ambiguous_members: Set[str] = frozenset()
+    text: str,
+    targets: set[str],
+    *,
+    ambiguous_members: Set[str] = frozenset(),
+    interface_targets: Set[str] = frozenset(),
 ) -> dict[tuple[str, str], set[int]]:
     """Recognize only simple absolute imports and calls on unambiguous imports."""
     with warnings.catch_warnings():
@@ -529,7 +548,8 @@ def _references(
     nodes = list(islice(ast.walk(tree), MAX_LEAD_AST_NODES + 1))
     if len(nodes) > MAX_LEAD_AST_NODES:
         return {}
-    imports: dict[str, dict[tuple[str, str], tuple[int, int]]] = defaultdict(dict)
+    # Bindings are keyed by their full local spelling and carry the import kind.
+    imports: dict[str, dict[tuple[str, bool], tuple[int, int]]] = defaultdict(dict)
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
     supported_imports: set[int] = set()
     shadowed: set[str] = set()
@@ -542,8 +562,8 @@ def _references(
             supported_imports.add(id(statement))
             for alias in statement.names:
                 local = alias.asname or alias.name
-                imports[local.partition(".")[0]].setdefault((local, alias.name), end)
-                if alias.name in targets:
+                imports[local].setdefault((alias.name, True), end)
+                if alias.name in targets and alias.name not in interface_targets:
                     lines["import", alias.name].add(statement.lineno)
         elif (
             isinstance(statement, ast.ImportFrom)
@@ -551,14 +571,17 @@ def _references(
             and statement.module
         ):
             supported_imports.add(id(statement))
-            if statement.module in targets:
+            if (
+                statement.module in targets
+                and statement.module not in interface_targets
+            ):
                 lines["import", statement.module].add(statement.lineno)
             for alias in statement.names:
                 if alias.name == "*":
                     continue
                 target = f"{statement.module}.{alias.name}"
                 local = alias.asname or alias.name
-                imports[local].setdefault((local, target), end)
+                imports[local].setdefault((target, False), end)
                 if target in ambiguous_members:
                     shadowed.add(local)
                 elif target in targets:
@@ -566,14 +589,13 @@ def _references(
 
     # Unaliased dotted imports bind their first component. Resolve ambiguity
     # at that root before comparing the call's more specific spelling.
-    import_roots = {
-        name: {target if local == name else name for local, target in bindings}
-        for name, bindings in imports.items()
-    }
+    import_roots: dict[str, set[str]] = defaultdict(set)
     builtin_helpers = {name: {name} for name in ("setattr", "delattr", "vars")}
     builtin_modules = set()
-    for bindings in imports.values():
-        for local, target in bindings:
+    for local, bindings in imports.items():
+        root = local.partition(".")[0]
+        for target, _ in bindings:
+            import_roots[root].add(target if local == root else root)
             if target == "builtins":
                 builtin_modules.add(local)
             else:
@@ -669,13 +691,23 @@ def _references(
             # Earlier module statements establish which bindings can be used.
             # A deferred body before an import has no proven invocation order.
             position = (node.lineno, node.col_offset)
-            matches = {
-                target + qualified[len(local) :]
-                for (local, target), end in imports.get(name, {}).items()
-                if end <= position
-                and (qualified == local or qualified.startswith(local + "."))
-            }
-            if len(matches) == 1 and (target := next(iter(matches))) in targets:
+            matches = set()
+            local = qualified
+            while local:
+                suffix = qualified[len(local) :]
+                for (target, module_import), end in imports.get(local, {}).items():
+                    if end <= position:
+                        # A direct module binding cannot prove a call to a
+                        # package interface with the same dotted spelling.
+                        module_collision = (
+                            module_import and not suffix and target in interface_targets
+                        )
+                        matches.add((target + suffix, module_collision))
+                local = local.rpartition(".")[0]
+            if len(matches) == 1:
+                target, module_collision = matches.pop()
+                if module_collision or target not in targets:
+                    continue
                 prefix = target
                 while prefix and prefix not in mutated_attributes:
                     prefix = prefix.rpartition(".")[0]
@@ -686,7 +718,7 @@ def _references(
 
 def _unique_module_targets(
     targets: dict[str, set[Key]], pins: list[Record], roots: dict[str, Path]
-) -> tuple[set[str], set[str]]:
+) -> tuple[dict[str, str], set[str]]:
     """Resolve pinned module owners and member imports that may bind package exports."""
     origins = {
         target: next(iter(keys)) for target, keys in targets.items() if len(keys) == 1
@@ -705,7 +737,7 @@ def _unique_module_targets(
                 probes[f"{root}{path}.py"] = prefix
                 probes[f"{root}{path}/__init__.py"] = prefix
             if len(probes) > limit:
-                return set(), set()
+                return {}, set()
     owners: dict[str, set[Key]] = defaultdict(set)
     # Changed modules can also belong to the independently pinned base.
     for key, name in modules.items():
@@ -732,10 +764,10 @@ def _unique_module_targets(
                     _, raw_path = row.split(b"\t", 1)
                     path = raw_path.decode()
                     if path not in batch:
-                        return set(), set()
+                        return {}, set()
                     owners[probes[path]].add((repo, path))
     except (KeyError, OSError, ValueError):
-        return set(), set()
+        return {}, set()
 
     resolved = {
         key
@@ -758,9 +790,10 @@ def _unique_module_targets(
         for member in (*prefixes[modules[key]], modules[key])
         if owners.get(member.rpartition(".")[0])
     }
-    return {
-        target for target, owner in origins.items() if owner in resolved
-    }, ambiguous_members
+    target_modules = {
+        target: modules[owner] for target, owner in origins.items() if owner in resolved
+    }
+    return target_modules, ambiguous_members
 
 
 def _verified_leads(
@@ -789,6 +822,9 @@ def _verified_leads(
         pins,
         roots,
     )
+    interface_targets = {
+        target for target, module in resolved.items() if target != module
+    }
     for fact in python_facts:
         if fact["target"] in resolved:
             candidates[fact["repo"]][fact["blob"]].append(fact)
@@ -813,6 +849,7 @@ def _verified_leads(
                     blob.decode(),
                     {fact["target"] for fact in facts},
                     ambiguous_members=ambiguous_members,
+                    interface_targets=interface_targets,
                 )
             except (ValueError, SyntaxError, RecursionError, MemoryError):
                 continue
