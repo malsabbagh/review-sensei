@@ -1,4 +1,4 @@
-"""Native checkpoint holds and read-only replay using original offline data."""
+"""Native checkpoint holds and read-only inspection using original offline data."""
 
 import hashlib
 import json
@@ -26,7 +26,7 @@ from tests.support.synthetic_knowledge import commit, encode, fact, init, projec
 
 pytestmark = pytest.mark.skipif(
     os.name != "posix",
-    reason="native dispatch checkpoint replay requires a POSIX journal",
+    reason="native dispatch checkpoints require a POSIX journal",
 )
 
 
@@ -85,7 +85,7 @@ def _inspect_args(tmp_path, adapted, inputs):
     ]
 
 
-def test_checkpoint_dispatch_and_read_only_terminal_replay(
+def test_checkpoint_dispatch_and_read_only_terminal_inspection(
     tmp_path, capsys, checkpoint
 ):
     api, provider, request, plan, adapted, inputs, evidence = checkpoint
@@ -96,20 +96,74 @@ def test_checkpoint_dispatch_and_read_only_terminal_replay(
     _send(provider, request, plan, adapted)
     assert len(api.requests) == 1
     launch_bytes = adapted.journal.path.read_bytes()
-    replay = _inspect_args(tmp_path, adapted, inputs)
+    args = _inspect_args(tmp_path, adapted, inputs)
     for _ in range(2):
-        assert main(replay) == 0
+        assert main(args) == 0
         result = json.loads(capsys.readouterr().out)
         assert result == {
             "schema": "review-sensei.private-dispatch-status/1",
             "state": "response_received",
-            "next_action": "replay",
+            "next_action": "inspect",
             "authority": "inspect_only",
         }
         assert adapted.journal.path.read_bytes() == launch_bytes
     assert len(api.requests) == 1
     assert b"app/worker.py" not in launch_bytes
     assert b"only-the-original-commit" not in launch_bytes
+
+
+def test_inspector_checks_reconciled_usage_and_changed_checkpoint(
+    tmp_path, capsys, checkpoint
+):
+    api, provider, request, plan, adapted, inputs, evidence = checkpoint
+    journal, grant = adapted.journal, adapted.grant
+    journal.bind_checkpoint(grant, evidence)
+    api.lose = True
+    with pytest.raises(ProviderError):
+        _send(provider, request, plan, adapted)
+    assert journal.observe(grant) == ("pending", None)
+
+    receipt = DispatchUsage(
+        grant.task,
+        grant.stage,
+        grant.request,
+        grant.attempt,
+        "ollama",
+        "response_received",
+    )
+    journal.reconcile(
+        grant, receipt, output_bytes=51, verify_native_receipt=lambda *_: True
+    )
+    assert journal.observe(grant) == ("response_received", receipt.to_json())
+    witness = journal.path.with_name(f"{journal.path.name}.continuity")
+    saved = {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in (journal.path, witness)
+    }
+
+    other_selection = b'{"selection":"changed-after-dispatch"}'
+    changed = {
+        **inputs,
+        "selection": other_selection,
+        "selection_digest": hashlib.sha256(other_selection).hexdigest(),
+    }
+    assert prepare_native_evidence_binding(**changed).digest != evidence.digest
+    for current, exit_code, state, action in (
+        (inputs, 0, "response_received", "inspect"),
+        (changed, 2, "unverified", "hold"),
+    ):
+        assert main(_inspect_args(tmp_path, adapted, current)) == exit_code
+        output = capsys.readouterr()
+        assert output.err == ""
+        assert json.loads(output.out) == {
+            "schema": "review-sensei.private-dispatch-status/1",
+            "state": state,
+            "next_action": action,
+            "authority": "inspect_only",
+        }
+        for path, original in saved.items():
+            assert (path.read_bytes(), path.stat().st_mtime_ns) == original
+        assert len(api.requests) == 1
 
 
 def test_changed_tree_scope_policy_or_selection_holds(tmp_path, capsys, checkpoint):
@@ -229,7 +283,7 @@ def test_derived_inputs_can_be_restored_but_native_journal_cannot_be_substituted
     assert json.loads(capsys.readouterr().out)["state"] == "unverified"
     snapshot.write_bytes(inputs["snapshot"])
     assert main(args) == 0
-    assert json.loads(capsys.readouterr().out)["next_action"] == "replay"
+    assert json.loads(capsys.readouterr().out)["next_action"] == "inspect"
 
     with closing(sqlite3.connect(adapted.journal.path)) as db, db:
         db.execute("UPDATE attempts SET receipt = '{}' ")
@@ -256,7 +310,7 @@ def test_derived_inputs_can_be_restored_but_native_journal_cannot_be_substituted
         "checkpoint-changed",
     ],
 )
-def test_terminal_debits_are_bound_before_replay_and_new_admission(
+def test_terminal_debits_are_bound_before_inspection_and_new_admission(
     tmp_path, capsys, checkpoint, damage
 ):
     api, provider, request, plan, adapted, inputs, evidence = checkpoint
@@ -264,7 +318,7 @@ def test_terminal_debits_are_bound_before_replay_and_new_admission(
     _send(provider, request, plan, adapted)
     args = _inspect_args(tmp_path, adapted, inputs)
     assert main(args) == 0
-    assert json.loads(capsys.readouterr().out)["next_action"] == "replay"
+    assert json.loads(capsys.readouterr().out)["next_action"] == "inspect"
 
     journal = adapted.journal
     followups = []

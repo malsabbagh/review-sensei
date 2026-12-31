@@ -143,11 +143,13 @@ review-sensei workspace inspect-transport --journal "$journal" \
 ```
 
 The command checks the supplied evidence again and returns a redacted status.
-An unchanged terminal attempt reports `replay` with inspect-only authority.
-Pending, missing and damaged records hold. A known launch refusal stays
-visible separately. Snapshot scope, tree, policy and selection changes require
-new native admission for a new operation. Restore the original immutable
-inputs to inspect a retained attempt after discarding a derived cache.
+An unchanged settled response reports `response_received` with
+`next_action: inspect` and inspect-only authority. The journal attests to
+dispatch accounting. Replay requires separately verified review content.
+Pending attempts and missing or damaged journals hold. A known launch
+refusal stays visible separately. Snapshot scope, tree, policy and selection
+changes require new native admission for a new operation. Restore the original
+immutable inputs to inspect a retained attempt after discarding a derived cache.
 
 A copied or re-created journal has a different local identity. Preserve the
 original authoritative file while attempts remain outstanding. After native
