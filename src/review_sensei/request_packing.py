@@ -807,7 +807,18 @@ def _dispatch(
         _attempt.reset(token)
 
 
-def _complete_primary_sanitized(
+@dataclass(frozen=True)
+class _PrimaryCompletion:
+    response: ProviderResponse
+    refusal: SanitizationUnavailableError | None = None
+
+    def release(self) -> ProviderResponse:
+        if self.refusal is not None:
+            raise self.refusal
+        return self.response
+
+
+def _dispatch_primary_completion(
     provider: ReviewProvider,
     request: ProviderRequest,
     plan: PlannedRequest,
@@ -816,12 +827,12 @@ def _complete_primary_sanitized(
     dispatch_fence: DispatchGrantFence | None = None,
     bound_complete: Callable[[ProviderRequest], ProviderResponse] | None = None,
     plan_reserved: bool = False,
-) -> ProviderResponse:
+) -> _PrimaryCompletion:
     if plan.input_bytes > route_input_ceiling(provider, plan.window):
         raise RequestHeld("prompt_budget")
     complete = provider.complete if bound_complete is None else bound_complete
 
-    def send(remaining: float) -> ProviderResponse:
+    def send(remaining: float) -> _PrimaryCompletion:
         bounded = replace(
             request,
             timeout_seconds=min(remaining, request.timeout_seconds or remaining),
@@ -835,9 +846,16 @@ def _complete_primary_sanitized(
             if dispatch_fence is None:
                 mark_opaque_dispatch(preflight_refused=True)
             raise
-        _screen_primary_response(response)
+        try:
+            _screen_primary_response(response)
+        except SanitizationUnavailableError as exc:
+            if dispatch_fence is None:
+                raise
+            # The adapter returned a complete result. Finish admission checks
+            # and allow bounded accounting before releasing the refusal.
+            return _PrimaryCompletion(response, exc)
         report_primary_response(response)
-        return response
+        return _PrimaryCompletion(response)
 
     return _dispatch(
         plan,
@@ -847,6 +865,17 @@ def _complete_primary_sanitized(
         dispatch_fence=dispatch_fence,
         plan_reserved=plan_reserved,
     )
+
+
+def _complete_primary_sanitized(
+    provider: ReviewProvider,
+    request: ProviderRequest,
+    plan: PlannedRequest,
+    remaining_seconds: Callable[[], float],
+) -> ProviderResponse:
+    return _dispatch_primary_completion(
+        provider, request, plan, remaining_seconds
+    ).release()
 
 
 def complete_primary(
@@ -1316,7 +1345,7 @@ def dispatch_primary(
             with observe_usage_route(usage_route):
                 if adapted is not None:
                     adapted.require_current(tracker.remaining_seconds)
-                response = _complete_primary_sanitized(
+                completion = _dispatch_primary_completion(
                     provider,
                     sanitized,
                     plan,
@@ -1325,6 +1354,16 @@ def dispatch_primary(
                     bound_complete=complete if adapted is not None else None,
                     plan_reserved=adapted is not None,
                 )
+                if completion.refusal is not None:
+                    if (
+                        adapted is None
+                        or usage_route is None
+                        or usage_route.observation().state != "response_received"
+                    ):
+                        raise completion.refusal
+                    # Preserve the withheld result's bounded counters without
+                    # adding any response attribution to the usage record.
+                    report_provider_usage(tokens=completion.response.token_usage)
         except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
             rejected_http = plan.wire is not None and isinstance(
                 exc, ProviderHTTPRejected
@@ -1355,7 +1394,7 @@ def dispatch_primary(
                 with tracker.dispatch_lock:
                     tracker.response_bytes_reserved -= sanitized.max_response_bytes
             raise
-        text = getattr(response, "text", None)
+        text = getattr(completion.response, "text", None)
         if adapted is not None and usage_route is not None:
             actual_bytes = (
                 utf8_size(text, label="provider response")
@@ -1373,7 +1412,7 @@ def dispatch_primary(
                     # do not turn a returned malformed string into a zero charge.
                     tracker.response_bytes += len(text.encode("utf-8", "surrogatepass"))
                     raise
-        return response
+        return completion.release()
 
     return DEFAULT_REQUEST_GATEWAY.execute(
         channel_limits=channel_limits,
