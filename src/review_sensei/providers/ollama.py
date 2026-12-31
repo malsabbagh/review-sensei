@@ -6,7 +6,7 @@ import os
 import ssl
 import unicodedata
 from collections.abc import Callable
-from http.client import HTTPException
+from http.client import HTTPException, HTTPResponse
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -338,6 +338,8 @@ class OllamaProvider:
                         request.max_response_bytes,
                         label="Ollama response",
                     )
+                    if isinstance(response, HTTPResponse) and response.length:
+                        raise ProviderError("Ollama HTTP response was truncated")
         except HTTPError as exc:
             mark_provider_response_received()
             transient = exc.code == 429 or 500 <= exc.code < 600
