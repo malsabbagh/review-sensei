@@ -78,6 +78,56 @@ fresh per-invocation `sanitization_scope` (without overriding inner stage
 surfaces) so placeholder mappings stay isolated per invocation while composing
 any outer Daybreak sanitizer.
 
+## Optional final outbound verification
+
+An embedding host can open a fresh, context-managed privacy session around one
+invocation of `review_sensei.cli.main` or the corresponding in-process analysis
+API. There is no shell flag, package discovery or implicit activation.
+
+```python
+from review_sensei.cli import main
+from review_sensei.outbound_privacy import outbound_privacy_scope
+
+# The host supplies all four bindings before admitting this job.
+with outbound_privacy_scope(
+    new_local_session(),
+    require_clean=local_require_clean,
+    policy=approved_immutable_policy,
+    destinations={"http://127.0.0.1:11434/api/generate"},
+    grant_is_current=check_host_grant,
+):
+    exit_code = main(["--diff", "review.patch", "--output", "review.json", "--format", "json"])
+```
+
+The session implements `sanitize(packet, *, native_action="continue")` and
+returns sanitized JSON or raises. The verifier implements
+`require_clean(packet, *, policy=None, native_action="continue")` and returns
+`None` for clean data or raises. The grant callback receives the exact endpoint
+and must return `True` when the authorization is current. The host supplies a
+separate session for each job and clears its pseudonym state on scope exit.
+Disable this integration for new jobs by omitting the scope. Existing jobs
+retain their selected policy until completion or grant revocation.
+
+| Surface | Verification point |
+| --- | --- |
+| Ollama HTTP, OpenAI-compatible, OpenRouter and Gemini text review | Assembled POST and non-authentication headers before the opener. Includes original review passes, PR metadata, diff hunks, summaries, conversations, follow-ups and corrections using these adapters. |
+| Ollama, Ollama Cloud, OpenRouter, OpenAI and Gemini HTTP Decision | Assembled POST after nested state expansion for inspection. Projected bytes count against the Decision allowance. |
+| Local reports and run outcomes | Validated result, rendered review and Actions summary screened before their respective writes. |
+| Hosted fresh and mention analysis | The same checks on model calls, plus separate verification before returning in-memory findings or reply handoffs. |
+| Autofix admission | Verify the final validated proposal request before handing it back to the caller. |
+| Native CLI providers, opaque callbacks, tool and attachment requests | Refuse before a provider process or request. The HTTP contract admits inline text and structured Decision state. |
+| Hosted publication, persisted journals, workspace and transactional CLI paths | Refuse early when selected under the opt-in scope. |
+
+The final HTTP check tests the exact admitted bytes and destination again
+after verification. A changed grant, unsupported field, recognizer error,
+mutated projection or over-budget result stops the affected attempt.
+Authentication remains in the native transport. Responses are screened before
+use and outbound exports are independently refused if a verifier cannot clear
+them. Provider-response cache reads and writes are bypassed in the scope.
+ReviewSensei still validates findings against the original source and owns
+coverage, disposition and approval. The host remains responsible for sinks
+and subprocesses it runs outside the covered entry points.
+
 ## Architecture audit
 
 [Architecture audits](architecture-audit.md) read local Git objects without checking out source. Planning and static checks are offline. Only explicit semantic routing sends sanitized scoped source, paths, module identity and approved context to the selected provider. Reports and optional private caches contain path, rule, dependency and evidence identifiers. Keep them private and delete caches when no longer needed. Never publish source, prompts or raw responses as receipts.

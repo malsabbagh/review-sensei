@@ -52,6 +52,11 @@ from review_sensei.models import (
     ReviewRequest,
     ReviewResult,
 )
+from review_sensei.outbound_privacy import (
+    OutboundPrivacyRefused,
+    privacy_run,
+    require_outbound_clean,
+)
 from review_sensei.outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     ResourceBudget,
@@ -2421,4 +2426,14 @@ def analyze_v6_context(
         assessments=assessments,
         merged_result=merged_result,
     )
+    try:
+        if privacy_run() is not None:
+            require_outbound_clean(
+                {"findings": list(findings), "digests": list(digests)},
+                surface="hosted_review_handoff",
+            )
+    except OutboundPrivacyRefused:
+        raise V6FreshAnalysisError(
+            "sanitization_unavailable", provider_calls=calls_used
+        ) from None
     return findings, digests, calls_used

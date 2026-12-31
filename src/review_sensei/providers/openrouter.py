@@ -36,6 +36,7 @@ from ..models import (
     ProviderRequest,
     ProviderResponse,
 )
+from ..outbound_privacy import require_model_response_clean
 from ..provider_usage import (
     ProviderCharge,
     chat_token_usage,
@@ -49,6 +50,7 @@ from ..request_packing import (
     consume_transport,
     observes_provider_transport,
     primary_adapter,
+    verify_http_outbound,
 )
 from ..stage_limits import (
     GENERATION_POLICY,
@@ -453,6 +455,7 @@ class OpenRouterProvider:
             self.endpoint,
             json.dumps(payload).encode("utf-8"),
             output_tokens,
+            privacy_paths=(("messages", 0, "content"),),
         )
 
     @observes_provider_transport
@@ -477,6 +480,7 @@ class OpenRouterProvider:
             method="POST",
         )
 
+        timeout = verify_http_outbound(http_request, timeout)
         opened = False
         try:
             mark_provider_sent()
@@ -524,6 +528,7 @@ class OpenRouterProvider:
                 ) from exc
             raise ProviderError("OpenRouter request failed") from exc
 
+        require_model_response_clean(body, surface="model_response")
         try:
             body_text = body.decode("utf-8", errors="strict")
             with localcontext() as context:

@@ -24,6 +24,10 @@ from review_sensei.feedback import (
     FeedbackSelection,
     FeedbackSelector,
 )
+from review_sensei.outbound_privacy import (
+    refuse_opaque_outbound,
+    require_outbound_clean,
+)
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.presentation import escape_markdown_text
 from review_sensei.providers.base import ReviewProvider
@@ -967,6 +971,8 @@ def analyze_mention(
     expected_bot_user_id: int | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
     """Prepare authorized live context only when the PR ledger requests a fresh result."""
+    if journal is not None:
+        refuse_opaque_outbound()
     assert operation.conversation is not None and operation.source_digest is not None
     plan, settings = v6_provider_settings(
         configuration,
@@ -1002,13 +1008,15 @@ def analyze_mention(
 
     if operation.targeted_feedback is not None:
         settings = plan.settings_for("reassessment", settings)
-        return _analyze_targeted_mention(
+        targeted_payload, digests = _analyze_targeted_mention(
             operation,
             journal=journal,
             create_provider=lambda: default_registry().create(settings),
             model=settings.model,
             tracker=tracker,
         )
+        require_outbound_clean(targeted_payload, surface="hosted_mention_handoff")
+        return targeted_payload, digests
 
     effective_reassessment_ctx: V6ReassessmentContext | None = None
     if operation.operation in {"issue_reply", "inline_reply"}:
@@ -1144,6 +1152,7 @@ def analyze_mention(
             reassessment_payload["resolved_finding_fingerprints"] = list(
                 outcome.resolved_inline_fingerprints
             )
+        require_outbound_clean(reassessment_payload, surface="hosted_mention_handoff")
         return (reassessment_payload,), (operation.source_digest,)
 
     try:
@@ -1161,18 +1170,18 @@ def analyze_mention(
             provider_calls=tracker.provider_calls,
         ) from exc
     text = escape_markdown_text(reply.body)
-    return (
-        {
-            "schema": "reviewsensei:v6:mention-reply:v1",
-            "kind": operation.operation,
-            "source": operation.source_digest,
-            "source_id": operation.source_id,
-            "root_id": operation.root_id,
-            "body": text,
-            "resolve": bool(reply.resolve),
-            "provider_calls": tracker.provider_calls,
-        },
-    ), (operation.source_digest,)
+    payload = {
+        "schema": "reviewsensei:v6:mention-reply:v1",
+        "kind": operation.operation,
+        "source": operation.source_digest,
+        "source_id": operation.source_id,
+        "root_id": operation.root_id,
+        "body": text,
+        "resolve": bool(reply.resolve),
+        "provider_calls": tracker.provider_calls,
+    }
+    require_outbound_clean(payload, surface="hosted_mention_handoff")
+    return (payload,), (operation.source_digest,)
 
 
 def read_event_payload(path: Path) -> dict[str, Any]:

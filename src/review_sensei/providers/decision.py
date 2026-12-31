@@ -23,6 +23,7 @@ from ..decision_diagnostics import (
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
+from ..outbound_privacy import Path
 from ..provider_usage import (
     ProviderCharge,
     mark_provider_response_received,
@@ -36,6 +37,7 @@ from ..request_packing import (
     consume_transport,
     decision_adapter,
     observes_provider_transport,
+    verify_http_outbound,
 )
 from ..review_decision_contract import (
     ReviewDecisionAnswer,
@@ -64,6 +66,8 @@ class _NoRedirect(HTTPRedirectHandler):
 class _DecisionHTTP:
     name: str
     path: str
+    privacy_paths: tuple[Path, ...]
+    privacy_json_strings: tuple[Path, ...] = ()
 
     def __init__(
         self,
@@ -100,6 +104,8 @@ class _DecisionHTTP:
             self.model,
             self.endpoint,
             self.serialize_request(request).encode("utf-8"),
+            privacy_paths=self.privacy_paths,
+            privacy_json_strings=self.privacy_json_strings,
         )
 
     def _payload(self, request: ReviewDecisionRequest) -> dict:
@@ -140,6 +146,7 @@ class _DecisionHTTP:
             request = Request(
                 encoded.endpoint, data=data, headers=headers, method="POST"
             )
+            timeout = verify_http_outbound(request, timeout)
             try:
                 mark_provider_sent()
                 with opener(request, timeout=timeout) as response:
@@ -227,6 +234,11 @@ class _DecisionHTTP:
 class OllamaDecisionProvider(_DecisionHTTP):
     name = "ollama"
     path = "/generate"
+    privacy_paths = (
+        ("prompt", "untrusted_state"),
+        ("prompt", "questions", "*", "description"),
+    )
+    privacy_json_strings = (("prompt",), ("prompt", "untrusted_state"))
 
     def _payload(self, request: ReviewDecisionRequest) -> dict:
         schema = {
@@ -309,6 +321,7 @@ def _choice_instructions(q: ReviewDecisionQuestion) -> str:
 
 class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
     path = "/systemone"
+    privacy_paths = (("state",), ("questions", "*", "instructions"))
 
     def _routing(self) -> dict:
         return {}
@@ -386,6 +399,10 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
 
     name = "openai"
     path = "/decisions"
+    privacy_paths = (
+        ("input", 0, "content", 0, "data"),
+        ("questions", "*", "instructions"),
+    )
 
     def _payload(self, request: ReviewDecisionRequest) -> dict:
         # Nest the complete structured evidence in user data. A field named

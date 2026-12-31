@@ -11,12 +11,21 @@ from hashlib import sha256
 from threading import Lock
 from time import monotonic
 from typing import TYPE_CHECKING, TypeVar
+from urllib.request import Request
 
 from .errors import (
     ProviderError,
     ProviderHTTPRejected,
     ReviewFormatError,
     ReviewInputError,
+)
+from .outbound_privacy import (
+    Path,
+    model_packet,
+    privacy_run,
+    project_model_body,
+    require_model_response_clean,
+    require_outbound_clean,
 )
 from .provider_usage import (
     admit_provider_usage,
@@ -164,7 +173,7 @@ def probe_primary_wire(
         return encoded
 
     try:
-        pack(
+        plan = pack(
             render,
             source_bytes=utf8_size(request.prompt, label="review prompt"),
             window=route_input_ceiling(provider, min(window, request.max_prompt_bytes)),
@@ -172,7 +181,7 @@ def probe_primary_wire(
         )
     except RequestHeld as exc:
         return False, encoded if exc.diagnostic == "prompt_budget" else None
-    return True, encoded
+    return True, plan.wire
 
 
 class RequestHeld(ReviewInputError):
@@ -194,6 +203,8 @@ class EncodedRequest:
     body: bytes = field(repr=False)
     output_tokens: int | None = None
     decision_execution_boundary: bool = False
+    privacy_paths: tuple[Path, ...] | None = None
+    privacy_json_strings: tuple[Path, ...] = ()
 
     @property
     def digest(self) -> str:
@@ -212,6 +223,13 @@ class _DispatchUse:
 
 
 @dataclass(frozen=True)
+class _PrivacyAdmission:
+    scope_identity: object = field(repr=False)
+    original_sha256: str
+    projected_sha256: str
+
+
+@dataclass(frozen=True)
 class PlannedRequest:
     """In-memory admission proof. Durable callers retain digests, never the body."""
 
@@ -219,6 +237,7 @@ class PlannedRequest:
     source_bytes: int
     window: int
     evidence_ids: tuple[str, ...] = ()
+    _privacy: _PrivacyAdmission | None = field(default=None, compare=False, repr=False)
     _use: _DispatchUse = field(default_factory=_DispatchUse, compare=False, repr=False)
 
     @property
@@ -253,7 +272,34 @@ def pack(
             raise RequestHeld("request_encoding_unavailable")
     elif not isinstance(wire, EncodedRequest) or type(wire.body) is not bytes:
         raise RequestHeld("request_encoding_unavailable")
-    plan = PlannedRequest(wire, source_bytes, window, evidence_ids)
+    if wire is not None and len(wire.body) > window:
+        raise RequestHeld("prompt_budget")
+    privacy = None
+    if (run := privacy_run()) is not None:
+        if (
+            wire is None
+            or wire.privacy_paths is None
+            or wire.decision_execution_boundary
+        ):
+            raise RequestHeld("sanitization_unavailable")
+        try:
+            body = project_model_body(
+                run,
+                provider=wire.provider,
+                model=wire.model,
+                endpoint=wire.endpoint,
+                body=wire.body,
+                editable=wire.privacy_paths,
+                embedded=wire.privacy_json_strings,
+            )
+        except SanitizationUnavailableError:
+            if preserve_provider_error:
+                raise
+            raise RequestHeld("sanitization_unavailable") from None
+        original_sha256 = wire.digest
+        wire = replace(wire, body=body)
+        privacy = _PrivacyAdmission(run.identity, original_sha256, wire.digest)
+    plan = PlannedRequest(wire, source_bytes, window, evidence_ids, _privacy=privacy)
     if plan.input_bytes > window:
         raise RequestHeld("prompt_budget")
     return plan
@@ -337,6 +383,7 @@ class _Attempt:
     plan: PlannedRequest
     remaining_seconds: Callable[[], float]
     consumed: bool = False
+    http_verified: bool = False
     lock: LockType = field(default_factory=Lock)
 
 
@@ -346,35 +393,124 @@ _attempt: ContextVar[_Attempt | None] = ContextVar(
 
 
 def consume_transport(actual: EncodedRequest, timeout: float) -> tuple[bytes, float]:
-    """Check the body at the final adapter boundary and forward the admitted bytes."""
+    """Check the source body and forward only the admitted projection."""
     attempt = _attempt.get()
     if attempt is None:
         raise RequestHeld("request_admission_missing")
     with attempt.lock:
-        if attempt.consumed or actual != attempt.plan.wire:
+        plan = attempt.plan
+        wire = plan.wire
+        if attempt.consumed or wire is None:
+            raise RequestHeld("request_admission_mismatch")
+        privacy = plan._privacy
+        comparison = actual
+        if privacy is not None:
+            if actual.digest != privacy.original_sha256:
+                raise RequestHeld("request_admission_mismatch")
+            comparison = replace(actual, body=wire.body)
+        if comparison != wire:
             raise RequestHeld("request_admission_mismatch")
         remaining = attempt.remaining_seconds()
         if remaining <= 0:
             raise RequestHeld("deadline_exceeded")
         attempt.consumed = True
-        assert attempt.plan.wire is not None
-        return attempt.plan.wire.body, min(timeout, remaining)
+        return wire.body, min(timeout, remaining)
 
 
-def check_decision_body(payload: str) -> None:
-    """Keep decision accounting tied to the exact payload reserved for the attempt."""
+def verify_http_outbound(request: Request, timeout: float) -> float:
+    """Verify the assembled request immediately before the HTTP opener."""
+    run = privacy_run()
+    if run is None:
+        return timeout
+    attempt = _attempt.get()
+    if attempt is None or not attempt.consumed or attempt.http_verified:
+        raise RequestHeld("request_admission_mismatch")
+    plan = attempt.plan
+    wire, proof = plan.wire, plan._privacy
+    if (
+        wire is None
+        or proof is None
+        or proof.scope_identity is not run.identity
+        or wire.digest != proof.projected_sha256
+        or len(wire.body) > plan.window
+        or request.data != wire.body
+        or type(request.data) is not bytes
+        or request.full_url != wire.endpoint
+        or request.get_method() != "POST"
+    ):
+        raise RequestHeld("request_admission_mismatch")
+    expected = Request(wire.endpoint)
+    route = (expected.type, expected.host, expected.selector)
+    if (request.type, request.host, request.selector) != route:
+        raise RequestHeld("request_admission_mismatch")
+    headers = request.header_items()
+    # Authentication remains in the product's native credential path. All
+    # other caller-visible headers must be recognized and screened.
+    auth_header = "x-goog-api-key" if wire.provider == "gemini" else "authorization"
+    metadata = {
+        key.lower(): value for key, value in headers if key.lower() != auth_header
+    }
+    if (
+        request.unredirected_hdrs
+        or metadata.keys() - {"content-type", "referer", "x-openrouter-title"}
+        or metadata.get("content-type") != "application/json"
+    ):
+        raise RequestHeld("sanitization_unavailable")
+    try:
+        packet = model_packet(
+            wire.provider,
+            wire.model,
+            wire.endpoint,
+            wire.body,
+            wire.privacy_json_strings,
+        )
+        packet["headers"] = metadata
+        run.check(packet, endpoint=wire.endpoint)
+    except (SanitizationUnavailableError, ValueError, TypeError, KeyError, IndexError):
+        raise RequestHeld("sanitization_unavailable") from None
+    if (
+        request.data != wire.body
+        or type(request.data) is not bytes
+        or request.full_url != wire.endpoint
+        or request.get_method() != "POST"
+        or request.header_items() != headers
+        or request.unredirected_hdrs
+        or (request.type, request.host, request.selector) != route
+    ):
+        raise RequestHeld("request_admission_mismatch")
+    remaining = attempt.remaining_seconds()
+    if remaining <= 0:
+        raise RequestHeld("deadline_exceeded")
+    with attempt.lock:
+        if attempt.http_verified:
+            raise RequestHeld("request_admission_mismatch")
+        attempt.http_verified = True
+    return min(timeout, remaining)
+
+
+def check_decision_body(payload: str) -> str:
+    """Keep decision accounting tied to the projected bytes for this attempt."""
     attempt = _attempt.get()
     if attempt is None:
-        return
+        return payload
     with attempt.lock:
+        wire = attempt.plan.wire
+        proof = attempt.plan._privacy
+        actual = payload.encode("utf-8")
         if (
             attempt.consumed
-            or attempt.plan.wire is None
-            or payload.encode("utf-8") != attempt.plan.wire.body
+            or wire is None
+            or (
+                actual != wire.body
+                and (
+                    proof is None or sha256(actual).hexdigest() != proof.original_sha256
+                )
+            )
         ):
             raise RequestHeld("request_admission_mismatch")
-        if attempt.plan.wire.decision_execution_boundary:
+        if wire.decision_execution_boundary:
             attempt.consumed = True
+        return wire.body.decode("utf-8")
 
 
 def dispatch(
@@ -385,6 +521,9 @@ def dispatch(
     """Arm one transport admission after the original caller's budget debit."""
     if plan.input_bytes > plan.window:
         raise RequestHeld("prompt_budget")
+    run, proof = privacy_run(), plan._privacy
+    if (proof.scope_identity if proof else None) is not (run.identity if run else None):
+        raise RequestHeld("sanitization_unavailable")
     remaining = remaining_seconds()
     if remaining <= 0:
         raise RequestHeld("deadline_exceeded")
@@ -400,7 +539,7 @@ def dispatch(
     token = _attempt.set(attempt)
     try:
         result = send(remaining)
-        if not attempt.consumed:
+        if not attempt.consumed or (run is not None and not attempt.http_verified):
             raise RequestHeld("request_admission_mismatch")
         return result
     finally:
@@ -427,6 +566,7 @@ def _complete_primary_sanitized(
         except RequestHeld:
             mark_opaque_dispatch(preflight_refused=True)
             raise
+        _screen_primary_response(response)
         report_primary_response(response)
         return response
 
@@ -444,6 +584,22 @@ def complete_primary(
     except SanitizationUnavailableError:
         raise RequestHeld("sanitization_unavailable") from None
     return _complete_primary_sanitized(provider, sanitized, plan, remaining_seconds)
+
+
+def _screen_primary_response(response: ProviderResponse) -> ProviderResponse:
+    if privacy_run() is not None:
+        require_model_response_clean(response.text, surface="review_response")
+        require_outbound_clean(
+            {
+                "provider": response.provider,
+                "model": response.model,
+                "revision": response.revision,
+                "observed_model": response.observed_model,
+                "observed_upstream": response.observed_upstream,
+            },
+            surface="review_response_metadata",
+        )
+    return response
 
 
 def primary_adapter(
@@ -467,7 +623,7 @@ def primary_adapter(
         return dispatch(
             plan,
             lambda: deadline - monotonic(),
-            lambda _: complete(provider, sanitized),
+            lambda _: _screen_primary_response(complete(provider, sanitized)),
         )
 
     return primary_wire_adapter(guarded)
@@ -848,6 +1004,8 @@ def _encode_decision_sanitized(
     encoder = getattr(provider, "encode_request", None)
     if callable(encoder):
         return encoder(request)
+    if privacy_run() is not None:
+        return None
     serialize = getattr(provider, "serialize_request", None)
     if callable(serialize):
         return EncodedRequest(

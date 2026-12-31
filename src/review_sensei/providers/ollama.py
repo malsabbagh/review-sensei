@@ -20,6 +20,7 @@ import certifi
 
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
+from ..outbound_privacy import require_model_response_clean
 from ..provider_usage import (
     mark_provider_response_received,
     mark_provider_sent,
@@ -31,6 +32,7 @@ from ..request_packing import (
     consume_transport,
     observes_provider_transport,
     primary_adapter,
+    verify_http_outbound,
 )
 from ..stage_limits import StageLimits, valid_tokens
 from ..validation import validate_bounded_text
@@ -271,6 +273,7 @@ class OllamaProvider:
             self.endpoint,
             json.dumps(payload).encode("utf-8"),
             output_tokens,
+            privacy_paths=(("prompt",),),
         )
 
     @property
@@ -304,6 +307,7 @@ class OllamaProvider:
             method="POST",
         )
 
+        timeout = verify_http_outbound(http_request, timeout)
         opened = False
         try:
             mark_provider_sent()
@@ -355,6 +359,7 @@ class OllamaProvider:
         except TypeError as exc:
             raise ProviderError("Ollama request failed") from exc
 
+        require_model_response_clean(body, surface="model_response")
         try:
             body_text = body.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:

@@ -53,6 +53,12 @@ from ..models import (
     ReviewTransaction,
     transaction_stage_identity,
 )
+from ..outbound_privacy import (
+    OutboundPrivacyRefused,
+    privacy_run,
+    refuse_opaque_outbound,
+    require_outbound_clean,
+)
 from ..outcomes import (
     REVIEW_EXIT_INCOMPLETE,
     RecoveryArtifact,
@@ -173,6 +179,9 @@ def _project_cli_local_workspace(
 
 def _write_review_result(args: argparse.Namespace, result: ReviewResult) -> None:
     rendered = render_review(result, output_format=args.format)
+    if privacy_run() is not None:
+        require_outbound_clean(result.to_dict(), surface="review_result")
+        require_outbound_clean(rendered, surface="rendered_review")
     if args.output:
         args.output.write_text(rendered, encoding="utf-8")
     else:
@@ -238,6 +247,9 @@ def main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -
             _sigterm_as_keyboard_interrupt(),
         ):
             return _facade()._main(argv, hosted_hooks=hosted_hooks)
+    except OutboundPrivacyRefused as exc:
+        _print_cli_error("review-sensei:", exc)
+        return REVIEW_EXIT_INCOMPLETE
     except KeyboardInterrupt:
         _print_cli_error("review-sensei: cancelled")
         return 130
@@ -246,6 +258,8 @@ def main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -
 def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -> int:
     _configure_standard_streams()
     args_list = list(argv) if argv is not None else sys.argv[1:]
+    if args_list and not args_list[0].startswith("-"):
+        refuse_opaque_outbound()
     if args_list and args_list[0] == "knowledge-snapshot":
         from .knowledge_snapshot import main as snapshot_main
 
@@ -320,6 +334,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
         print("review-sensei: reason=invalid-input", file=sys.stderr)
         return REVIEW_EXIT_INCOMPLETE
     if args.review_evidence is not None or args.evidence_request is not None:
+        refuse_opaque_outbound()
         from .review_evidence import run_evidence
 
         try:
@@ -347,6 +362,22 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             or args.configuration_context_output is not None
             or args.admission_context_output is not None
         )
+        if (
+            transaction_requested
+            or hosted_hooks is not None
+            or any(
+                getattr(args, name, None) is not None
+                for name in (
+                    "recovery_artifact",
+                    "context_selection_output",
+                    "work_recovery_dir",
+                    "work_recovery_key_file",
+                    "recovery_context_dir",
+                    "recovery_context_key_file",
+                )
+            )
+        ):
+            refuse_opaque_outbound()
         if not transaction_requested and (
             args.checkpoint_evidence_output is not None
             or args.checkpoint_diagnostics_output is not None
@@ -468,6 +499,8 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
         workspace_info, workspace_id = _resolve_cli_workspace_root(
             args, work_configuration
         )
+        if workspace_info is not None:
+            refuse_opaque_outbound()
         workspace_root: str | None = (
             workspace_info["root"] if workspace_info is not None else None
         )

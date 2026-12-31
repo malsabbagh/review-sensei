@@ -1,7 +1,7 @@
 # Architecture Decision Records
 
 Project: ReviewSensei
-Last updated: 2026-12-30
+Last updated: 2026-12-31
 
 ADRs capture durable architecture decisions for this repository. Active and foundational ADRs live directly under `docs/adr/NNNN-short-title.md`; superseded and historical single-PR ADRs are archived under `docs/adr/archive/`.
 
@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0178](0178-opt-in-outbound-privacy.md) | Proposed | Verify final outbound data with an optional local privacy adapter | [#940](https://github.com/malsabbagh/review-sensei/issues/940) | HTTP transport and independently screened exports |
 | [0177](0177-offline-knowledge-snapshots.md) | Proposed | Offline knowledge snapshot admission | [#938](https://github.com/malsabbagh/review-sensei/issues/938) | Separate caller grant and pinned source verification |
 | [0176](0176-stable-setup-and-oidc.md) | Proposed | Stable App setup and signed run identity | [#64](https://github.com/malsabbagh/review-sensei/issues/64) | Replaces live tag checks in the Worker |
 | [0175](0175-standalone-native-cli-review.md) | Proposed | Bounded standalone native CLI review transport | [#930](https://github.com/malsabbagh/review-sensei/issues/930) | Preserve review validation, receipts and unsupported hosted boundaries |

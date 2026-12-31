@@ -14,6 +14,7 @@ import certifi
 from ..decision_provider import canonical
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
+from ..outbound_privacy import require_model_response_clean
 from ..provider_usage import (
     mark_provider_response_received,
     mark_provider_sent,
@@ -26,6 +27,7 @@ from ..request_packing import (
     consume_transport,
     observes_provider_transport,
     primary_adapter,
+    verify_http_outbound,
 )
 from ..review_decision_contract import strict_json
 from ..stage_limits import (
@@ -94,6 +96,7 @@ class GeminiAPI:
             headers={"Content-Type": "application/json", "x-goog-api-key": self._key},
             method="POST",
         )
+        timeout = verify_http_outbound(request, timeout)
         opened = False
         try:
             mark_provider_sent()
@@ -229,6 +232,7 @@ class GeminiProvider:
             f"{GEMINI_BASE_URL}/models/{model}:generateContent",
             canonical(payload).encode("utf-8"),
             allowance,
+            privacy_paths=(("contents", 0, "parts", 0, "text"),),
         )
 
     @observes_provider_transport
@@ -247,6 +251,7 @@ class GeminiProvider:
             timeout,
             request.max_response_bytes,
         )
+        require_model_response_clean(raw, surface="model_response")
         try:
             value = strict_json(raw)
             if not isinstance(value, dict):

@@ -35,12 +35,14 @@ import certifi
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
+from ..outbound_privacy import require_model_response_clean
 from ..provider_usage import mark_provider_response_received, mark_provider_sent
 from ..request_packing import (
     EncodedRequest,
     consume_transport,
     observes_provider_transport,
     primary_adapter,
+    verify_http_outbound,
 )
 from ..stage_limits import (
     GENERATION_POLICY,
@@ -606,6 +608,7 @@ class OpenAICompatibleProvider:
             self.endpoint,
             json.dumps(payload).encode("utf-8"),
             output_tokens,
+            privacy_paths=(("messages", 0, "content"),),
         )
 
     @observes_provider_transport
@@ -649,6 +652,7 @@ class OpenAICompatibleProvider:
         timeout: float,
         evidence: ChatEvidence,
     ) -> ProviderResponse:
+        timeout = verify_http_outbound(http_request, timeout)
         opened = False
         verified_head = not self._require_completion_metadata
         try:
@@ -781,6 +785,7 @@ class OpenAICompatibleProvider:
                     "OpenAI-compatible request failed", transient=True
                 ) from None
             raise ProviderError("OpenAI-compatible request failed") from None
+        require_model_response_clean(body, surface="model_response")
         data, text = evidence.decode(body)
         try:
             validate_bounded_text(

@@ -65,6 +65,8 @@ class GeminiDecisionProvider:
             self.model,
             f"{GEMINI_BASE_URL}/decisions",
             self.serialize_request(request).encode("utf-8"),
+            privacy_paths=(("input",), ("questions", "*", "instructions")),
+            privacy_json_strings=(("input",),),
         )
 
     @observes_provider_transport

@@ -22,6 +22,7 @@ from urllib.request import Request, build_opener, urlopen
 
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.outbound_privacy import refuse_opaque_outbound
 from review_sensei.sanitization import sanitization_scope
 
 from . import consumer_approval
@@ -2609,6 +2610,8 @@ class V6PilotRunner:
         observe_quota: Callable[[CredentialQuotaTracker], None] | None = None,
     ) -> V6PilotRunOutcome:
         """Execute one full v6 coordinator + PR-governed recovery lifecycle."""
+
+        refuse_opaque_outbound()
 
         if resume is None:
             return self._run(config, resume=None, observe_quota=observe_quota)
@@ -5450,6 +5453,7 @@ class _OrdinaryRetryRequests:
 def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     """CLI handler for ``review-sensei-github v6-pilot-run``."""
 
+    refuse_opaque_outbound()
     parser = argparse.ArgumentParser(prog="review-sensei-github v6-pilot-run")
     parser.add_argument("--repository", required=True)
     parser.add_argument("--repository-id", type=int, required=True)

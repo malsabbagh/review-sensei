@@ -124,6 +124,11 @@ stage-input projection (`project_stage_input`), and closed
 encoding, cache-key calculation, and provider dispatch. Outer hosts (such as
 Daybreak) may compose additional `LocalTextSanitizer` implementations via
 `sanitization_scope`. See [ADR 0165](adr/0165-local-model-bound-sanitization.md).
+A host may also bind an optional task-local structured privacy adapter. Request
+packing measures its immutable projection, then the HTTP adapter independently
+verifies the final body, destination, non-authentication headers and current
+grant. [ADR 0178](adr/0178-opt-in-outbound-privacy.md)
+
 `review-sensei-github` owns PR verification, trusted policy and inventory,
 final host instructions, single-writer fencing, ledger persistence, restart
 accounting and approval eligibility. [ADR 0147](adr/0147-serialized-review-request-admission.md)
