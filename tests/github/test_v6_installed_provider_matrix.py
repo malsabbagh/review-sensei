@@ -1347,6 +1347,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
 
         for mode in (
             "retained",
+            "summary_exceeds_limit",
             "refused",
             "flush_failure",
             "lost_response",
@@ -1431,6 +1432,15 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     flushed_guards.append(guard)
                     if mode == "flush_failure":
                         raise RuntimeError("fixture ancillary flush failure")
+                    if mode == "summary_exceeds_limit":
+                        (marker,) = journal.overflow
+                        with patch(
+                            "review_sensei_github.v6_recovery_engine.engine_delivery.MAX_MARKER_ENCODED_BYTES",
+                            len(marker.encode("utf-8")),
+                        ):
+                            return original_flush(
+                                engine, request, guard, journal, **kwargs
+                            )
                     return original_flush(engine, request, guard, journal, **kwargs)
 
                 def handle_read(call):
@@ -1583,7 +1593,10 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     _, _, intent_summary = intent_attempts[0].partition("\n\n")
                     self.assertIn("**ReviewSensei usage tracking**", intent_summary)
                     self.assertIn(f"`{HEAD_A[:12]}` (part 1 of 1)", intent_summary)
-                if usage_attempts:
+                if mode == "summary_exceeds_limit":
+                    (part_body,) = usage_attempts
+                    self.assertNotIn("\n", part_body)
+                elif usage_attempts:
                     _, _, part_summary = usage_attempts[0].partition("\n\n")
                     self.assertIn("**ReviewSensei provider usage**", part_summary)
                     self.assertIn(f"`{HEAD_A[:12]}` (part 1 of 1)", part_summary)
@@ -1612,6 +1625,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 self.assertEqual(len(requests), 1)
                 retained = mode in (
                     "retained",
+                    "summary_exceeds_limit",
                     "lost_response",
                     "lost_intent_response",
                     "oversized_append_responses",

@@ -1110,7 +1110,9 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                 continue
             intent_body, part_body = comments
             if len(part_body.encode("utf-8")) > MAX_MARKER_ENCODED_BYTES:
-                continue
+                if len(line.encode("utf-8")) > MAX_MARKER_ENCODED_BYTES:
+                    continue
+                part_body = line
             intent_marker = intent_body.partition("\n")[0]
             try:
                 if intent_marker in journal.standalone:

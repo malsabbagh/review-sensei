@@ -42,8 +42,9 @@ The reader accepts a part beside its canonical source or through an intent
 that commits to the exact bytes of a standalone part's marker. Standalone evidence
 must follow the source and then the intent in the App-authored comment history.
 New standalone comments put a blank line and a one-line visible summary after
-the marker. Updated runners also read older marker-only comments. Runners that
-predate the visible format may report usage gaps when reading new comments.
+the marker. A usage part that fits only without the summary keeps its marker-only
+body. Updated runners also read older marker-only comments. Runners that predate
+the visible format may report usage gaps when reading new comments.
 Standalone reporting comments across all heads are limited to one existing
 REST comment page per PR. Before attaching or appending usage, the writer
 checks that the workflow read quota can cover the comment scan through every
