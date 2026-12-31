@@ -1,6 +1,7 @@
 """Verify bounded snapshot input and exact cited Git entry reads."""
 
 import errno
+import hashlib
 import json
 import os
 
@@ -92,6 +93,33 @@ def test_snapshot_read_enforces_byte_cap(tmp_path, monkeypatch):
     source.write_bytes(b"12345")
     with pytest.raises(ValueError, match="input exceeds byte limit"):
         core_snapshot.read_snapshot_file(source)
+
+
+@pytest.mark.parametrize(
+    ("rule_file", "rule"),
+    [("ignore", "fixture.py\n"), ("attributes", "fixture.py text\n")],
+    ids=["ignore", "attributes"],
+)
+def test_synthetic_snapshot_preserves_fixture_bytes_with_user_git_rules(
+    tmp_path, monkeypatch, rule_file, rule
+):
+    config = tmp_path / "config"
+    git_config = config / "git"
+    git_config.mkdir(parents=True)
+    (git_config / rule_file).write_text(rule, encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+
+    source = "value = 1\r\n"
+    root = init(tmp_path / "app")
+    pin = commit(root, {"anchor.py": "pass\n", "fixture.py": source})
+
+    assert git(root, "ls-tree", "--name-only", pin["tree"]).splitlines() == [
+        "anchor.py",
+        "fixture.py",
+    ]
+    citation = fact(root, "fixture.py", "symbol", "value")
+    original_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    assert citation["evidence_digest"] == original_digest
 
 
 def test_directory_and_nested_citation_do_not_list_ungranted_descendants(

@@ -25,9 +25,22 @@ def _git_bytes(root: Path, *args: str) -> bytes:
         for key, value in os.environ.items()
         if not key.upper().startswith("GIT_")
     }
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_ATTR_NOSYSTEM="1",
+    )
     return subprocess.check_output(
-        ["git", "-C", str(root), *args],
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            f"core.excludesFile={os.devnull}",
+            "-c",
+            f"core.attributesFile={os.devnull}",
+            *args,
+        ],
         stderr=subprocess.DEVNULL,
         env=env,
     )
