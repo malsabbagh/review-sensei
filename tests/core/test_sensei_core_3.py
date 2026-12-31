@@ -8,6 +8,7 @@ import logging
 import os
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.request import Request
 
@@ -215,6 +216,13 @@ def test_final_http_payload_includes_only_filtered_content(route, monkeypatch, c
         assert "review_response" in backend.surfaces
 
     one, two = http.requests
+    if route != "ollama":
+        header, expected = (
+            ("X-goog-api-key", AUTH)
+            if route == "gemini"
+            else ("Authorization", f"Bearer {AUTH}")
+        )
+        assert one.get_header(header) == two.get_header(header) == expected
     first, second = one.data.decode(), two.data.decode()
     _assert_clean(first + second + caplog.text)
     assert "return old + 1" in first
@@ -742,6 +750,15 @@ def test_cli_screens_rendered_export_before_write_and_leaves_diff_untouched(
     diff_bytes = PATCH.encode("utf-8")
     diff.write_bytes(diff_bytes)
     output = tmp_path / "review.json"
+    writes = []
+    write_text = Path.write_text
+
+    def observe_write(path, text, *args, **kwargs):
+        if path == output:
+            writes.append(text)
+        return write_text(path, text, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", observe_write)
 
     args = [
         "--diff",
@@ -763,9 +780,12 @@ def test_cli_screens_rendered_export_before_write_and_leaves_diff_untouched(
         if packet["surface"] == "rendered_review":
             raise RuntimeError(REFERENCE)
 
-    with PrivacyDouble(verify=refuse_rendered).scope(provider.endpoint):
+    refusing_backend = PrivacyDouble(verify=refuse_rendered)
+    with refusing_backend.scope(provider.endpoint):
         assert cli.main(args) != 0
+    assert refusing_backend.surfaces.count("rendered_review") == 1
     assert http.requests
+    assert writes == []
     assert not output.exists()
     assert diff.read_bytes() == diff_bytes
     captured = capsys.readouterr()
@@ -774,7 +794,9 @@ def test_cli_screens_rendered_export_before_write_and_leaves_diff_untouched(
     _assert_clean(captured.err)
     with PrivacyDouble().scope(provider.endpoint):
         assert cli.main(args) == 0
-    _assert_clean(output.read_text(encoding="utf-8"))
+    rendered = output.read_text(encoding="utf-8")
+    assert writes == [rendered]
+    _assert_clean(rendered)
     assert diff.read_bytes() == diff_bytes
 
 
