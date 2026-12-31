@@ -452,6 +452,52 @@ def test_native_route_rejects_unsupported_capabilities_without_a_journal():
 
 
 @pytest.mark.parametrize(
+    ("provider", "transport", "endpoint"),
+    [
+        ("gemini-cli", "native-cli", "native-cli://gemini-cli"),
+        ("codex", "api", "https://fixture.invalid/v1"),
+        ("ollama", "native-cli", "native-cli://ollama"),
+        ("unknown-provider", "api", "https://fixture.invalid/v1"),
+    ],
+)
+def test_native_route_rejects_unsupported_pairs_without_options(
+    provider, transport, endpoint
+):
+    request = TransportRequest(
+        provider, "fixture-model", transport, "fixture-profile", "operator"
+    )
+    policy = NativeTransportPolicy(request, endpoint)
+    checker = Mock()
+    checker.is_compatible.return_value = True
+
+    with pytest.raises(ReviewInputError, match="unsupported native transport options"):
+        policy.resolve(request, adapter=checker)
+
+    checker.is_compatible.assert_not_called()
+
+
+@pytest.mark.parametrize("options", [(), (("max_output_tokens", 128),)])
+def test_native_route_accepts_ollama_fixture(options):
+    request = TransportRequest(
+        "ollama",
+        "fixture-model",
+        "api",
+        "fixture-profile",
+        "operator",
+        options=options,
+        required=("complete-text",),
+    )
+    policy = NativeTransportPolicy(
+        request, "http://127.0.0.1:18121/api/generate", frozenset({"complete-text"})
+    )
+    checker = Mock()
+    checker.is_compatible.return_value = True
+
+    assert policy.resolve(request, adapter=checker) == policy.resolve(request)
+    checker.is_compatible.assert_called_once_with(request)
+
+
+@pytest.mark.parametrize(
     ("selected_value", "requested_value"),
     [
         pytest.param(1, True, id="integer-selection"),
