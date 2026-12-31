@@ -2,7 +2,10 @@
 
 import pytest
 
+from review_sensei.architecture_audit import impact
+from review_sensei.architecture_audit.contract import digest
 from review_sensei.architecture_audit.impact import _references
+from tests.support.synthetic_knowledge import commit, encode, fact, init, projection
 
 
 @pytest.mark.parametrize(
@@ -41,7 +44,13 @@ def test_calls_require_a_preceding_qualified_import(source, target, lines):
 
 
 @pytest.mark.parametrize(
-    "write", ["{attribute} = replacement", "del {attribute}"], ids=["store", "delete"]
+    "write",
+    [
+        pytest.param("{attribute} = replacement", id="store"),
+        pytest.param("del {attribute}", id="delete"),
+        pytest.param("setattr({receiver}, {member!r}, replacement)", id="setattr"),
+        pytest.param("delattr({receiver}, {member!r})", id="delattr"),
+    ],
 )
 @pytest.mark.parametrize(
     ("imports", "attribute", "calls", "affected", "unaffected"),
@@ -131,7 +140,85 @@ def test_calls_require_a_preceding_qualified_import(source, target, lines):
 def test_attribute_mutations_disqualify_affected_calls(
     imports, attribute, calls, affected, unaffected, write
 ):
-    source = f"{imports}\n{write.format(attribute=attribute)}\n{calls}\n"
+    receiver, _, member = attribute.rpartition(".")
+    mutation = write.format(attribute=attribute, receiver=receiver, member=member)
+    source = f"{imports}\n{mutation}\n{calls}\n"
     references = _references(source, {affected, unaffected})
     assert ("call", affected) not in references
     assert references["call", unaffected] == {len(source.splitlines())}
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "setattr(routes, name, replacement)",
+        "delattr(routes, name)",
+        "setattr(routes, *arguments)",
+    ],
+)
+def test_dynamic_attribute_mutation_withholds_only_the_receiver_subtree(mutation):
+    source = (
+        "import client as api\nroutes = api.routes\n"
+        f"{mutation}\napi.routes.run()\napi.routes.status()\napi.status()\n"
+    )
+    targets = {"client.routes.run", "client.routes.status", "client.status", "client"}
+    assert _references(source, targets) == {
+        ("import", "client"): {1},
+        ("call", "client.status"): {6},
+    }
+
+
+def test_imported_builtin_mutators_and_literal_dotted_attribute():
+    source = (
+        "import client as api\nimport builtins as tools\n"
+        "from builtins import delattr as remove\n"
+        "tools.setattr(api, 'run', replacement)\nremove(api.routes, 'status')\n"
+        "setattr(api, 'routes.go', replacement)\n"
+        "api.run()\napi.routes.status()\napi.routes.go()\n"
+    )
+    targets = {"client.run", "client.routes.status", "client.routes.go"}
+    assert _references(source, targets) == {("call", "client.routes.go"): {9}}
+
+
+def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
+    repo = init(tmp_path / "peer")
+    caller = "from client import run\nrun()\n"
+    python, stub, fixture, prose = (
+        "bridge/caller.py",
+        "bridge/caller.pyi",
+        "fixtures/caller.txt",
+        "docs/example.md",
+    )
+    sources = {python: caller, stub: caller, fixture: caller, prose: caller + "\n"}
+    pin = commit(repo, sources)
+    facts = [
+        fact(repo, path, "call", "run", target="client.run", start=2, end=2)
+        for path in sources
+    ]
+    assert facts[0]["blob"] == facts[1]["blob"] == facts[2]["blob"] != facts[3]["blob"]
+    request = {"baseline": {}, "snapshot": [{**pin, "repo_id": "peer"}]}
+    snapshot, grant = projection(
+        [pin],
+        facts,
+        {"peer": sorted(sources)},
+        policy_digest=digest(request["baseline"]),
+    )
+    native = impact.NativeImpact(set(), set(), {"client.run"}, set(), set())
+    read_blobs = impact.read_blobs
+    requested = []
+
+    def observe_blobs(root, oids, **kwargs):
+        requested.extend(oids)
+        return read_blobs(root, oids, **kwargs)
+
+    monkeypatch.setattr(impact, "read_blobs", observe_blobs)
+    result = impact.audit_impact(
+        request, native, encode(snapshot), grant, {"peer": repo}
+    )
+    assert result["status"] == "verified"
+    assert result["supplemental"] == [
+        {"repo": "peer", "path": python},
+        {"repo": "peer", "path": stub},
+    ]
+    assert result["uncorroborated_leads"] == 2
+    assert requested == [facts[0]["blob"]]

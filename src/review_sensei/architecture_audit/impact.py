@@ -9,7 +9,7 @@ import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import islice
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ..core_snapshot import SnapshotAdmission, admit_snapshot
 from ..errors import EvidenceBudgetExhausted, ReviewSenseiError
@@ -185,6 +185,22 @@ def _call_name(node: ast.expr) -> str:
     return ""
 
 
+def _written_attribute(node: ast.Attribute | ast.Call, mutators: set[str]) -> str:
+    if isinstance(node, ast.Attribute):
+        return _call_name(node) if isinstance(node.ctx, (ast.Store, ast.Del)) else ""
+    if len(node.args) < 2 or _call_name(node.func) not in mutators:
+        return ""
+    receiver = _call_name(node.args[0])
+    attribute = node.args[1]
+    if not receiver or not isinstance(attribute, ast.Constant):
+        # A dynamic name can change any attribute of this receiver.
+        return receiver
+    if isinstance(attribute.value, str) and attribute.value.isidentifier():
+        return f"{receiver}.{attribute.value}"
+    # A literal name containing a dot does not traverse nested attributes.
+    return ""
+
+
 def _mutated_import_paths(
     nodes: list[ast.AST],
     import_roots: dict[str, set[str]],
@@ -296,18 +312,24 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
         name: {target if local == name else name for local, target in bindings}
         for name, bindings in imports.items()
     }
+    mutators = {"setattr", "delattr"}
+    for bindings in imports.values():
+        for local, target in bindings:
+            if target == "builtins":
+                mutators.update({f"{local}.setattr", f"{local}.delattr"})
+            elif target in {"builtins.setattr", "builtins.delattr"}:
+                mutators.add(local)
     shadowed = {name for name, roots in import_roots.items() if len(roots) > 1}
     writes: dict[str, set[str]] = defaultdict(set)
     wildcard = False
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             shadowed.add(node.id)
-        elif isinstance(node, ast.Attribute) and isinstance(
-            node.ctx, (ast.Store, ast.Del)
+        elif isinstance(node, (ast.Attribute, ast.Call)) and (
+            path := _written_attribute(node, mutators)
         ):
-            name, dot, suffix = _call_name(node).partition(".")
-            if name:
-                writes[name].add(dot + suffix)
+            name, dot, suffix = path.partition(".")
+            writes[name].add(dot + suffix)
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             shadowed.add(node.name)
         elif isinstance(node, ast.arg):
@@ -372,8 +394,9 @@ def _verified_leads(
             fact["kind"] in {"import", "call", "test", "hint"}
             and fact["target"] in native.targets
         ):
-            candidates[fact["repo"]][fact["blob"]].append(fact)
             unconfirmed += 1
+            if PurePosixPath(fact["path"]).suffix in {".py", ".pyi"}:
+                candidates[fact["repo"]][fact["blob"]].append(fact)
     leads: set[Key] = set()
     remaining = MAX_LEAD_SOURCE_BYTES
     for repo, facts_by_blob in candidates.items():
