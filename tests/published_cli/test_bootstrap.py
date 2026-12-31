@@ -67,6 +67,14 @@ def _find_unstaged_operation_fixture_imports(
     manifest: dict[str, str],
     contracts: dict[str, tuple[tuple[str, str], ...]],
 ) -> list[tuple[str, int, str]]:
+    """Find static ``tests.*`` imports missing from a staged operation manifest.
+
+    Follows top-level statements (outside ``tests/github/*.py`` ``__main__``
+    guards), class-definition-time code for every class, non-``TestCase``
+    helpers, and contract classes with their transitive local and cross-module
+    imported bases and helper classes. Dynamic imports (such as ``importlib``)
+    remain covered by the isolated wheel qualification lane.
+    """
     staged_modules: set[str] = set()
     for rel in manifest:
         if not (rel.startswith("tests/") and rel.endswith(".py")):
@@ -86,6 +94,22 @@ def _find_unstaged_operation_fixture_imports(
     def _module_exists_in_source(module_name: str) -> bool:
         base = source_root.joinpath(*module_name.split("."))
         return base.with_suffix(".py").is_file() or (base / "__init__.py").is_file()
+
+    def _resolve_import_from(current_pkg: str, node: ast.ImportFrom) -> str:
+        if node.level > 0:
+            parts = current_pkg.split(".")
+            up = node.level - 1
+            base_parts = parts[: len(parts) - up] if up else parts
+            return ".".join(
+                [*base_parts, *(node.module.split(".") if node.module else [])]
+            )
+        return node.module or ""
+
+    def _package_for_rel(rel: str) -> str:
+        current_pkg = rel[:-3].replace("/", ".")
+        if current_pkg.endswith(".__init__"):
+            return current_pkg[: -len(".__init__")]
+        return current_pkg.rsplit(".", 1)[0]
 
     def _is_main_guard(node: ast.AST) -> bool:
         if not isinstance(node, ast.If):
@@ -124,82 +148,167 @@ def _find_unstaged_operation_fixture_imports(
                 nodes.append(stmt)
         return nodes
 
-    missing: list[tuple[str, int, str]] = []
-    for rel in sorted(manifest):
-        if not (rel.startswith("tests/") and rel.endswith(".py")):
-            continue
-        tree = ast.parse((source_root / rel).read_bytes(), filename=rel)
-        if rel.startswith("tests/github/"):
-            class_defs = {
-                node.name: node for node in tree.body if isinstance(node, ast.ClassDef)
-            }
-            non_class_roots: list[ast.AST] = []
-            for node in tree.body:
-                if isinstance(node, ast.ClassDef):
-                    continue
-                if _is_main_guard(node):
-                    assert isinstance(node, ast.If)
-                    non_class_roots.extend(node.orelse)
-                    continue
-                non_class_roots.append(node)
-            class_def_time_roots: list[ast.AST] = []
-            for cls_node in class_defs.values():
-                class_def_time_roots.extend(_class_definition_time_nodes(cls_node))
+    py_rels = [
+        rel
+        for rel in sorted(manifest)
+        if rel.startswith("tests/") and rel.endswith(".py")
+    ]
+    trees = {
+        rel: ast.parse((source_root / rel).read_bytes(), filename=rel)
+        for rel in py_rels
+    }
+    github_rels = [rel for rel in py_rels if rel.startswith("tests/github/")]
 
-            testcase_classes: set[str] = set()
-            changed = True
-            while changed:
-                changed = False
-                for cls_name, cls_node in class_defs.items():
-                    if cls_name in testcase_classes:
-                        continue
-                    for base in cls_node.bases:
+    module_class_defs: dict[str, dict[str, ast.ClassDef]] = {}
+    non_class_roots: dict[str, list[ast.AST]] = {}
+    class_def_time_roots: dict[str, list[ast.AST]] = {}
+    for rel in github_rels:
+        tree = trees[rel]
+        class_defs = {
+            node.name: node for node in tree.body if isinstance(node, ast.ClassDef)
+        }
+        module_class_defs[rel] = class_defs
+        top_roots: list[ast.AST] = []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                continue
+            if _is_main_guard(node):
+                assert isinstance(node, ast.If)
+                top_roots.extend(node.orelse)
+                continue
+            top_roots.append(node)
+        non_class_roots[rel] = top_roots
+        def_time: list[ast.AST] = []
+        for cls_node in class_defs.values():
+            def_time.extend(_class_definition_time_nodes(cls_node))
+        class_def_time_roots[rel] = def_time
+
+    imported_symbols: dict[str, dict[str, tuple[str, str]]] = {
+        rel: {} for rel in github_rels
+    }
+    imported_modules: dict[str, dict[str, str]] = {rel: {} for rel in github_rels}
+    for rel in github_rels:
+        current_pkg = _package_for_rel(rel)
+        for root in non_class_roots[rel]:
+            for node in ast.walk(root):
+                if isinstance(node, ast.ImportFrom):
+                    module_name = _resolve_import_from(current_pkg, node)
+                    target_rel = f"{module_name.replace('.', '/')}.py"
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        bound_name = alias.asname or alias.name
                         if (
-                            (isinstance(base, ast.Name) and base.id == "TestCase")
-                            or (
-                                isinstance(base, ast.Attribute)
-                                and base.attr == "TestCase"
-                            )
-                            or (
-                                isinstance(base, ast.Name)
-                                and base.id in testcase_classes
-                            )
+                            target_rel in module_class_defs
+                            and alias.name in module_class_defs[target_rel]
                         ):
-                            testcase_classes.add(cls_name)
-                            changed = True
-                            break
+                            imported_symbols[rel][bound_name] = (
+                                target_rel,
+                                alias.name,
+                            )
+                        child_rel = f"{module_name.replace('.', '/')}/{alias.name}.py"
+                        if child_rel in module_class_defs:
+                            imported_modules[rel][bound_name] = child_rel
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        target_rel = f"{alias.name.replace('.', '/')}.py"
+                        if target_rel in module_class_defs:
+                            bound_name = alias.asname or alias.name.split(".", 1)[0]
+                            if alias.asname:
+                                imported_modules[rel][bound_name] = target_rel
 
-            queue = [
-                *contract_classes.get(rel, ()),
-                *(name for name in class_defs if name not in testcase_classes),
-            ]
-            for node in (*non_class_roots, *class_def_time_roots):
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.Name) and sub.id in class_defs:
-                        queue.append(sub.id)
-            reachable: set[str] = set()
-            while queue:
-                cls_name = queue.pop()
-                if cls_name in reachable or cls_name not in class_defs:
+    def _referenced_classes(rel: str, root: ast.AST) -> list[tuple[str, str]]:
+        refs: list[tuple[str, str]] = []
+        local_defs = module_class_defs[rel]
+        sym_map = imported_symbols[rel]
+        mod_map = imported_modules[rel]
+        for sub in ast.walk(root):
+            if isinstance(sub, ast.Name):
+                if sub.id in local_defs:
+                    refs.append((rel, sub.id))
+                if sub.id in sym_map:
+                    refs.append(sym_map[sub.id])
+            elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
+                target_rel = mod_map.get(sub.value.id)
+                if target_rel and sub.attr in module_class_defs[target_rel]:
+                    refs.append((target_rel, sub.attr))
+        return refs
+
+    testcase_classes: set[tuple[str, str]] = set()
+    changed = True
+    while changed:
+        changed = False
+        for rel in github_rels:
+            for cls_name, cls_node in module_class_defs[rel].items():
+                key = (rel, cls_name)
+                if key in testcase_classes:
                     continue
-                reachable.add(cls_name)
-                for sub in ast.walk(class_defs[cls_name]):
-                    if isinstance(sub, ast.Name) and sub.id in class_defs:
-                        queue.append(sub.id)
+                for base in cls_node.bases:
+                    is_tc = (
+                        (isinstance(base, ast.Name) and base.id == "TestCase")
+                        or (isinstance(base, ast.Attribute) and base.attr == "TestCase")
+                        or (
+                            isinstance(base, ast.Name)
+                            and (
+                                (rel, base.id) in testcase_classes
+                                or imported_symbols[rel].get(base.id)
+                                in testcase_classes
+                            )
+                        )
+                        or (
+                            isinstance(base, ast.Attribute)
+                            and isinstance(base.value, ast.Name)
+                            and (
+                                imported_modules[rel].get(base.value.id),
+                                base.attr,
+                            )
+                            in testcase_classes
+                        )
+                    )
+                    if is_tc:
+                        testcase_classes.add(key)
+                        changed = True
+                        break
+
+    queue: list[tuple[str, str]] = []
+    for rel, names in contract_classes.items():
+        for name in names:
+            queue.append((rel, name))
+    for rel in github_rels:
+        for cls_name in module_class_defs[rel]:
+            key = (rel, cls_name)
+            if key not in testcase_classes:
+                queue.append(key)
+        for root in (*non_class_roots[rel], *class_def_time_roots[rel]):
+            queue.extend(_referenced_classes(rel, root))
+
+    reachable: set[tuple[str, str]] = set()
+    while queue:
+        key = queue.pop()
+        target_rel, cls_name = key
+        if key in reachable or cls_name not in module_class_defs.get(target_rel, {}):
+            continue
+        reachable.add(key)
+        queue.extend(
+            _referenced_classes(target_rel, module_class_defs[target_rel][cls_name])
+        )
+
+    missing: list[tuple[str, int, str]] = []
+    for rel in py_rels:
+        if rel.startswith("tests/github/"):
             roots: list[ast.AST] = [
-                *non_class_roots,
-                *class_def_time_roots,
-                *(class_defs[name] for name in class_defs if name in reachable),
+                *non_class_roots[rel],
+                *class_def_time_roots[rel],
+                *(
+                    module_class_defs[rel][name]
+                    for name in module_class_defs[rel]
+                    if (rel, name) in reachable
+                ),
             ]
         else:
-            roots = [tree]
+            roots = [trees[rel]]
 
-        current_pkg = rel[:-3].replace("/", ".")
-        if current_pkg.endswith(".__init__"):
-            current_pkg = current_pkg[: -len(".__init__")]
-        else:
-            current_pkg = current_pkg.rsplit(".", 1)[0]
-
+        current_pkg = _package_for_rel(rel)
         for root in roots:
             for node in ast.walk(root):
                 if isinstance(node, ast.Import):
@@ -208,18 +317,7 @@ def _find_unstaged_operation_fixture_imports(
                             if alias.name not in staged_modules:
                                 missing.append((rel, node.lineno, alias.name))
                 elif isinstance(node, ast.ImportFrom):
-                    if node.level > 0:
-                        parts = current_pkg.split(".")
-                        up = node.level - 1
-                        base_parts = parts[: len(parts) - up] if up else parts
-                        module_name = ".".join(
-                            [
-                                *base_parts,
-                                *(node.module.split(".") if node.module else []),
-                            ]
-                        )
-                    else:
-                        module_name = node.module or ""
+                    module_name = _resolve_import_from(current_pkg, node)
                     if not (module_name == "tests" or module_name.startswith("tests.")):
                         continue
                     if module_name not in staged_modules:
@@ -875,6 +973,54 @@ class BootstrapContracts(unittest.TestCase):
                 ("tests/github/test_selected.py", "tests.github.unstaged_helper"),
                 ("tests/github/test_selected.py", "tests.github.class_body_unstaged"),
             },
+        )
+
+    def test_operation_fixture_import_check_follows_cross_module_base_class(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            github_dir = root / "tests/github"
+            github_dir.mkdir(parents=True)
+            (root / "tests/__init__.py").write_text("", encoding="utf-8")
+            (github_dir / "__init__.py").write_text("", encoding="utf-8")
+            (github_dir / "base_unstaged.py").write_text(
+                "needed = 1\n", encoding="utf-8"
+            )
+            (github_dir / "unused_base_unstaged.py").write_text(
+                "unused = 2\n", encoding="utf-8"
+            )
+            (github_dir / "test_base.py").write_text(
+                "import unittest\n\n"
+                "class _CrossModuleBase(unittest.TestCase):\n"
+                "    def setUp(self):\n"
+                "        from tests.github.base_unstaged import needed\n"
+                "        self.needed = needed\n\n"
+                "class UnselectedBaseModuleTests(unittest.TestCase):\n"
+                "    def test_unused(self):\n"
+                "        from tests.github.unused_base_unstaged import unused\n"
+                "        return unused\n",
+                encoding="utf-8",
+            )
+            (github_dir / "test_selected.py").write_text(
+                "from tests.github.test_base import _CrossModuleBase\n\n"
+                "class SelectedChildTests(_CrossModuleBase):\n"
+                "    def test_child(self):\n"
+                "        return self.needed\n",
+                encoding="utf-8",
+            )
+            manifest = {
+                "tests/__init__.py": "",
+                "tests/github/__init__.py": "",
+                "tests/github/test_base.py": "",
+                "tests/github/test_selected.py": "",
+            }
+            missing = _find_unstaged_operation_fixture_imports(
+                root,
+                manifest,
+                {"operation_state": (("test_selected", "SelectedChildTests"),)},
+            )
+        self.assertEqual(
+            {(rel, mod) for rel, _line, mod in missing},
+            {("tests/github/test_base.py", "tests.github.base_unstaged")},
         )
 
     def test_operation_stage_binds_executed_files_and_rejects_mutation(self):
