@@ -185,6 +185,71 @@ def _call_name(node: ast.expr) -> str:
     return ""
 
 
+def _mutated_import_paths(
+    nodes: list[ast.AST],
+    import_roots: dict[str, set[str]],
+    writes: dict[str, set[str]],
+    targets: set[str],
+) -> set[str] | None:
+    if not writes:
+        return set()
+
+    aliases: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            destinations, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            destinations, value = [node.target], node.value
+        else:
+            continue
+        name, dot, suffix = _call_name(value).partition(".")
+        if name:
+            aliases[name].update(
+                (dest.id, dot + suffix)
+                for dest in destinations
+                if isinstance(dest, ast.Name)
+            )
+
+    # Only paths that can affect a cited call need expansion. Treat assignments
+    # as possible aliases wherever they occur, without trying to prove order.
+    prefixes: set[str] = set()
+    for target in targets:
+        prefix = target
+        while prefix and prefix not in prefixes:
+            if len(prefixes) >= MAX_LEAD_AST_NODES:
+                return None
+            prefixes.add(prefix)
+            prefix = prefix.rpartition(".")[0]
+
+    seen = {
+        (name, path)
+        for name, paths in import_roots.items()
+        for path in paths
+        if path in prefixes
+    }
+    pending = list(seen)
+    mutated: set[str] = set()
+    remaining = MAX_LEAD_AST_NODES
+    while pending:
+        name, path = pending.pop()
+        attributes = writes.get(name, set())
+        assignments = aliases.get(name, set())
+        remaining -= len(attributes) + len(assignments)
+        if remaining < 0:
+            return None
+        mutated.update(
+            qualified
+            for suffix in attributes
+            if (qualified := path + suffix) in prefixes
+        )
+        for alias, suffix in assignments:
+            binding = alias, path + suffix
+            if binding[1] in prefixes and binding not in seen:
+                seen.add(binding)
+                pending.append(binding)
+    return mutated
+
+
 def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]:
     """Recognize only simple absolute imports and calls on unambiguous imports."""
     with warnings.catch_warnings():
@@ -232,7 +297,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
         for name, bindings in imports.items()
     }
     shadowed = {name for name, roots in import_roots.items() if len(roots) > 1}
-    mutated_attributes: set[str] = set()
+    writes: dict[str, set[str]] = defaultdict(set)
     wildcard = False
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
@@ -240,12 +305,9 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
         elif isinstance(node, ast.Attribute) and isinstance(
             node.ctx, (ast.Store, ast.Del)
         ):
-            name, _, suffix = _call_name(node).partition(".")
-            # A mutation through one import spelling also affects other aliases.
-            # The scan has no execution ordering for attribute mutations.
-            mutated_attributes.update(
-                f"{root}.{suffix}" for root in import_roots.get(name, ())
-            )
+            name, dot, suffix = _call_name(node).partition(".")
+            if name:
+                writes[name].add(dot + suffix)
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             shadowed.add(node.name)
         elif isinstance(node, ast.arg):
@@ -270,6 +332,9 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
             )
 
     if wildcard:
+        return dict(lines)
+    mutated_attributes = _mutated_import_paths(nodes, import_roots, writes, targets)
+    if mutated_attributes is None:
         return dict(lines)
     for node in nodes:
         if isinstance(node, ast.Call):
