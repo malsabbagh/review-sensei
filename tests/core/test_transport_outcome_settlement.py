@@ -230,12 +230,12 @@ def test_definitive_http_rejection_settles_and_allows_another_claim(
 
 
 @pytest.mark.parametrize(
-    ("input_shortfall", "output_shortfall"),
-    [(1, 0), (0, 1), (0, 0)],
-    ids=("input-one-byte-short", "output-one-byte-short", "exact-fit"),
+    ("max_calls", "input_shortfall"),
+    [(2, 1), (1, 0), (2, 0)],
+    ids=("input-one-byte-short", "call-limit", "exact-fit"),
 )
-def test_reopened_http_rejection_enforces_input_and_output_debits(
-    tmp_path, rejecting_provider, input_shortfall, output_shortfall
+def test_reopened_http_rejection_releases_only_the_output_reservation(
+    tmp_path, rejecting_provider, max_calls, input_shortfall
 ):
     provider, requests = rejecting_provider
     response_limit = 1024
@@ -246,9 +246,9 @@ def test_reopened_http_rejection_enforces_input_and_output_debits(
     journal = DispatchJournal.create(
         private / "dispatch.sqlite",
         task=TASK,
-        max_calls=2,
+        max_calls=max_calls,
         max_input_bytes=2 * input_bytes - input_shortfall,
-        max_output_bytes=2 * response_limit - output_shortfall,
+        max_output_bytes=response_limit,
     )
     request, plan, adapted = _prepare(provider, journal)
     assert (plan.input_bytes, request.max_response_bytes) == (
@@ -265,9 +265,9 @@ def test_reopened_http_rejection_enforces_input_and_output_debits(
         input_bytes,
         response_limit,
     )
-    # The error body was unread, so the durable output debit is the full
-    # reservation. The fresh tracker in _send has no previous byte charges.
-    if input_shortfall or output_shortfall:
+    # A fresh tracker isolates the reopened journal's accounting. Only a zero
+    # output debit leaves room to reserve the full response limit again.
+    if input_shortfall or max_calls == 1:
         with pytest.raises(ReviewInputError, match="^transport_budget_exhausted$"):
             _send(provider, next_request, next_plan, next_dispatch)
         assert reopened.observe(next_dispatch.grant) == ("unclaimed", None)
