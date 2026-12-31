@@ -793,6 +793,14 @@ class AdaptedDispatch:
     grant_is_current: Callable[[DispatchGrant], bool]
     adapter: RouteCompatibility | None = None
 
+    def require_current(self) -> None:
+        try:
+            current = self.grant_is_current(self.grant)
+        except Exception:
+            # Native admission treats an unavailable host grant as a refusal.
+            current = False
+        _require(current is True, "transport_grant_changed")
+
     def claim(
         self,
         wire: EncodedRequest,
@@ -813,10 +821,10 @@ class AdaptedDispatch:
             )
             == (route_digest, packet_digest, response_bytes, stage)
             and (self.request.provider, self.request.model, self.policy.endpoint)
-            == (wire.provider, wire.model, wire.endpoint)
-            and self.grant_is_current(self.grant) is True,
+            == (wire.provider, wire.model, wire.endpoint),
             "transport_grant_changed",
         )
+        self.require_current()
         effective = _wire_options(provider, wire, self.request.transport)
         approved: dict[str, str | int | bool] = {
             "json_mode": True,

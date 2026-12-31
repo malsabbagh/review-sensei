@@ -242,6 +242,7 @@ class _Route:
     stage: str
     retry: RetryKind
     observes_transport: bool
+    before_send: Callable[[], None] | None
     attempt: _Attempt | None = None
 
     def admit(self) -> None:
@@ -286,6 +287,7 @@ def new_usage_route(
     retry: RetryKind = "initial",
     decision: bool = False,
     local_capture: UsageCapture | None = None,
+    before_send: Callable[[], None] | None = None,
 ) -> _Route | None:
     capture = _capture.get() or local_capture
     if capture is None:
@@ -302,6 +304,7 @@ def new_usage_route(
         stage or capture.default_stage,
         retry,
         getattr(method, "observes_provider_transport", False) is True,
+        before_send,
     )
 
 
@@ -342,7 +345,15 @@ def mark_provider_response_received() -> None:
             route.attempt.state = "response_received"
 
 
-def mark_provider_sent() -> None:
+def require_provider_send_authorized() -> None:
+    route = _route.get()
+    if route is not None and route.before_send is not None:
+        route.before_send()
+
+
+def mark_provider_sent(*, preauthorized: bool = False) -> None:
+    if not preauthorized:
+        require_provider_send_authorized()
     route = _route.get()
     if route is not None and route.attempt is not None:
         with route.capture._lock:

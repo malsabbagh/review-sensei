@@ -30,6 +30,7 @@ from ..provider_usage import (
     mark_provider_sent,
     normalize_usage,
     report_provider_usage,
+    require_provider_send_authorized,
 )
 from ..request_packing import (
     EncodedRequest,
@@ -509,6 +510,8 @@ def _execute(
     """Drain and cap the process streams concurrently, then stop group before reap."""
     if deadline <= monotonic():
         raise ProviderError("native CLI time allowance was exhausted")
+    if body:
+        require_provider_send_authorized()
     try:
         process = subprocess.Popen(
             args,
@@ -527,7 +530,8 @@ def _execute(
     group_cleaned = False
     try:
         if body:
-            mark_provider_sent()
+            # The model process was authorized immediately before launch.
+            mark_provider_sent(preauthorized=True)
         with selectors.DefaultSelector() as selector:
             os.set_blocking(process.stdout.fileno(), False)
             selector.register(process.stdout, selectors.EVENT_READ)

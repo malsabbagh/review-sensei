@@ -4,6 +4,7 @@ import io
 import json
 import os
 from dataclasses import replace
+from functools import wraps
 from types import SimpleNamespace
 from urllib.error import URLError
 
@@ -22,7 +23,7 @@ from review_sensei.provider_usage import (
     reconcile_dispatch_usage,
     usage_receipt,
 )
-from review_sensei.providers import native_cli
+from review_sensei.providers import native_cli, ollama
 from review_sensei.providers.native_cli import NativeCLIProvider
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.request_packing import (
@@ -330,6 +331,62 @@ def test_refusals_precede_dispatch_and_debit(tmp_path):
 
 
 @requires_posix_journal
+@pytest.mark.parametrize("revoke_at", ["claim", "http_send"])
+def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revoke_at):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    current = True
+    request, plan, adapted = _prepare(provider, journal, current=lambda _: current)
+    adapter_entries = 0
+    complete = provider.complete
+
+    @wraps(complete)
+    def observe_entry(request):
+        nonlocal adapter_entries
+        adapter_entries += 1
+        return complete(request)
+
+    monkeypatch.setattr(provider, "complete", observe_entry)
+    if revoke_at == "claim":
+        claim = journal.claim
+
+        def revoke_after_claim(*args, **kwargs):
+            nonlocal current
+            claim(*args, **kwargs)
+            current = False
+
+        monkeypatch.setattr(journal, "claim", revoke_after_claim)
+    else:
+        verify = ollama.verify_http_outbound
+
+        def revoke_after_http_verification(*args, **kwargs):
+            nonlocal current
+            timeout = verify(*args, **kwargs)
+            current = False
+            return timeout
+
+        monkeypatch.setattr(
+            ollama, "verify_http_outbound", revoke_after_http_verification
+        )
+
+    with pytest.raises(ReviewInputError, match="^transport_grant_changed$"):
+        _send(provider, request, plan, adapted)
+    assert adapter_entries == (0 if revoke_at == "claim" else 1)
+    assert api.requests == []
+    reopened = DispatchJournal(journal.path)
+    state, receipt = reopened.observe(adapted.grant)
+    assert state == "not_sent" and receipt is not None
+    assert json.loads(receipt)["state"] == "not_sent"
+
+    current = True
+    request, plan, duplicate = _prepare(provider, reopened)
+    with pytest.raises(ReviewInputError, match="transport_grant_consumed"):
+        _send(provider, request, plan, duplicate)
+    assert api.requests == []
+
+
+@requires_posix_journal
 def test_lost_response_holds_until_verified_native_receipt(tmp_path):
     api = API()
     api.lose = True
@@ -407,6 +464,36 @@ def test_lost_response_holds_until_verified_native_receipt(tmp_path):
         second_receipt.to_json(),
     )
     assert reopened.observe(adapted.grant) == ("response_received", receipt.to_json())
+
+
+@requires_posix_journal
+def test_native_cli_grant_revoked_during_version_probe(tmp_path, monkeypatch):
+    binding, calls, model, effort = _binding(tmp_path, monkeypatch, "codex")
+    provider = NativeCLIProvider(
+        name="codex",
+        model=model,
+        reasoning_effort=effort,
+        binding=binding,
+        timeout_seconds=25,
+    )
+    journal = _native_journal(tmp_path)
+    current = True
+    request, plan, adapted = _prepare(provider, journal, current=lambda _: current)
+    execute = native_cli._execute
+
+    def revoke_after_version(args, **kwargs):
+        nonlocal current
+        result = execute(args, **kwargs)
+        if args[1:] == ("--version",):
+            current = False
+        return result
+
+    monkeypatch.setattr(native_cli, "_execute", revoke_after_version)
+    with pytest.raises(ReviewInputError, match="^transport_grant_changed$"):
+        _send(provider, request, plan, adapted)
+    assert calls.with_suffix(".probes").read_text().splitlines() == ["probe"]
+    assert not calls.exists()
+    assert DispatchJournal(journal.path).observe(adapted.grant)[0] == "not_sent"
 
 
 @requires_posix_journal
