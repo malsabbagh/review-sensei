@@ -23,7 +23,7 @@ from review_sensei.request_packing import (
     pack_primary,
     primary_intent_digest,
 )
-from review_sensei.transport_intent import DispatchGrantFence, DispatchJournal
+from review_sensei.transport_intent import DispatchGrantFence, DispatchJournal, digest
 from review_sensei.workspace_checkpoint import local_session
 from review_sensei.workspace_checkpoint.local_session import (
     prepare_native_evidence_binding,
@@ -185,6 +185,225 @@ def test_checkpoint_dispatch_and_read_only_terminal_inspection(
     assert len(api.requests) == 1
     assert b"app/worker.py" not in launch_bytes
     assert b"only-the-original-commit" not in launch_bytes
+
+
+@pytest.mark.parametrize("state", ("response_received", "not_sent"))
+def test_pre_settlement_database_restore_holds_original_witness(
+    tmp_path, capsys, checkpoint, state
+):
+    api, provider, request, plan, adapted, inputs, evidence = checkpoint
+    journal, grant = adapted.journal, adapted.grant
+    journal.bind_checkpoint(grant, evidence)
+    if state == "response_received":
+        api.lose = True
+        with pytest.raises(ProviderError):
+            _send(provider, request, plan, adapted)
+    else:
+        journal.claim(grant, input_bytes=plan.input_bytes)
+    assert journal.observe(grant) == ("pending", None)
+    sends = len(api.requests)
+    assert sends == int(state == "response_received")
+    pending_database = journal.path.read_bytes()
+    database_inode = journal.path.stat()
+    witness = journal.path.with_name(f"{journal.path.name}.continuity")
+    pending_witness = witness.read_bytes()
+    witness_inode = witness.stat()
+
+    receipt = DispatchUsage(
+        grant.task,
+        grant.stage,
+        grant.request,
+        grant.attempt,
+        "ollama",
+        state,
+        grant_binding=grant.binding,
+    )
+    output_bytes = 51 if state == "response_received" else 0
+    journal.reconcile(
+        grant, receipt, output_bytes=output_bytes, verify_native_receipt=lambda *_: True
+    )
+    assert journal.observe(grant) == (state, receipt.to_json())
+    settled_files = (journal.path.read_bytes(), witness.read_bytes())
+    assert os.path.samestat(witness_inode, witness.stat())
+
+    journal.reconcile(
+        grant, receipt, output_bytes=output_bytes, verify_native_receipt=lambda *_: True
+    )
+    conflicting = replace(
+        receipt,
+        state="not_sent" if state == "response_received" else "response_received",
+    )
+    with pytest.raises(ReviewInputError, match="^transport_receipt_conflict$"):
+        journal.reconcile(
+            grant, conflicting, output_bytes=0, verify_native_receipt=lambda *_: True
+        )
+    assert (journal.path.read_bytes(), witness.read_bytes()) == settled_files
+
+    journal.path.write_bytes(pending_database)
+    assert os.path.samestat(database_inode, journal.path.stat())
+    assert os.path.samestat(witness_inode, witness.stat())
+    reopened = DispatchJournal(journal.path)
+    with pytest.raises(ReviewInputError, match="^transport_continuity_invalid$"):
+        reopened.observe(grant)
+    assert settled_files[1] != pending_witness
+    with pytest.raises(ReviewInputError, match="^transport_continuity_invalid$"):
+        reopened.reconcile(
+            grant,
+            receipt,
+            output_bytes=output_bytes,
+            verify_native_receipt=lambda *_: True,
+        )
+    assert main(_inspect_args(tmp_path, adapted, inputs)) == 2
+    assert json.loads(capsys.readouterr().out)["state"] == "unverified"
+
+    api.lose = False
+    followup_grant = replace(grant, attempt=2)
+    followup = replace(
+        adapted,
+        journal=reopened,
+        grant=followup_grant,
+        fence=DispatchGrantFence(followup_grant),
+    )
+    with pytest.raises(ReviewInputError, match="^transport_continuity_invalid$"):
+        _send(
+            provider,
+            request,
+            pack_primary(provider, request, require_wire=True),
+            followup,
+        )
+    assert len(api.requests) == sends
+    assert (journal.path.read_bytes(), witness.read_bytes()) == (
+        pending_database,
+        settled_files[1],
+    )
+
+
+def test_settlement_sync_failure_preserves_continuity_hold(checkpoint, monkeypatch):
+    api, _, _, plan, adapted, _, evidence = checkpoint
+    journal, grant = adapted.journal, adapted.grant
+    journal.bind_checkpoint(grant, evidence)
+    journal.claim(grant, input_bytes=plan.input_bytes)
+    pending = journal.path.read_bytes()
+    witness = journal.path.with_name(f"{journal.path.name}.continuity")
+    pending_witness = witness.read_bytes()
+    sync = os.fsync
+
+    def fail_after_witness_sync(fd):
+        sync(fd)
+        if os.path.samestat(os.fstat(fd), witness.stat()):
+            raise OSError("synthetic interruption after witness sync")
+
+    receipt = DispatchUsage(
+        grant.task,
+        grant.stage,
+        grant.request,
+        grant.attempt,
+        "ollama",
+        "not_sent",
+        grant_binding=grant.binding,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_after_witness_sync)
+        with pytest.raises(ReviewInputError, match="^transport_continuity_invalid$"):
+            journal.reconcile(
+                grant, receipt, output_bytes=0, verify_native_receipt=lambda *_: True
+            )
+
+    assert journal.path.read_bytes() == pending
+    advanced_witness = witness.read_bytes()
+    assert advanced_witness != pending_witness
+    reopened = DispatchJournal(journal.path)
+    with pytest.raises(ReviewInputError, match="^transport_continuity_invalid$"):
+        reopened.observe(grant)
+    with pytest.raises(ReviewInputError, match="^transport_continuity_invalid$"):
+        reopened.reconcile(
+            grant, receipt, output_bytes=0, verify_native_receipt=lambda *_: True
+        )
+    assert (journal.path.read_bytes(), witness.read_bytes()) == (
+        pending,
+        advanced_witness,
+    )
+    assert api.requests == []
+
+
+@pytest.mark.parametrize(
+    ("version", "diagnostic"),
+    [
+        (0, "transport_checkpoint_history_unverified"),
+        (2, "transport_settlement_history_unverified"),
+    ],
+)
+def test_legacy_journal_recovers_pending_without_new_admission(
+    checkpoint, version, diagnostic
+):
+    api, provider, request, plan, adapted, _, evidence = checkpoint
+    journal = adapted.journal
+    grant = replace(adapted.grant, checkpoint=None)
+    journal.claim(grant, input_bytes=plan.input_bytes)
+    claim = (grant.request, grant.attempt, grant.binding)
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        db.execute(f"PRAGMA user_version = {version}")
+        if version == 0:
+            db.execute("ALTER TABLE attempts DROP COLUMN checkpoint_digest")
+            db.execute(
+                "UPDATE attempts SET debit_digest = ?",
+                (
+                    digest(
+                        [
+                            "review-sensei.transport-debit/1",
+                            *claim,
+                            plan.input_bytes,
+                            grant.response_bytes,
+                            "pending",
+                            None,
+                        ]
+                    ),
+                ),
+            )
+            inventory = digest(["review-sensei.transport-inventory/1", [claim]])
+        else:
+            inventory = digest(
+                ["review-sensei.transport-inventory/2", [(*claim, None)]]
+            )
+        db.execute("UPDATE journal_state SET inventory_digest = ?", (inventory,))
+    witness = journal.path.with_name(f"{journal.path.name}.continuity")
+    old_witness = (
+        f"review-sensei.transport-continuity/1\n{grant.journal}\n{inventory}\n".encode()
+    )
+    witness.write_bytes(old_witness)
+
+    reopened = DispatchJournal(journal.path)
+    assert reopened.observe(grant) == ("pending", None)
+    receipt = DispatchUsage(
+        grant.task,
+        grant.stage,
+        grant.request,
+        grant.attempt,
+        "ollama",
+        "not_sent",
+        grant_binding=grant.binding,
+    )
+    reopened.reconcile(
+        grant, receipt, output_bytes=0, verify_native_receipt=lambda *_: True
+    )
+    assert reopened.observe(grant) == ("not_sent", receipt.to_json())
+    settled_database = journal.path.read_bytes()
+    reopened.reconcile(
+        grant, receipt, output_bytes=0, verify_native_receipt=lambda *_: True
+    )
+
+    _, followup_plan, followup = _prepare(provider, reopened, attempt=2)
+    with pytest.raises(ReviewInputError, match=f"^{diagnostic}$"):
+        _send(provider, request, followup_plan, followup)
+    with pytest.raises(ReviewInputError, match=f"^{diagnostic}$"):
+        reopened.bind_checkpoint(adapted.grant, evidence)
+    assert (journal.path.read_bytes(), witness.read_bytes()) == (
+        settled_database,
+        old_witness,
+    )
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (version,)
+    assert api.requests == []
 
 
 @pytest.mark.parametrize(
