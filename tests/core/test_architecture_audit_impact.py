@@ -65,6 +65,19 @@ def test_call_matching_with_many_imports_sharing_one_root():
     }
 
 
+@pytest.mark.parametrize("invalid", ["return", "break", "nonlocal missing"])
+def test_compiler_invalid_sources_cannot_corroborate_citations(invalid):
+    source = "import client as api\napi.run()\n"
+    targets = {"client", "client.run"}
+    assert _references(
+        source + "raise RuntimeError('must not execute')\n", targets
+    ) == {
+        ("import", "client"): {1},
+        ("call", "client.run"): {2},
+    }
+    assert _references(source + invalid + "\n", targets) == {}
+
+
 @pytest.mark.parametrize(
     "write",
     [
@@ -518,6 +531,26 @@ def test_opaque_assignment_withholds_calls_only_for_mutated_sources(
     assert set(_references(prefix + mutation + "\n" + calls, targets)) == expected
 
 
+@pytest.mark.parametrize(
+    "stored",
+    [
+        "refs['module'] = api",
+        "refs['module']: object = api",
+        "refs['module'], side = (api, None)",
+    ],
+)
+def test_container_store_withholds_call_support_for_escaped_receiver(stored):
+    source = (
+        "import client as api\nimport peer\n"
+        f"refs = {{}}\n{stored}\nalias = refs['module']\n"
+        "alias.run = replacement\napi.run()\npeer.run()\n"
+    )
+    assert _references(source, {"client", "client.run", "peer.run"}) == {
+        ("import", "client"): {1},
+        ("call", "peer.run"): {len(source.splitlines())},
+    }
+
+
 def test_wide_unresolved_unpacking_keeps_independent_call_support():
     width = 100
     destinations = ", ".join(f"alias_{i}" for i in range(width))
@@ -893,17 +926,19 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
         app, {package: "def run(): return 1\n", module: "def execute(): return 3\n"}
     )
     head = commit(app, {package: "def run(): return 2\n"})
-    direct, source_module, member = (
-        "bridge/direct.py",
-        "bridge/source_module.py",
-        "bridge/member.py",
-    )
+    direct = "bridge/direct.py"
+    aliased = "bridge/aliased.py"
+    source_module = "bridge/source_module.py"
+    member = "bridge/member.py"
+    retained = "bridge/retained.py"
     peer_head = commit(
         peer,
         {
             direct: "import pkg.run\npkg.run()\n",
-            source_module: "from pkg.run import execute\nexecute()\n",
+            aliased: "import pkg\nimport pkg.run as runner\npkg.run()\n",
+            source_module: "import pkg\nfrom pkg.run import execute\npkg.run()\n",
             member: "from pkg import run\nrun()\n",
+            retained: "from pkg import run\nimport pkg.run as runner\nrun()\n",
         },
     )
     request = {
@@ -922,15 +957,21 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
         for path, kind, line in (
             (direct, "import", 1),
             (direct, "call", 2),
-            (source_module, "import", 1),
+            (aliased, "call", 3),
+            (source_module, "import", 2),
+            (source_module, "call", 3),
             (member, "import", 1),
             (member, "call", 2),
+            (retained, "call", 3),
         )
     ]
     snapshot, grant = projection(
         [head, peer_head],
         facts,
-        {"app": [package], "peer": [direct, member, source_module]},
+        {
+            "app": [package],
+            "peer": sorted((direct, aliased, member, retained, source_module)),
+        },
         policy_digest=digest(request["baseline"]),
     )
 
@@ -939,8 +980,11 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
     assert result["status"] == "verified"
     assert result["coverage"] == "native_inventory"
     assert result["changed"] == result["required"] == [{"repo": "app", "path": package}]
-    assert result["supplemental"] == [{"repo": "peer", "path": member}]
-    assert result["uncorroborated_leads"] == 3
+    assert result["supplemental"] == [
+        {"repo": "peer", "path": member},
+        {"repo": "peer", "path": retained},
+    ]
+    assert result["uncorroborated_leads"] == 5
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
