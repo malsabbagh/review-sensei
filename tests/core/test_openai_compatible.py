@@ -601,7 +601,8 @@ class OpenAICompatibleProviderTests(unittest.TestCase):
             allow_custom_endpoint=True,
             opener=opener,
         )
-        result = provider.complete(ProviderRequest(prompt="review", model=None))
+        with patch("review_sensei.request_packing.monotonic", return_value=100.0):
+            result = provider.complete(ProviderRequest(prompt="review", model=None))
         payload = json.loads(captured["request"].data)
         self.assertEqual(result.text, '{"summary":"ok"}')
         self.assertEqual(result.provider, "openai-compatible")

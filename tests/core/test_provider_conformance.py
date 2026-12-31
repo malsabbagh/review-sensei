@@ -7,6 +7,7 @@ import unittest
 from dataclasses import replace
 from http.client import RemoteDisconnected
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from review_sensei.budgets import ReviewWorkBudgets
@@ -107,7 +108,8 @@ class ProviderConformanceTests(unittest.TestCase):
                     ],
                     512,
                 )
-                provider.complete(ProviderRequest(prompt="review"))
+                with patch("review_sensei.request_packing.monotonic", return_value=100):
+                    provider.complete(ProviderRequest(prompt="review"))
                 self.assertEqual(calls[-1][1], provider.timeout_seconds)
                 if factory is _ollama:
                     self.assertNotIn("options", calls[-1][0])

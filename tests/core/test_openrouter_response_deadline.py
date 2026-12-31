@@ -15,6 +15,7 @@ from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.provider_usage import capture_provider_usage
 from review_sensei.providers import openrouter, transport
 from review_sensei.providers.decision import (
     OllamaDecisionProvider,
@@ -23,6 +24,7 @@ from review_sensei.providers.decision import (
 from review_sensei.providers.gemini import GeminiProvider
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+from review_sensei.request_packing import RequestHeld, dispatch_primary
 from tests.core.test_review_decision_adapters import request_for, response_for, settings
 
 
@@ -167,6 +169,68 @@ def test_builtin_openrouter_bounds_the_whole_response(
     assert sock.closed
     assert sock.stream.closed
     assert raw.closed
+
+
+@pytest.mark.parametrize(
+    ("review_seconds", "before_verify", "after_verify", "remaining"),
+    [
+        pytest.param(3, 2, 1, None, id="review-expired"),
+        pytest.param(30, 0, 6, None, id="transport-expired"),
+        pytest.param(3, 2, 0, 1, id="review-bounds-send"),
+        pytest.param(30, 0, 2, 4, id="transport-bounds-send"),
+    ],
+)
+def test_ordinary_http_send_rechecks_remaining_deadline(
+    monkeypatch, review_seconds, before_verify, after_verify, remaining
+):
+    provider = openrouter.OpenRouterProvider(
+        model="anthropic/claude-3.5-sonnet",
+        api_key="synthetic-key",
+        routing_policy=openrouter.OpenRouterRoutingPolicy("anthropic"),
+        timeout_seconds=6,
+    )
+    sent = []
+    start = now = 100.0
+
+    def open_response(_request, *, timeout):
+        sent.append((timeout, transport._RESPONSE_DEADLINE.get()))
+        return io.BytesIO(
+            b'{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}'
+        )
+
+    def clock():
+        return now
+
+    monkeypatch.setattr(provider._safe_opener, "open", open_response)
+    monkeypatch.setattr(request_packing, "monotonic", clock)
+    monkeypatch.setattr(transport, "monotonic", clock)
+    tracker = ResourceBudgetTracker(
+        ResourceBudget.create(timeout_ms=review_seconds * 1000), monotonic=clock
+    )
+    verify = openrouter.verify_http_outbound
+
+    def timed_verification(request, timeout):
+        nonlocal now
+        now += before_verify
+        outbound = verify(request, timeout)
+        now += after_verify
+        return outbound
+
+    monkeypatch.setattr(openrouter, "verify_http_outbound", timed_verification)
+    request = ProviderRequest("Synthetic review")
+    if remaining is None:
+        with capture_provider_usage() as usage:
+            with pytest.raises(RequestHeld, match="deadline_exceeded"):
+                dispatch_primary(provider, request, tracker)
+        assert sent == []
+        (observation,) = usage.snapshot()
+        assert observation.state == "not_dispatched"
+        assert observation.dispatched_at_ms is None
+    else:
+        assert dispatch_primary(provider, request, tracker).text == "ok"
+        assert sent == [
+            (remaining, start + min(review_seconds, provider.timeout_seconds))
+        ]
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,7 @@
 import json
 import ssl
 import unittest
+from unittest.mock import patch
 from urllib.request import Request
 
 from review_sensei.errors import ProviderError
@@ -167,7 +168,10 @@ class OllamaProviderTests(unittest.TestCase):
             opener=opener,
         )
 
-        response = provider.complete(ProviderRequest(prompt="review this", model=None))
+        with patch("review_sensei.request_packing.monotonic", return_value=100.0):
+            response = provider.complete(
+                ProviderRequest(prompt="review this", model=None)
+            )
         payload = json.loads(captured["request"].data)
 
         self.assertEqual(response.text, '{"summary":"ok","comments":[]}')

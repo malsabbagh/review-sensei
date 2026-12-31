@@ -591,7 +591,9 @@ def authorize_http_send(outbound: _VerifiedHTTP) -> float:
         if not require_provider_send_authorized():
             if fence is not None:
                 raise RequestHeld("request_admission_mismatch")
-            return outbound.timeout
+            if attempt is None:
+                return outbound.timeout
+            return bound_send_timeout(outbound.deadline - monotonic())
         _require_http_integrity(outbound)
         remaining = bound_send_timeout(outbound.deadline - monotonic())
         if fence is not None:
