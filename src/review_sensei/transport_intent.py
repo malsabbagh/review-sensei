@@ -818,6 +818,7 @@ class AdaptedDispatch:
         packet_digest: str,
         response_bytes: int,
         stage: str,
+        remaining_seconds: Callable[[], float],
         original_body_sha256: str | None = None,
     ) -> None:
         route_digest = self.policy.resolve(self.request, adapter=self.adapter)
@@ -856,9 +857,6 @@ class AdaptedDispatch:
             )
 
         def validate_admission() -> None:
-            # The journal holds its writer lock. Recheck live authorization
-            # and the encoder before the continuity witness makes the debit durable.
-            self.require_current()
             try:
                 observed = getattr(provider, "encode_request")(native_request)
             except (ProviderError, ReviewInputError, ValueError, TypeError):
@@ -876,6 +874,13 @@ class AdaptedDispatch:
                 wire.digest if original_body_sha256 is None else original_body_sha256
             )
             _require(observed.digest == expected, "request_admission_mismatch")
+            # Encoding can take time. Check the original grant and review
+            # deadline under the writer lock before the continuity witness advances.
+            self.require_current()
+            if remaining_seconds() <= 0:
+                from .request_packing import RequestHeld
+
+                raise RequestHeld("deadline_exceeded")
 
         self.journal.claim(
             self.grant,

@@ -1031,6 +1031,7 @@ def dispatch_primary(
                     packet_digest=payload_sha,
                     response_bytes=sanitized.max_response_bytes,
                     stage=stage_limits.scope,
+                    remaining_seconds=tracker.remaining_seconds,
                     original_body_sha256=(
                         plan._privacy.original_sha256
                         if plan._privacy is not None
