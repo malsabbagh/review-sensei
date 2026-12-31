@@ -16,7 +16,6 @@ from .architecture_audit.contract import Record, parse
 from .architecture_audit.git import (
     MAX_TOTAL,
     git,
-    literal_entries,
     read_blobs,
     validate_roots,
 )
@@ -198,6 +197,56 @@ def _source_lines(data: bytes) -> int:
     )
 
 
+def _cited_blobs(
+    root: Path, commit: str, cited: dict[str, list[Record]]
+) -> dict[str, str]:
+    # Even nonrecursive ls-tree can expand a directory if another pathspec
+    # names its descendant. Same-depth batches cannot contain those pairs.
+    by_depth: dict[int, list[str]] = defaultdict(list)
+    for path in sorted(cited):
+        by_depth[path.count("/")].append(path)
+    blobs: dict[str, str] = {}
+    for depth in sorted(by_depth):
+        paths = by_depth[depth]
+        for start in range(0, len(paths), 24):
+            batch = set(paths[start : start + 24])
+            raw = git(
+                root,
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                commit,
+                "--",
+                *(":(literal)" + path for path in sorted(batch)),
+                # Allow one header with up to a 64-hex object ID per path.
+                limit=sum(len(path) + 96 for path in batch),
+            )
+            for row in raw.split(b"\0"):
+                if not row:
+                    continue
+                header, name = row.split(b"\t", 1)
+                path = name.decode("ascii")
+                _require(
+                    path in batch and path not in blobs,
+                    "local_pin_unavailable",
+                    status="stale",
+                )
+                mode, kind, oid = header.decode("ascii").split()
+                _require(
+                    mode in {"100644", "100755"} and kind == "blob",
+                    "restricted_object",
+                    status="denied",
+                )
+                _require(
+                    all(fact["blob"] == oid for fact in cited[path]),
+                    "blob_pin_mismatch",
+                    status="stale",
+                )
+                blobs[path] = oid
+            _require(batch <= blobs.keys(), "source_unavailable", status="stale")
+    return blobs
+
+
 def _verify_source(
     pins: dict[str, Record], roots: dict[str, Path], facts: list[Record]
 ) -> None:
@@ -220,23 +269,8 @@ def _verify_source(
                 status="stale",
             )
             cited = per_repo[repo]
-            listing = {}
-            paths = sorted(cited)
-            for start in range(0, len(paths), 24):
-                listing.update(literal_entries(root, commit, paths[start : start + 24]))
-            for path in paths:
-                if path not in listing:
-                    raise _Refusal("stale", "source_unavailable")
-                mode, oid = listing[path]
-                _require(
-                    mode in {"100644", "100755"}, "restricted_object", status="denied"
-                )
-                _require(
-                    all(f["blob"] == oid for f in cited[path]),
-                    "blob_pin_mismatch",
-                    status="stale",
-                )
-            ids = sorted({listing[path][1] for path in paths})
+            listing = _cited_blobs(root, commit, cited)
+            ids = sorted(set(listing.values()))
             blobs = read_blobs(root, ids, total_limit=remaining)
             _require(
                 len(blobs) == len(ids), "source_limit_or_missing", status="incomplete"
@@ -246,8 +280,8 @@ def _verify_source(
                 oid: (hashlib.sha256(data).hexdigest(), _source_lines(data))
                 for oid, data in blobs.items()
             }
-            for path in paths:
-                signature, lines = evidence[listing[path][1]]
+            for path, oid in listing.items():
+                signature, lines = evidence[oid]
                 _require(
                     all(
                         f["evidence_digest"] == signature and f["end"] <= lines
