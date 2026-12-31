@@ -275,6 +275,15 @@ def test_lost_response_holds_until_verified_native_receipt(tmp_path):
             output_bytes=51,
             verify_native_receipt=lambda *args: False,
         )
+    journal = DispatchJournal(journal.path)
+    assert journal.observe(adapted.grant) == ("pending", None)
+    # Pack the retry again to check the durable hold independently of plan use.
+    request, plan, next_attempt = _prepare(provider, journal, attempt=2)
+    with pytest.raises(ReviewInputError, match="transport_outcome_unsettled"):
+        _send(provider, request, plan, next_attempt)
+    assert journal.observe(next_attempt.grant) == ("unclaimed", None)
+    assert len(api.requests) == 1
+
     for _ in range(2):
         journal.reconcile(
             adapted.grant,

@@ -262,9 +262,13 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
     _, execution = run(
         changed_policy, roots, inventory(changed_policy, roots), Route(), cache
     )
-    assert all(
-        not row["reused"] for row in execution["work"] if row["rule_id"] == "APPS-001"
-    )
+    policy_work = [row for row in execution["work"] if row["rule_id"] == "APPS-001"]
+    assert sorted(row["scope"] for row in policy_work) == [
+        "app/api.py",
+        "app/consumer.py",
+        "app/steady.py",
+    ]
+    assert all(not row["reused"] for row in policy_work)
 
     args = _cli(tmp_path, after, roots, initial, facts, paths)
     with monkeypatch.context() as scoped:
