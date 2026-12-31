@@ -1,5 +1,6 @@
 """Final transport admission checks against the native journal and wire."""
 
+import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
@@ -17,6 +18,7 @@ from review_sensei.request_packing import (
     pack_primary,
     primary_intent_digest,
 )
+from review_sensei.transport_intent import DispatchJournal
 from tests.core.test_sensei_core_3 import REFERENCE, PrivacyDouble
 from tests.core.test_sensei_core_4 import (
     API,
@@ -146,6 +148,68 @@ def test_expiry_during_encoder_validation_keeps_unclaimed_journal(
     _send(provider, request, plan, adapted)
     assert journal.observe(adapted.grant)[0] == "response_received"
     assert len(api.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("expires", "diagnostic"),
+    [("grant", "transport_grant_changed"), ("deadline", "deadline_exceeded")],
+)
+def test_expiry_during_witness_sync_rolls_back_and_holds_the_journal(
+    tmp_path, monkeypatch, expires, diagnostic
+):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    now, grant_live = 0.0, True
+    tracker = ResourceBudgetTracker(
+        ResourceBudget(timeout_ms=1000), monotonic=lambda: now
+    )
+    request, plan, adapted = _prepare(provider, journal, current=lambda _: grant_live)
+    witness = journal.path.with_suffix(".sqlite.continuity")
+    before = witness.read_bytes()
+    with closing(sqlite3.connect(journal.path)) as db:
+        (original_inventory,) = db.execute(
+            "SELECT inventory_digest FROM journal_state"
+        ).fetchone()
+
+    sync = os.fsync
+    synced = []
+
+    def expire_during_sync(fd):
+        nonlocal now, grant_live
+        sync(fd)
+        if os.path.samestat(os.fstat(fd), witness.stat()):
+            synced.append(witness.read_bytes())
+            if expires == "grant":
+                grant_live = False
+            else:
+                now = 1.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", expire_during_sync)
+        with pytest.raises(ReviewInputError) as refused:
+            dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert refused.value.diagnostic == diagnostic
+    assert api.requests == []
+    (advanced,) = synced
+    assert advanced != before
+    assert witness.read_bytes() == advanced
+    with closing(sqlite3.connect(journal.path)) as db:
+        assert db.execute("SELECT 1 FROM attempts").fetchall() == []
+        assert db.execute("SELECT inventory_digest FROM journal_state").fetchone() == (
+            original_inventory,
+        )
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+
+    reopened = DispatchJournal(journal.path)
+    grant_live = True
+    with pytest.raises(ReviewInputError, match="^transport_continuity_invalid$"):
+        reopened.observe(adapted.grant)
+    with pytest.raises(ReviewInputError, match="^transport_continuity_invalid$"):
+        _send(provider, request, plan, replace(adapted, journal=reopened))
+    assert witness.read_bytes() == advanced
+    assert api.requests == []
 
 
 @pytest.mark.parametrize("projected", [False, True])
