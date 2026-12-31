@@ -1,6 +1,7 @@
 """Credential-free publication/installer contracts; no network or package install."""
 
 import argparse
+import ast
 import base64
 import hashlib
 import io
@@ -32,6 +33,7 @@ from qualify_published_cli import (
     HISTORICAL_PAIR,
     HISTORICAL_SUITES,
     HOSTED_MANIFEST,
+    OPERATION_CONTRACTS,
     SOURCE_ROOT,
     ReviewResourceContract,
     clean_environment,
@@ -58,6 +60,279 @@ from qualify_published_cli import (
 # Do not use the next patch number. A prepared release can acquire a
 # recognized source profile before its published regression lane runs.
 UNCATALOGUED = "999.999.999"
+
+
+def _find_unstaged_operation_fixture_imports(
+    source_root: Path,
+    manifest: dict[str, str],
+    contracts: dict[str, tuple[tuple[str, str], ...]],
+) -> list[tuple[str, int, str]]:
+    """Find static ``tests.*`` imports missing from a staged operation manifest.
+
+    Follows top-level statements (outside ``tests/github/*.py`` ``__main__``
+    guards), class-definition-time code for every class, non-``TestCase``
+    helpers, and contract classes with their transitive local and cross-module
+    imported bases and helper classes. Dynamic imports (such as ``importlib``)
+    remain covered by the isolated wheel qualification lane.
+    """
+    staged_modules: set[str] = set()
+    for rel in manifest:
+        if not (rel.startswith("tests/") and rel.endswith(".py")):
+            continue
+        dotted = rel[:-3].replace("/", ".")
+        staged_modules.add(dotted)
+        if dotted.endswith(".__init__"):
+            staged_modules.add(dotted[: -len(".__init__")])
+
+    contract_classes: dict[str, set[str]] = {}
+    for entries in contracts.values():
+        for module, contract in entries:
+            contract_classes.setdefault(f"tests/github/{module}.py", set()).add(
+                contract
+            )
+
+    def _module_exists_in_source(module_name: str) -> bool:
+        base = source_root.joinpath(*module_name.split("."))
+        return base.with_suffix(".py").is_file() or (base / "__init__.py").is_file()
+
+    def _resolve_import_from(current_pkg: str, node: ast.ImportFrom) -> str:
+        if node.level > 0:
+            parts = current_pkg.split(".")
+            up = node.level - 1
+            base_parts = parts[: len(parts) - up] if up else parts
+            return ".".join(
+                [*base_parts, *(node.module.split(".") if node.module else [])]
+            )
+        return node.module or ""
+
+    def _package_for_rel(rel: str) -> str:
+        current_pkg = rel[:-3].replace("/", ".")
+        if current_pkg.endswith(".__init__"):
+            return current_pkg[: -len(".__init__")]
+        return current_pkg.rsplit(".", 1)[0]
+
+    def _is_main_guard(node: ast.AST) -> bool:
+        if not isinstance(node, ast.If):
+            return False
+        test = node.test
+        if (
+            not isinstance(test, ast.Compare)
+            or len(test.ops) != 1
+            or not isinstance(test.ops[0], ast.Eq)
+            or len(test.comparators) != 1
+        ):
+            return False
+        left, right = test.left, test.comparators[0]
+        return (
+            isinstance(left, ast.Name)
+            and left.id == "__name__"
+            and isinstance(right, ast.Constant)
+            and right.value == "__main__"
+        ) or (
+            isinstance(right, ast.Name)
+            and right.id == "__name__"
+            and isinstance(left, ast.Constant)
+            and left.value == "__main__"
+        )
+
+    def _class_definition_time_nodes(cls: ast.ClassDef) -> list[ast.AST]:
+        nodes: list[ast.AST] = [*cls.bases, *cls.keywords, *cls.decorator_list]
+        for stmt in cls.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                nodes.extend(stmt.decorator_list)
+                nodes.extend(stmt.args.defaults)
+                nodes.extend(d for d in stmt.args.kw_defaults if d is not None)
+            elif isinstance(stmt, ast.ClassDef):
+                nodes.extend(_class_definition_time_nodes(stmt))
+            else:
+                nodes.append(stmt)
+        return nodes
+
+    py_rels = [
+        rel
+        for rel in sorted(manifest)
+        if rel.startswith("tests/") and rel.endswith(".py")
+    ]
+    trees = {
+        rel: ast.parse((source_root / rel).read_bytes(), filename=rel)
+        for rel in py_rels
+    }
+    github_rels = [rel for rel in py_rels if rel.startswith("tests/github/")]
+
+    module_class_defs: dict[str, dict[str, ast.ClassDef]] = {}
+    non_class_roots: dict[str, list[ast.AST]] = {}
+    class_def_time_roots: dict[str, list[ast.AST]] = {}
+    for rel in github_rels:
+        tree = trees[rel]
+        class_defs = {
+            node.name: node for node in tree.body if isinstance(node, ast.ClassDef)
+        }
+        module_class_defs[rel] = class_defs
+        top_roots: list[ast.AST] = []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                continue
+            if _is_main_guard(node):
+                assert isinstance(node, ast.If)
+                top_roots.extend(node.orelse)
+                continue
+            top_roots.append(node)
+        non_class_roots[rel] = top_roots
+        def_time: list[ast.AST] = []
+        for cls_node in class_defs.values():
+            def_time.extend(_class_definition_time_nodes(cls_node))
+        class_def_time_roots[rel] = def_time
+
+    imported_symbols: dict[str, dict[str, tuple[str, str]]] = {
+        rel: {} for rel in github_rels
+    }
+    imported_modules: dict[str, dict[str, str]] = {rel: {} for rel in github_rels}
+    for rel in github_rels:
+        current_pkg = _package_for_rel(rel)
+        for root in non_class_roots[rel]:
+            for node in ast.walk(root):
+                if isinstance(node, ast.ImportFrom):
+                    module_name = _resolve_import_from(current_pkg, node)
+                    target_rel = f"{module_name.replace('.', '/')}.py"
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        bound_name = alias.asname or alias.name
+                        if (
+                            target_rel in module_class_defs
+                            and alias.name in module_class_defs[target_rel]
+                        ):
+                            imported_symbols[rel][bound_name] = (
+                                target_rel,
+                                alias.name,
+                            )
+                        child_rel = f"{module_name.replace('.', '/')}/{alias.name}.py"
+                        if child_rel in module_class_defs:
+                            imported_modules[rel][bound_name] = child_rel
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        target_rel = f"{alias.name.replace('.', '/')}.py"
+                        if target_rel in module_class_defs:
+                            bound_name = alias.asname or alias.name.split(".", 1)[0]
+                            if alias.asname:
+                                imported_modules[rel][bound_name] = target_rel
+
+    def _referenced_classes(rel: str, root: ast.AST) -> list[tuple[str, str]]:
+        refs: list[tuple[str, str]] = []
+        local_defs = module_class_defs[rel]
+        sym_map = imported_symbols[rel]
+        mod_map = imported_modules[rel]
+        for sub in ast.walk(root):
+            if isinstance(sub, ast.Name):
+                if sub.id in local_defs:
+                    refs.append((rel, sub.id))
+                if sub.id in sym_map:
+                    refs.append(sym_map[sub.id])
+            elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name):
+                target_rel = mod_map.get(sub.value.id)
+                if target_rel and sub.attr in module_class_defs[target_rel]:
+                    refs.append((target_rel, sub.attr))
+        return refs
+
+    testcase_classes: set[tuple[str, str]] = set()
+    changed = True
+    while changed:
+        changed = False
+        for rel in github_rels:
+            for cls_name, cls_node in module_class_defs[rel].items():
+                key = (rel, cls_name)
+                if key in testcase_classes:
+                    continue
+                for base in cls_node.bases:
+                    is_tc = (
+                        (isinstance(base, ast.Name) and base.id == "TestCase")
+                        or (isinstance(base, ast.Attribute) and base.attr == "TestCase")
+                        or (
+                            isinstance(base, ast.Name)
+                            and (
+                                (rel, base.id) in testcase_classes
+                                or imported_symbols[rel].get(base.id)
+                                in testcase_classes
+                            )
+                        )
+                        or (
+                            isinstance(base, ast.Attribute)
+                            and isinstance(base.value, ast.Name)
+                            and (
+                                imported_modules[rel].get(base.value.id),
+                                base.attr,
+                            )
+                            in testcase_classes
+                        )
+                    )
+                    if is_tc:
+                        testcase_classes.add(key)
+                        changed = True
+                        break
+
+    queue: list[tuple[str, str]] = []
+    for rel, names in contract_classes.items():
+        for name in names:
+            queue.append((rel, name))
+    for rel in github_rels:
+        for cls_name in module_class_defs[rel]:
+            key = (rel, cls_name)
+            if key not in testcase_classes:
+                queue.append(key)
+        for root in (*non_class_roots[rel], *class_def_time_roots[rel]):
+            queue.extend(_referenced_classes(rel, root))
+
+    reachable: set[tuple[str, str]] = set()
+    while queue:
+        key = queue.pop()
+        target_rel, cls_name = key
+        if key in reachable or cls_name not in module_class_defs.get(target_rel, {}):
+            continue
+        reachable.add(key)
+        queue.extend(
+            _referenced_classes(target_rel, module_class_defs[target_rel][cls_name])
+        )
+
+    missing: list[tuple[str, int, str]] = []
+    for rel in py_rels:
+        if rel.startswith("tests/github/"):
+            roots: list[ast.AST] = [
+                *non_class_roots[rel],
+                *class_def_time_roots[rel],
+                *(
+                    module_class_defs[rel][name]
+                    for name in module_class_defs[rel]
+                    if (rel, name) in reachable
+                ),
+            ]
+        else:
+            roots = [trees[rel]]
+
+        current_pkg = _package_for_rel(rel)
+        for root in roots:
+            for node in ast.walk(root):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "tests" or alias.name.startswith("tests."):
+                            if alias.name not in staged_modules:
+                                missing.append((rel, node.lineno, alias.name))
+                elif isinstance(node, ast.ImportFrom):
+                    module_name = _resolve_import_from(current_pkg, node)
+                    if not (module_name == "tests" or module_name.startswith("tests.")):
+                        continue
+                    if module_name not in staged_modules:
+                        missing.append((rel, node.lineno, module_name))
+                        continue
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        candidate = f"{module_name}.{alias.name}"
+                        if (
+                            _module_exists_in_source(candidate)
+                            and candidate not in staged_modules
+                        ):
+                            missing.append((rel, node.lineno, candidate))
+    return missing
 
 
 class BootstrapContracts(unittest.TestCase):
@@ -584,6 +859,7 @@ class BootstrapContracts(unittest.TestCase):
         self.assertIn(replies, state)
         for shared in (
             "tests/support/framed_response.py",
+            "tests/support/v6_decision_fixture.py",
             "tests/published_cli/v6_operations.py",
             "tests/published_cli/v6_workflow_smoke.py",
             "tests/published_cli/lifecycle.py",
@@ -634,6 +910,118 @@ class BootstrapContracts(unittest.TestCase):
                         check=False,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_operation_fixture_tests_imports_are_self_contained(self):
+        for suite in ("operations", "operation_state"):
+            with self.subTest(suite=suite):
+                manifest = operation_fixture(SOURCE_ROOT, (suite,), "stable-published")
+                missing = _find_unstaged_operation_fixture_imports(
+                    SOURCE_ROOT, manifest, {suite: OPERATION_CONTRACTS[suite]}
+                )
+                self.assertEqual(
+                    missing,
+                    [],
+                    f"Unstaged tests.* imports found in {suite} fixtures: {missing}",
+                )
+
+    def test_operation_fixture_import_check_catches_composed_helper_class(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            github_dir = root / "tests/github"
+            github_dir.mkdir(parents=True)
+            (root / "tests/__init__.py").write_text("", encoding="utf-8")
+            (github_dir / "__init__.py").write_text("", encoding="utf-8")
+            (github_dir / "unstaged_helper.py").write_text(
+                "secret = 1\n", encoding="utf-8"
+            )
+            (github_dir / "class_body_unstaged.py").write_text(
+                "at_import = 3\n", encoding="utf-8"
+            )
+            (github_dir / "other_unstaged.py").write_text(
+                "ignored = 2\n", encoding="utf-8"
+            )
+            (github_dir / "test_selected.py").write_text(
+                "import unittest\n\n"
+                "class _ComposedHelper:\n"
+                "    def build(self):\n"
+                "        from tests.github.unstaged_helper import secret\n"
+                "        return secret\n\n"
+                "class SelectedContractTests(unittest.TestCase):\n"
+                "    def test_uses_helper(self):\n"
+                "        return _ComposedHelper().build()\n\n"
+                "class UnselectedClassBodyImportTests(unittest.TestCase):\n"
+                "    from tests.github.class_body_unstaged import at_import\n\n"
+                "class UnselectedCheckoutOnlyTests(unittest.TestCase):\n"
+                "    def test_other(self):\n"
+                "        from tests.github.other_unstaged import ignored\n"
+                "        return ignored\n",
+                encoding="utf-8",
+            )
+            manifest = {
+                "tests/__init__.py": "",
+                "tests/github/__init__.py": "",
+                "tests/github/test_selected.py": "",
+            }
+            missing = _find_unstaged_operation_fixture_imports(
+                root,
+                manifest,
+                {"operation_state": (("test_selected", "SelectedContractTests"),)},
+            )
+        self.assertEqual(
+            {(rel, mod) for rel, _line, mod in missing},
+            {
+                ("tests/github/test_selected.py", "tests.github.unstaged_helper"),
+                ("tests/github/test_selected.py", "tests.github.class_body_unstaged"),
+            },
+        )
+
+    def test_operation_fixture_import_check_follows_cross_module_base_class(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            github_dir = root / "tests/github"
+            github_dir.mkdir(parents=True)
+            (root / "tests/__init__.py").write_text("", encoding="utf-8")
+            (github_dir / "__init__.py").write_text("", encoding="utf-8")
+            (github_dir / "base_unstaged.py").write_text(
+                "needed = 1\n", encoding="utf-8"
+            )
+            (github_dir / "unused_base_unstaged.py").write_text(
+                "unused = 2\n", encoding="utf-8"
+            )
+            (github_dir / "test_base.py").write_text(
+                "import unittest\n\n"
+                "class _CrossModuleBase(unittest.TestCase):\n"
+                "    def setUp(self):\n"
+                "        from tests.github.base_unstaged import needed\n"
+                "        self.needed = needed\n\n"
+                "class UnselectedBaseModuleTests(unittest.TestCase):\n"
+                "    def test_unused(self):\n"
+                "        from tests.github.unused_base_unstaged import unused\n"
+                "        return unused\n",
+                encoding="utf-8",
+            )
+            (github_dir / "test_selected.py").write_text(
+                "from tests.github.test_base import _CrossModuleBase\n\n"
+                "class SelectedChildTests(_CrossModuleBase):\n"
+                "    def test_child(self):\n"
+                "        return self.needed\n",
+                encoding="utf-8",
+            )
+            manifest = {
+                "tests/__init__.py": "",
+                "tests/github/__init__.py": "",
+                "tests/github/test_base.py": "",
+                "tests/github/test_selected.py": "",
+            }
+            missing = _find_unstaged_operation_fixture_imports(
+                root,
+                manifest,
+                {"operation_state": (("test_selected", "SelectedChildTests"),)},
+            )
+        self.assertEqual(
+            {(rel, mod) for rel, _line, mod in missing},
+            {("tests/github/test_base.py", "tests.github.base_unstaged")},
+        )
 
     def test_operation_stage_binds_executed_files_and_rejects_mutation(self):
         from qualify_published_cli import stage_operations

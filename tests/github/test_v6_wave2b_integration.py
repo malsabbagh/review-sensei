@@ -123,6 +123,9 @@ from tests.github.test_v6_one_writer_runner import (
     _SimulatedCoordinatorStore,
     _SimulatedPRSurface,
 )
+from tests.support.v6_decision_fixture import (
+    sample_decision_pass as _sample_decision_pass,
+)
 
 BASE_SHA = "b" * 40
 
@@ -6173,10 +6176,6 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 if review_kind == "decision_partial":
                     # Mirror a published primary-complete review routed to
                     # human_review by Decision triage (like PR #85).
-                    from tests.github.test_v6_decision_partial_and_rescan import (
-                        _sample_decision_pass,
-                    )
-
                     extra["decision_pass"] = _sample_decision_pass(
                         comments=comments,
                         summary=base_result.summary,
@@ -6240,10 +6239,6 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self,
     ) -> None:
         from review_sensei_github import v6_post_delivery
-
-        from tests.github.test_v6_decision_partial_and_rescan import (
-            _sample_decision_pass,
-        )
 
         context = self._fresh_context()
         base_result = context.service.review.return_value
