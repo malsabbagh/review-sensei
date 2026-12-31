@@ -507,9 +507,7 @@ class TransportRequest:
 
 
 def _public_transport_options(request: TransportRequest, endpoint: str) -> bool:
-    """Check the product's allowed route controls before calling an adapter."""
-    if not request.options:
-        return True
+    """Check the provider, transport, and allowed controls before calling an adapter."""
     options = dict(request.options)
     json_mode = options.pop("json_mode", True)
     if type(json_mode) is not bool:
