@@ -428,6 +428,11 @@ retry. First-party rate-limit retries require a complete status line and
 headers from the active request. Malformed or truncated headers keep the
 reservation. Reported usage cannot release a reservation for uncertain output.
 
+Ollama, Gemini and OpenRouter also treat redirects and HTTP 5xx errors
+as uncertain after submission. A gateway timeout can follow an upstream
+acceptance. The durable journal keeps the attempt pending until reconciliation
+and the adapter does not authorize an automatic retry for that response.
+
 ## Google Gemini Developer API
 
 Selecting Gemini in the core CLI sends the primary review prompt or the bounded

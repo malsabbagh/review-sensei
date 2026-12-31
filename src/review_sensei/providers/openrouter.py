@@ -190,10 +190,6 @@ class _NoRedirect(HTTPRedirectHandler):
         raise ProviderError("OpenRouter endpoint redirected")
 
 
-def _http_failure_is_transient(code: int) -> bool:
-    return code in {408, 425, 429} or 500 <= code < 600
-
-
 def _validate_openrouter_header_value(value: str, *, label: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"OpenRouter {label} must be non-empty")
@@ -517,10 +513,13 @@ class OpenRouterProvider:
             raise
         except HTTPError as exc:
             mark_provider_response_received()
-            failure = ProviderError if opened else ProviderHTTPRejected
+            rejected = not opened and 400 <= exc.code < 500
+            failure = ProviderHTTPRejected if rejected else ProviderError
+            with suppress(OSError):
+                exc.close()
             raise failure(
                 f"OpenRouter request failed with HTTP {exc.code}",
-                transient=_http_failure_is_transient(exc.code),
+                transient=rejected and exc.code in {408, 425, 429},
                 retry_after_seconds=parse_retry_after_seconds(exc),
             ) from exc
         except (TimeoutError, URLError) as exc:

@@ -116,10 +116,11 @@ class GeminiAPI:
         except HTTPError as exc:
             mark_provider_response_received()
             exc.close()
-            failure = ProviderError if opened else ProviderHTTPRejected
+            rejected = not opened and 400 <= exc.code < 500
+            failure = ProviderHTTPRejected if rejected else ProviderError
             raise failure(
                 f"Gemini request failed with HTTP {exc.code}",
-                transient=exc.code == 429 or 500 <= exc.code < 600,
+                transient=rejected and exc.code == 429,
                 retry_after_seconds=parse_retry_after_seconds(exc),
             ) from None
         except URLError as exc:

@@ -101,7 +101,7 @@ class ProviderError(ReviewSenseiError):
 
 
 class ProviderHTTPRejected(ProviderError):
-    """Opening a primary HTTP request returned a status before reading its body."""
+    """A definitive rejection permits settlement without generated output."""
 
 
 class UnknownProviderProfileError(ProviderError):

@@ -10,7 +10,12 @@ from review_sensei.errors import ProviderError, ProviderHTTPRejected, ReviewInpu
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
+from review_sensei.providers.gemini import GeminiProvider
 from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+from review_sensei.providers.openrouter import (
+    OpenRouterProvider,
+    OpenRouterRoutingPolicy,
+)
 from review_sensei.request_packing import RequestHeld, dispatch_primary, pack_primary
 from review_sensei.transport_intent import DispatchJournal
 from tests.core.test_sensei_core_4 import (
@@ -73,27 +78,33 @@ def test_uncertain_http_body_keeps_durable_dispatch_pending(
     assert len(requests) == 1
 
 
-def test_http_504_gateway_timeout_keeps_durable_dispatch_pending(tmp_path, monkeypatch):
+@pytest.mark.parametrize("adapter", ("chat", "ollama"))
+def test_http_504_gateway_timeout_keeps_durable_dispatch_pending(
+    tmp_path, monkeypatch, adapter
+):
     requests = []
-    max_output_tokens = 128
-    options = (("max_output_tokens", max_output_tokens),)
-    provider = OpenAICompatibleProvider(
-        base_url="https://gateway.example.invalid/v1",
-        model="synthetic-model",
-        api_key="fixture-key",
-        max_output_tokens=max_output_tokens,
-        allow_custom_endpoint=True,
-        require_completion_metadata=True,
-    )
 
-    def opener(request, *, timeout):
+    def opener(request, *, timeout, context=None):
         requests.append(request)
         response = framed_response(b"synthetic gateway error", status=504)
         raise HTTPError(
             request.full_url, 504, "Gateway Timeout", response.headers, response
         )
 
-    monkeypatch.setattr(provider._safe_opener, "open", opener)
+    if adapter == "ollama":
+        provider = _native_ollama(monkeypatch, opener)
+        options = ()
+    else:
+        options = (("max_output_tokens", 128),)
+        provider = OpenAICompatibleProvider(
+            base_url="https://gateway.example.invalid/v1",
+            model="synthetic-model",
+            api_key="fixture-key",
+            max_output_tokens=128,
+            allow_custom_endpoint=True,
+            require_completion_metadata=True,
+        )
+        monkeypatch.setattr(provider._safe_opener, "open", opener)
     journal = _native_journal(tmp_path)
     request, plan, adapted = _prepare(provider, journal, options=options)
     tracker = ResourceBudgetTracker(ResourceBudget())
@@ -118,6 +129,31 @@ def test_http_504_gateway_timeout_keeps_durable_dispatch_pending(tmp_path, monke
     assert reopened.observe(next_dispatch.grant) == ("unclaimed", None)
     (sent,) = requests
     assert sent.get_method() == "POST"
+
+
+@pytest.mark.parametrize("adapter", ("gemini", "openrouter"))
+def test_gateway_timeout_does_not_prove_rejection(monkeypatch, adapter):
+    requests = []
+
+    def timeout_error(request, *args, **kwargs):
+        requests.append(request)
+        raise HTTPError(request.full_url, 504, "Gateway Timeout", {}, None)
+
+    if adapter == "gemini":
+        provider = GeminiProvider(model="gemini-2.5-flash", api_key="fixture")
+        monkeypatch.setattr(provider._api._opener, "open", timeout_error)
+    else:
+        provider = OpenRouterProvider(
+            model="anthropic/claude-3.5-sonnet",
+            api_key="fixture",
+            routing_policy=OpenRouterRoutingPolicy(upstream_provider="anthropic"),
+            _test_opener=timeout_error,
+        )
+    with pytest.raises(ProviderError, match="HTTP 504") as failure:
+        provider.complete(ProviderRequest(prompt=PROMPT))
+    assert not isinstance(failure.value, ProviderHTTPRejected)
+    assert not failure.value.transient
+    assert len(requests) == 1
 
 
 @pytest.fixture
