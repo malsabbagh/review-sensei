@@ -103,7 +103,6 @@ from review_sensei_github.v6_workflow_event import (
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.context import finding_lifecycle_for_comment
 from review_sensei.decision_provider import canonical
-from review_sensei.decision_provider import digest as decision_digest
 from review_sensei.diff import analyze_diff
 from review_sensei.errors import ReviewInputError
 from review_sensei.human_assessment import finding_instance_fingerprint
@@ -124,66 +123,11 @@ from tests.github.test_v6_one_writer_runner import (
     _SimulatedCoordinatorStore,
     _SimulatedPRSurface,
 )
+from tests.support.v6_decision_fixture import (
+    sample_decision_pass as _sample_decision_pass,
+)
 
 BASE_SHA = "b" * 40
-
-
-def _sample_decision_pass(
-    *,
-    comments: tuple[ReviewComment, ...],
-    summary: str = "Summary",
-    status: str = "incomplete",
-    action: str = "human_review",
-    calls: int = 1,
-) -> dict[str, Any]:
-    return {
-        "schema_version": "1.0",
-        "policy_digest": "a" * 64,
-        "input_sha256": decision_digest(
-            {"summary": summary, "comments": [c.to_dict() for c in comments]}
-        ),
-        "inventory_sha256": decision_digest([c.to_dict() for c in comments]),
-        "status": status,
-        "provider": "cloud-ollama",
-        "model": "clef",
-        "models": [
-            {
-                "provider": "cloud-ollama",
-                "requested_model": "clef",
-                "actual_model": "clef",
-                "actual_provider": None,
-                "input_tokens": None,
-                "output_tokens": None,
-            }
-        ],
-        "candidates": [
-            {
-                "candidate_id": f"c{idx:04d}",
-                "fingerprint": "b" * 64,
-                "action": action,
-                "status": "assessed",
-                "assessments": {
-                    "kind": (
-                        "optional_improvement"
-                        if action == "optional_suggestion"
-                        else "behavioral_defect"
-                    ),
-                    "evidence": "supported",
-                    "duplicate": "different_concern",
-                    "next": ("continue" if action == "optional_suggestion" else action),
-                },
-                "suspected_duplicate": False,
-                "verification": "not_requested",
-            }
-            for idx, _c in enumerate(comments)
-        ],
-        "calls": calls,
-        "input_bytes": 128,
-        "output_bytes": 64,
-        "output_reserved": 0,
-        "elapsed_ms": 10,
-        "verification_called": False,
-    }
 
 
 class _Wave2BHarness(unittest.TestCase):
