@@ -35,19 +35,29 @@ from tests.core.test_sensei_core_4 import (
 @requires_posix_journal
 @pytest.mark.parametrize("name", ["ollama", "openrouter"])
 @pytest.mark.parametrize(
-    ("framing", "failure"),
+    ("framing", "trailers", "failure"),
     [
-        ("Content-Length: {size}\r\n", None),
-        ("", None),
-        ("Transfer-Encoding: chunked\r\n", None),
-        ("Content-Length: {longer}\r\n", "HTTP response was truncated"),
-        ("Content-Length: invalid\r\n", "invalid HTTP Content-Length"),
+        ("Content-Length: {size}\r\n", None, None),
+        ("", None, None),
+        ("Transfer-Encoding: chunked\r\n", b"\r\n", None),
+        ("Transfer-Encoding: chunked\r\n", b"X-Fixture: complete\r\n\r\n", None),
+        ("Transfer-Encoding: chunked\r\n", b"", "HTTP response was truncated"),
+        (
+            "Transfer-Encoding: chunked\r\n",
+            b"X-Fixture: incomplete\r\n",
+            "HTTP response was truncated",
+        ),
+        ("Transfer-Encoding: chunked\r\n", b"\n", "HTTP response was truncated"),
+        ("Content-Length: {longer}\r\n", None, "HTTP response was truncated"),
+        ("Content-Length: invalid\r\n", None, "invalid HTTP Content-Length"),
         (
             "Content-Length: {size}\r\nContent-Length: {longer}\r\n",
+            None,
             "ambiguous HTTP framing",
         ),
         (
             "Transfer-Encoding: chunked\r\nContent-Length: {size}\r\n",
+            None,
             "ambiguous HTTP framing",
         ),
     ],
@@ -55,6 +65,10 @@ from tests.core.test_sensei_core_4 import (
         "complete",
         "unframed",
         "chunked",
+        "complete-trailers",
+        "missing-trailer-terminator",
+        "unterminated-trailers",
+        "lf-only-trailer-terminator",
         "premature-eof",
         "malformed",
         "duplicate",
@@ -62,7 +76,7 @@ from tests.core.test_sensei_core_4 import (
     ],
 )
 def test_adapted_review_requires_valid_response_framing(
-    tmp_path, monkeypatch, name, framing, failure
+    tmp_path, monkeypatch, name, framing, trailers, failure
 ):
     if name == "ollama":
         provider = OllamaProvider(model="synthetic:1")
@@ -87,13 +101,14 @@ def test_adapted_review_requires_valid_response_framing(
             "choices": [{"finish_reason": "stop", "message": {"content": TEXT}}],
         }
     body = json.dumps(envelope).encode()
+    response_limit = len(body) if trailers is not None else 1024
     headers = (
         "HTTP/1.1 200 OK\r\n"
         + framing.format(size=len(body), longer=len(body) + 1)
         + "\r\n"
     )
-    if framing == "Transfer-Encoding: chunked\r\n":
-        body = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n"
+    if trailers is not None:
+        body = f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n" + trailers
     response = http_response(io.BytesIO(headers.encode() + body))
     read = Mock(wraps=response.read)
     monkeypatch.setattr(response, "read", read)
@@ -105,7 +120,9 @@ def test_adapted_review_requires_valid_response_framing(
     )
     policy = NativeTransportPolicy(route, provider.endpoint)
     journal = _native_journal(tmp_path)
-    request = ProviderRequest("Review this synthetic change.", max_response_bytes=1024)
+    request = ProviderRequest(
+        "Review this synthetic change.", max_response_bytes=response_limit
+    )
     plan = pack_primary(provider, request, require_wire=True)
     grant = DispatchGrant(
         journal.identity,

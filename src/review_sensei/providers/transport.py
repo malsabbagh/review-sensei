@@ -14,7 +14,7 @@ from contextvars import Context, ContextVar
 from functools import partial
 from threading import TIMEOUT_MAX, BoundedSemaphore, Thread
 from time import monotonic
-from typing import Any
+from typing import Any, cast
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPSHandler, Request
@@ -122,8 +122,26 @@ def read_bounded_body(response: Any, maximum: int, *, label: str) -> bytearray:
     return body
 
 
+class _ChunkedResponseReader:
+    """Keep the existing stream and reject premature EOF in chunk framing."""
+
+    def __init__(self, stream: io.BufferedReader, label: str) -> None:
+        self._stream = stream
+        self._label = label
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+    def readline(self, size: int = -1, /) -> bytes:
+        line = self._stream.readline(size)
+        # http.client otherwise accepts EOF or a bare LF as the end of trailers.
+        if not line.endswith(b"\r\n"):
+            raise ProviderError(f"{self._label} HTTP response was truncated")
+        return line
+
+
 def read_bounded_http_body(response: Any, maximum: int, *, label: str) -> bytearray:
-    """Check declared HTTP lengths before accepting a bounded response body."""
+    """Check fixed-length and chunked framing before accepting a bounded response."""
     if not isinstance(response, http.client.HTTPResponse):
         return read_bounded_body(response, maximum, label=f"{label} response")
 
@@ -143,6 +161,12 @@ def read_bounded_http_body(response: Any, maximum: int, *, label: str) -> bytear
         # Bound the declaration without converting arbitrary header digits to int.
         if (len(length), length) > (len(ceiling), ceiling):
             raise ProviderError(f"{label} response exceeded the configured size limit")
+
+    if response.chunked:
+        stream = response.fp
+        if stream is None:
+            raise ProviderError(f"{label} HTTP response was truncated")
+        response.fp = cast(io.BufferedReader, _ChunkedResponseReader(stream, label))
 
     body = read_bounded_body(response, maximum, label=f"{label} response")
     if response.length or (length is not None and length != str(len(body))):
