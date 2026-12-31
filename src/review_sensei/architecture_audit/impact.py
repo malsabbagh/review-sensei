@@ -32,6 +32,9 @@ MAX_LEAD_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_LEAD_BLOB_BYTES = 64 * 1024
 MAX_LEAD_AST_NODES = 8_192
 
+_AliasNode = str | ast.expr
+_AliasEdges = dict[_AliasNode, set[tuple[_AliasNode, str]]]
+
 
 @dataclass(frozen=True)
 class NativeImpact:
@@ -201,6 +204,106 @@ def _written_attribute(node: ast.Attribute | ast.Call, mutators: set[str]) -> st
     return ""
 
 
+def _assignment_aliases(
+    nodes: list[ast.AST],
+) -> tuple[_AliasEdges, set[ast.expr]] | None:
+    aliases: _AliasEdges = defaultdict(set)
+    opaque_values: set[ast.expr] = set()
+    unpacks: set[ast.expr] = set()
+    qualified_values: dict[ast.expr, str] = {}
+    sequences = (ast.Tuple, ast.List)
+    remaining = MAX_LEAD_AST_NODES
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            destinations, value = node.targets, node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            destinations, value = [node.target], node.value
+        else:
+            continue
+        pairs = [(destination, value) for destination in destinations]
+        while pairs:
+            destination, value = pairs.pop()
+            remaining -= 1
+            if remaining < 0:
+                return None
+            if isinstance(destination, sequences):
+                if (
+                    isinstance(value, sequences)
+                    and len(destination.elts) == len(value.elts)
+                    and not any(
+                        isinstance(item, ast.Starred) for item in destination.elts
+                    )
+                    and not any(isinstance(item, ast.Starred) for item in value.elts)
+                ):
+                    pairs.extend(zip(destination.elts, value.elts, strict=True))
+                    continue
+                for item in ast.walk(destination):
+                    remaining -= 1
+                    if remaining < 0:
+                        return None
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                        aliases[value].add((item.id, ""))
+                        unpacks.add(value)
+                        opaque_values.add(value)
+            elif isinstance(destination, ast.Name):
+                if value not in qualified_values:
+                    qualified_values[value] = _call_name(value)
+                qualified = qualified_values[value]
+                if qualified:
+                    name = qualified.partition(".")[0]
+                    aliases[name].add((destination.id, qualified[len(name) :]))
+                else:
+                    aliases[value].add((destination.id, ""))
+                    opaque_values.add(value)
+
+    if not unpacks:
+        return aliases, unpacks
+    # Model opaque assignments through a shared RHS node. A single large
+    # unpacking must not create an edge for every source/destination pair.
+    for value in opaque_values:
+        pending: list[ast.AST] = [value]
+        while pending:
+            item = pending.pop()
+            remaining -= 1
+            if remaining < 0:
+                return None
+            if isinstance(item, (ast.Name, ast.Attribute)) and (
+                qualified := _call_name(item)
+            ):
+                name = qualified.partition(".")[0]
+                aliases[name].add((value, qualified[len(name) :]))
+            else:
+                pending.extend(ast.iter_child_nodes(item))
+    return aliases, unpacks
+
+
+def _unpacked_mutation_sources(
+    aliases: _AliasEdges, unpacks: set[ast.expr], writes: dict[str, set[str]]
+) -> set[ast.expr]:
+    if not unpacks:
+        return set()
+    incoming: dict[_AliasNode, set[_AliasNode]] = defaultdict(set)
+    for source, assignments in aliases.items():
+        for destination, _ in assignments:
+            incoming[destination].add(source)
+    pending: list[tuple[_AliasNode, bool]] = [(name, False) for name in writes]
+    seen = set(pending)
+    affected: set[ast.expr] = set()
+    while pending:
+        node, unpacked = pending.pop()
+        if unpacked and isinstance(node, ast.expr):
+            affected.add(node)
+        for source in incoming.get(node, set()):
+            through_unpack = unpacked or (
+                isinstance(source, ast.expr) and source in unpacks
+            )
+            state = source, through_unpack
+            if state not in seen:
+                seen.add(state)
+                pending.append(state)
+    return affected
+
+
 def _mutated_import_paths(
     nodes: list[ast.AST],
     import_roots: dict[str, set[str]],
@@ -209,22 +312,11 @@ def _mutated_import_paths(
 ) -> set[str] | None:
     if not writes:
         return set()
-
-    aliases: dict[str, set[tuple[str, str]]] = defaultdict(set)
-    for node in nodes:
-        if isinstance(node, ast.Assign):
-            destinations, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
-            destinations, value = [node.target], node.value
-        else:
-            continue
-        name, dot, suffix = _call_name(value).partition(".")
-        if name:
-            aliases[name].update(
-                (dest.id, dot + suffix)
-                for dest in destinations
-                if isinstance(dest, ast.Name)
-            )
+    assignment_graph = _assignment_aliases(nodes)
+    if assignment_graph is None:
+        return None
+    aliases, unpacks = assignment_graph
+    uncertain_mutations = _unpacked_mutation_sources(aliases, unpacks, writes)
 
     # Only paths that can affect a cited call need expansion. Treat assignments
     # as possible aliases wherever they occur, without trying to prove order.
@@ -259,8 +351,15 @@ def _mutated_import_paths(
             if (qualified := path + suffix) in prefixes
         )
         for alias, suffix in assignments:
-            binding = alias, path + suffix
-            if binding[1] in prefixes and binding not in seen:
+            qualified = path + suffix
+            if qualified not in prefixes:
+                continue
+            if isinstance(alias, ast.expr):
+                if alias in uncertain_mutations:
+                    mutated.add(qualified)
+                continue
+            binding = alias, qualified
+            if binding not in seen:
                 seen.add(binding)
                 pending.append(binding)
     return mutated

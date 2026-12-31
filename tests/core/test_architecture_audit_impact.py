@@ -120,6 +120,30 @@ def test_calls_require_a_preceding_qualified_import(source, target, lines):
             id="alias-of-alias",
         ),
         pytest.param(
+            "import client as api\nalias, = (api,)",
+            "alias.run",
+            "api.run()\napi.status()",
+            "client.run",
+            "client.status",
+            id="tuple-unpacking",
+        ),
+        pytest.param(
+            "import client as api\n[alias, [health]] = [api.routes, [api.health]]",
+            "alias.run",
+            "api.routes.run()\napi.health.run()",
+            "client.routes.run",
+            "client.health.run",
+            id="nested-list-unpacking",
+        ),
+        pytest.param(
+            "import client as api\n(first,) = [alias] = (api.routes,)\nfinal = first",
+            "final.run",
+            "api.routes.run()\napi.routes.status()",
+            "client.routes.run",
+            "client.routes.status",
+            id="chained-unpacking",
+        ),
+        pytest.param(
             "import pkg.client.routes\nimport pkg.client.other\nclient = pkg.client",
             "client.routes",
             "pkg.client.routes.run()\npkg.client.other.run()",
@@ -165,6 +189,58 @@ def test_dynamic_attribute_mutation_withholds_only_the_receiver_subtree(mutation
     assert _references(source, targets) == {
         ("import", "client"): {1},
         ("call", "client.status"): {6},
+    }
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "alias, = pick(api.routes)",
+        "[alias, *rest] = [*api.routes]",
+        "bundle = [api.routes]\nalias, = bundle",
+        "bundle = pick(api.routes)\nalias, = bundle",
+    ],
+)
+def test_unresolved_unpacking_withholds_calls_only_for_mutated_sources(assignment):
+    prefix = f"import client as api\nimport peer\n{assignment}\n"
+    calls = "api.routes.run()\napi.routes.status()\napi.status()\npeer.run()\n"
+    targets = {
+        "client",
+        "client.routes.run",
+        "client.routes.status",
+        "client.status",
+        "peer.run",
+    }
+    assert set(_references(prefix + "peer.other = replacement\n" + calls, targets)) == {
+        ("import", "client"),
+        ("call", "client.routes.run"),
+        ("call", "client.routes.status"),
+        ("call", "client.status"),
+        ("call", "peer.run"),
+    }
+    assert set(
+        _references(
+            prefix + "final = alias\nfinal.run = replacement\n" + calls, targets
+        )
+    ) == {
+        ("import", "client"),
+        ("call", "client.status"),
+        ("call", "peer.run"),
+    }
+
+
+def test_wide_unresolved_unpacking_keeps_independent_call_support():
+    width = 100
+    destinations = ", ".join(f"alias_{i}" for i in range(width))
+    values = ", ".join(f"source_{i}" for i in range(width))
+    source = (
+        "import client as api\n"
+        f"{destinations} = pick(api.routes, {values})\n"
+        "alias_0.run = replacement\napi.routes.run()\napi.status()\n"
+    )
+    assert width**2 > impact.MAX_LEAD_AST_NODES
+    assert _references(source, {"client.routes.run", "client.status"}) == {
+        ("call", "client.status"): {5},
     }
 
 
