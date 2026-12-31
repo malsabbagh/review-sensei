@@ -183,7 +183,9 @@ def native_impact(
     )
 
 
-def _call_name(node: ast.expr, *, follow_assignment: bool = False) -> str:
+def _call_name(
+    node: ast.expr, *, follow_assignment: bool = False, follow_namespace: bool = False
+) -> str:
     parts = []
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
@@ -192,6 +194,11 @@ def _call_name(node: ast.expr, *, follow_assignment: bool = False) -> str:
         node = node.target
     if isinstance(node, ast.Name):
         return ".".join([node.id, *reversed(parts)])
+    if follow_namespace and isinstance(node, ast.Subscript):
+        if member := _alias_reference(node):
+            return ".".join([member, *reversed(parts)])
+        # An unknown member could be any object in the namespace.
+        return _alias_reference(node, opaque=True)
     return ""
 
 
@@ -217,7 +224,7 @@ def _written_attribute(
 ) -> str:
     if isinstance(node, ast.Attribute):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
-            return _call_name(node, follow_assignment=True)
+            return _call_name(node, follow_assignment=True, follow_namespace=True)
         if node.attr == "__dict__" and node not in indexed_values:
             # Indexing does not expose the namespace itself. Other uses can
             # mutate it directly or hand it to code we cannot analyze here.
@@ -682,6 +689,23 @@ def _possible_interface_loads(
     return loads
 
 
+def _deferred_function_nodes(nodes: list[ast.AST]) -> set[ast.AST]:
+    """Identify function bodies independently of definition-time expressions."""
+    pending: list[ast.AST] = []
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            pending.extend(node.body)
+        elif isinstance(node, ast.Lambda):
+            pending.append(node.body)
+    deferred = set()
+    while pending:
+        node = pending.pop()
+        if node not in deferred:
+            deferred.add(node)
+            pending.extend(ast.iter_child_nodes(node))
+    return deferred
+
+
 def _references(
     text: str,
     targets: set[str],
@@ -872,6 +896,7 @@ def _references(
     mutated_attributes = _mutated_import_paths(aliases, import_roots, writes, targets)
     if mutated_attributes is None:
         return dict(lines)
+    deferred = _deferred_function_nodes(nodes) if interface_loads else set()
     for node in nodes:
         if isinstance(node, ast.Call):
             qualified = _call_name(node.func)
@@ -896,15 +921,19 @@ def _references(
                         ):
                             # Importing a parent package does not bind its submodule.
                             continue
-                        # An explicit module binding used as a callable cannot
-                        # attest a same-named package export. A package member
-                        # lookup also sees earlier submodule loads, while a
-                        # direct from-import retains its original value.
+                        # A direct from-import captures the value at import.
+                        # A deferred lookup can see a later submodule load.
                         loaded = interface_loads.get(qualified_target)
-                        lookup = end if not module_import and not suffix else position
+                        captured = not module_import and not suffix
+                        lookup = end if captured else position
                         module_collision = (
                             module_import and not suffix and target in interface_targets
-                        ) or (loaded is not None and loaded <= lookup)
+                        ) or (
+                            loaded is not None
+                            and (
+                                loaded <= lookup or (not captured and node in deferred)
+                            )
+                        )
                         matches.add((qualified_target, module_collision))
                 local = local.rpartition(".")[0]
             if len(matches) == 1:
