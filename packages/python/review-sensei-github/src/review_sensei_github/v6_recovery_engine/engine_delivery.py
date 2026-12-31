@@ -1115,6 +1115,9 @@ class V6RecoveryEngine(_V6BatchRunnerMixin):
                     continue
                 part_body = line
             intent_marker = standalone_usage_marker(intent_body)
+            # Apply the rollback writer's retention predicate before either POST.
+            if intent_marker is None or standalone_usage_marker(part_body) is None:
+                continue
             try:
                 if intent_marker in journal.standalone:
                     return
