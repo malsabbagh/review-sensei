@@ -107,7 +107,9 @@ def test_reader_pins_immutable_contents_and_cli_is_read_only(example, tmp_path, 
         ("extractor", "incompatible"),
         ("kind", "incompatible"),
         ("unknown", "invalid"),
-        ("hash", "invalid"),
+        ("fact_digest", "invalid"),
+        ("snapshot_digest", "invalid"),
+        ("grant_digest", "invalid"),
         ("oversized", "invalid"),
         ("invalid_encoding", "invalid"),
         ("duplicate", "invalid"),
@@ -142,8 +144,17 @@ def test_preflight_refuses_without_touching_repositories(
         grant["paths"]["peer"] = []
     elif case == "kind":
         manifest["facts"][0]["kind"] = "unsupported_required"
-    elif case == "hash":
+    elif case == "fact_digest":
         manifest["facts"][0]["evidence_digest"] = "0" * 64
+    if case in {"unknown", "boolean", "float", "fact_digest"}:
+        manifest["digest"] = grant["snapshot_digest"] = wire_digest(
+            manifest, omit="digest"
+        )
+    elif case == "snapshot_digest":
+        manifest["digest"] = grant["snapshot_digest"] = "0" * 64
+    elif case == "grant_digest":
+        grant["snapshot_digest"] = "0" * 64
+
     raw = {
         "oversized": b"x" * (core_snapshot.MAX_ARTIFACT_BYTES + 1),
         "invalid_encoding": b"\xff",
@@ -157,6 +168,16 @@ def test_preflight_refuses_without_touching_repositories(
     monkeypatch.setattr(core_snapshot, "validate_roots", unexpected)
     result = core_snapshot.verify_snapshot(raw, grant=grant, roots=roots)
     assert result["status"] == expected
+    expected_reasons = {
+        "unknown": "manifest_fields",
+        "boolean": "coverage",
+        "float": "artifact_encoding",
+        "fact_digest": "fact_digest",
+        "snapshot_digest": "snapshot_digest",
+        "grant_digest": "snapshot_digest",
+    }
+    if case in expected_reasons:
+        assert result["reason"] == expected_reasons[case]
     assert set(result) == {"status", "reason", "verified_facts", "omissions"}
     assert result["verified_facts"] == 0
 
@@ -200,11 +221,18 @@ def test_independent_git_verification(example, tmp_path, case, expected):
 def test_refuses_sensitive_and_symlink_paths(tmp_path):
     root = init(tmp_path / "app")
     commit(root, {"pkg/tool.py": "def tool(): pass\n", "pkg/key.pem": "synthetic\n"})
-    link = root / "pkg/link.py"
-    link.symlink_to("tool.py")
-    git(root, "add", "pkg/link.py")
+    link = "pkg/link.py"
+    git(root, "config", "core.symlinks", "false")
+    (root / link).write_bytes(b"tool.py")
+    link_oid = git(root, "hash-object", "-w", "--no-filters", "--", link)
+    git(root, "update-index", "--add", "--cacheinfo", f"120000,{link_oid},{link}")
     git(root, "commit", "-m", "Synthetic symlink")
-    for path in ["pkg/key.pem", "pkg/link.py"]:
+    assert git(root, "ls-tree", "HEAD", "--", link) == f"120000 blob {link_oid}\t{link}"
+
+    for path, reason in [
+        ("pkg/key.pem", "restricted_path"),
+        (link, "restricted_object"),
+    ]:
         manifest, grant = projection(
             [pin(root)],
             [fact(root, path, "symbol", "tool")],
@@ -214,6 +242,7 @@ def test_refuses_sensitive_and_symlink_paths(tmp_path):
             encode(manifest), grant=grant, roots={"app": root}
         )
         assert result["status"] == "denied"
+        assert result["reason"] == reason
         assert path not in encode(result).decode()
 
 
