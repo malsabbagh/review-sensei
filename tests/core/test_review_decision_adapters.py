@@ -913,8 +913,11 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
 
     def test_original_deadline_caps_transport_and_late_response_cannot_succeed(self):
         for late in (False, True):
-            with self.subTest(late=late):
-                clock = [0.0]
+            clock = [0.0]
+            with (
+                self.subTest(late=late),
+                patch("review_sensei.request_packing.monotonic", lambda: clock[0]),
+            ):
                 configuration = settings(timeout_ms=5000)
                 tracker = ResourceBudgetTracker(
                     ResourceBudget(timeout_ms=1000), monotonic=lambda: clock[0]
