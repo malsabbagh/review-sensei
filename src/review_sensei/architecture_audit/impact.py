@@ -123,11 +123,18 @@ def native_impact(
         graphs.append({p: s.edges for p, s in previous.files.items()})
         targets.update(_names(diff, previous))
     local = transitive_callers(diff, *graphs)
-    group_keys = build_group_keys(list(current.files))
-    impacted_groups = {key[:2] for p in local if (key := group_keys.get(p))}
-    local.update(
-        p for p, key in group_keys.items() if key[2] and key[:2] in impacted_groups
-    )
+    grouped_tests: set[str] = set()
+    for pinned in (current, previous):
+        if pinned is None:
+            continue
+        group_keys = build_group_keys(list(pinned.files))
+        impacted_groups = {key[:2] for path in local if (key := group_keys.get(path))}
+        grouped_tests.update(
+            path
+            for path, key in group_keys.items()
+            if key[2] and key[:2] in impacted_groups and path in current.files
+        )
+    local.update(grouped_tests)
 
     subject_sources = {**(previous.files if previous else {}), **current.files}
     sources = {

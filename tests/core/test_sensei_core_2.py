@@ -296,6 +296,33 @@ def test_impact_adds_scoped_leads_and_keeps_audit_coverage(
     assert over_budget["audit"] == full["audit"]
 
 
+def test_native_impact_keeps_grouped_tests_for_deleted_sources(tmp_path):
+    root = init(tmp_path / "app")
+    roots = {"app": root}
+    source = "app/api.py"
+    grouped_test = "tests/test_api.py"
+    base = commit(
+        root,
+        {
+            source: "def get_item(): pass\n",
+            grouped_test: "def test_synthetic_contract(): pass\n",
+            "tests/test_unrelated.py": "def test_unrelated(): pass\n",
+        },
+    )
+    (root / source).unlink()
+    commit(root, {})
+    request = {**_request(roots, "app", []), "baseline": None, "baseline_digest": None}
+    current = inventory(request, roots)
+
+    impact = architecture_impact.native_impact(
+        request, roots, current, base["commit"], base["tree"]
+    )
+
+    assert not impact.gaps
+    assert impact.diff == {("app", source)}
+    assert impact.required == {("app", source), ("app", grouped_test)}
+
+
 def _hop(name, child, imported, attempts):
     prefix = f"from {imported} import {child}\n" if imported else ""
     if attempts == 1:
@@ -310,11 +337,12 @@ def _hop(name, child, imported, attempts):
 
 
 @pytest.mark.parametrize(
-    "before_factors, after_factors, expected_before, expected_bound, expected_budget",
+    "before_factors, after_factors, expected_before, expected_bound, expected_budget, expected_owner",
     [
-        ((3, 3, 3), (3, 1, 3), 27, 9, "fail"),
-        ((3, 1, 3), (1, 1, 3), 9, 3, "pass"),
-        ((1, 1, 3), (1, 1, 3), 3, 3, "pass"),
+        ((3, 3, 3), (3, 1, 3), 27, 9, "fail", "fail"),
+        ((3, 1, 3), (1, 1, 3), 9, 3, "pass", "pass"),
+        ((1, 1, 3), (1, 1, 3), 3, 3, "pass", "pass"),
+        ((1, 1, 3), (3, 1, 1), 3, 3, "pass", "fail"),
     ],
 )
 def test_client_owner_controls_with_gateway_omitted(
@@ -325,6 +353,7 @@ def test_client_owner_controls_with_gateway_omitted(
     expected_before,
     expected_bound,
     expected_budget,
+    expected_owner,
 ):
     roots = {name: init(tmp_path / name) for name in ("edge", "service", "client")}
     modules = ("edge/gateway.py", "service/runner.py", "client/ledger.py")
@@ -427,10 +456,10 @@ def test_client_owner_controls_with_gateway_omitted(
     assert projected["proven_bound"] == expected_bound
     assert projected["bound_status"] == "proven"
     assert projected["obligations"]["budget"] == expected_budget
-    assert projected["obligations"]["owner"] == expected_budget
+    assert projected["obligations"]["owner"] == expected_owner
     assert report["audit"]["execution"] == "completed"
     assert report["audit"]["conclusion"] == (
-        "aligned" if expected_budget == "pass" else "drift"
+        "aligned" if expected_budget == expected_owner == "pass" else "drift"
     )
     assert "approval" not in report
 
@@ -457,18 +486,26 @@ def test_unavailable_base_forces_full_native_checks(tmp_path, capsys):
             )
         ],
     )
+    facts = [fact(root, "app/api.py", "symbol", "get_item")]
+    paths = {"app": ["app/api.py"]}
+    cache = tmp_path / "audit.cache"
+    receipt = tmp_path / "execution.json"
+    options = ("--cache", str(cache), "--receipt", str(receipt))
+    valid_args = _cli(tmp_path, q, roots, at, facts, paths, *options)
+    assert main(valid_args) == 0
+    capsys.readouterr()
+    assert main(valid_args) == 0
+    assert json.loads(capsys.readouterr().out)["native_run"] == "incremental"
+    work = json.loads(receipt.read_bytes())["work"]
+    assert [(row["scope"], row["reused"]) for row in work] == [("app/api.py", True)]
+
     no_base = {**at, "commit": "0" * 40}
-    args = _cli(
-        tmp_path,
-        q,
-        roots,
-        no_base,
-        [fact(root, "app/api.py", "symbol", "get_item")],
-        {"app": ["app/api.py"]},
-    )
+    args = _cli(tmp_path, q, roots, no_base, facts, paths, *options)
     assert main(args) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["impact"]["coverage"] == "incomplete"
     assert result["impact"]["gaps"] == ["base_unavailable"]
     assert result["native_run"] == "forced_full"
     assert result["audit"]["coverage"] == {"assessed": 1}
+    work = json.loads(receipt.read_bytes())["work"]
+    assert [(row["scope"], row["reused"]) for row in work] == [("app/api.py", False)]
