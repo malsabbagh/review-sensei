@@ -68,6 +68,7 @@ from .sanitization import (
 )
 
 PRIMARY_WIRE_ADMISSION_POLICY = "primary-wire-admission-v1"
+_REAL_MONOTONIC = monotonic
 PACKING_POLICY = "serialized-review-request-v1"
 T = TypeVar("T")
 ReviewAdapter = TypeVar("ReviewAdapter", bound="ReviewProvider")
@@ -419,6 +420,7 @@ class _Attempt:
     plan: PlannedRequest
     remaining_seconds: Callable[[], float]
     dispatch_fence: DispatchGrantFence | None = None
+    clock: Callable[[], float] | None = None
     consumed: bool = False
     http_verified: bool = False
     lock: LockType = field(default_factory=Lock)
@@ -463,6 +465,7 @@ class _VerifiedHTTP:
     deadline: float
     privacy: _PrivacyRun | None
     attempt: _Attempt | None
+    clock: Callable[[], float]
 
     @property
     def has_dispatch_fence(self) -> bool:
@@ -528,8 +531,13 @@ def _require_http_integrity(outbound: _VerifiedHTTP) -> None:
 
 def verify_http_outbound(request: Request, timeout: float) -> _VerifiedHTTP:
     """Screen the assembled POST under the deadline used at final send."""
-    deadline = monotonic() + timeout
     run, attempt = privacy_run(), _attempt.get()
+    clock = (
+        attempt.clock
+        if attempt is not None and attempt.clock is not None
+        else monotonic
+    )
+    deadline = clock() + timeout
     outbound = _VerifiedHTTP(
         request,
         request.full_url,
@@ -538,6 +546,7 @@ def verify_http_outbound(request: Request, timeout: float) -> _VerifiedHTTP:
         deadline,
         run,
         attempt,
+        clock,
     )
     if run is None:
         if attempt is not None and attempt.plan._privacy is not None:
@@ -593,7 +602,7 @@ def verify_http_outbound(request: Request, timeout: float) -> _VerifiedHTTP:
     if privacy_run() is not run or not run.active:
         raise RequestHeld("sanitization_unavailable")
     _require_http_integrity(outbound)
-    bound_send_timeout(deadline - monotonic())
+    bound_send_timeout(deadline - clock())
     return outbound
 
 
@@ -611,7 +620,7 @@ def authorize_http_send(outbound: _VerifiedHTTP) -> float:
     run, attempt = outbound.privacy, outbound.attempt
     fence = attempt.dispatch_fence if attempt is not None else None
     if fence is not None:
-        bound_send_timeout(outbound.deadline - monotonic())
+        bound_send_timeout(outbound.deadline - outbound.clock())
         fence._require_current()
     if run is None:
         if not require_provider_send_authorized():
@@ -619,9 +628,9 @@ def authorize_http_send(outbound: _VerifiedHTTP) -> float:
                 raise RequestHeld("request_admission_mismatch")
             if attempt is None:
                 return outbound.timeout
-            return bound_send_timeout(outbound.deadline - monotonic())
+            return bound_send_timeout(outbound.deadline - outbound.clock())
         _require_http_integrity(outbound)
-        remaining = bound_send_timeout(outbound.deadline - monotonic())
+        remaining = bound_send_timeout(outbound.deadline - outbound.clock())
         if fence is not None:
             fence._require_current()
         return remaining
@@ -642,7 +651,7 @@ def authorize_http_send(outbound: _VerifiedHTTP) -> float:
     with attempt.lock:
         if attempt.http_verified:
             raise RequestHeld("request_admission_mismatch")
-        remaining = bound_send_timeout(outbound.deadline - monotonic())
+        remaining = bound_send_timeout(outbound.deadline - outbound.clock())
         if fence is not None:
             fence._require_current()
         if privacy_run() is not run or not run.active:
@@ -822,6 +831,7 @@ def _dispatch(
     adapter: object,
     dispatch_fence: DispatchGrantFence | None = None,
     plan_reserved: bool = False,
+    clock: Callable[[], float] | None = None,
 ) -> T:
     # Scoped callers build the sender here in the request packer around the native adapter.
     _require_privacy_http_adapter(adapter)
@@ -837,7 +847,15 @@ def _dispatch(
         plan._use.claim()
     if plan.wire is None:
         return send(remaining)
-    attempt = _Attempt(plan, remaining_seconds, dispatch_fence=dispatch_fence)
+    attempt_clock = (
+        clock if (clock is not None and clock is not _REAL_MONOTONIC) else None
+    )
+    attempt = _Attempt(
+        plan,
+        remaining_seconds,
+        dispatch_fence=dispatch_fence,
+        clock=attempt_clock,
+    )
     token = _attempt.set(attempt)
     try:
         result = send(remaining)
@@ -868,6 +886,7 @@ def _dispatch_primary_completion(
     dispatch_fence: DispatchGrantFence | None = None,
     bound_complete: Callable[[ProviderRequest], ProviderResponse] | None = None,
     plan_reserved: bool = False,
+    clock: Callable[[], float] | None = None,
 ) -> _PrimaryCompletion:
     if plan.input_bytes > route_input_ceiling(provider, plan.window):
         raise RequestHeld("prompt_budget")
@@ -915,6 +934,7 @@ def _dispatch_primary_completion(
         adapter=complete,
         dispatch_fence=dispatch_fence,
         plan_reserved=plan_reserved,
+        clock=clock,
     )
 
 
@@ -923,9 +943,11 @@ def _complete_primary_sanitized(
     request: ProviderRequest,
     plan: PlannedRequest,
     remaining_seconds: Callable[[], float],
+    *,
+    clock: Callable[[], float] | None = None,
 ) -> ProviderResponse:
     return _dispatch_primary_completion(
-        provider, request, plan, remaining_seconds
+        provider, request, plan, remaining_seconds, clock=clock
     ).release()
 
 
@@ -934,12 +956,16 @@ def complete_primary(
     request: ProviderRequest,
     plan: PlannedRequest,
     remaining_seconds: Callable[[], float],
+    *,
+    clock: Callable[[], float] | None = None,
 ) -> ProviderResponse:
     try:
         sanitized, _ = sanitize_primary_request(request)
     except SanitizationUnavailableError:
         raise RequestHeld("sanitization_unavailable") from None
-    return _complete_primary_sanitized(provider, sanitized, plan, remaining_seconds)
+    return _complete_primary_sanitized(
+        provider, sanitized, plan, remaining_seconds, clock=clock
+    )
 
 
 def _screen_primary_response(response: ProviderResponse) -> ProviderResponse:
@@ -1417,6 +1443,7 @@ def dispatch_primary(
                     dispatch_fence=adapted.fence if adapted else None,
                     bound_complete=complete if adapted is not None else None,
                     plan_reserved=adapted is not None,
+                    clock=tracker.monotonic,
                 )
                 if completion.refusal is not None:
                     if (
@@ -1656,6 +1683,7 @@ def dispatch_decision(
                     work.remaining_seconds,
                     lambda _: evaluate(sanitized, work),
                     adapter=evaluate,
+                    clock=getattr(work, "monotonic", None),
                 )
                 from .review_decision_contract import ReviewDecisionResponse
 
