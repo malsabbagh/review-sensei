@@ -1067,23 +1067,23 @@ def dispatch_primary(
                     provider, sanitized, plan, tracker.remaining_seconds
                 )
         except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
+            rejected_http = plan.wire is not None and isinstance(
+                exc, ProviderHTTPRejected
+            )
             not_sent = False
             if adapted is not None and usage_route is not None:
                 observation = usage_route.observation()
-                adapted.record(observation, output_bytes=None)
                 not_sent = observation.state == "not_dispatched"
+                # The usage observation can report headers before the body is
+                # read. Only a definitive HTTP rejection can settle a sent
+                # attempt in this exception path.
+                if not_sent or rejected_http:
+                    adapted.record(observation, output_bytes=None)
             if isinstance(exc, RequestHeld):
                 if not_sent:
                     with tracker.dispatch_lock:
                         tracker.response_bytes_reserved -= sanitized.max_response_bytes
                 raise
-            # The built-in HTTP adapters turn rejected HTTP status responses into
-            # ProviderError without reading or decoding their error body. A network
-            # failure, timeout, truncated body or unclassified wire failure does
-            # not supply this evidence, so its whole reservation remains held.
-            rejected_http = plan.wire is not None and isinstance(
-                exc, ProviderHTTPRejected
-            )
             # Legacy embedded callbacks supply response text or a terminal typed
             # exception, not a durable wire receipt. Preserve that original local
             # correction/retry contract, never refund a chained transport error.
