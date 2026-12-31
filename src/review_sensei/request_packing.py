@@ -13,6 +13,8 @@ from threading import Lock
 from time import monotonic
 from types import MethodType
 from typing import TYPE_CHECKING, TypeGuard, TypeVar
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from .errors import (
@@ -464,7 +466,7 @@ class _VerifiedHTTP:
     attempt: _Attempt | None
 
     def direct_rejection(self, status: int, *, opened: bool) -> bool:
-        """Keep direct-provider 503 retries separate from durable settlement."""
+        """Classify direct provider errors independently of durable accounting."""
         if opened:
             return False
         if status == 503:
@@ -472,6 +474,31 @@ class _VerifiedHTTP:
             # A journaled submission needs positive evidence before settlement.
             return self.attempt is None or self.attempt.dispatch_fence is None
         return 400 <= status < 500
+
+
+def _is_durable_http_rejection(
+    provider: ReviewProvider, wire: EncodedRequest, error: ProviderHTTPRejected
+) -> bool:
+    """Require a native rate-limit refusal before settling a sent claim at zero."""
+    # Native adapters retain the HTTP failure as a cause or suppressed context.
+    http_error = error.__cause__ or error.__context__
+    if not isinstance(http_error, HTTPError) or http_error.code != 429:
+        return False
+    from .provider_config import LOCAL_LOOPBACK_HOSTS
+    from .providers.gemini import GeminiProvider
+    from .providers.ollama import OllamaProvider
+    from .providers.openai_compatible import (
+        OpenAICompatibleProvider,
+        supports_first_party_chat_endpoint,
+    )
+
+    if type(provider) is OllamaProvider:
+        return urlsplit(wire.endpoint).hostname in LOCAL_LOOPBACK_HOSTS
+    if type(provider) is OpenAICompatibleProvider:
+        return supports_first_party_chat_endpoint(wire.endpoint)
+    # Gemini fixes its API destination. A forwarding gateway's 429 cannot
+    # settle the upstream request.
+    return type(provider) is GeminiProvider
 
 
 def _http_request_state(request: Request) -> tuple[object, ...]:
@@ -1287,6 +1314,7 @@ def dispatch_primary(
             sender_token = active_sender.enter_context(
                 adapted.journal._dispatch_guard(grant=adapted.grant)
             )
+        scoped = plan._privacy is not None
         with tracker.dispatch_lock:
             stage_limits = provider_stage_limits(provider)
             retry = structural_retry or transport_retry
@@ -1355,7 +1383,7 @@ def dispatch_primary(
                 if transport_retry
                 else "initial",
                 stage=stage_limits.scope if adapted else None,
-                local_capture=UsageCapture() if adapted else None,
+                local_capture=UsageCapture() if adapted is not None or scoped else None,
                 before_send=(lambda: adapted.require_current(tracker.remaining_seconds))
                 if adapted is not None
                 else None,
@@ -1387,13 +1415,26 @@ def dispatch_primary(
                     # adding any response attribution to the usage record.
                     report_provider_usage(tokens=completion.response.token_usage)
         except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
-            rejected_http = plan.wire is not None and isinstance(
-                exc, ProviderHTTPRejected
+            observation = (
+                usage_route.observation()
+                if usage_route is not None
+                and (adapted is not None or scoped and usage_route.observes_transport)
+                else None
             )
-            not_sent = False
-            if adapted is not None and usage_route is not None:
-                observation = usage_route.observation()
-                not_sent = observation.state == "not_dispatched"
+            not_sent = observation is not None and observation.state == "not_dispatched"
+            rejected_http = (
+                plan.wire is not None
+                and isinstance(exc, ProviderHTTPRejected)
+                and (
+                    adapted is None
+                    or (
+                        observation is not None
+                        and observation.state == "response_received"
+                        and _is_durable_http_rejection(provider, plan.wire, exc)
+                    )
+                )
+            )
+            if adapted is not None and observation is not None:
                 # The usage observation can report headers before the body is
                 # read. Only a definitive HTTP rejection can settle a sent
                 # attempt in this exception path.
@@ -1417,6 +1458,12 @@ def dispatch_primary(
             if rejected_http or callback_no_text or not_sent:
                 with tracker.dispatch_lock:
                     tracker.response_bytes_reserved -= sanitized.max_response_bytes
+            if (
+                adapted is not None
+                and isinstance(exc, ProviderHTTPRejected)
+                and not rejected_http
+            ):
+                raise ProviderError(str(exc)) from None
             raise
         text = getattr(completion.response, "text", None)
         if adapted is not None and usage_route is not None:
