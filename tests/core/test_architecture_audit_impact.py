@@ -295,6 +295,36 @@ def test_imported_builtin_mutators_and_literal_dotted_attribute():
     assert _references(source, targets) == {("call", "client.routes.go"): {9}}
 
 
+@pytest.mark.parametrize(
+    ("bindings", "mutation"),
+    [
+        ("change = setattr", "change(api, 'run', replacement)"),
+        ("first = change = delattr\nlast = first", "last(api, 'run')"),
+        (
+            "import builtins as tools\nchange = tools.setattr",
+            "change(api, 'run', replacement)",
+        ),
+        ("import builtins as tools\nother = tools", "other.delattr(api, 'run')"),
+        (
+            "from builtins import delattr as remove\nchange = remove",
+            "change(api, 'run')",
+        ),
+        ("(change,) = (setattr,)", "change(api, 'run', replacement)"),
+        ("bundle = [delattr]\n[change] = bundle", "change(api, 'run')"),
+        (
+            "first = setattr\nchange = first\nfirst = change",
+            "change(api, 'run', replacement)",
+        ),
+        ("", "(change := setattr)(api, 'run', replacement)"),
+    ],
+)
+def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mutation):
+    source = f"import client as api\n{bindings}\n{mutation}\napi.run()\napi.status()\n"
+    assert _references(source, {"client.run", "client.status"}) == {
+        ("call", "client.status"): {len(source.splitlines())},
+    }
+
+
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
     repo = init(tmp_path / "peer")
     caller = "from client import run\nrun()\n"

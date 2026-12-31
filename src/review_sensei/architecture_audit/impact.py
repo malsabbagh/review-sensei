@@ -195,7 +195,10 @@ def _written_attribute(node: ast.Attribute | ast.Call, mutators: set[str]) -> st
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             return _call_name(node, follow_assignment=True)
         return ""
-    if len(node.args) < 2 or _call_name(node.func) not in mutators:
+    if (
+        len(node.args) < 2
+        or _call_name(node.func, follow_assignment=True) not in mutators
+    ):
         return ""
     receiver = _call_name(node.args[0], follow_assignment=True)
     attribute = node.args[1]
@@ -310,18 +313,46 @@ def _unpacked_mutation_sources(
     return affected
 
 
+def _mutation_helpers(
+    direct: set[str], modules: set[str], aliases: _AliasEdges
+) -> set[str] | None:
+    """Follow possible aliases of built-in mutation functions and their module."""
+    suffixes = (".setattr", ".delattr")
+    helpers = set(direct)
+    seen: set[tuple[_AliasNode, bool]] = {(name, False) for name in direct}
+    seen.update((name, True) for name in modules)
+    pending = list(seen)
+    remaining = MAX_LEAD_AST_NODES
+    while pending:
+        node, is_module = pending.pop()
+        if isinstance(node, str):
+            if is_module:
+                helpers.update(node + suffix for suffix in suffixes)
+            else:
+                helpers.add(node)
+        destinations = aliases.get(node, set())
+        remaining -= len(destinations)
+        if remaining < 0:
+            return None
+        for name, suffix in destinations:
+            if suffix and (not is_module or suffix not in suffixes):
+                continue
+            binding = name, is_module and not suffix
+            if binding not in seen:
+                seen.add(binding)
+                pending.append(binding)
+    return helpers
+
+
 def _mutated_import_paths(
-    nodes: list[ast.AST],
+    aliases: _AliasEdges,
+    unpacks: set[ast.expr],
     import_roots: dict[str, set[str]],
     writes: dict[str, set[str]],
     targets: set[str],
 ) -> set[str] | None:
     if not writes:
         return set()
-    assignment_graph = _assignment_aliases(nodes)
-    if assignment_graph is None:
-        return None
-    aliases, unpacks = assignment_graph
     uncertain_mutations = _unpacked_mutation_sources(aliases, unpacks, writes)
 
     # Only paths that can affect a cited call need expansion. Treat assignments
@@ -418,19 +449,23 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
         for name, bindings in imports.items()
     }
     mutators = {"setattr", "delattr"}
+    builtin_modules = set()
     for bindings in imports.values():
         for local, target in bindings:
             if target == "builtins":
-                mutators.update({f"{local}.setattr", f"{local}.delattr"})
+                builtin_modules.add(local)
             elif target in {"builtins.setattr", "builtins.delattr"}:
                 mutators.add(local)
     shadowed = {name for name, roots in import_roots.items() if len(roots) > 1}
     writes: dict[str, set[str]] = defaultdict(set)
+    helper_calls = []
     wildcard = False
     for node in nodes:
         if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
             shadowed.add(node.id)
-        elif isinstance(node, (ast.Attribute, ast.Call)) and (
+        elif isinstance(node, ast.Call) and len(node.args) >= 2:
+            helper_calls.append(node)
+        elif isinstance(node, ast.Attribute) and (
             path := _written_attribute(node, mutators)
         ):
             name, dot, suffix = path.partition(".")
@@ -460,7 +495,23 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
 
     if wildcard:
         return dict(lines)
-    mutated_attributes = _mutated_import_paths(nodes, import_roots, writes, targets)
+    assignment_graph = (
+        _assignment_aliases(nodes) if writes or helper_calls else ({}, set())
+    )
+    if assignment_graph is None:
+        return dict(lines)
+    aliases, unpacks = assignment_graph
+    if helper_calls:
+        helpers = _mutation_helpers(mutators, builtin_modules, aliases)
+        if helpers is None:
+            return dict(lines)
+        for call in helper_calls:
+            if path := _written_attribute(call, helpers):
+                name, dot, suffix = path.partition(".")
+                writes[name].add(dot + suffix)
+    mutated_attributes = _mutated_import_paths(
+        aliases, unpacks, import_roots, writes, targets
+    )
     if mutated_attributes is None:
         return dict(lines)
     for node in nodes:
