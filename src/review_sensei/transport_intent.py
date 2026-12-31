@@ -464,7 +464,13 @@ class DispatchJournal:
         assert row is not None
         return bool(row[1]), row[2]
 
-    def claim(self, grant: DispatchGrant, *, input_bytes: int) -> None:
+    def claim(
+        self,
+        grant: DispatchGrant,
+        *,
+        input_bytes: int,
+        validate_admission: Callable[[], None] | None = None,
+    ) -> None:
         _require(
             type(input_bytes) is int and 0 < input_bytes <= _MAX_BYTES,
             "transport_budget_invalid",
@@ -533,6 +539,8 @@ class DispatchJournal:
                 (next_inventory,),
             )
             _require(recorded.rowcount == 1, "transport_accounting_invalid")
+            if validate_admission is not None:
+                validate_admission()
             # Advance the witness before SQLite can commit or the adapter can send.
             # A crash between writes leaves a mismatch and holds the journal.
             self._check_continuity(journal, inventory, next_inventory=next_inventory)
@@ -810,6 +818,7 @@ class AdaptedDispatch:
         packet_digest: str,
         response_bytes: int,
         stage: str,
+        original_body_sha256: str | None = None,
     ) -> None:
         route_digest = self.policy.resolve(self.request, adapter=self.adapter)
         _require(
@@ -838,21 +847,6 @@ class AdaptedDispatch:
             ),
             "transport_route_denied",
         )
-        # Product compatibility and grant callbacks have returned. Confirm the
-        # current native encoder still selects the approved packed route before
-        # writing or consuming any reservation. Text itself can be projected.
-        try:
-            observed = getattr(provider, "encode_request")(native_request)
-        except (ProviderError, ReviewInputError, ValueError, TypeError):
-            raise ReviewInputError(
-                "transport_route_denied", diagnostic="transport_route_denied"
-            ) from None
-        _require(
-            (observed.provider, observed.model, observed.endpoint)
-            == (wire.provider, wire.model, wire.endpoint)
-            and _wire_options(provider, observed, self.request.transport) == effective,
-            "transport_route_denied",
-        )
         if self.policy.token_policy is not None:
             _require(
                 self.policy.token_policy.fits(
@@ -860,7 +854,34 @@ class AdaptedDispatch:
                 ),
                 "transport_budget_exhausted",
             )
-        self.journal.claim(self.grant, input_bytes=len(wire.body))
+
+        def validate_admission() -> None:
+            # The journal holds its writer lock. Recheck live authorization
+            # and the encoder before the continuity witness makes the debit durable.
+            self.require_current()
+            try:
+                observed = getattr(provider, "encode_request")(native_request)
+            except (ProviderError, ReviewInputError, ValueError, TypeError):
+                raise ReviewInputError(
+                    "transport_route_denied", diagnostic="transport_route_denied"
+                ) from None
+            _require(
+                (observed.provider, observed.model, observed.endpoint)
+                == (wire.provider, wire.model, wire.endpoint)
+                and _wire_options(provider, observed, self.request.transport)
+                == effective,
+                "transport_route_denied",
+            )
+            expected = (
+                wire.digest if original_body_sha256 is None else original_body_sha256
+            )
+            _require(observed.digest == expected, "request_admission_mismatch")
+
+        self.journal.claim(
+            self.grant,
+            input_bytes=len(wire.body),
+            validate_admission=validate_admission,
+        )
 
     def record(
         self, observation: ProviderUsageObservation, *, output_bytes: int | None
