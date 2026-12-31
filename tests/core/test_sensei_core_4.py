@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.error import URLError
 
 import pytest
@@ -435,6 +436,7 @@ def test_native_route_rejects_unsupported_capabilities_without_a_journal():
         "api",
         "local-fixture",
         "operator",
+        options=(("json_mode", True),),
         required=("complete-text",),
     )
     policy = NativeTransportPolicy(
@@ -446,6 +448,33 @@ def test_native_route_rejects_unsupported_capabilities_without_a_journal():
         policy.resolve(denied)
     with pytest.raises(ReviewInputError, match="transport_route_denied"):
         policy.resolve(route, adapter=CompatibilityDouble(False))
+
+
+@pytest.mark.parametrize(
+    ("selected_value", "requested_value"),
+    [
+        pytest.param(1, True, id="integer-selection"),
+        pytest.param(True, 1, id="integer-request"),
+        pytest.param(1, 1, id="matching-invalid-options"),
+    ],
+)
+def test_native_route_rejects_integer_json_mode(selected_value, requested_value):
+    selection = TransportRequest(
+        "ollama",
+        "synthetic:1",
+        "api",
+        "local-fixture",
+        "operator",
+        options=(("json_mode", selected_value),),
+    )
+    policy = NativeTransportPolicy(selection, "http://127.0.0.1:11434/api/generate")
+    request = replace(selection, options=(("json_mode", requested_value),))
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+        policy.resolve(request, adapter=adapter)
+    adapter.is_compatible.assert_not_called()
 
 
 @requires_posix_journal

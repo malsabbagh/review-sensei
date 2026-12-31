@@ -612,9 +612,16 @@ class NativeTransportPolicy:
         adapter: RouteCompatibility | None = None,
     ) -> str:
         """Resolve before constructing a credential-bearing provider."""
-        required = tuple(sorted(set(self.selection.required).union(request.required)))
+        selection = self.selection
+        required = tuple(sorted(set(selection.required).union(request.required)))
         if (
-            replace(request, required=()) != replace(self.selection, required=())
+            replace(request, required=()) != replace(selection, required=())
+            or any(
+                type(requested_value) is not type(selected_value)
+                for (_, requested_value), (_, selected_value) in zip(
+                    request.options, selection.options, strict=True
+                )
+            )
             or not set(required) <= self.capabilities
         ):
             raise LLMRouteError(
@@ -625,7 +632,10 @@ class NativeTransportPolicy:
             raise LLMRouteError(
                 "transport_route_denied", "unsupported native destination"
             )
-        if not _public_transport_options(request, self.endpoint):
+        if not (
+            _public_transport_options(selection, self.endpoint)
+            and _public_transport_options(request, self.endpoint)
+        ):
             raise LLMRouteError(
                 "transport_route_denied", "unsupported native transport options"
             )
