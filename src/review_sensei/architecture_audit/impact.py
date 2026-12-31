@@ -191,11 +191,17 @@ def _call_name(node: ast.expr, *, follow_assignment: bool = False) -> str:
 
 
 def _written_attribute(
-    node: ast.Attribute | ast.Call | ast.Subscript, mutators: set[str]
+    node: ast.Attribute | ast.Call | ast.Subscript,
+    mutators: set[str],
+    indexed_values: set[ast.expr],
 ) -> str:
     if isinstance(node, ast.Attribute):
         if isinstance(node.ctx, (ast.Store, ast.Del)):
             return _call_name(node, follow_assignment=True)
+        if node.attr == "__dict__" and node not in indexed_values:
+            # Indexing does not expose the namespace itself. Other uses can
+            # mutate it directly or hand it to code we cannot analyze here.
+            return _call_name(node.value, follow_assignment=True)
         return ""
     if isinstance(node, ast.Subscript):
         namespace = node.value
@@ -471,6 +477,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
                 mutators.add(local)
     shadowed = {name for name, roots in import_roots.items() if len(roots) > 1}
     writes: dict[str, set[str]] = defaultdict(set)
+    indexed_values = {node.value for node in nodes if isinstance(node, ast.Subscript)}
     helper_calls = []
     wildcard = False
     for node in nodes:
@@ -479,7 +486,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
         elif isinstance(node, ast.Call) and len(node.args) >= 2:
             helper_calls.append(node)
         elif isinstance(node, (ast.Attribute, ast.Subscript)) and (
-            path := _written_attribute(node, mutators)
+            path := _written_attribute(node, mutators, indexed_values)
         ):
             name, dot, suffix = path.partition(".")
             writes[name].add(dot + suffix)
@@ -519,7 +526,7 @@ def _references(text: str, targets: set[str]) -> dict[tuple[str, str], set[int]]
         if helpers is None:
             return dict(lines)
         for call in helper_calls:
-            if path := _written_attribute(call, helpers):
+            if path := _written_attribute(call, helpers, indexed_values):
                 name, dot, suffix = path.partition(".")
                 writes[name].add(dot + suffix)
     mutated_attributes = _mutated_import_paths(

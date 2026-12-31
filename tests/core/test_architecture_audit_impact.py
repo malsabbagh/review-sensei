@@ -236,6 +236,51 @@ def test_dynamic_attribute_mutation_withholds_only_the_receiver_subtree(mutation
     }
 
 
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param("routes.__dict__.update(run=replacement)", id="method"),
+        pytest.param(
+            "change = routes.__dict__.update\nchange(run=replacement)",
+            id="method-alias",
+        ),
+        pytest.param(
+            "namespace = routes.__dict__\nnamespace['run'] = replacement",
+            id="mapping-alias",
+        ),
+        pytest.param("change(routes.__dict__)", id="mapping-argument"),
+        pytest.param(
+            "change((other := routes).__dict__)", id="named-expression-receiver"
+        ),
+    ],
+)
+def test_ambiguous_namespace_use_withholds_calls_only_for_affected_aliases(mutation):
+    source = (
+        "import client as api\n"
+        "import client.routes as same_routes\n"
+        "import peer as independent\n"
+        "routes = api.routes\n"
+        f"{mutation}\n"
+        "api.routes.run()\n"
+        "same_routes.status()\n"
+        "api.status()\n"
+        "independent.run()\n"
+    )
+    end = len(source.splitlines())
+    targets = {
+        "client",
+        "client.routes.run",
+        "client.routes.status",
+        "client.status",
+        "peer.run",
+    }
+    assert _references(source, targets) == {
+        ("import", "client"): {1},
+        ("call", "client.status"): {end - 1},
+        ("call", "peer.run"): {end},
+    }
+
+
 def test_namespace_reads_and_nonattribute_keys_keep_call_support():
     source = (
         "import client as api\n"
@@ -344,6 +389,49 @@ def test_assigned_mutation_helpers_withhold_only_the_affected_call(bindings, mut
     assert _references(source, {"client.run", "client.status"}) == {
         ("call", "client.status"): {len(source.splitlines())},
     }
+
+
+def test_impact_withholds_namespace_mutation_citation_and_keeps_native_coverage(
+    tmp_path,
+):
+    repo = init(tmp_path / "peer")
+    mutated, control = "bridge/rebound.py", "bridge/unmodified.py"
+    required = "client.py"
+    target = "client.run"
+    pin = commit(
+        repo,
+        {
+            required: "def run(): pass\n",
+            mutated: "import client as api\napi.__dict__.update(run=replacement)\napi.run()\n",
+            control: "import client as api\noriginal = api.__dict__['run']\napi.run()\n",
+        },
+    )
+    facts = [
+        fact(repo, path, "call", "run", target=target, start=3, end=3)
+        for path in (mutated, control)
+    ]
+    request = {"baseline": {}, "snapshot": [{**pin, "repo_id": "peer"}]}
+    snapshot, grant = projection(
+        [pin],
+        facts,
+        {"peer": sorted((mutated, control, required))},
+        policy_digest=digest(request["baseline"]),
+    )
+    native_keys = {("peer", required)}
+    native = impact.NativeImpact(native_keys, native_keys, {target}, native_keys, set())
+
+    result = impact.audit_impact(
+        request, native, encode(snapshot), grant, {"peer": repo}
+    )
+
+    assert result["status"] == "verified"
+    assert result["coverage"] == "native_inventory"
+    assert (
+        result["changed"] == result["required"] == [{"repo": "peer", "path": required}]
+    )
+    assert result["native_required_count"] == 1
+    assert result["supplemental"] == [{"repo": "peer", "path": control}]
+    assert result["uncorroborated_leads"] == 1
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
