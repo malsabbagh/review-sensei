@@ -11,6 +11,7 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0177](0177-offline-knowledge-snapshots.md) | Proposed | Offline knowledge snapshot admission | [#938](https://github.com/malsabbagh/review-sensei/issues/938) | Separate caller grant and pinned source verification |
 | [0176](0176-stable-setup-and-oidc.md) | Proposed | Stable App setup and signed run identity | [#64](https://github.com/malsabbagh/review-sensei/issues/64) | Replaces live tag checks in the Worker |
 | [0175](0175-standalone-native-cli-review.md) | Proposed | Bounded standalone native CLI review transport | [#930](https://github.com/malsabbagh/review-sensei/issues/930) | Preserve review validation, receipts and unsupported hosted boundaries |
 | [0172](0172-v6-provider-usage.md) | Proposed | Retain per-dispatch usage in the V6 PR ledger | [#927](https://github.com/malsabbagh/review-sensei/issues/927) | Exact-head reporting and optional offline prices. |

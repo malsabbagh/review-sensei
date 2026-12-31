@@ -93,7 +93,15 @@ def entries(
             git(root, "rev-parse", commit + "^{tree}").strip() == tree.encode(),
             "wrong tree",
         )
-    args = ["--", ":(literal)" + path] if path else []
+    return literal_entries(root, commit, [path] if path else None)
+
+
+def literal_entries(
+    root: Path, commit: str, paths: list[str] | None
+) -> dict[str, tuple[str, str]]:
+    if paths == []:
+        return {}
+    args = ["--", *(":(literal)" + path for path in paths)] if paths else []
     result = {}
     for item in git(root, "ls-tree", "-rz", commit, *args).split(b"\0"):
         if not item:
@@ -107,7 +115,9 @@ def entries(
     return dict(sorted(result.items()))
 
 
-def read_blobs(root: Path, ids: list[str]) -> dict[str, bytes]:
+def read_blobs(
+    root: Path, ids: list[str], *, total_limit: int = MAX_TOTAL
+) -> dict[str, bytes]:
     """Check sizes first and batch object reads without per-file processes."""
     if not ids:
         return {}
@@ -123,7 +133,7 @@ def read_blobs(root: Path, ids: list[str]) -> dict[str, bytes]:
         if len(fields) != 3 or fields[:2] != [oid, "blob"]:
             continue
         size = int(fields[2])
-        if size <= MAX_BLOB and total + size <= MAX_TOTAL:
+        if size <= MAX_BLOB and total + size <= total_limit:
             wanted.append(oid)
             total += size
     blobs = {}

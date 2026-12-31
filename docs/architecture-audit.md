@@ -74,6 +74,40 @@ state. Its checksum detects accidental corruption. Never import an untrusted
 cache. Retain the exact original request, report, execution receipt, approved
 digest, package digest and Git objects separately.
 
+## Preview an offline knowledge snapshot
+
+Use an explicitly supplied artifact and a separate grant from the trusted
+operator. Bind each repository ID to its permitted local Git root.
+
+```sh
+review-sensei knowledge-snapshot preview --snapshot "$snapshot" --grant "$grant" \
+  --repo "app=$app_dir" --repo "peer=$peer_dir"
+```
+
+A `sensei.knowledge/1` manifest contains `producer`, `extractor`,
+`scope_digest`, `policy_digest`, a sorted `repositories` vector
+(`id`, `commit`, `tree`), `coverage`, `redaction`, `omissions`, `facts` and
+`digest`. A fact contains `id`, `repo`, `path`, `blob`, inclusive one-based
+`start` and `end` lines, `kind`, `subject`, `target`, `origin`, `confidence`
+and `evidence_digest`. These fields are illustrated by the synthetic
+[two-repository test](../tests/core/test_sensei_core_1.py) and its
+[manifest builder](../tests/support/synthetic_knowledge.py).
+
+The grant pins the producer, extractor, scope digest, policy digest and
+repository vector independently. It also supplies a `paths` mapping from each
+repository ID to its exact allowed relative paths, and an independently
+obtained `snapshot_digest`. Keep the grant outside producer control. A changed
+grant requires a new projection. A digest is a content pin, never permission.
+
+The preview emits a redacted JSON status and counters. Exit 0 requires
+`verified`. Exit 2 indicates `incomplete`, `stale`, `incompatible`, `denied`
+or `invalid`. The same preview is available as
+`review_sensei.core_snapshot.verify_snapshot(raw, grant=grant, roots=roots)`.
+Verification covers the artifact and cited Git bytes. It confers no rule
+approval, finding disposition or authority to dispatch. Omit the preview for
+new runs that do not use external snapshots. Existing audit requests and
+receipts are self-contained.
+
 ## Interpret the evidence
 
 Exit 0 means a document was produced. Exit 2 indicates refusal. A partial

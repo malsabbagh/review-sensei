@@ -1,0 +1,205 @@
+"""Standalone admission through the public reader and normal CLI."""
+
+from copy import deepcopy
+
+import pytest
+
+from review_sensei import core_snapshot
+from review_sensei.cli import main
+from tests.support.synthetic_knowledge import (
+    commit,
+    encode,
+    fact,
+    git,
+    init,
+    pin,
+    projection,
+    wire_digest,
+)
+
+
+@pytest.fixture
+def example(tmp_path):
+    app = init(tmp_path / "app")
+    peer = init(tmp_path / "peer")
+    manifest, grant = projection(
+        [
+            commit(app, {"app/service.py": "def fetch():\n    return 'fresh'\n"}),
+            commit(peer, {"peer/spec.py": "def contract():\n    return 'stable'\n"}),
+        ],
+        [
+            fact(app, "app/service.py", "symbol", "fetch", end=2),
+            fact(peer, "peer/spec.py", "rule", "ApprovedByProducer"),
+        ],
+        {"app": ["app/service.py"], "peer": ["peer/spec.py"]},
+    )
+    return manifest, grant, {"app": app, "peer": peer}
+
+
+def test_reader_pins_immutable_contents_and_cli_is_read_only(example, tmp_path, capsys):
+    manifest, grant, roots = example
+    (roots["app"] / "app/service.py").write_text("# Dirty local override\n")
+    before = {key: git(path, "status", "--porcelain") for key, path in roots.items()}
+    assert core_snapshot.verify_snapshot(
+        encode(manifest), grant=grant, roots=roots
+    ) == {
+        "status": "verified",
+        "reason": "source_pins_verified",
+        "verified_facts": 2,
+        "omissions": 0,
+    }
+    artifact, authority = tmp_path / "snapshot.json", tmp_path / "grant.json"
+    artifact.write_bytes(encode(manifest))
+    authority.write_bytes(encode(grant))
+    flags = [
+        "knowledge-snapshot",
+        "preview",
+        "--snapshot",
+        str(artifact),
+        "--grant",
+        str(authority),
+        "--repo",
+        f"app={roots['app']}",
+        "--repo",
+        f"peer={roots['peer']}",
+    ]
+    assert main(flags) == 0
+    out = capsys.readouterr()
+    assert '"status": "verified"' in out.out
+    assert "peer/spec.py" not in out.out and "ApprovedByProducer" not in out.out
+    assert not out.err
+    artifact.unlink()
+    assert main(flags) == 2
+    assert '"status": "invalid"' in capsys.readouterr().out
+    assert before == {
+        key: git(path, "status", "--porcelain") for key, path in roots.items()
+    }
+
+
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        ("producer", "denied"),
+        ("schema", "incompatible"),
+        ("tree", "stale"),
+        ("grant", "denied"),
+        ("scope", "denied"),
+        ("policy", "stale"),
+        ("extractor", "incompatible"),
+        ("kind", "incompatible"),
+        ("unknown", "invalid"),
+        ("hash", "invalid"),
+        ("oversized", "invalid"),
+        ("invalid_encoding", "invalid"),
+        ("duplicate", "invalid"),
+        ("boolean", "invalid"),
+        ("float", "invalid"),
+        ("bom", "invalid"),
+        ("redaction", "denied"),
+    ],
+)
+def test_preflight_refuses_without_touching_repositories(
+    example, monkeypatch, case, expected
+):
+    manifest, grant, roots = example
+    manifest, grant = deepcopy(manifest), deepcopy(grant)
+    replacements = {
+        "producer": ("producer", "impostor"),
+        "schema": ("schema", "sensei.knowledge/2"),
+        "scope": ("scope_digest", "9" * 64),
+        "policy": ("policy_digest", "4" * 64),
+        "extractor": ("extractor", "python-ast.v9"),
+        "unknown": ("required_edges", ["uncertified"]),
+        "boolean": ("omissions", False),
+        "float": ("omissions", 0.0),
+        "redaction": ("redaction", "unknown"),
+    }
+    if case in replacements:
+        key, val = replacements[case]
+        manifest[key] = val
+    elif case == "tree":
+        manifest["repositories"][0]["tree"] = "0" * 40
+    elif case == "grant":
+        grant["paths"]["peer"] = []
+    elif case == "kind":
+        manifest["facts"][0]["kind"] = "unsupported_required"
+    elif case == "hash":
+        manifest["facts"][0]["evidence_digest"] = "0" * 64
+    raw = {
+        "oversized": b"x" * (core_snapshot.MAX_ARTIFACT_BYTES + 1),
+        "invalid_encoding": b"\xff",
+        "duplicate": b'{"schema":"sensei.knowledge/1","schema":"sensei.knowledge/1"}',
+        "bom": b"\xef\xbb\xbf" + encode(manifest),
+    }.get(case, encode(manifest))
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the rejected snapshot reached Git")
+
+    monkeypatch.setattr(core_snapshot, "validate_roots", unexpected)
+    result = core_snapshot.verify_snapshot(raw, grant=grant, roots=roots)
+    assert result["status"] == expected
+    assert set(result) == {"status", "reason", "verified_facts", "omissions"}
+    assert result["verified_facts"] == 0
+
+
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        ("incomplete", "incomplete"),
+        ("tree", "stale"),
+        ("wrong_blob", "stale"),
+        ("evidence", "invalid"),
+        ("span", "invalid"),
+        ("missing_peer", "stale"),
+    ],
+)
+def test_independent_git_verification(example, tmp_path, case, expected):
+    manifest, grant, roots = example
+    grant = deepcopy(grant)
+    if case == "incomplete":
+        manifest.update(coverage="incomplete", omissions=3)
+    elif case == "tree":
+        manifest["repositories"][0]["tree"] = "0" * 40
+        grant["repositories"][0]["tree"] = "0" * 40
+    elif case == "missing_peer":
+        roots["peer"] = tmp_path / "missing"
+    else:
+        key, val = {
+            "wrong_blob": ("blob", "1" * 40),
+            "evidence": ("evidence_digest", "1" * 64),
+            "span": ("end", 99),
+        }[case]
+        row = manifest["facts"][0]
+        row[key] = val
+        row["id"] = wire_digest(row, omit="id")
+        manifest["facts"].sort(key=lambda item: item["id"])
+    manifest["digest"] = grant["snapshot_digest"] = wire_digest(manifest, omit="digest")
+    result = core_snapshot.verify_snapshot(encode(manifest), grant=grant, roots=roots)
+    assert result["status"] == expected
+
+
+def test_refuses_sensitive_and_symlink_paths(tmp_path):
+    root = init(tmp_path / "app")
+    commit(root, {"pkg/tool.py": "def tool(): pass\n", "pkg/key.pem": "synthetic\n"})
+    link = root / "pkg/link.py"
+    link.symlink_to("tool.py")
+    git(root, "add", "pkg/link.py")
+    git(root, "commit", "-m", "Synthetic symlink")
+    for path in ["pkg/key.pem", "pkg/link.py"]:
+        manifest, grant = projection(
+            [pin(root)],
+            [fact(root, path, "symbol", "tool")],
+            {"app": [path]},
+        )
+        result = core_snapshot.verify_snapshot(
+            encode(manifest), grant=grant, roots={"app": root}
+        )
+        assert result["status"] == "denied"
+        assert path not in encode(result).decode()
+
+
+def test_cli_help_and_existing_cli_start_without_snapshot():
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--help"])
+    assert exit_info.value.code == 0
+    assert main(["--version"]) == 0

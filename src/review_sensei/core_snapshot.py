@@ -1,0 +1,352 @@
+"""Read explicitly supplied knowledge.v1 data against an independent local grant."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+from .architecture_audit.contract import Record, parse
+from .architecture_audit.git import (
+    MAX_TOTAL,
+    git,
+    literal_entries,
+    read_blobs,
+    validate_roots,
+)
+from .architecture_audit.inventory import source_exclusion
+
+MAX_ARTIFACT_BYTES = 1_048_576
+MAX_FACTS = 2_048
+SCHEMA = "sensei.knowledge/1"
+
+_IDENT = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+_OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+_DIGEST = re.compile(r"[a-f0-9]{64}")
+_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+_SYMBOL = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}")
+_PIN_FIELDS = {"id", "commit", "tree"}
+_TRUST_FIELDS = {
+    "producer",
+    "extractor",
+    "scope_digest",
+    "policy_digest",
+    "repositories",
+}
+_FACT_FIELDS = {
+    "id",
+    "repo",
+    "path",
+    "blob",
+    "start",
+    "end",
+    "kind",
+    "subject",
+    "target",
+    "origin",
+    "confidence",
+    "evidence_digest",
+}
+_KINDS = {
+    "symbol": ("observed", "exact"),
+    "call": ("observed", "exact"),
+    "import": ("observed", "exact"),
+    "test": ("observed", "exact"),
+    "rule": ("declared", "exact"),
+    "hint": ("generated", "advisory"),
+}
+
+
+@dataclass(frozen=True)
+class SnapshotAdmission:
+    status: str
+    reason: str
+    facts: tuple[Record, ...] = ()
+    omissions: int = 0
+
+    def summary(self) -> Record:
+        return dict(
+            status=self.status,
+            reason=self.reason,
+            verified_facts=len(self.facts),
+            omissions=self.omissions,
+        )
+
+
+class _Refusal(ValueError):
+    def __init__(self, status: str, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
+        self.reason = reason
+
+
+def _require(valid: object, reason: str, *, status: str = "invalid") -> None:
+    if not valid:
+        raise _Refusal(status, reason)
+
+
+def _matches(pattern: re.Pattern[str], value: object) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def _path(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= 512
+        and all(_COMPONENT.fullmatch(part) for part in value.split("/"))
+    )
+
+
+def _fields(obj: object, names: set[str], reason: str) -> None:
+    _require(isinstance(obj, dict) and obj.keys() == names, reason)
+
+
+def _digest(obj: Record, omit: str) -> str:
+    value = {key: val for key, val in obj.items() if key != omit}
+    raw = json.dumps(
+        value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+    ).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _pins(rows: object) -> dict[str, Record]:
+    _require(isinstance(rows, list) and 1 <= len(rows) <= 16, "repository_vector")
+    assert isinstance(rows, list)
+    result: dict[str, Record] = {}
+    for row in rows:
+        _fields(row, _PIN_FIELDS, "repository_vector")
+        _require(
+            _matches(_IDENT, row["id"])
+            and _matches(_OID, row["commit"])
+            and _matches(_OID, row["tree"])
+            and len(row["commit"]) == len(row["tree"])
+            and row["id"] not in result,
+            "repository_vector",
+        )
+        result[row["id"]] = row
+    _require(list(result) == sorted(result), "repository_vector")
+    return result
+
+
+def _trust_fields(obj: Record) -> dict[str, Record]:
+    _require(
+        _matches(_IDENT, obj["producer"])
+        and _matches(_IDENT, obj["extractor"])
+        and _matches(_DIGEST, obj["scope_digest"])
+        and _matches(_DIGEST, obj["policy_digest"]),
+        "trust_fields",
+    )
+    return _pins(obj["repositories"])
+
+
+def _authorized_paths(grant: Record, pins: dict[str, Record]) -> dict[str, set[str]]:
+    paths = grant["paths"]
+    _fields(paths, set(pins), "grant_paths")
+    allowed = {}
+    for repo, names in paths.items():
+        _require(
+            isinstance(names, list) and all(_path(p) for p in names), "grant_paths"
+        )
+        allowed[repo] = set(names)
+        _require(len(allowed[repo]) == len(names), "grant_paths")
+    return allowed
+
+
+def _fact(fact: Record, allowed: dict[str, set[str]], pins: dict[str, Record]) -> None:
+    _fields(fact, _FACT_FIELDS, "fact_fields")
+    _require(
+        _matches(_DIGEST, fact["id"])
+        and _matches(_DIGEST, fact["evidence_digest"])
+        and _matches(_IDENT, fact["repo"])
+        and _path(fact["path"])
+        and _matches(_OID, fact["blob"])
+        and _matches(_SYMBOL, fact["subject"])
+        and (fact["target"] == "" or _matches(_SYMBOL, fact["target"]))
+        and type(fact["start"]) is int
+        and type(fact["end"]) is int
+        and 1 <= fact["start"] <= fact["end"] <= 10_000_000,
+        "fact_values",
+    )
+    repo, path = fact["repo"], fact["path"]
+    _require(
+        repo in allowed and path in allowed[repo], "outside_grant", status="denied"
+    )
+    _require(not source_exclusion(path), "restricted_path", status="denied")
+    _require(len(fact["blob"]) == len(pins[repo]["tree"]), "blob_identifier")
+    kind = fact["kind"]
+    _require(
+        isinstance(kind, str) and kind in _KINDS, "fact_kind", status="incompatible"
+    )
+    _require((fact["origin"], fact["confidence"]) == _KINDS[kind], "fact_provenance")
+    _require(_digest(fact, "id") == fact["id"], "fact_digest")
+
+
+def _source_lines(data: bytes) -> int:
+    _require(b"\0" not in data, "unsupported_blob", status="incompatible")
+    data.decode("utf-8")
+    return (
+        data.count(b"\n")
+        + data.count(b"\r")
+        - data.count(b"\r\n")
+        + bool(data and not data.endswith((b"\n", b"\r")))
+    )
+
+
+def _verify_source(
+    pins: dict[str, Record], roots: dict[str, Path], facts: list[Record]
+) -> None:
+    per_repo: dict[str, dict[str, list[Record]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for fact in facts:
+        per_repo[fact["repo"]][fact["path"]].append(fact)
+    remaining = MAX_TOTAL
+    try:
+        validate_roots(roots)
+        for repo, pin in pins.items():
+            root = roots[repo]
+            commit = pin["commit"]
+            _require(
+                git(root, "cat-file", "-t", commit) == b"commit\n"
+                and git(root, "rev-parse", commit + "^{tree}").strip()
+                == pin["tree"].encode(),
+                "local_pin_unavailable",
+                status="stale",
+            )
+            cited = per_repo[repo]
+            listing = {}
+            paths = sorted(cited)
+            for start in range(0, len(paths), 24):
+                listing.update(literal_entries(root, commit, paths[start : start + 24]))
+            for path in paths:
+                if path not in listing:
+                    raise _Refusal("stale", "source_unavailable")
+                mode, oid = listing[path]
+                _require(
+                    mode in {"100644", "100755"}, "restricted_object", status="denied"
+                )
+                _require(
+                    all(f["blob"] == oid for f in cited[path]),
+                    "blob_pin_mismatch",
+                    status="stale",
+                )
+            ids = sorted({listing[path][1] for path in paths})
+            blobs = read_blobs(root, ids, total_limit=remaining)
+            _require(
+                len(blobs) == len(ids), "source_limit_or_missing", status="incomplete"
+            )
+            remaining -= sum(map(len, blobs.values()))
+            evidence = {
+                oid: (hashlib.sha256(data).hexdigest(), _source_lines(data))
+                for oid, data in blobs.items()
+            }
+            for path in paths:
+                signature, lines = evidence[listing[path][1]]
+                _require(
+                    all(
+                        f["evidence_digest"] == signature and f["end"] <= lines
+                        for f in cited[path]
+                    ),
+                    "source_evidence",
+                )
+            del blobs
+    except _Refusal:
+        raise
+    except UnicodeError:
+        raise _Refusal("incompatible", "unsupported_blob") from None
+    except (OSError, ValueError, RuntimeError):
+        raise _Refusal("stale", "local_pin_unavailable") from None
+
+
+def admit_snapshot(
+    raw: bytes, *, grant: Record, roots: dict[str, Path | str]
+) -> SnapshotAdmission:
+    """Admit a local projection. Internal facts are still only candidate leads."""
+    try:
+        _require(
+            isinstance(raw, bytes) and len(raw) <= MAX_ARTIFACT_BYTES, "artifact_size"
+        )
+        snapshot = parse(raw.decode("utf-8"))
+        _require(snapshot.get("schema") == SCHEMA, "schema", status="incompatible")
+        _fields(
+            snapshot,
+            _TRUST_FIELDS
+            | {"schema", "coverage", "redaction", "omissions", "facts", "digest"},
+            "manifest_fields",
+        )
+        _fields(grant, _TRUST_FIELDS | {"paths", "snapshot_digest"}, "grant_fields")
+        expected = _trust_fields(grant)
+        pins = _trust_fields(snapshot)
+        allowed = _authorized_paths(grant, expected)
+        _fields(roots, set(expected), "root_bindings")
+        _require(
+            all(isinstance(root, (str, Path)) and root for root in roots.values()),
+            "root_bindings",
+        )
+        _require(snapshot["producer"] == grant["producer"], "producer", status="denied")
+        _require(
+            snapshot["extractor"] == grant["extractor"] == "python-ast.v1",
+            "extractor",
+            status="incompatible",
+        )
+        _require(
+            snapshot["scope_digest"] == grant["scope_digest"],
+            "grant_changed",
+            status="denied",
+        )
+        _require(
+            snapshot["policy_digest"] == grant["policy_digest"],
+            "policy_pin_mismatch",
+            status="stale",
+        )
+        _require(pins == expected, "repository_pin_mismatch", status="stale")
+        _require(snapshot["redaction"] == "passed", "redaction", status="denied")
+        facts, omissions = snapshot["facts"], snapshot["omissions"]
+        _require(
+            isinstance(facts, list)
+            and len(facts) <= MAX_FACTS
+            and type(omissions) is int
+            and 0 <= omissions <= 1_000_000
+            and (
+                (snapshot["coverage"] == "complete" and facts and omissions == 0)
+                or (snapshot["coverage"] == "incomplete" and omissions > 0)
+            ),
+            "coverage",
+        )
+        _require(
+            _matches(_DIGEST, grant["snapshot_digest"])
+            and _matches(_DIGEST, snapshot["digest"]),
+            "snapshot_digest",
+        )
+        ids = []
+        # Complete preflight before accessing any repository or traversing edges.
+        for fact in facts:
+            _fact(fact, allowed, pins)
+            ids.append(fact["id"])
+        _require(ids == sorted(set(ids)), "fact_order")
+        _require(
+            snapshot["digest"]
+            == grant["snapshot_digest"]
+            == _digest(snapshot, "digest"),
+            "snapshot_digest",
+        )
+        _verify_source(pins, {repo: Path(root) for repo, root in roots.items()}, facts)
+        if omissions:
+            return SnapshotAdmission(
+                "incomplete", "omitted_facts", tuple(facts), omissions
+            )
+        return SnapshotAdmission("verified", "source_pins_verified", tuple(facts))
+    except _Refusal as exc:
+        return SnapshotAdmission(exc.status, exc.reason)
+    except (ValueError, TypeError, RecursionError):
+        return SnapshotAdmission("invalid", "artifact_encoding")
+
+
+def verify_snapshot(
+    raw: bytes, *, grant: Record, roots: dict[str, Path | str]
+) -> Record:
+    """Return a redacted preview. The grant and roots come from the caller."""
+    return admit_snapshot(raw, grant=grant, roots=roots).summary()

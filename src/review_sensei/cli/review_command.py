@@ -246,6 +246,10 @@ def main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -
 def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -> int:
     _configure_standard_streams()
     args_list = list(argv) if argv is not None else sys.argv[1:]
+    if args_list and args_list[0] == "knowledge-snapshot":
+        from .knowledge_snapshot import main as snapshot_main
+
+        return snapshot_main(args_list[1:])
     if args_list and args_list[0] == "architecture-audit":
         from ..architecture_audit.command import main as audit_main
 
