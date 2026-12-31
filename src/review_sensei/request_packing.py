@@ -53,7 +53,7 @@ if TYPE_CHECKING:
         ReviewDecisionRequest,
         ReviewDecisionResponse,
     )
-    from .transport_intent import AdaptedDispatch, DispatchGrant
+    from .transport_intent import AdaptedDispatch, DispatchGrantFence
 
 from .request_gateway import (
     DEFAULT_REQUEST_GATEWAY,
@@ -393,7 +393,7 @@ def pack_primary(
 class _Attempt:
     plan: PlannedRequest
     remaining_seconds: Callable[[], float]
-    dispatch_grant: DispatchGrant | None = None
+    dispatch_fence: DispatchGrantFence | None = None
     consumed: bool = False
     http_verified: bool = False
     lock: LockType = field(default_factory=Lock)
@@ -549,16 +549,27 @@ def bound_send_timeout(timeout: float) -> float:
 def authorize_http_send(outbound: _VerifiedHTTP) -> float:
     """Check live grants, revalidate the POST, and return its remaining timeout."""
     run, attempt = outbound.privacy, outbound.attempt
+    fence = attempt.dispatch_fence if attempt is not None else None
+    if fence is not None:
+        bound_send_timeout(outbound.deadline - monotonic())
+        fence._require_current()
     if run is None:
         if not require_provider_send_authorized():
+            if fence is not None:
+                raise RequestHeld("request_admission_mismatch")
             return outbound.timeout
         _require_http_integrity(outbound)
-        return bound_send_timeout(outbound.deadline - monotonic())
+        remaining = bound_send_timeout(outbound.deadline - monotonic())
+        if fence is not None:
+            fence._require_current()
+        return remaining
 
     if attempt is None:
         raise RequestHeld("request_admission_mismatch")
     try:
-        run.check_destination(outbound.endpoint, dispatch_grant=attempt.dispatch_grant)
+        run.check_destination(
+            outbound.endpoint, dispatch_grant=fence.grant if fence else None
+        )
     except SanitizationUnavailableError:
         raise RequestHeld("sanitization_unavailable") from None
     if privacy_run() is not run or not run.active:
@@ -570,6 +581,8 @@ def authorize_http_send(outbound: _VerifiedHTTP) -> float:
         if attempt.http_verified:
             raise RequestHeld("request_admission_mismatch")
         remaining = bound_send_timeout(outbound.deadline - monotonic())
+        if fence is not None:
+            fence._require_current()
         attempt.http_verified = True
     return remaining
 
@@ -713,7 +726,7 @@ def dispatch(
     send: Callable[[float], T],
     *,
     adapter: object = None,
-    dispatch_grant: DispatchGrant | None = None,
+    dispatch_fence: DispatchGrantFence | None = None,
 ) -> T:
     """Arm one transport admission after the original caller's budget debit."""
     _require_privacy_http_adapter(adapter)
@@ -731,7 +744,7 @@ def dispatch(
         plan._use.claimed = True
     if plan.wire is None:
         return send(remaining)
-    attempt = _Attempt(plan, remaining_seconds, dispatch_grant=dispatch_grant)
+    attempt = _Attempt(plan, remaining_seconds, dispatch_fence=dispatch_fence)
     token = _attempt.set(attempt)
     try:
         result = send(remaining)
@@ -748,7 +761,7 @@ def _complete_primary_sanitized(
     plan: PlannedRequest,
     remaining_seconds: Callable[[], float],
     *,
-    dispatch_grant: DispatchGrant | None = None,
+    dispatch_fence: DispatchGrantFence | None = None,
     bound_complete: Callable[[ProviderRequest], ProviderResponse] | None = None,
 ) -> ProviderResponse:
     if plan.input_bytes > route_input_ceiling(provider, plan.window):
@@ -761,12 +774,12 @@ def _complete_primary_sanitized(
             timeout_seconds=min(remaining, request.timeout_seconds or remaining),
         )
         # An adapted completion observes its own native transport.
-        if dispatch_grant is None:
+        if dispatch_fence is None:
             mark_opaque_dispatch()
         try:
             response = complete(bounded)
         except RequestHeld:
-            if dispatch_grant is None:
+            if dispatch_fence is None:
                 mark_opaque_dispatch(preflight_refused=True)
             raise
         _screen_primary_response(response)
@@ -774,7 +787,7 @@ def _complete_primary_sanitized(
         return response
 
     return dispatch(
-        plan, remaining_seconds, send, adapter=complete, dispatch_grant=dispatch_grant
+        plan, remaining_seconds, send, adapter=complete, dispatch_fence=dispatch_fence
     )
 
 
@@ -1143,6 +1156,13 @@ def dispatch_primary(
     )
 
     def _admit_and_send() -> ProviderResponse:
+        def remaining_for_claim() -> float:
+            _require_current_privacy_proof(plan)
+            return tracker.remaining_seconds()
+
+        route_digest = (
+            adapted._preflight(remaining_for_claim) if adapted is not None else None
+        )
         with tracker.dispatch_lock:
             stage_limits = provider_stage_limits(provider)
             retry = structural_retry or transport_retry
@@ -1176,17 +1196,10 @@ def dispatch_primary(
                     raise RequestHeld("output_budget")
                 wire = plan.wire
                 assert wire is not None
-                _require_current_privacy_proof(plan)
-
-                def remaining_for_claim() -> float:
-                    # Claim validation runs after the host grant callback and
-                    # before the journal advances its continuity witness.
-                    remaining = tracker.remaining_seconds()
-                    _require_current_privacy_proof(plan)
-                    return remaining
-
-                adapted.claim(
+                assert route_digest is not None
+                adapted._claim(
                     wire,
+                    route_digest=route_digest,
                     provider=provider,
                     native_request=sanitized,
                     packet_digest=payload_sha,
@@ -1216,20 +1229,22 @@ def dispatch_primary(
                 else "initial",
                 stage=stage_limits.scope if adapted else None,
                 local_capture=UsageCapture() if adapted else None,
-                before_send=adapted.require_current if adapted else None,
+                before_send=(lambda: adapted.require_current(tracker.remaining_seconds))
+                if adapted is not None
+                else None,
             )
             if usage_route is not None:
                 admit_provider_usage(usage_route)
         try:
             with observe_usage_route(usage_route):
                 if adapted is not None:
-                    adapted.require_current()
+                    adapted.require_current(tracker.remaining_seconds)
                 response = _complete_primary_sanitized(
                     provider,
                     sanitized,
                     plan,
                     tracker.remaining_seconds,
-                    dispatch_grant=adapted.grant if adapted else None,
+                    dispatch_fence=adapted.fence if adapted else None,
                     bound_complete=complete if adapted is not None else None,
                 )
         except (ProviderError, ReviewFormatError, ReviewInputError) as exc:

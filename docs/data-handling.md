@@ -113,6 +113,10 @@ ReviewSensei checks the individual grants at admission. At the final send,
 the host callback must return `True` for both grants in one decision for
 this job and endpoint. If the callback is missing, ReviewSensei stops
 before claiming the grant. A denied or unavailable decision prevents the POST.
+The host must also synchronously revoke the
+[grant's local fence](native-cli-review.md#embed-one-explicitly-granted-primary-call)
+when withdrawing the one-use grant. ReviewSensei rechecks that fence after
+the final callback.
 
 | Surface | Verification point |
 | --- | --- |

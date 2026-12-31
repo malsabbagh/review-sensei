@@ -18,7 +18,7 @@ from review_sensei.request_packing import (
     pack_primary,
     primary_intent_digest,
 )
-from review_sensei.transport_intent import DispatchJournal
+from review_sensei.transport_intent import DispatchGrantFence, DispatchJournal
 from tests.core.test_sensei_core_3 import REFERENCE, PrivacyDouble
 from tests.core.test_sensei_core_4 import (
     API,
@@ -42,14 +42,12 @@ def test_expiry_waiting_for_writer_keeps_unclaimed_journal(
     api = API()
     provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
-    grant_live = Event()
-    grant_live.set()
     now = 0.0
     checked_grants = []
 
     def current(grant):
         checked_grants.append(grant)
-        return grant_live.is_set()
+        return True
 
     tracker = ResourceBudgetTracker(
         ResourceBudget(timeout_ms=1000), monotonic=lambda: now
@@ -83,7 +81,7 @@ def test_expiry_waiting_for_writer_keeps_unclaimed_journal(
             )
             assert reached_lock.wait(timeout=5)
             if expires == "grant":
-                grant_live.clear()
+                adapted.fence.revoke()
             else:
                 now = 1.0
         finally:
@@ -96,8 +94,12 @@ def test_expiry_waiting_for_writer_keeps_unclaimed_journal(
     assert journal.observe(adapted.grant) == ("unclaimed", None)
     assert witness.read_bytes() == before
     assert tracker.provider_calls == tracker.response_bytes_reserved == 0
-    assert checked_grants == [adapted.grant] * (2 if expires == "grant" else 1)
-    grant_live.set()
+    assert checked_grants == [adapted.grant]
+    if expires == "grant":
+        with pytest.raises(ReviewInputError, match=diagnostic):
+            _send(provider, request, plan, adapted)
+        successor = replace(adapted.grant, request="a" * 64)
+        adapted = replace(adapted, grant=successor, fence=DispatchGrantFence(successor))
     _send(provider, request, plan, adapted)
     assert journal.observe(adapted.grant)[0] == "response_received"
     assert len(api.requests) == 1
@@ -114,12 +116,11 @@ def test_expiry_during_encoder_validation_keeps_unclaimed_journal(
     provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
     now = 0.0
-    grant_live = True
     checked_grants = []
 
     def current(grant):
         checked_grants.append(grant)
-        return grant_live
+        return True
 
     request, plan, adapted = _prepare(provider, journal, current=current)
     tracker = ResourceBudgetTracker(
@@ -130,10 +131,10 @@ def test_expiry_during_encoder_validation_keeps_unclaimed_journal(
     encode = provider.encode_request
 
     def encode_then_expire(message):
-        nonlocal now, grant_live
+        nonlocal now
         observed = encode(message)
         if expires == "grant":
-            grant_live = False
+            adapted.fence.revoke()
         else:
             now = 1.0
         return observed
@@ -148,9 +149,10 @@ def test_expiry_during_encoder_validation_keeps_unclaimed_journal(
     assert journal.observe(adapted.grant) == ("unclaimed", None)
     assert witness.read_bytes() == before
     assert tracker.provider_calls == tracker.response_bytes_reserved == 0
-    assert len(checked_grants) == (2 if expires == "grant" else 1)
-    assert all(grant is adapted.grant for grant in checked_grants)
-    grant_live = True
+    assert checked_grants == [adapted.grant]
+    if expires == "grant":
+        successor = replace(adapted.grant, request="a" * 64)
+        adapted = replace(adapted, grant=successor, fence=DispatchGrantFence(successor))
     _send(provider, request, plan, adapted)
     assert journal.observe(adapted.grant)[0] == "response_received"
     assert len(api.requests) == 1
@@ -171,8 +173,7 @@ def test_grant_approval_returned_after_deadline_leaves_claim_unwritten(
     def current(grant):
         nonlocal now
         checked_grants.append(grant)
-        if len(checked_grants) == 2:
-            now = 1.0
+        now = 1.0
         return True
 
     request, plan, adapted = _prepare(provider, journal, current=current)
@@ -181,11 +182,64 @@ def test_grant_approval_returned_after_deadline_leaves_claim_unwritten(
     with pytest.raises(ReviewInputError, match="deadline_exceeded"):
         dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
 
-    assert checked_grants == [adapted.grant] * 2
+    assert checked_grants == [adapted.grant]
     assert api.requests == []
     assert journal.observe(adapted.grant) == ("unclaimed", None)
     assert witness.read_bytes() == before
     assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+
+
+def test_host_grant_check_can_observe_journal_without_holding_dispatch_lock(
+    tmp_path, monkeypatch
+):
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+    tracker = ResourceBudgetTracker(ResourceBudget())
+    states = []
+
+    def current(grant):
+        assert tracker.dispatch_lock.acquire(blocking=False)
+        tracker.dispatch_lock.release()
+        states.append(DispatchJournal(journal.path).observe(grant)[0])
+        return True
+
+    request, plan, adapted = _prepare(provider, journal, current=current)
+    dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+    assert states == ["unclaimed", "pending", "pending"]
+    assert len(api.requests) == 1
+    assert journal.observe(adapted.grant)[0] == "response_received"
+
+
+def test_revocation_during_host_check_overrides_returned_approval(
+    tmp_path, monkeypatch
+):
+    api = API()
+    provider = _native_ollama(monkeypatch, api)
+    journal = _native_journal(tmp_path)
+
+    def approve_after_revocation(grant):
+        assert grant is adapted.grant
+        adapted.fence.revoke()
+        return True
+
+    request, plan, adapted = _prepare(
+        provider, journal, current=approve_after_revocation
+    )
+    with pytest.raises(ReviewInputError, match="^transport_grant_changed$"):
+        _send(provider, request, plan, adapted)
+
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert api.requests == []
+
+
+def test_dispatch_fence_is_bound_to_the_exact_grant(tmp_path, monkeypatch):
+    provider = _native_ollama(monkeypatch, API())
+    _, _, adapted = _prepare(provider, _native_journal(tmp_path))
+    other_grant = replace(adapted.grant)
+    assert other_grant == adapted.grant and other_grant is not adapted.grant
+    with pytest.raises(ReviewInputError, match="^transport_grant_invalid$"):
+        replace(adapted, fence=DispatchGrantFence(other_grant))
 
 
 @pytest.mark.parametrize(
@@ -198,11 +252,11 @@ def test_expiry_during_witness_sync_rolls_back_and_holds_the_journal(
     api = API()
     provider = _native_ollama(monkeypatch, api)
     journal = _native_journal(tmp_path)
-    now, grant_live = 0.0, True
+    now = 0.0
     tracker = ResourceBudgetTracker(
         ResourceBudget(timeout_ms=1000), monotonic=lambda: now
     )
-    request, plan, adapted = _prepare(provider, journal, current=lambda _: grant_live)
+    request, plan, adapted = _prepare(provider, journal)
     witness = journal.path.with_suffix(".sqlite.continuity")
     before = witness.read_bytes()
     with closing(sqlite3.connect(journal.path)) as db:
@@ -214,12 +268,12 @@ def test_expiry_during_witness_sync_rolls_back_and_holds_the_journal(
     synced = []
 
     def expire_during_sync(fd):
-        nonlocal now, grant_live
+        nonlocal now
         sync(fd)
         if os.path.samestat(os.fstat(fd), witness.stat()):
             synced.append(witness.read_bytes())
             if expires == "grant":
-                grant_live = False
+                adapted.fence.revoke()
             else:
                 now = 1.0
 
@@ -241,11 +295,14 @@ def test_expiry_during_witness_sync_rolls_back_and_holds_the_journal(
     assert tracker.provider_calls == tracker.response_bytes_reserved == 0
 
     reopened = DispatchJournal(journal.path)
-    grant_live = True
     with pytest.raises(ReviewInputError, match="^transport_continuity_invalid$"):
         reopened.observe(adapted.grant)
+    successor = replace(adapted.grant, request="a" * 64)
+    retry = replace(
+        adapted, grant=successor, fence=DispatchGrantFence(successor), journal=reopened
+    )
     with pytest.raises(ReviewInputError, match="^transport_continuity_invalid$"):
-        _send(provider, request, plan, replace(adapted, journal=reopened))
+        _send(provider, request, plan, retry)
     assert witness.read_bytes() == advanced
     assert api.requests == []
 
@@ -294,13 +351,11 @@ def test_same_size_changed_original_body_does_not_consume_grant(
         alternate_wire = alternate_plan.wire
         assert alternate_wire is not None
         assert (alternate_wire.body == wire.body) is projected
-        adapted = replace(
-            adapted,
-            grant=replace(
-                adapted.grant,
-                packet_digest=primary_intent_digest(provider, request, plan),
-            ),
+        grant = replace(
+            adapted.grant,
+            packet_digest=primary_intent_digest(provider, request, plan),
         )
+        adapted = replace(adapted, grant=grant, fence=DispatchGrantFence(grant))
         with pytest.raises(ReviewInputError, match="^request_admission_mismatch$"):
             _send(provider, stale, plan, adapted)
         tracker = ResourceBudgetTracker(ResourceBudget())

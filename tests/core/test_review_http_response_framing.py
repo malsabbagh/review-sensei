@@ -25,7 +25,11 @@ from review_sensei.request_packing import (
     pack_primary,
     primary_intent_digest,
 )
-from review_sensei.transport_intent import AdaptedDispatch, DispatchGrant
+from review_sensei.transport_intent import (
+    AdaptedDispatch,
+    DispatchGrant,
+    DispatchGrantFence,
+)
 from tests.core.test_sensei_core_4 import (
     REQUEST,
     TASK,
@@ -218,7 +222,9 @@ def test_adapted_review_requires_valid_response_framing(
         primary_intent_digest(provider, request, plan),
         request.max_response_bytes,
     )
-    adapted = AdaptedDispatch(policy, route, grant, journal, lambda _: True)
+    adapted = AdaptedDispatch(
+        policy, route, grant, journal, lambda _: True, fence=DispatchGrantFence(grant)
+    )
     tracker = ResourceBudgetTracker(ResourceBudget.create())
 
     if failure:
@@ -229,7 +235,10 @@ def test_adapted_review_requires_valid_response_framing(
             read.assert_not_called()
         assert journal.observe(grant) == ("pending", None)
         assert tracker.response_bytes_reserved == request.max_response_bytes
-        retry = replace(adapted, grant=replace(grant, attempt=2))
+        retry_grant = replace(grant, attempt=2)
+        retry = replace(
+            adapted, grant=retry_grant, fence=DispatchGrantFence(retry_grant)
+        )
         with pytest.raises(ReviewInputError, match="transport_outcome_unsettled"):
             dispatch_primary(
                 provider,

@@ -201,7 +201,10 @@ def test_privacy_proof_scope_mismatch_holds_before_claim(tmp_path, http, change)
 
 
 @requires_posix
-def test_privacy_proof_is_rechecked_after_claim_authorization_callback(tmp_path, http):
+@pytest.mark.parametrize("close_on", [1, 2], ids=["before-claim", "after-claim"])
+def test_privacy_proof_is_rechecked_after_authorization_callback(
+    tmp_path, http, close_on
+):
     provider, sent = http
     journal = _native_journal(tmp_path)
     tracker = ResourceBudgetTracker(ResourceBudget.create())
@@ -215,7 +218,7 @@ def test_privacy_proof_is_rechecked_after_claim_authorization_callback(tmp_path,
 
         def claim_grant_is_current(grant):
             checks.append(grant)
-            if len(checks) == 2:
+            if len(checks) == close_on:
                 scope.close()
             return True
 
@@ -228,11 +231,18 @@ def test_privacy_proof_is_rechecked_after_claim_authorization_callback(tmp_path,
         ):
             dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
 
-    assert checks == [adapted.grant, adapted.grant]
+    assert checks == [adapted.grant] * close_on
     assert sent == []
-    assert journal.observe(adapted.grant) == ("unclaimed", None)
-    assert usage.snapshot() == ()
-    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+    if close_on == 1:
+        assert journal.observe(adapted.grant) == ("unclaimed", None)
+        assert usage.snapshot() == ()
+    else:
+        assert journal.observe(adapted.grant)[0] == "not_sent"
+        (observation,) = usage.snapshot()
+        assert observation.state == "not_dispatched"
+        assert observation.dispatched_at_ms is None
+    assert tracker.provider_calls == close_on - 1
+    assert tracker.response_bytes_reserved == 0
 
 
 @requires_posix

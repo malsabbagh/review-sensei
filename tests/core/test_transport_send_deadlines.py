@@ -99,8 +99,9 @@ def test_adapted_http_uses_only_time_left_after_send_authorization(
     assert tracker.response_bytes_reserved == 0
 
 
+@pytest.mark.parametrize("version_probe", ["synthetic", "subprocess"])
 def test_adapted_native_cli_does_not_launch_after_send_authorization_expires(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, version_probe
 ):
     binding, launches, model, effort = _binding(tmp_path, monkeypatch, "codex")
     probes = launches.with_suffix(".probes")
@@ -123,6 +124,13 @@ def test_adapted_native_cli_does_not_launch_after_send_authorization_expires(
         return True
 
     original_popen = native_cli.subprocess.Popen
+    original_execute = native_cli._execute
+
+    def execute(args, **kwargs):
+        if version_probe == "synthetic" and args[1:] == ("--version",):
+            probes.write_text("probe\n")
+            return f"codex-cli {binding.version}\n".encode()
+        return original_execute(args, **kwargs)
 
     def watch_model_launch(args, **kwargs):
         if args[0] == str(binding.executable) and args[1:] != ("--version",):
@@ -130,6 +138,7 @@ def test_adapted_native_cli_does_not_launch_after_send_authorization_expires(
         return original_popen(args, **kwargs)
 
     monkeypatch.setattr(native_cli, "monotonic", clock)
+    monkeypatch.setattr(native_cli, "_execute", execute)
     monkeypatch.setattr(native_cli.subprocess, "Popen", watch_model_launch)
     tracker = ResourceBudgetTracker(ResourceBudget.create(), monotonic=clock)
     journal = _native_journal(tmp_path)
