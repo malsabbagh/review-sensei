@@ -670,7 +670,7 @@ class OpenAICompatibleProvider:
             ):
                 raise RequestHeld("sanitization_unavailable")
             with response_read_deadline(
-                timeout if self._require_completion_metadata else None
+                timeout if builtin_opener else None, deadline_limit=outbound.deadline
             ):
                 mark_provider_sent(preauthorized=True)
                 try:

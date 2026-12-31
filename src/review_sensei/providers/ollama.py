@@ -6,6 +6,7 @@ import os
 import ssl
 import unicodedata
 from collections.abc import Callable
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -45,6 +46,7 @@ from .transport import (
     bounded_transport_timeout,
     parse_retry_after_seconds,
     read_bounded_body,
+    response_read_deadline,
     urllib_error_is_transient,
 )
 
@@ -323,16 +325,19 @@ class OllamaProvider:
                 not builtin_opener or self._opener is not urlopen
             ):
                 raise RequestHeld("sanitization_unavailable")
-            mark_provider_sent(preauthorized=True)
-            response_ctx = open_response(http_request, timeout=timeout)
-            opened = True
-            with response_ctx as response:
-                mark_provider_response_received()
-                body = read_bounded_body(
-                    response,
-                    request.max_response_bytes,
-                    label="Ollama response",
-                )
+            with response_read_deadline(
+                timeout if builtin_opener else None, deadline_limit=outbound.deadline
+            ):
+                mark_provider_sent(preauthorized=True)
+                response_ctx = open_response(http_request, timeout=timeout)
+                opened = True
+                with response_ctx as response:
+                    mark_provider_response_received()
+                    body = read_bounded_body(
+                        response,
+                        request.max_response_bytes,
+                        label="Ollama response",
+                    )
         except HTTPError as exc:
             mark_provider_response_received()
             transient = exc.code == 429 or 500 <= exc.code < 600
@@ -355,11 +360,12 @@ class OllamaProvider:
                 raise ProviderError("Ollama request failed") from exc
             raise
         except (TimeoutError, URLError) as exc:
-            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+            cause = exc.reason if isinstance(exc, URLError) else exc
+            if isinstance(cause, TimeoutError) or "timed out" in str(exc).lower():
                 raise ProviderError("Ollama request timed out", transient=True) from exc
             transient = isinstance(exc, URLError) and urllib_error_is_transient(exc)
             raise ProviderError("Ollama request failed", transient=transient) from exc
-        except OSError as exc:
+        except (HTTPException, OSError) as exc:
             if "timed out" in str(exc).lower():
                 raise ProviderError("Ollama request timed out", transient=True) from exc
             if isinstance(exc, ConnectionError):

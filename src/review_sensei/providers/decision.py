@@ -57,7 +57,12 @@ from .systemone import (
     native_decision_response,
     system_one_answers,
 )
-from .transport import DestinationBoundHTTPSHandler, read_bounded_body
+from .transport import (
+    CancellationSafeHTTPHandler,
+    DestinationBoundHTTPSHandler,
+    read_bounded_body,
+    response_read_deadline,
+)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -120,12 +125,15 @@ class _DecisionHTTP:
 
         def send(timeout: float, maximum: int) -> str:
             opener = self._opener
+            builtin_opener = opener is None
             if opener is not None and privacy_run() is not None:
                 raise RequestHeld("sanitization_unavailable")
             if opener is None:
                 if self.name == "ollama":
                     # Environment proxy variables cannot turn local-only into egress.
-                    opener = build_opener(ProxyHandler({}), _NoRedirect()).open
+                    opener = build_opener(
+                        ProxyHandler({}), _NoRedirect(), CancellationSafeHTTPHandler()
+                    ).open
                 else:
                     try:
                         context = ssl.create_default_context(
@@ -153,21 +161,25 @@ class _DecisionHTTP:
             outbound = verify_http_outbound(request, timeout)
             try:
                 timeout = authorize_http_send(outbound)
-                mark_provider_sent(preauthorized=True)
-                with opener(request, timeout=timeout) as response:
-                    mark_provider_response_received()
-                    if getattr(response, "status", 200) != 200:
-                        raise DecisionUnavailable(
-                            DecisionReason.HTTP_ERROR,
-                            "decision HTTP response was unsuccessful",
+                with response_read_deadline(
+                    timeout if builtin_opener else None,
+                    deadline_limit=outbound.deadline,
+                ):
+                    mark_provider_sent(preauthorized=True)
+                    with opener(request, timeout=timeout) as response:
+                        mark_provider_response_received()
+                        if getattr(response, "status", 200) != 200:
+                            raise DecisionUnavailable(
+                                DecisionReason.HTTP_ERROR,
+                                "decision HTTP response was unsuccessful",
+                            )
+                        raw = read_bounded_body(
+                            response, maximum, label="decision response"
                         )
-                    raw = read_bounded_body(
-                        response, maximum, label="decision response"
-                    )
-                    # Sized HTTPResponse reads can return EOF with declared bytes outstanding.
-                    if isinstance(response, HTTPResponse) and response.length:
-                        raise ProviderError("decision HTTP response was truncated")
-                    return raw.decode("utf-8", errors="strict")
+                        # Sized HTTPResponse reads can return EOF with declared bytes outstanding.
+                        if isinstance(response, HTTPResponse) and response.length:
+                            raise ProviderError("decision HTTP response was truncated")
+                        return raw.decode("utf-8", errors="strict")
             except HTTPError as exc:
                 mark_provider_response_received()
                 exc.close()

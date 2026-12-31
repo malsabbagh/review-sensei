@@ -1,6 +1,7 @@
-"""Absolute deadline checks through the built-in OpenRouter opener without network I/O."""
+"""Absolute deadlines through built-in provider HTTP clients without network I/O."""
 
 import io
+import json
 import socket
 import ssl
 from collections import deque
@@ -9,9 +10,20 @@ from urllib import request as urllib_request
 import pytest
 
 from review_sensei import request_packing
+from review_sensei.decision_diagnostics import DecisionReason, DecisionUnavailable
+from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError
 from review_sensei.models import ProviderRequest
+from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.providers import openrouter, transport
+from review_sensei.providers.decision import (
+    OllamaDecisionProvider,
+    OpenRouterDecisionProvider,
+)
+from review_sensei.providers.gemini import GeminiProvider
+from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+from tests.core.test_review_decision_adapters import request_for, response_for, settings
 
 
 class _DripFeed(io.RawIOBase):
@@ -64,6 +76,43 @@ class _Socket:
         self.closed = True
 
 
+def _drip_socket(monkeypatch, clock, body, delay, *, phase="headers"):
+    status = b"HTTP/1.1 200 OK\r\n"
+    headers = b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body)
+    chunks = (
+        (status, headers[:-2], b"\r\n" + body)
+        if phase == "headers"
+        else (status + headers, body[:4], body[4:])
+    )
+    raw = _DripFeed(chunks, delay, clock)
+    sock = _Socket(raw)
+
+    def create_connection(address, timeout, _source_address):
+        sock.settimeout(timeout)
+        sock.connect(address)
+        return sock
+
+    monkeypatch.setattr(urllib_request, "getproxies", dict)
+    monkeypatch.setattr(request_packing, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(transport, "monotonic", lambda: clock[0])
+
+    def no_dns(*_args, **_kwargs):
+        pytest.fail("the synthetic socket must never reach system DNS")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_dns)
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+    monkeypatch.setattr(socket, "socket", lambda *_: sock)
+    monkeypatch.setattr(
+        transport,
+        "_resolve_before",
+        lambda *_: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.1", 443))],
+    )
+    monkeypatch.setattr(
+        ssl.SSLContext, "wrap_socket", lambda _context, _socket, **_: sock
+    )
+    return sock
+
+
 @pytest.mark.parametrize(
     ("phase", "delay", "authorization_delay", "expires"),
     [
@@ -84,20 +133,8 @@ def test_builtin_openrouter_bounds_the_whole_response(
 ):
     clock = [0.0]
     body = b'{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}'
-    status = b"HTTP/1.1 200 OK\r\n"
-    headers = b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body)
-    chunks = (
-        (status, headers[:-2], b"\r\n" + body)
-        if phase == "headers"
-        else (status + headers, body[:4], body[4:])
-    )
-    raw = _DripFeed(chunks, delay, clock)
-    sock = _Socket(raw)
-
-    def create_connection(address, timeout, _source_address):
-        sock.settimeout(timeout)
-        sock.connect(address)
-        return sock
+    sock = _drip_socket(monkeypatch, clock, body, delay, phase=phase)
+    raw = sock.raw
 
     authorize = openrouter.authorize_http_send
 
@@ -105,20 +142,7 @@ def test_builtin_openrouter_bounds_the_whole_response(
         clock[0] += authorization_delay
         return authorize(outbound)
 
-    monkeypatch.setattr(urllib_request, "getproxies", dict)
-    monkeypatch.setattr(request_packing, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(transport, "monotonic", lambda: clock[0])
     monkeypatch.setattr(openrouter, "authorize_http_send", authorize_after_wait)
-    monkeypatch.setattr(socket, "create_connection", create_connection)
-    monkeypatch.setattr(socket, "socket", lambda *_: sock)
-    monkeypatch.setattr(
-        transport,
-        "_resolve_before",
-        lambda *_: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("192.0.2.1", 443))],
-    )
-    monkeypatch.setattr(
-        ssl.SSLContext, "wrap_socket", lambda _context, _socket, **_: sock
-    )
     provider = openrouter.OpenRouterProvider(
         model="anthropic/claude-3.5-sonnet",
         api_key="synthetic-key",
@@ -143,3 +167,80 @@ def test_builtin_openrouter_bounds_the_whole_response(
     assert sock.closed
     assert sock.stream.closed
     assert raw.closed
+
+
+@pytest.mark.parametrize(
+    ("provider_factory", "payload"),
+    [
+        (lambda: OllamaProvider(model="synthetic"), {"response": "ok"}),
+        (
+            lambda: GeminiProvider(model="gemini-3.8-flash", api_key="synthetic"),
+            {
+                "candidates": [
+                    {"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}
+                ]
+            },
+        ),
+        (
+            lambda: OpenAICompatibleProvider(model="gpt-4o-mini", api_key="synthetic"),
+            {"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]},
+        ),
+    ],
+    ids=("ollama", "gemini", "openai-compatible"),
+)
+@pytest.mark.parametrize(
+    ("delay", "expires"),
+    [(0.4, True), (0.25, False)],
+    ids=("slow-headers", "before-deadline"),
+)
+def test_peer_primary_built_in_http_deadline(
+    monkeypatch, provider_factory, payload, delay, expires
+):
+    clock = [0.0]
+    sock = _drip_socket(monkeypatch, clock, json.dumps(payload).encode(), delay)
+    provider = provider_factory()
+    request = ProviderRequest("synthetic review", timeout_seconds=1)
+
+    if expires:
+        with pytest.raises(ProviderError) as error:
+            provider.complete(request)
+        assert error.value.transient
+        assert clock[0] == pytest.approx(1.0)
+        assert sock.raw.received == 2
+    else:
+        assert provider.complete(request).text == "ok"
+        assert clock[0] == pytest.approx(0.75)
+    assert sock.closed and sock.stream.closed and sock.raw.closed
+
+
+@pytest.mark.parametrize("route", ["ollama", "openrouter"])
+@pytest.mark.parametrize(
+    ("delay", "expires"),
+    [(0.4, True), (0.25, False)],
+    ids=("slow-headers", "before-deadline"),
+)
+def test_decision_built_in_http_deadline(monkeypatch, route, delay, expires):
+    clock = [0.0]
+    configuration = settings(route, timeout_ms=1000)
+    response = json.dumps(response_for(configuration)).encode()
+    sock = _drip_socket(monkeypatch, clock, response, delay)
+    provider = (
+        OllamaDecisionProvider(configuration)
+        if route == "ollama"
+        else OpenRouterDecisionProvider(configuration, key="synthetic")
+    )
+    tracker = ResourceBudgetTracker(ResourceBudget.create(), monotonic=lambda: clock[0])
+    execution = DecisionExecution(tracker, configuration, 8)
+    request = request_for(configuration)
+
+    if expires:
+        with pytest.raises(DecisionUnavailable) as error:
+            provider.evaluate(request, execution)
+        assert error.value.reason == DecisionReason.TRANSPORT_TIMEOUT
+        assert clock[0] == pytest.approx(1.0)
+        assert sock.raw.received == 2
+    else:
+        assert provider.evaluate(request, execution).answers[0].choice == "uncertain"
+        assert clock[0] == pytest.approx(0.75)
+    assert execution.calls == 1
+    assert sock.closed and sock.stream.closed and sock.raw.closed
