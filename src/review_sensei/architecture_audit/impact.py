@@ -639,8 +639,17 @@ def _eager_nodes(body: list[ast.stmt]) -> Iterator[tuple[ast.AST, bool]]:
             pending.extend((child, child_scope) for child in ast.iter_child_nodes(node))
 
 
+def _from_module(node: ast.ImportFrom, source_package: tuple[str, ...]) -> str:
+    if node.level == 0:
+        return node.module or ""
+    if node.level > len(source_package):
+        return ""
+    package = source_package[: len(source_package) - node.level + 1]
+    return ".".join((*package, node.module) if node.module else package)
+
+
 def _possible_interface_loads(
-    tree: ast.Module, interface_targets: Set[str]
+    tree: ast.Module, interface_targets: Set[str], source_package: tuple[str, ...]
 ) -> dict[str, tuple[int, int]]:
     """Observe possible package-member replacement during module execution."""
     loads: dict[str, tuple[int, int]] = {}
@@ -694,10 +703,8 @@ def _possible_interface_loads(
     for node, position in imports:
         if isinstance(node, ast.Import):
             modules = tuple(alias.name for alias in node.names)
-        elif node.level == 0 and node.module:
-            modules = (node.module,)
         else:
-            continue
+            modules = (_from_module(node, source_package),)
         for module in modules:
             while module:
                 if module in interface_targets:
@@ -746,7 +753,7 @@ def _references(
     interface_targets = {
         target for target, module in target_modules.items() if target != module
     }
-    interface_loads = _possible_interface_loads(tree, interface_targets)
+    interface_loads = _possible_interface_loads(tree, interface_targets, source_package)
     # Bindings are keyed by their full local spelling and carry the import kind.
     imports: dict[str, dict[tuple[str, bool], tuple[int, int]]] = defaultdict(dict)
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -844,7 +851,7 @@ def _references(
         elif isinstance(node, ast.Attribute) and isinstance(
             node.ctx, (ast.Store, ast.Del)
         ):
-            # A namespace member can depend on a validated vars() helper.
+            # Resolve vars() members or conservatively follow indexed receivers.
             helper_uses.append(node)
         elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             untrusted_bindings.add(node.name)
@@ -876,12 +883,8 @@ def _references(
                 # These bindings can carry mutations without proving a call.
                 if isinstance(node, ast.Import):
                     import_roots[local].add(alias.name if alias.asname else local)
-                elif node.level == 0 and node.module:
-                    import_roots[local].add(f"{node.module}.{alias.name}")
-                elif 0 < node.level <= len(source_package):
-                    package = source_package[: len(source_package) - node.level + 1]
-                    target = ".".join(filter(None, (*package, node.module, alias.name)))
-                    import_roots[local].add(target)
+                elif module := _from_module(node, source_package):
+                    import_roots[local].add(f"{module}.{alias.name}")
 
     if wildcard:
         return dict(lines)
@@ -894,12 +897,12 @@ def _references(
     )
     aliases = (
         _assignment_aliases(nodes, assignment_sites, stored_values)
-        if writes or calls_with_arguments or has_object_store
+        if writes or calls_with_arguments or helper_uses or has_object_store
         else {}
     )
     if aliases is None:
         return dict(lines)
-    if calls_with_arguments or stored_values:
+    if calls_with_arguments or stored_values or helper_uses:
         untrusted_bindings.update(node.id for node in name_writes - assignment_sites)
         helpers = _mutation_helpers(
             builtin_helpers, builtin_modules, aliases, untrusted_bindings, writes
@@ -916,6 +919,13 @@ def _references(
             ):
                 name, dot, suffix = path.partition(".")
                 writes[name].add(dot + suffix)
+            elif isinstance(use, ast.Attribute):
+                receiver = use.value
+                while isinstance(receiver, ast.Attribute):
+                    receiver = receiver.value
+                if isinstance(receiver, ast.Subscript):
+                    # Any value reachable through the container may be mutated.
+                    stored_values.add(receiver.value)
         if not _record_escapes(
             calls_with_arguments, stored_values, mutators, helpers["vars"], writes
         ):
