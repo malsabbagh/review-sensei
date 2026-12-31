@@ -641,3 +641,117 @@ def test_authorize_http_send_rechecks_privacy_scope_inside_attempt_lock(
     assert len(captured) == 1
     assert captured[0].http_verified is False
     assert sent == []
+
+
+def test_privacy_scope_close_while_grant_blocked_refuses_without_sanitize(http):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    from review_sensei.request_packing import pack_primary
+
+    provider, sent = http
+    entered, release, session_closed = Event(), Event(), Event()
+    sanitize_calls = []
+
+    class TrackingPrivacy(PrivacyDouble):
+        @contextmanager
+        def session(self):
+            try:
+                yield self
+            finally:
+                self.mapping.clear()
+                session_closed.set()
+
+        def sanitize(self, packet, *, native_action):
+            sanitize_calls.append(packet)
+            return super().sanitize(packet, native_action=native_action)
+
+    def blocked_grant(_endpoint):
+        entered.set()
+        assert release.wait(timeout=5)
+        return True
+
+    backend = TrackingPrivacy()
+    with ExitStack() as scope:
+        scope.enter_context(backend.scope(provider.endpoint, grant=blocked_grant))
+        ctx = copy_context()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                ctx.run, pack_primary, provider, ProviderRequest("Synthetic review")
+            )
+            try:
+                assert entered.wait(timeout=5)
+                scope.close()
+                assert session_closed.is_set()
+            finally:
+                release.set()
+            with pytest.raises(RequestHeld) as refused:
+                future.result(timeout=5)
+            assert refused.value.diagnostic == "sanitization_unavailable"
+
+    assert sanitize_calls == []
+    assert sent == []
+
+
+def test_privacy_scope_close_waits_for_in_flight_sanitize_before_teardown(http):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    from review_sensei.request_packing import pack_primary
+
+    provider, sent = http
+    ready, close_now = Event(), Event()
+    in_sanitize, finish_sanitize, session_closed = Event(), Event(), Event()
+    owner_ctx = []
+
+    class BlockingSanitizePrivacy(PrivacyDouble):
+        @contextmanager
+        def session(self):
+            try:
+                yield self
+            finally:
+                self.mapping.clear()
+                session_closed.set()
+
+        def sanitize(self, packet, *, native_action):
+            in_sanitize.set()
+            assert finish_sanitize.wait(timeout=5)
+            assert not session_closed.is_set()
+            return super().sanitize(packet, native_action=native_action)
+
+    backend = BlockingSanitizePrivacy()
+
+    def run_scope_owner():
+        with backend.scope(provider.endpoint):
+            owner_ctx.append(copy_context())
+            ready.set()
+            assert close_now.wait(timeout=5)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        owner = executor.submit(run_scope_owner)
+        projector = None
+        try:
+            assert ready.wait(timeout=5)
+            projector = executor.submit(
+                owner_ctx[0].run,
+                pack_primary,
+                provider,
+                ProviderRequest("Synthetic review"),
+            )
+            assert in_sanitize.wait(timeout=5)
+            close_now.set()
+            assert not session_closed.wait(timeout=0.05)
+            assert not owner.done()
+        finally:
+            close_now.set()
+            finish_sanitize.set()
+        owner.result(timeout=5)
+        assert session_closed.is_set()
+        assert projector is not None
+        with pytest.raises(RequestHeld) as refused:
+            projector.result(timeout=5)
+        assert refused.value.diagnostic == "sanitization_unavailable"
+
+    assert sent == []

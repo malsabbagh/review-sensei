@@ -1456,3 +1456,55 @@ def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkey
     ]
     assert result["uncorroborated_leads"] == 2
     assert requested == [facts[0]["blob"]]
+
+
+def test_removed_package_interface_is_not_corroborated_against_base(tmp_path):
+    app, peer = [init(tmp_path / repo) for repo in ("app", "peer")]
+    package, module = "pkg/__init__.py", "pkg/run.py"
+    base = commit(
+        app, {package: "def run(): return 1\n", module: "def execute(): return 3\n"}
+    )
+    head = commit(app, {package: "# run removed\n"})
+    caller = "bridge/member.py"
+    peer_head = commit(peer, {caller: "from pkg import run\nrun()\n"})
+    request = {
+        "baseline": {},
+        "repo_id": "app",
+        "snapshot": [{**pin, "repo_id": pin["id"]} for pin in (head, peer_head)],
+    }
+    roots = {"app": app, "peer": peer}
+    native = impact.native_impact(
+        request, roots, impact.inventory(request, roots), base["commit"], base["tree"]
+    )
+    assert native.diff == native.required == {("app", package)}
+    assert native.targets["pkg.run"] == {("app", package)}
+    assert native.head_targets is not None
+    assert "pkg.run" not in native.head_targets
+    facts = [
+        fact(peer, caller, kind, "run", target="pkg.run", start=line, end=line)
+        for kind, line in (("import", 1), ("call", 2))
+    ]
+    snapshot, grant = projection(
+        [head, peer_head],
+        facts,
+        {"app": [package], "peer": [caller]},
+        policy_digest=digest(request["baseline"]),
+    )
+    result = impact.audit_impact(request, native, encode(snapshot), grant, roots)
+    assert result["status"] == "verified"
+    assert result["supplemental"] == []
+    assert result["uncorroborated_leads"] == 2
+
+
+def test_package_interface_observes_async_helper_loads():
+    source = (
+        "import asyncio\nimport pkg\nimport peer\n"
+        "async def load():\n"
+        "    from pkg.run import execute\n"
+        "asyncio.run(load())\n"
+        "pkg.run()\n"
+        "peer.run()\n"
+    )
+    assert _references(
+        source, {"pkg.run", "peer.run"}, target_modules={"pkg.run": "pkg"}
+    ) == {("call", "peer.run"): {8}}

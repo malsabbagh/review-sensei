@@ -637,7 +637,8 @@ def test_live_sender_excludes_direct_settlement_and_recovery(
         with api(request, timeout=timeout) as response:
             if pause_at == "body":
                 return PausedBody(response.read())
-            wait_for_recovery()
+            if pause_at == "opener":
+                wait_for_recovery()
             return io.BytesIO(response.read())
 
     provider = _native_ollama(
@@ -1030,13 +1031,58 @@ import sys
 from pathlib import Path
 
 from review_sensei.errors import ReviewInputError
-from review_sensei.transport_intent import DispatchGrant, DispatchJournal
+from review_sensei.llm_routing import NativeTransportPolicy, TransportRequest
+from review_sensei.models import ProviderRequest
+from review_sensei.providers.ollama import OllamaProvider
+from review_sensei.request_packing import pack_primary
+from review_sensei.transport_intent import (
+    AdaptedDispatch,
+    DispatchGrant,
+    DispatchGrantFence,
+    DispatchJournal,
+)
 
-grant_data, input_bytes = json.load(sys.stdin)
-grant = DispatchGrant(**grant_data)
+payload = json.load(sys.stdin)
+mode = sys.argv[2]
+grant = DispatchGrant(**payload["grant"])
 journal = DispatchJournal(Path(sys.argv[1]))
 try:
-    journal.claim(grant, input_bytes=input_bytes)
+    if mode == "journal":
+        journal.claim(grant, input_bytes=payload["input_bytes"])
+    else:
+        provider = OllamaProvider(model=payload["model"])
+        native_request = ProviderRequest(
+            payload["prompt"], max_response_bytes=payload["max_response_bytes"]
+        )
+        route_data = payload["route"]
+        route = TransportRequest(
+            **{
+                **route_data,
+                "options": tuple(tuple(item) for item in route_data["options"]),
+                "required": tuple(route_data["required"]),
+            }
+        )
+        policy = NativeTransportPolicy(
+            route, provider.endpoint, frozenset({"complete-text"})
+        )
+        plan = pack_primary(provider, native_request, require_wire=True)
+        contending = AdaptedDispatch(
+            policy,
+            route,
+            grant,
+            journal,
+            lambda _: True,
+            fence=DispatchGrantFence(grant),
+        )
+        contending.claim(
+            plan.wire,
+            provider=provider,
+            native_request=native_request,
+            packet_digest=payload["packet_digest"],
+            response_bytes=native_request.max_response_bytes,
+            stage=grant.stage,
+            remaining_seconds=lambda: 5.0,
+        )
 except ReviewInputError as error:
     print(error.diagnostic)
 else:
@@ -1059,21 +1105,34 @@ assert journal.observe(grant) == ("unclaimed", None)
             if mode == "journal":
                 with pytest.raises(ReviewInputError, match="^transport_sender_active$"):
                     contender.claim(grant, input_bytes=len(plan.wire.body))
+                child_payload = {
+                    "grant": asdict(grant),
+                    "input_bytes": len(plan.wire.body),
+                }
             else:
+                packet_digest = primary_intent_digest(provider, request, plan)
                 contending_adapted = replace(adapted, journal=contender)
                 with pytest.raises(ReviewInputError, match="^transport_sender_active$"):
                     contending_adapted.claim(
                         plan.wire,
                         provider=provider,
                         native_request=request,
-                        packet_digest=primary_intent_digest(provider, request, plan),
+                        packet_digest=packet_digest,
                         response_bytes=request.max_response_bytes,
                         stage=grant.stage,
                         remaining_seconds=lambda: 5.0,
                     )
+                child_payload = {
+                    "grant": asdict(grant),
+                    "model": provider.model,
+                    "prompt": request.prompt,
+                    "max_response_bytes": request.max_response_bytes,
+                    "packet_digest": packet_digest,
+                    "route": asdict(adapted.request),
+                }
             child = subprocess.run(
-                [sys.executable, "-B", "-c", claim_script, str(journal.path)],
-                input=json.dumps((asdict(grant), len(plan.wire.body))),
+                [sys.executable, "-B", "-c", claim_script, str(journal.path), mode],
+                input=json.dumps(child_payload),
                 capture_output=True,
                 text=True,
                 check=False,

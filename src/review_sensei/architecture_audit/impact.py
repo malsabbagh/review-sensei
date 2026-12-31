@@ -53,6 +53,7 @@ class NativeImpact:
     targets: dict[str, set[Key]]
     sources: set[Key]
     gaps: set[str]
+    head_targets: dict[str, set[Key]] | None = None
 
 
 def _collect_targets(
@@ -138,8 +139,11 @@ def native_impact(
             }
 
     graphs = [{p: s.edges for p, s in current.files.items()}]
-    targets: defaultdict[str, set[Key]] = defaultdict(set)
-    _collect_targets(targets, diff, current, subject)
+    head_targets: defaultdict[str, set[Key]] = defaultdict(set)
+    _collect_targets(head_targets, diff, current, subject)
+    targets: defaultdict[str, set[Key]] = defaultdict(
+        set, {target: set(keys) for target, keys in head_targets.items()}
+    )
     if previous is not None:
         graphs.append({p: s.edges for p, s in previous.files.items()})
         _collect_targets(targets, diff, previous, subject)
@@ -186,7 +190,12 @@ def native_impact(
                 (hop["repo_id"], hop["module"]) for hop in rule["retry_policy"]["path"]
             )
     return NativeImpact(
-        {(subject, path) for path in diff}, required, targets, sources, gaps
+        {(subject, path) for path in diff},
+        required,
+        targets,
+        sources,
+        gaps,
+        dict(head_targets),
     )
 
 
@@ -801,9 +810,9 @@ def _possible_interface_loads(
         for node in tree.body
     )
     imports: list[tuple[ast.Import | ast.ImportFrom, tuple[int, int]]] = []
-    bindings: dict[str, list[tuple[tuple[int, int], ast.FunctionDef | str]]] = (
-        defaultdict(list)
-    )
+    bindings: dict[
+        str, list[tuple[tuple[int, int], ast.FunctionDef | ast.AsyncFunctionDef | str]]
+    ] = defaultdict(list)
     calls: list[tuple[tuple[int, int], str]] = []
     for node, module_scope in _eager_nodes(
         tree.body, eager_annotations=eager_annotations
@@ -819,13 +828,20 @@ def _possible_interface_loads(
                 )
             )
         elif module_scope and isinstance(
-            node, (ast.FunctionDef, ast.Assign, ast.AnnAssign, ast.NamedExpr)
+            node,
+            (
+                ast.FunctionDef,
+                ast.AsyncFunctionDef,
+                ast.Assign,
+                ast.AnnAssign,
+                ast.NamedExpr,
+            ),
         ):
             assigned = (
                 node.end_lineno or node.lineno,
                 node.end_col_offset or node.col_offset,
             )
-            if isinstance(node, ast.FunctionDef):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 bindings[node.name].append((assigned, node))
             elif isinstance(node.value, ast.Name):
                 destinations = (
@@ -1277,11 +1293,14 @@ def _verified_leads(
         if fact["kind"] in {"import", "call", "test", "hint"}
         and fact["target"] in native.targets
     ]
+    head_targets = native.targets if native.head_targets is None else native.head_targets
     unconfirmed = len(relevant)
     python_facts = [
         fact
         for fact in relevant
         if PurePosixPath(fact["path"]).suffix in {".py", ".pyi"}
+        and fact["target"] in head_targets
+        and head_targets[fact["target"]] == native.targets[fact["target"]]
     ]
     resolved, ambiguous_members = _unique_module_targets(
         {fact["target"]: native.targets[fact["target"]] for fact in python_facts},

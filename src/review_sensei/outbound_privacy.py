@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
@@ -73,13 +74,55 @@ class _PrivacyRun:
     )
     active: bool = True
     identity: object = field(default_factory=object, init=False, repr=False)
+    _state: threading.Condition = field(
+        default_factory=lambda: threading.Condition(threading.Lock()),
+        init=False,
+        repr=False,
+    )
+    _closing: bool = field(default=False, init=False, repr=False)
+    _in_flight: int = field(default=0, init=False, repr=False)
+    _in_flight_threads: dict[int, int] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def _is_current(self) -> bool:
+        return self.active and not self._closing and _CURRENT.get() is self
+
+    @contextmanager
+    def _session_lease(self) -> Iterator[PrivacySession]:
+        ident = threading.get_ident()
+        with self._state:
+            if not self._is_current():
+                raise _refused()
+            self._in_flight += 1
+            self._in_flight_threads[ident] = self._in_flight_threads.get(ident, 0) + 1
+        try:
+            yield self.session
+        finally:
+            with self._state:
+                self._in_flight -= 1
+                remaining = self._in_flight_threads[ident] - 1
+                if remaining:
+                    self._in_flight_threads[ident] = remaining
+                else:
+                    del self._in_flight_threads[ident]
+                self._state.notify_all()
+
+    def _close(self) -> None:
+        ident = threading.get_ident()
+        with self._state:
+            self._closing = True
+            self.active = False
+            while self._in_flight > self._in_flight_threads.get(ident, 0):
+                self._state.wait()
 
     def check_destination(
         self, endpoint: str, *, dispatch_grant: DispatchGrant | None = None
     ) -> None:
         try:
-            if not self.active or endpoint not in self.destinations:
-                raise _refused()
+            with self._state:
+                if not self._is_current() or endpoint not in self.destinations:
+                    raise _refused()
             if dispatch_grant is None:
                 current = self.grant_is_current(endpoint)
             else:
@@ -87,6 +130,9 @@ class _PrivacyRun:
                 current = authorize is not None and authorize(endpoint, dispatch_grant)
             if current is not True:
                 raise _refused()
+            with self._state:
+                if not self._is_current():
+                    raise _refused()
         except Exception:
             raise _refused() from None
 
@@ -122,8 +168,9 @@ class _PrivacyRun:
                 self.check_destination(endpoint)
             if _encode(packet) != before:
                 raise _refused()
-            if _CURRENT.get() is not self or not self.active:
-                raise _refused()
+            with self._state:
+                if not self._is_current():
+                    raise _refused()
         except Exception:
             raise _refused() from None
 
@@ -167,8 +214,10 @@ def outbound_privacy_scope(
         try:
             yield
         finally:
-            run.active = False
-            _CURRENT.reset(token)
+            try:
+                run._close()
+            finally:
+                _CURRENT.reset(token)
 
 
 def privacy_run() -> _PrivacyRun | None:
@@ -352,7 +401,11 @@ def project_model_body(
         packet = model_packet(provider, model, endpoint, body, embedded)
         before = _encode(packet)
         # Own the result as immutable bytes before making a second backend call.
-        raw = run.session.sanitize(json.loads(before), native_action="continue")
+        with run._session_lease() as session:
+            raw = session.sanitize(json.loads(before), native_action="continue")
+        with run._state:
+            if not run._is_current():
+                raise _refused()
         after = _encode(raw)
         projected = json.loads(after)
         slots = tuple(("body", *path) for path in editable)
