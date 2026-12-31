@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import asdict, replace
 
 import pytest
@@ -152,7 +153,7 @@ def test_lost_ack_and_damaged_binding_cannot_dispatch_again(
     assert len(api.requests) == 1
 
     # Lose the attempt row deliberately while retaining the checkpoint marker.
-    with sqlite3.connect(adapted.journal.path) as db:
+    with closing(sqlite3.connect(adapted.journal.path)) as db, db:
         db.execute("DELETE FROM attempts")
     assert main(args) == 2
     assert json.loads(capsys.readouterr().out)["state"] == "unverified"
@@ -178,7 +179,7 @@ def test_derived_inputs_can_be_restored_but_native_journal_cannot_be_substituted
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["next_action"] == "replay"
 
-    with sqlite3.connect(adapted.journal.path) as db:
+    with closing(sqlite3.connect(adapted.journal.path)) as db, db:
         db.execute("UPDATE attempts SET receipt = '{}' ")
     assert main(args) == 2
     assert json.loads(capsys.readouterr().out)["state"] == "unverified"
@@ -191,3 +192,152 @@ def test_derived_inputs_can_be_restored_but_native_journal_cannot_be_substituted
     with pytest.raises(ReviewInputError, match="grant_changed"):
         DispatchJournal(journal_path).observe(adapted.grant)
     assert len(api.requests) == 1
+
+
+@pytest.mark.parametrize("column", ["input", "output"])
+def test_terminal_debits_are_bound_before_replay_and_new_admission(
+    tmp_path, capsys, checkpoint, column
+):
+    api, provider, request, plan, adapted, inputs, evidence = checkpoint
+    adapted.journal.bind_checkpoint(adapted.grant, evidence)
+    _send(provider, request, plan, adapted)
+    args = _inspect_args(tmp_path, adapted, inputs)
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["next_action"] == "replay"
+
+    with closing(sqlite3.connect(adapted.journal.path)) as db, db:
+        before = db.execute("SELECT input, output FROM attempts").fetchone()
+        assert min(before) > 1
+        # Reduce a valid debit without touching the terminal receipt or commitment.
+        db.execute(
+            "UPDATE attempts SET input = input - ?, output = output - ?",
+            (int(column == "input"), int(column == "output")),
+        )
+
+    saved = adapted.journal.path.read_bytes()
+    assert main(args) == 2
+    assert json.loads(capsys.readouterr().out)["state"] == "unverified"
+    request, plan, retry = _prepare(provider, adapted.journal, attempt=2)
+    with pytest.raises(ReviewInputError, match="transport_checkpoint_missing"):
+        _send(provider, request, plan, retry)
+    changed_request = replace(
+        retry, grant=replace(retry.grant, request="d" * 64, attempt=1)
+    )
+    with pytest.raises(ReviewInputError, match="transport_checkpoint_missing"):
+        _send(provider, request, plan, changed_request)
+    assert adapted.journal.path.read_bytes() == saved
+    assert len(api.requests) == 1
+
+
+def test_noncheckpointed_debit_damage_also_blocks_later_accounting(tmp_path):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", opener=api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    _send(provider, request, plan, adapted)
+    with closing(sqlite3.connect(journal.path)) as db, db:
+        db.execute("UPDATE attempts SET input = input - 1")
+
+    with pytest.raises(ReviewInputError, match="transport_accounting_invalid"):
+        journal.observe(adapted.grant)
+    request, plan, retry = _prepare(provider, journal, attempt=2)
+    with pytest.raises(ReviewInputError, match="transport_accounting_invalid"):
+        _send(provider, request, plan, retry)
+    assert len(api.requests) == 1
+
+
+def _approve_options(adapted, options, *, checker=None):
+    route = replace(adapted.request, options=options)
+    policy = replace(adapted.policy, selection=route)
+    return replace(
+        adapted,
+        request=route,
+        policy=policy,
+        adapter=checker,
+        grant=replace(adapted.grant, route_digest=policy.resolve(route)),
+    )
+
+
+def test_checker_cannot_approve_options_different_from_final_http_wire(tmp_path):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", max_output_tokens=128, opener=api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+
+    class Approve:
+        def __init__(self):
+            self.selections = []
+
+        def is_compatible(self, selection):
+            self.selections.append(selection.options)
+            return True
+
+    checker = Approve()
+    for options in (
+        (),
+        (("max_output_tokens", 64),),
+        (("json_mode", False), ("max_output_tokens", 128)),
+        (("max_output_tokens", 128), ("unrecognized", True)),
+    ):
+        different = _approve_options(adapted, options, checker=checker)
+        with pytest.raises(ReviewInputError, match="transport_route_denied"):
+            _send(provider, request, plan, different)
+        assert journal.observe(different.grant) == ("unclaimed", None)
+    assert api.requests == []
+    assert len(checker.selections) == 4
+    exact = _approve_options(adapted, (("max_output_tokens", 128),), checker=checker)
+    _send(provider, request, plan, exact)
+    assert len(api.requests) == 1
+    assert json.loads(api.requests[0].data)["options"] == {"num_predict": 128}
+    assert journal.observe(exact.grant)[0] == "response_received"
+
+
+def test_adapter_option_changed_after_packing_cannot_consume_grant(tmp_path):
+    api = API()
+    provider = OllamaProvider(model="synthetic:1", max_output_tokens=128, opener=api)
+    journal = _native_journal(tmp_path)
+    request, plan, adapted = _prepare(provider, journal)
+    exact = _approve_options(adapted, (("max_output_tokens", 128),))
+
+    def changed_after_approval(_grant):
+        provider.max_output_tokens = 64
+        return True
+
+    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+        _send(
+            provider,
+            request,
+            plan,
+            replace(exact, grant_is_current=changed_after_approval),
+        )
+    assert journal.observe(exact.grant) == ("unclaimed", None)
+    assert api.requests == []
+
+
+def test_native_cli_effective_reasoning_is_rechecked_before_claim(
+    tmp_path, monkeypatch
+):
+    from review_sensei.providers.native_cli import NativeCLIProvider
+    from tests.core.test_native_cli_provider import _binding
+
+    binding, calls, model, effort = _binding(tmp_path, monkeypatch, "codex")
+    provider = NativeCLIProvider(
+        name="codex",
+        model=model,
+        reasoning_effort=effort,
+        binding=binding,
+        timeout_seconds=25,
+    )
+    journal = _native_journal(tmp_path)
+    request, plan, exact = _prepare(provider, journal)
+    different = _approve_options(exact, (("reasoning_effort", "unapproved"),))
+    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+        _send(provider, request, plan, different)
+    assert journal.observe(different.grant) == ("unclaimed", None)
+    approved_identity = provider.endpoint
+    provider.reasoning_effort = "unapproved"
+    assert provider.endpoint == approved_identity
+    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+        _send(provider, request, plan, exact)
+    assert journal.observe(exact.grant) == ("unclaimed", None)
+    assert not calls.exists()

@@ -15,11 +15,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .errors import ReviewInputError
+from .errors import ProviderError, ReviewInputError
 from .llm_routing import NativeTransportPolicy, RouteCompatibility, TransportRequest
 from .provider_usage import DispatchUsage, ProviderUsageObservation, usage_receipt
 
 if TYPE_CHECKING:
+    from .models import ProviderRequest
+    from .providers.base import ReviewProvider
     from .request_packing import EncodedRequest
     from .workspace_checkpoint.contract import NativeEvidenceBinding
 
@@ -105,6 +107,70 @@ def _private(path: Path, *, directory: bool) -> os.stat_result:
     return st
 
 
+# Bind the exact accounting row, not only the terminal usage observation.
+_ATTEMPTS = """
+    SELECT a.request, a.attempt, a.binding, a.input, a.output, a.state,
+           a.receipt, a.debit_digest, c.binding, c.claimed, c.receipt_digest
+    FROM attempts AS a LEFT JOIN checkpoints AS c ON a.binding = c.binding
+"""
+
+
+@dataclass(frozen=True)
+class _Debit:
+    request: str
+    attempt: int
+    binding: str
+    input_bytes: int
+    output_bytes: int
+    state: str
+    receipt: str | None
+
+    @property
+    def commitment(self) -> str:
+        return digest(["review-sensei.transport-debit/1", *asdict(self).values()])
+
+    @classmethod
+    def read(cls, row: tuple) -> _Debit:
+        debit = cls(*row[:7])
+        accounting, checkpoint, claimed, settlement = row[7:]
+        code = (
+            "transport_checkpoint_missing"
+            if checkpoint is not None
+            else "transport_accounting_invalid"
+        )
+        _require(
+            isinstance(debit.request, str)
+            and _HEX.fullmatch(debit.request)
+            and type(debit.attempt) is int
+            and 1 <= debit.attempt <= _MAX_CALLS
+            and isinstance(debit.binding, str)
+            and _HEX.fullmatch(debit.binding)
+            and type(debit.input_bytes) is int
+            and type(debit.output_bytes) is int
+            and 0 <= debit.input_bytes <= _MAX_BYTES
+            and 0 <= debit.output_bytes <= _MAX_BYTES
+            and debit.state in ("pending", "not_sent", "response_received")
+            and (debit.state == "not_sent") == (debit.input_bytes == 0)
+            and (debit.state != "not_sent" or debit.output_bytes == 0)
+            and (
+                debit.receipt is None
+                if debit.state == "pending"
+                else isinstance(debit.receipt, str) and len(debit.receipt) <= 4096
+            ),
+            code,
+        )
+        expected = debit.commitment
+        _require(accounting == expected, code)
+        if checkpoint is not None:
+            _require(
+                checkpoint == debit.binding
+                and claimed == 1
+                and settlement == (None if debit.state == "pending" else expected),
+                code,
+            )
+        return debit
+
+
 class DispatchJournal:
     """Private native sidecar with durable atomic claims and a fixed task budget."""
 
@@ -145,7 +211,7 @@ class DispatchJournal:
                     );
                     CREATE TABLE attempts (
                         request TEXT, attempt INTEGER, binding TEXT, input INTEGER,
-                        output INTEGER, state TEXT, receipt TEXT,
+                        output INTEGER, state TEXT, receipt TEXT, debit_digest TEXT NOT NULL,
                         PRIMARY KEY (request, attempt)
                     );
                     """
@@ -260,7 +326,15 @@ class DispatchJournal:
             row is not None
             and isinstance(row[0], bytes)
             and len(row[0]) <= 4096
-            and hashlib.sha256(row[0]).hexdigest() == grant.checkpoint,
+            and hashlib.sha256(row[0]).hexdigest() == grant.checkpoint
+            and type(row[1]) is int
+            and row[1] in (0, 1)
+            and (
+                row[2] is None
+                or row[1] == 1
+                and isinstance(row[2], str)
+                and _HEX.fullmatch(row[2])
+            ),
             "transport_checkpoint_missing",
         )
         assert row is not None
@@ -282,32 +356,42 @@ class DispatchJournal:
             _require(
                 checkpoint is None or not checkpoint[0], "transport_grant_consumed"
             )
-            count, pending, calls, spent_in, spent_out = db.execute(
-                """SELECT COUNT(*), COUNT(CASE WHEN state = 'pending' THEN 1 END),
-                   COUNT(CASE WHEN state != 'not_sent' THEN 1 END),
-                   COALESCE(SUM(input), 0), COALESCE(SUM(output), 0) FROM attempts"""
+            overlap = db.execute(
+                """SELECT 1 FROM checkpoints AS c LEFT JOIN attempts AS a ON c.binding = a.binding
+                   WHERE c.claimed = 1 AND a.binding IS NULL LIMIT 1"""
             ).fetchone()
-            previous = db.execute(
-                "SELECT MAX(attempt) FROM attempts WHERE request = ?", (grant.request,)
-            ).fetchone()[0]
-            _require(grant.attempt == (previous or 0) + 1, "transport_grant_consumed")
-            _require(not pending, "transport_outcome_unsettled")
+            _require(overlap is None, "transport_checkpoint_missing")
+            rows = db.execute(_ATTEMPTS + " LIMIT ?", (_MAX_ATTEMPTS + 1,)).fetchall()
+            _require(len(rows) < _MAX_ATTEMPTS, "transport_budget_exhausted")
+            debits = [_Debit.read(row) for row in rows]
+            previous = max(
+                (row.attempt for row in debits if row.request == grant.request),
+                default=0,
+            )
+            _require(grant.attempt == previous + 1, "transport_grant_consumed")
             _require(
-                count < _MAX_ATTEMPTS
-                and calls < max_calls
-                and spent_in + input_bytes <= max_input
-                and spent_out + grant.response_bytes <= max_output,
+                all(row.state != "pending" for row in debits),
+                "transport_outcome_unsettled",
+            )
+            _require(
+                sum(row.state != "not_sent" for row in debits) < max_calls
+                and sum(row.input_bytes for row in debits) + input_bytes <= max_input
+                and sum(row.output_bytes for row in debits) + grant.response_bytes
+                <= max_output,
                 "transport_budget_exhausted",
             )
+            pending = _Debit(
+                grant.request,
+                grant.attempt,
+                grant.binding,
+                input_bytes,
+                grant.response_bytes,
+                "pending",
+                None,
+            )
             db.execute(
-                "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, 'pending', NULL)",
-                (
-                    grant.request,
-                    grant.attempt,
-                    grant.binding,
-                    input_bytes,
-                    grant.response_bytes,
-                ),
+                "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (*asdict(pending).values(), pending.commitment),
             )
 
             if grant.checkpoint is not None:
@@ -316,35 +400,35 @@ class DispatchJournal:
                     (grant.binding,),
                 )
 
+    @staticmethod
+    def _read_debit(db: sqlite3.Connection, grant: DispatchGrant) -> _Debit | None:
+        row = db.execute(
+            _ATTEMPTS + " WHERE a.request = ? AND a.attempt = ?",
+            (grant.request, grant.attempt),
+        ).fetchone()
+        if row is None:
+            return None
+        _require(row[2] == grant.binding, "transport_grant_changed")
+        return _Debit.read(row)
+
     def observe(self, grant: DispatchGrant) -> tuple[str, str | None]:
         """Read a result or a crash hold. A missing grant in an intact journal is unclaimed."""
         with self._connect(readonly=True) as db:
+            db.execute("BEGIN")
             journal, task, *_ = self._settings(db)
             _require(
                 (grant.journal, grant.task) == (journal, task),
                 "transport_grant_changed",
             )
             checkpoint = self._verify_checkpoint(db, grant)
-            row = db.execute(
-                "SELECT binding, state, receipt FROM attempts WHERE request = ? AND attempt = ?",
-                (grant.request, grant.attempt),
-            ).fetchone()
-            if row is None:
+            debit = self._read_debit(db, grant)
+            if debit is None:
                 _require(
                     checkpoint is None or not checkpoint[0],
                     "transport_checkpoint_missing",
                 )
                 return "unclaimed", None
-            _require(row[0] == grant.binding, "transport_grant_changed")
-            if checkpoint is not None:
-                _require(checkpoint[0], "transport_checkpoint_missing")
-                if row[1] != "pending":
-                    _require(
-                        isinstance(row[2], str)
-                        and digest([row[1], row[2]]) == checkpoint[1],
-                        "transport_checkpoint_missing",
-                    )
-            return row[1], row[2]
+            return debit.state, debit.receipt
 
     def _settle(
         self, grant: DispatchGrant, receipt: DispatchUsage, *, output_bytes: int | None
@@ -372,37 +456,39 @@ class DispatchJournal:
             _require(
                 checkpoint is None or checkpoint[0], "transport_checkpoint_missing"
             )
-            row = db.execute(
-                "SELECT binding, state, input, output, receipt FROM attempts WHERE request = ? AND attempt = ?",
-                (grant.request, grant.attempt),
-            ).fetchone()
-            _require(
-                row is not None and row[0] == grant.binding, "transport_grant_changed"
-            )
-            assert row is not None
+            debit = self._read_debit(db, grant)
+            _require(debit is not None, "transport_grant_changed")
+            assert debit is not None
             sent = receipt.state != "not_sent"
             spent = (
                 (output_bytes if output_bytes is not None else grant.response_bytes)
                 if sent
                 else 0
             )
-            if row[1] != "pending":
+            if debit.state != "pending":
                 _require(
-                    (row[1], row[3], row[4]) == (receipt.state, spent, serialized),
+                    (debit.state, debit.output_bytes, debit.receipt)
+                    == (receipt.state, spent, serialized),
                     "transport_receipt_conflict",
                 )
-                _require(
-                    checkpoint is None or digest([row[1], row[4]]) == checkpoint[1],
-                    "transport_checkpoint_missing",
-                )
                 return
+            settled = _Debit(
+                grant.request,
+                grant.attempt,
+                grant.binding,
+                debit.input_bytes if sent else 0,
+                spent,
+                receipt.state,
+                serialized,
+            )
             db.execute(
-                "UPDATE attempts SET state = ?, input = ?, output = ?, receipt = ? WHERE request = ? AND attempt = ?",
+                "UPDATE attempts SET state = ?, input = ?, output = ?, receipt = ?, debit_digest = ? WHERE request = ? AND attempt = ?",
                 (
-                    receipt.state,
-                    row[2] if sent else 0,
-                    spent,
-                    serialized,
+                    settled.state,
+                    settled.input_bytes,
+                    settled.output_bytes,
+                    settled.receipt,
+                    settled.commitment,
                     grant.request,
                     grant.attempt,
                 ),
@@ -411,7 +497,7 @@ class DispatchJournal:
             if checkpoint is not None:
                 db.execute(
                     "UPDATE checkpoints SET receipt_digest = ? WHERE binding = ?",
-                    (digest([receipt.state, serialized]), grant.binding),
+                    (settled.commitment, grant.binding),
                 )
 
     def reconcile(
@@ -432,6 +518,124 @@ class DispatchJournal:
         self._settle(grant, receipt, output_bytes=output_bytes)
 
 
+def _wire_options(
+    provider: ReviewProvider, wire: EncodedRequest, transport: str
+) -> dict[str, str | int | bool]:
+    """Observe only the route controls of a supported, concrete native adapter."""
+    from .providers.gemini import GeminiProvider
+    from .providers.native_cli import NativeCLIProvider
+    from .providers.ollama import OllamaProvider
+    from .providers.openai_compatible import OpenAICompatibleProvider
+    from .providers.openrouter import OpenRouterProvider
+    from .review_decision_contract import strict_json
+
+    denied = "transport_route_denied"
+    _require(
+        type(wire.body) is bytes
+        and 0 < len(wire.body) <= _MAX_BYTES
+        and getattr(provider, "name", None) == wire.provider,
+        denied,
+    )
+    if type(provider) is NativeCLIProvider:
+        effort = provider.reasoning_effort
+        _require(
+            transport == "native-cli"
+            and wire.endpoint == provider.binding.route_identity(provider.name, effort)
+            and wire.model == provider.model
+            and wire.output_tokens is None,
+            denied,
+        )
+        return {
+            "json_mode": True,
+            **({"reasoning_effort": effort} if effort is not None else {}),
+        }
+    _require(
+        transport == "api"
+        and type(provider)
+        in (
+            OllamaProvider,
+            GeminiProvider,
+            OpenAICompatibleProvider,
+            OpenRouterProvider,
+        ),
+        denied,
+    )
+    try:
+        payload = strict_json(wire.body.decode("utf-8"))
+    except (UnicodeError, ReviewInputError):
+        raise ReviewInputError(denied, diagnostic=denied) from None
+    _require(type(payload) is dict, denied)
+    assert isinstance(payload, dict)
+    effective: dict[str, str | int | bool] = {}
+    if type(provider) is GeminiProvider:
+        generation = payload.get("generationConfig")
+        _require(
+            set(payload) == {"contents", "generationConfig"}
+            and type(generation) is dict
+            and set(generation) <= {"responseMimeType", "maxOutputTokens"}
+            and generation.get("responseMimeType") in (None, "application/json"),
+            denied,
+        )
+        assert isinstance(generation, dict)
+        output = generation.get("maxOutputTokens")
+        effective["json_mode"] = (
+            generation.get("responseMimeType") == "application/json"
+        )
+    else:
+        _require(
+            payload.get("model") == wire.model and payload.get("stream") is False,
+            denied,
+        )
+        if type(provider) is OllamaProvider:
+            options = payload.get("options", {})
+            _require(
+                set(payload)
+                <= {"model", "prompt", "stream", "think", "format", "options"}
+                and payload.get("think") is False
+                and payload.get("format") in (None, "json")
+                and type(options) is dict
+                and set(options) <= {"num_predict"},
+                denied,
+            )
+            assert isinstance(options, dict)
+            output = options.get("num_predict")
+            effective["json_mode"] = payload.get("format") == "json"
+        else:
+            fields = {"model", "messages", "stream", "response_format", "max_tokens"}
+            if type(provider) is OpenRouterProvider:
+                routing = provider.routing_policy
+                _require(
+                    payload.get("provider") == routing.to_request_provider(), denied
+                )
+                fields.add("provider")
+                effective["upstream"] = routing.upstream_provider
+            else:
+                fields.update(("max_completion_tokens", "reasoning_effort"))
+                effort = payload.get("reasoning_effort")
+                if effort is not None:
+                    _require(type(effort) is str, denied)
+                    assert isinstance(effort, str)
+                    effective["reasoning_effort"] = effort
+            format_spec = payload.get("response_format")
+            _require(
+                set(payload) <= fields
+                and (format_spec is None or format_spec == {"type": "json_object"})
+                and not {"max_tokens", "max_completion_tokens"} <= payload.keys(),
+                denied,
+            )
+            output = payload.get("max_completion_tokens", payload.get("max_tokens"))
+            effective["json_mode"] = format_spec is not None
+    _require(
+        output == wire.output_tokens
+        and (output is None or type(output) is int and output > 0),
+        denied,
+    )
+    if output is not None:
+        assert isinstance(output, int)
+        effective["max_output_tokens"] = output
+    return effective
+
+
 @dataclass(frozen=True)
 class AdaptedDispatch:
     """Explicit single-attempt context. Existing calls omit it."""
@@ -447,6 +651,8 @@ class AdaptedDispatch:
         self,
         wire: EncodedRequest,
         *,
+        provider: ReviewProvider,
+        native_request: ProviderRequest,
         packet_digest: str,
         response_bytes: int,
         stage: str,
@@ -464,6 +670,34 @@ class AdaptedDispatch:
             == (wire.provider, wire.model, wire.endpoint)
             and self.grant_is_current(self.grant) is True,
             "transport_grant_changed",
+        )
+        effective = _wire_options(provider, wire, self.request.transport)
+        approved: dict[str, str | int | bool] = {
+            "json_mode": True,
+            **dict(self.request.options),
+        }
+        _require(
+            effective.keys() == approved.keys()
+            and all(
+                type(value) is type(approved[key]) and value == approved[key]
+                for key, value in effective.items()
+            ),
+            "transport_route_denied",
+        )
+        # Product compatibility and grant callbacks have returned. Confirm the
+        # current native encoder still selects the approved packed route before
+        # writing or consuming any reservation. Text itself can be projected.
+        try:
+            observed = getattr(provider, "encode_request")(native_request)
+        except (ProviderError, ReviewInputError, ValueError, TypeError):
+            raise ReviewInputError(
+                "transport_route_denied", diagnostic="transport_route_denied"
+            ) from None
+        _require(
+            (observed.provider, observed.model, observed.endpoint)
+            == (wire.provider, wire.model, wire.endpoint)
+            and _wire_options(provider, observed, self.request.transport) == effective,
+            "transport_route_denied",
         )
         if self.policy.token_policy is not None:
             _require(

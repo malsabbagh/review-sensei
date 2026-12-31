@@ -92,6 +92,12 @@ def _prepare(provider, journal, *, attempt=1, current=lambda _: True):
         "api" if provider.name == "ollama" else "native-cli",
         "local-fixture",
         "operator",
+        options=(
+            (("reasoning_effort", provider.reasoning_effort),)
+            if isinstance(provider, NativeCLIProvider)
+            and provider.reasoning_effort is not None
+            else ()
+        ),
         required=("complete-text",),
     )
     policy = NativeTransportPolicy(
