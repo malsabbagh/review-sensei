@@ -130,13 +130,14 @@ class PrivacyDouble:
         if self.verify is not None:
             self.verify(packet)
 
-    def scope(self, *endpoints, grant=lambda _: True):
+    def scope(self, *endpoints, grant=lambda _: True, combined_send_is_current=None):
         return outbound_privacy_scope(
             self.session(),
             require_clean=self.require_clean,
             destinations=endpoints,
             grant_is_current=grant,
             policy=POLICY,
+            combined_send_is_current=combined_send_is_current,
         )
 
 
