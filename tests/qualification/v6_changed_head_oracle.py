@@ -35,6 +35,16 @@ from tests.support.v6_fixture_identity import (
 _USAGE_PREFIX = "<!-- reviewsensei:usage:v1 sha256="
 
 
+def _standalone_marker(case, body):
+    case.assertNotIn("\n", body)
+    marker, terminator, summary = body.partition(" -->")
+    case.assertEqual(terminator, " -->", "standalone usage marker did not close")
+    if summary:
+        case.assertTrue(summary.startswith(" <strong>"))
+        case.assertNotIn("<!--", summary)
+    return marker + terminator
+
+
 def _usage_part(case, line, head):
     digest, separator, payload = line.removeprefix(_USAGE_PREFIX).partition(" payload=")
     case.assertTrue(separator and payload.endswith(" -->"))
@@ -106,10 +116,12 @@ def assert_packed_head(
         )
         body = c["body"]
         if body.startswith("<!-- reviewsensei:usage-append:v1 "):
-            usage_intents.append((e, body))
+            usage_intents.append((e, _standalone_marker(case, body)))
             continue
         if body.startswith(_USAGE_PREFIX):
-            detached_usage.append((e, _usage_part(case, body, head)))
+            detached_usage.append(
+                (e, _usage_part(case, _standalone_marker(case, body), head))
+            )
             continue
         markers = extract_v6_record_markers(body)
         case.assertEqual(
@@ -165,10 +177,11 @@ def assert_packed_head(
             case.assertEqual(fresh[saved_at]["body"], format_v6_record_comment(saved))
             case.assertEqual(posted[-2], intent_event)
             case.assertEqual(posted[-1], event)
+            part_marker = _standalone_marker(case, fresh[-1]["body"])
             case.assertEqual(
                 intent_body,
                 f"<!-- reviewsensei:usage-append:v1 repo={REPO_ID} pr={PR_NUMBER} head={head} "
-                f"source={doc['source']} part=0/1 sha256={canonical_sha256(fresh[-1]['body'])} -->",
+                f"source={doc['source']} part=0/1 sha256={canonical_sha256(part_marker)} -->",
             )
         dispatched = [
             row

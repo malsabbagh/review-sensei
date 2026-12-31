@@ -39,8 +39,13 @@ ancillary App comments after normal delivery writes. A reporting-only intent
 commits to the exact source and part. An authenticated readback can settle an
 append after a lost response. An unsettled append leaves the inventory incomplete.
 The reader accepts a part beside its canonical source or through an intent
-that commits to the exact bytes of a standalone part. Standalone evidence
+that commits to the exact bytes of a standalone part's marker. Standalone evidence
 must follow the source and then the intent in the App-authored comment history.
+New standalone comments put a visible HTML summary after the marker on the same
+line. Older writers count these comments toward the existing per-PR cap because
+the body still starts with the marker prefix and contains no newline. A usage
+part that fits only without the summary keeps its marker-only body. Updated
+runners read both layouts. Older readers may report usage gaps for new comments.
 Standalone reporting comments across all heads are limited to one existing
 REST comment page per PR. Before attaching or appending usage, the writer
 checks that the workflow read quota can cover the comment scan through every

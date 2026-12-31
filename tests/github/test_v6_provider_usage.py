@@ -21,6 +21,7 @@ from review_sensei_github.v6_provider_usage import (
     UsageSource,
     UsageSubject,
     source_digest,
+    standalone_usage_marker,
     summarize_usage,
     usage_journal,
 )
@@ -99,7 +100,9 @@ def row(number, stage, **kwargs):
 
 
 def read_detached(journal, marker):
-    intent = journal.subject.append_intent(marker)
+    comments = journal.subject.append_comments(marker)
+    assert comments is not None
+    intent = standalone_usage_marker(comments[0])
     assert intent is not None
     previous = max(
         (position for ids in journal.standalone.values() for position in ids),
@@ -404,9 +407,14 @@ def test_usage_requires_exact_standalone_intent_or_inline_source():
     (substitute,) = subject.parts(
         digest, (row(1, "primary", tokens=normalize_usage(prompt=99)),)
     )
-    intent = subject.append_intent(correct)
+    comments = subject.append_comments(correct)
+    assert comments is not None
+    visible_intent, visible_part = comments
+    intent = standalone_usage_marker(visible_intent)
     assert intent is not None
+    substituted_body = visible_part.replace(correct, substitute)
     inline = format_v6_record_marker(origin) + "\n" + correct
+    usage_first_inline = correct + "\n\n" + format_v6_record_marker(origin)
     foreign = (
         format_v6_record_marker(replace(origin, record_id="other")) + "\n" + correct
     )
@@ -417,8 +425,16 @@ def test_usage_requires_exact_standalone_intent_or_inline_source():
         (((4, correct), (5, intent)), None, False),
         (((2, intent), (5, correct)), None, False),
         (((4, intent), (5, correct)), 7, True),
+        (((4, intent), (5, visible_part)), 7, True),
+        (((4, visible_intent), (5, correct)), 7, True),
+        (((4, visible_intent), (5, visible_part)), 7, True),
+        (((4, visible_intent), (5, visible_part + "\r\n")), None, False),
+        (((4, visible_intent), (5, substituted_body)), None, False),
+        (((4, visible_part), (5, visible_intent)), None, False),
+        (((4, visible_intent), (5, correct + "\nUnframed text")), None, False),
         (((5, correct), (4, intent)), 7, True),
         (((3, inline),), 7, True),
+        (((3, usage_first_inline),), 7, True),
         (((3, inline), (4, intent)), 7, False),
         (((4, intent), (5, correct), (6, intent)), 7, False),
     ):
@@ -428,6 +444,30 @@ def test_usage_requires_exact_standalone_intent_or_inline_source():
         result = summarize_usage(journal, sources, {OP: (1, False)})
         assert result["dispatch_inventory_complete"] is complete
         assert result["tokens"]["prompt_tokens"]["known_subtotal"] == expected
+
+
+def test_usage_comment_reports_only_measured_tokens_in_its_part(monkeypatch):
+    monkeypatch.setattr("review_sensei_github.v6_provider_usage.ROWS_PER_PART", 2)
+    subject = UsageSubject(101, 12, HEAD)
+    first_marker, second_marker = subject.parts(
+        "1" * 64,
+        (
+            row(1, "primary", tokens=normalize_usage(prompt=1200, output=0)),
+            row(2, "decision"),
+            row(3, "verification", tokens=normalize_usage(output=8)),
+        ),
+    )
+    first = subject.append_comments(first_marker)
+    second = subject.append_comments(second_marker)
+    assert first is not None and second is not None
+    _, _, first_summary = first[1].partition(" --> ")
+    _, _, second_summary = second[1].partition(" --> ")
+    assert "(part 1 of 2)" in first_summary
+    assert "1,200 reported prompt tokens (1 of 2 records)" in first_summary
+    assert "0 reported completion tokens (1 of 2 records)" in first_summary
+    assert "(part 2 of 2)" in second_summary
+    assert "Prompt token counts are unavailable." in second_summary
+    assert "8 reported completion tokens." in second_summary
 
 
 def test_unreported_reasoning_basis_leaves_inclusive_output_and_estimate_unknown():

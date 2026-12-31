@@ -1347,6 +1347,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
 
         for mode in (
             "retained",
+            "summary_exceeds_limit",
             "refused",
             "flush_failure",
             "lost_response",
@@ -1358,6 +1359,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
             "intent_not_committed",
             "unbound_part",
             "capacity_exhausted",
+            "legacy_capacity_exhausted",
             "adaptive_read_budget_exhausted",
             "inline_growth_reserved",
         ):
@@ -1378,7 +1380,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                         transient_error_count=1,
                     )
                     h.pr.add_comment(format_v6_record_marker(hint), is_app=True)
-                if mode == "capacity_exhausted":
+                if mode in ("capacity_exhausted", "legacy_capacity_exhausted"):
                     prior = UsageSubject(REPO_ID, PR_NUMBER, HEAD_B)
                     (part,) = prior.parts(
                         "f" * 64,
@@ -1394,10 +1396,12 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                             ),
                         ),
                     )
-                    previous_intent = prior.append_intent(part)
-                    self.assertIsNotNone(previous_intent)
-                    h.pr.add_comment(previous_intent, is_app=True)
-                    h.pr.add_comment(part, is_app=True)
+                    previous_comments = prior.append_comments(part)
+                    self.assertIsNotNone(previous_comments)
+                    for body in previous_comments:
+                        if mode == "legacy_capacity_exhausted":
+                            body = body.partition(" --> ")[0] + " -->"
+                        h.pr.add_comment(body, is_app=True)
                 original = h.pr.handle_app
                 original_read = h.pr.handle_wf
                 original_restore = NoProgressGuard.from_advisory_hint
@@ -1428,6 +1432,15 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     flushed_guards.append(guard)
                     if mode == "flush_failure":
                         raise RuntimeError("fixture ancillary flush failure")
+                    if mode == "summary_exceeds_limit":
+                        (marker,) = journal.overflow
+                        with patch(
+                            "review_sensei_github.v6_recovery_engine.engine_delivery.MAX_MARKER_ENCODED_BYTES",
+                            len(marker.encode("utf-8")),
+                        ):
+                            return original_flush(
+                                engine, request, guard, journal, **kwargs
+                            )
                     return original_flush(engine, request, guard, journal, **kwargs)
 
                 def handle_read(call):
@@ -1559,6 +1572,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 self.assertEqual(rc, 0, first)
                 admitted = mode not in (
                     "capacity_exhausted",
+                    "legacy_capacity_exhausted",
                     "adaptive_read_budget_exhausted",
                     "flush_failure",
                 )
@@ -1575,6 +1589,33 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                     state_on_usage_write, [["COMMENTED", "APPROVED"]] * expected_posts
                 )
                 self.assertEqual(len(intent_attempts), expected_intents)
+                # This is the retention predicate from the rollback writer.
+                for body in intent_attempts + usage_attempts:
+                    self.assertTrue(
+                        body.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX))
+                    )
+                    self.assertNotIn("\n", body)
+                if intent_attempts:
+                    _, _, intent_summary = intent_attempts[0].partition(" --> ")
+                    self.assertIn(
+                        "<strong>ReviewSensei usage tracking</strong>", intent_summary
+                    )
+                    self.assertIn(
+                        f"<code>{HEAD_A[:12]}</code> (part 1 of 1)", intent_summary
+                    )
+                if mode == "summary_exceeds_limit":
+                    (part_body,) = usage_attempts
+                    self.assertTrue(part_body.endswith(" -->"))
+                elif usage_attempts:
+                    _, _, part_summary = usage_attempts[0].partition(" --> ")
+                    self.assertIn(
+                        "<strong>ReviewSensei provider usage</strong>", part_summary
+                    )
+                    self.assertIn(
+                        f"<code>{HEAD_A[:12]}</code> (part 1 of 1)", part_summary
+                    )
+                    self.assertIn("23 reported prompt tokens", part_summary)
+                    self.assertIn("7 reported completion tokens", part_summary)
                 if mode == "intent_not_committed":
                     self.assertTrue(intent_readbacks)
                     self.assertFalse(any(intent_readbacks))
@@ -1598,6 +1639,7 @@ class InstalledRestartCoverageAndLedgerReconciliationTests(_MatrixHarnessMixin):
                 self.assertEqual(len(requests), 1)
                 retained = mode in (
                     "retained",
+                    "summary_exceeds_limit",
                     "lost_response",
                     "lost_intent_response",
                     "oversized_append_responses",

@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal, localcontext
+from html import escape
 from typing import Any, cast
 
 from review_sensei.errors import ReviewInputError
@@ -91,6 +92,16 @@ _ROW_FIELDS = {
     "tokens",
     "charge",
 }
+
+
+def standalone_usage_marker(body: str) -> str | None:
+    """Recognize the single-line bodies that older writers count toward the cap."""
+    if "\n" in body or not body.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX)):
+        return None
+    marker, _, summary = body.partition(" --> ")
+    if summary.startswith("<strong>") and "<!--" not in summary:
+        return f"{marker} -->"
+    return body
 
 
 def source_digest(record: V6LedgerRecord) -> str:
@@ -371,15 +382,34 @@ class UsageSubject:
             decision_policy,
         )
 
-    def append_intent(self, line: str) -> str | None:
+    def append_comments(self, line: str) -> tuple[str, str] | None:
+        """Render single-line comments so rollback writers still count them."""
         part = self.parse(line)
         if part is None:
             return None
-        return (
+        intent_marker = (
             f"{USAGE_APPEND_PREFIX}repo={self.repository_id} pr={self.pull_request} "
             f"head={self.head} source={part.source} part={part.index}/{part.parts} "
             f"sha256={canonical_sha256(line)} -->"
         )
+        context = (
+            f"for commit <code>{escape(self.head[:12])}</code> "
+            f"(part {part.index + 1} of {part.parts})."
+        )
+        # GitHub renders the trailing text as HTML on the HTML comment's line.
+        intent_body = (
+            f"{intent_marker} <strong>ReviewSensei usage tracking</strong> {context} "
+            "This entry records the attempt to save usage for this part."
+        )
+        totals = _Totals()
+        for row in part.rows:
+            totals.add(row, None)
+        part_body = (
+            f"{line} <strong>ReviewSensei provider usage</strong> {context} "
+            f"{totals.describe_reported_tokens('prompt')} "
+            f"{totals.describe_reported_tokens('completion')}"
+        )
+        return intent_body, part_body
 
     def parse_append_intent(self, line: str) -> tuple[str, int, int, str] | None:
         matched = _APPEND_MARKER.fullmatch(line)
@@ -426,26 +456,29 @@ class UsageJournal:
     scanned: bool = False
     inline_allowed: Callable[[], bool] | None = field(default=None, repr=False)
 
-    def read_body(self, body: str, *, comment_id: int | None = None) -> None:
+    def read_body(self, body: str, *, comment_id: int | None = None) -> bool:
+        """Read an authenticated comment and return whether it is standalone."""
+        if (marker := standalone_usage_marker(body)) is not None:
+            self.lines.add(marker)
+            positions = self.standalone.setdefault(marker, set())
+            if comment_id is not None:
+                positions.add(comment_id)
+            return True
         lines = tuple(
             line
             for line in iter_v6_ledger_lines(body)
             if line.startswith((USAGE_PREFIX, USAGE_APPEND_PREFIX))
         )
         if not lines:
-            return
+            return False
         self.lines.update(lines)
-        if lines == (body,):
-            positions = self.standalone.setdefault(body, set())
-            if comment_id is not None:
-                positions.add(comment_id)
-            return
         records = extract_v6_record_markers(body, strict=False)
         if len(records) == 1:
             origin = source_digest(records[0])
             for line in lines:
                 if line.startswith(USAGE_PREFIX):
                     self.inline_sources.setdefault(line, set()).add(origin)
+        return False
 
     def decorate(
         self,
@@ -635,6 +668,16 @@ class _Totals:
                 target[priced.currency] = (
                     target.get(priced.currency, Decimal(0)) + priced.amount
                 )
+
+    def describe_reported_tokens(self, kind: str) -> str:
+        key = f"{kind}_tokens"
+        reported = self.token_reports[key]
+        if not reported:
+            return f"{kind.capitalize()} token counts are unavailable."
+        description = f"{self.token_subtotal[key]:,} reported {kind} tokens"
+        if reported < self.accounted:
+            description += f" ({reported} of {self.accounted} records)"
+        return description + "."
 
     def document(self, complete: bool) -> dict[str, Any]:
         calls = self.accounted - self.refused - self.unobserved
