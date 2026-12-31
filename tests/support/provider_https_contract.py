@@ -248,6 +248,38 @@ class ProviderHTTPSContractTests(unittest.TestCase):
                     ordinary_connect.assert_not_called()
                     self.assertEqual(phases, expected_phases)
 
+    def test_post_headers_at_deadline_prevent_body_write(self) -> None:
+        for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1"):
+            for proxy in (False, True):
+                now = 250.0
+                with (
+                    self.subTest(url=url, proxy=proxy),
+                    self.transport(proxy=proxy) as (sock, _, _),
+                    patch.object(request_packing, "monotonic", lambda: now),
+                    patch.object(http_transport, "monotonic", lambda: now),
+                ):
+                    provider = self.providers(url)
+                    send_all = sock.sendall
+
+                    def expire_on_headers(data: bytes) -> None:
+                        nonlocal now
+                        send_all(data)
+                        if data.startswith(b"POST "):
+                            now = 257.0
+
+                    with (
+                        patch.object(sock, "sendall", side_effect=expire_on_headers),
+                        self.assertRaises(ProviderError),
+                    ):
+                        provider.complete(
+                            ProviderRequest(prompt="synthetic", timeout_seconds=7)
+                        )
+                    self.assertEqual(len(sock.sent), 2 if proxy else 1)
+                    self.assertTrue(sock.sent[-1].startswith(b"POST "))
+                    _, separator, body = sock.sent[-1].partition(b"\r\n\r\n")
+                    self.assertEqual(separator, b"\r\n\r\n")
+                    self.assertEqual(body, b"")
+
     def test_dns_at_deadline_stops_before_tcp_connect(self) -> None:
         connect_before = http_transport._connect_before
         for url, hostname in (

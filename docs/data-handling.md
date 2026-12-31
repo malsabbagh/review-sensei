@@ -126,7 +126,8 @@ the final callback.
 | Hosted fresh and mention analysis | The same checks on model calls, plus separate verification before returning in-memory findings or reply handoffs. |
 | Autofix admission | Verify the final validated proposal request before handing it back to the caller. |
 | Native CLI providers, opaque callbacks, tool and attachment requests | Refuse before a provider process or request. The HTTP contract admits inline text and structured Decision state. |
-| Hosted publication, persisted journals, workspace and transactional CLI paths | Refuse early when selected under the opt-in scope. |
+| One-use native HTTP dispatch | The local `DispatchJournal` persists the claim and its accounting state even when the privacy scope is active. Preserve it and its continuity record for reconciliation. |
+| Hosted publication and its persisted review journals, workspace and transactional CLI paths | Refuse early when selected under the opt-in scope. |
 
 Only the built-in HTTP opener is supported. ReviewSensei rechecks the
 exact bytes and destination after verification. Changed grants or bytes,

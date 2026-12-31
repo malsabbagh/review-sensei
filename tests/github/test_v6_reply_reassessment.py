@@ -462,6 +462,7 @@ class V6ReplyReassessmentTests(unittest.TestCase):
             ("reassessment", operation, context, reassessment_response),
             ("targeted", targeted_operation, None, reassessment_response),
         ):
+            expected_handoff = None
             for deny in (False, True):
                 with self.subTest(handoff=name, deny=deny):
                     provider = OllamaProvider(model="fixture:1")
@@ -475,13 +476,13 @@ class V6ReplyReassessmentTests(unittest.TestCase):
                             "eval_count": 1,
                         },
                     )
-                    handoff = mock.Mock(
-                        side_effect=ValueError("synthetic refusal") if deny else None
-                    )
+                    handoff = mock.Mock()
 
                     def require_clean(packet, *, policy, native_action):
                         if packet["surface"] == "hosted_mention_handoff":
                             handoff(packet["body"])
+                            if deny and packet["body"] == expected_handoff:
+                                raise ValueError("synthetic refusal")
 
                     with (
                         mock.patch.dict(os.environ, {}, clear=True),
@@ -521,8 +522,13 @@ class V6ReplyReassessmentTests(unittest.TestCase):
                                 selected, configuration, **arguments
                             )
                             self.assertEqual(payloads[0]["provider_calls"], 1)
+                            self.assertTrue(payloads[0]["body"])
+                            # The verifier receives JSON. Targeted replies are
+                            # screened as a batch, ordinary replies individually.
+                            returned = payloads if name == "targeted" else payloads[0]
+                            expected_handoff = json.loads(json.dumps(returned))
                     opener.assert_called_once()
-                    handoff.assert_called_once()
+                    handoff.assert_called_once_with(expected_handoff)
 
     def test_dataclass_defaults_are_isolated_across_instances(self) -> None:
         c1 = V6ReassessmentContext(head_sha=HEAD_SHA)
