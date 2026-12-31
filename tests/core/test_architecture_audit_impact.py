@@ -437,10 +437,12 @@ def test_namespace_member_alias_withholds_calls_only_when_mutated(key):
     expected = {("import", "client"), ("call", "independent.run")}
     if key == "'routes'":
         expected.update({("call", "client.routes.status"), ("call", "client.status")})
-    assert (
-        set(_references(prefix + "alias.run = replacement\n" + calls, targets))
-        == expected
-    )
+    for mutation in (
+        "alias.run = replacement",
+        f"api.__dict__[{key}].run = replacement",
+        f"del api.__dict__[{key}].run",
+    ):
+        assert set(_references(prefix + mutation + "\n" + calls, targets)) == expected
 
 
 @pytest.mark.parametrize("namespace", ["api.__dict__", "vars(api)"])
@@ -727,17 +729,22 @@ def test_impact_withholds_mutation_citation_and_keeps_native_coverage(
 def test_impact_withholds_call_through_aliased_namespace_member(tmp_path):
     app, peer = [init(tmp_path / repo) for repo in ("app", "peer")]
     module = "client/routes.py"
-    base = commit(app, {"client/__init__.py": "", module: "def run(): return 1\n"})
-    head = commit(app, {module: "def run(): return 2\n"})
+    interface = "def run(): return {}\ndef status(): return 0\n"
+    base = commit(app, {"client/__init__.py": "", module: interface.format(1)})
+    head = commit(app, {module: interface.format(2)})
     mutated, control = "bridge/rebound.py", "bridge/unmodified.py"
-    prefix = "import client.routes\nalias = client.__dict__['routes']\n"
-    peer_head = commit(
-        peer,
-        {
-            mutated: prefix + "alias.run = replacement\nclient.routes.run()\n",
-            control: prefix + "client.routes.run()\n",
-        },
-    )
+    store, delete, sibling = "bridge/store.py", "bridge/delete.py", "bridge/sibling.py"
+    imported = "import client.routes\n"
+    prefix = imported + "alias = client.__dict__['routes']\n"
+    write = imported + "client.__dict__['routes'].run = replacement\n"
+    peer_sources = {
+        mutated: prefix + "alias.run = replacement\nclient.routes.run()\n",
+        control: prefix + "client.routes.run()\n",
+        store: write + "client.routes.run()\n",
+        delete: imported + "del client.__dict__['routes'].run\nclient.routes.run()\n",
+        sibling: write + "client.routes.status()\n",
+    }
+    peer_head = commit(peer, peer_sources)
     request = {
         "baseline": {},
         "repo_id": "app",
@@ -751,12 +758,23 @@ def test_impact_withholds_call_through_aliased_namespace_member(tmp_path):
     assert native.targets[target] == {("app", module)}
     facts = [
         fact(peer, path, "call", "run", target=target, start=line, end=line)
-        for path, line in ((mutated, 4), (control, 3))
+        for path, line in ((mutated, 4), (control, 3), (store, 3), (delete, 3))
     ]
+    facts.append(
+        fact(
+            peer,
+            sibling,
+            "call",
+            "status",
+            target="client.routes.status",
+            start=3,
+            end=3,
+        )
+    )
     snapshot, grant = projection(
         [head, peer_head],
         facts,
-        {"app": [module], "peer": [mutated, control]},
+        {"app": [module], "peer": sorted(peer_sources)},
         policy_digest=digest(request["baseline"]),
     )
 
@@ -765,8 +783,11 @@ def test_impact_withholds_call_through_aliased_namespace_member(tmp_path):
     assert result["status"] == "verified"
     assert result["coverage"] == "native_inventory"
     assert result["changed"] == result["required"] == [{"repo": "app", "path": module}]
-    assert result["supplemental"] == [{"repo": "peer", "path": control}]
-    assert result["uncorroborated_leads"] == 1
+    assert result["supplemental"] == [
+        {"repo": "peer", "path": sibling},
+        {"repo": "peer", "path": control},
+    ]
+    assert result["uncorroborated_leads"] == 3
 
 
 def test_local_impact_withholds_unchanged_competing_package(tmp_path):
@@ -946,6 +967,9 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
     deferred = "bridge/deferred.py"
     invoked = "bridge/invoked.py"
     invoked_after = "bridge/invoked_after.py"
+    lookup_after = "bridge/lookup_after.py"
+    captured_after = "bridge/captured_after.py"
+    definition_default = "bridge/definition_default.py"
     peer_head = commit(
         peer,
         {
@@ -960,6 +984,9 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
             deferred: "import pkg\ndef later():\n    import pkg.run as runner\npkg.run()\n",
             invoked: "import pkg\ndef load():\n    import pkg.run as runner\nload()\npkg.run()\n",
             invoked_after: "import pkg\ndef load():\n    import pkg.run as runner\npkg.run()\nload()\n",
+            lookup_after: "import pkg\ndef invoke():\n    pkg.run()\nimport pkg.run as runner\ninvoke()\n",
+            captured_after: "from pkg import run\ndef invoke():\n    run()\nimport pkg.run as runner\ninvoke()\n",
+            definition_default: "import pkg\ndef invoke(value=pkg.run()): pass\nimport pkg.run as runner\n",
         },
     )
     request = {
@@ -991,6 +1018,9 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
             (deferred, "call", 4),
             (invoked, "call", 5),
             (invoked_after, "call", 4),
+            (lookup_after, "call", 3),
+            (captured_after, "call", 3),
+            (definition_default, "call", 2),
         )
     ]
     snapshot, grant = projection(
@@ -1011,6 +1041,9 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
                     deferred,
                     invoked,
                     invoked_after,
+                    lookup_after,
+                    captured_after,
+                    definition_default,
                 )
             ),
         },
@@ -1023,13 +1056,15 @@ def test_explicit_submodule_import_does_not_corroborate_package_interface(tmp_pa
     assert result["coverage"] == "native_inventory"
     assert result["changed"] == result["required"] == [{"repo": "app", "path": package}]
     assert result["supplemental"] == [
+        {"repo": "peer", "path": captured_after},
         {"repo": "peer", "path": deferred},
+        {"repo": "peer", "path": definition_default},
         {"repo": "peer", "path": invoked_after},
         {"repo": "peer", "path": member},
         {"repo": "peer", "path": nested_retained},
         {"repo": "peer", "path": retained},
     ]
-    assert result["uncorroborated_leads"] == 9
+    assert result["uncorroborated_leads"] == 10
 
 
 def test_impact_checks_python_source_eligibility_per_cited_path(tmp_path, monkeypatch):
