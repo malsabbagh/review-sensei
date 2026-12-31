@@ -345,10 +345,13 @@ def mark_provider_response_received() -> None:
             route.attempt.state = "response_received"
 
 
-def require_provider_send_authorized() -> None:
+def require_provider_send_authorized() -> bool:
+    """Check the current send grant and report whether a callback ran."""
     route = _route.get()
     if route is not None and route.before_send is not None:
         route.before_send()
+        return True
+    return False
 
 
 def mark_provider_sent(*, preauthorized: bool = False) -> None:

@@ -39,6 +39,7 @@ from ..outbound_privacy import require_model_response_clean
 from ..provider_usage import mark_provider_response_received, mark_provider_sent
 from ..request_packing import (
     EncodedRequest,
+    authorize_http_send,
     consume_transport,
     observes_provider_transport,
     primary_adapter,
@@ -656,12 +657,15 @@ class OpenAICompatibleProvider:
         opened = False
         verified_head = not self._require_completion_metadata
         try:
+            if self._require_completion_metadata and self._opener is not urlopen:
+                raise ProviderError("Hosted Chat requires the built-in HTTPS transport")
+            timeout = authorize_http_send(timeout)
             with response_read_deadline(
                 timeout if self._require_completion_metadata else None
             ):
+                mark_provider_sent(preauthorized=True)
                 if self._opener is urlopen:
                     try:
-                        mark_provider_sent()
                         response_ctx = self._safe_opener.open(
                             http_request, timeout=timeout
                         )
@@ -669,12 +673,7 @@ class OpenAICompatibleProvider:
                         # Check the reader while the request deadline is live.
                         verified_head = verified_head or _verified_error_head(error)
                         raise
-                elif self._require_completion_metadata:
-                    raise ProviderError(
-                        "Hosted Chat requires the built-in HTTPS transport"
-                    )
                 else:
-                    mark_provider_sent()
                     response_ctx = self._call_custom_opener(
                         http_request, timeout=timeout
                     )

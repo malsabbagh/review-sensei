@@ -34,6 +34,7 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    authorize_http_send,
     consume_transport,
     decision_adapter,
     observes_provider_transport,
@@ -148,7 +149,8 @@ class _DecisionHTTP:
             )
             timeout = verify_http_outbound(request, timeout)
             try:
-                mark_provider_sent()
+                timeout = authorize_http_send(timeout)
+                mark_provider_sent(preauthorized=True)
                 with opener(request, timeout=timeout) as response:
                     mark_provider_response_received()
                     if getattr(response, "status", 200) != 200:
