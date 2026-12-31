@@ -282,13 +282,32 @@ def test_lost_ack_and_damaged_binding_cannot_dispatch_again(
     assert len(api.requests) == 1
 
     # Lose the attempt row deliberately while retaining the checkpoint marker.
-    with closing(sqlite3.connect(adapted.journal.path)) as db, db:
-        db.execute("DELETE FROM attempts")
+    journal_path = adapted.journal.path
+    with closing(sqlite3.connect(journal_path)) as db, db:
+        assert db.execute("DELETE FROM attempts").rowcount == 1
+        assert db.execute(
+            "SELECT claimed FROM checkpoints WHERE binding = ?",
+            (adapted.grant.binding,),
+        ).fetchone() == (1,)
+    damaged = journal_path.read_bytes()
     assert main(args) == 2
-    assert json.loads(capsys.readouterr().out)["state"] == "unverified"
-    with pytest.raises(ReviewInputError, match="consumed"):
-        _send(provider, request, retry_plan, adapted)
+    assert json.loads(capsys.readouterr().out) == {
+        "schema": "review-sensei.private-dispatch-status/1",
+        "state": "unverified",
+        "next_action": "hold",
+        "authority": "inspect_only",
+    }
+    reopened = replace(
+        adapted,
+        journal=DispatchJournal(journal_path),
+        fence=DispatchGrantFence(adapted.grant),
+    )
+    fresh_plan = pack_primary(provider, request, require_wire=True)
+    with pytest.raises(ReviewInputError, match="^transport_grant_consumed$") as caught:
+        _send(provider, request, fresh_plan, reopened)
+    assert caught.value.diagnostic == "transport_grant_consumed"
     assert len(api.requests) == 1
+    assert journal_path.read_bytes() == damaged
 
 
 def test_derived_inputs_can_be_restored_but_native_journal_cannot_be_substituted(
