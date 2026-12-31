@@ -123,11 +123,25 @@ witness before committing the SQLite transaction and entering the adapter.
 Inspection only reads the witness. A missing witness or a mismatch, including an
 interruption between the two durable writes, holds the journal.
 
+Admission is checked again after the witness sync, before the database
+commit. If the grant expires or is revoked during that sync, no adapter
+is invoked and SQLite rolls back. The durable witness can then be ahead
+of the database. Treat this as a continuity hold even if the original
+process reported a pre-send refusal. Preserve both files. Do not rewrite
+the witness, reissue that grant, or retry through the held journal.
+
 Keep the witness under host control and exclude it from database restores. A
 database-only rollback then leaves a mismatch even when the database inode is
 unchanged. If a host or volume restore may have rolled back both files, suspend
 grant use and reconcile the original attempts against independent native evidence
 before issuing fresh grants.
+
+The sender lock belongs to the original witness inode. Never replace, rename,
+or restore the witness while a sender or recovery operation might still be
+running. Even a byte-identical copy has a separate lock. If replacement is
+suspected, stop all senders and independently reconcile before using a new
+journal. A successful lock on the replacement cannot establish that the
+previous sender stopped.
 
 Retain the original private journal on a hold. Journals with valid earlier
 commitments and a witness can still settle and inspect existing attempts.
