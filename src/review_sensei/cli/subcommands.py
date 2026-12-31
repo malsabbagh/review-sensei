@@ -1015,12 +1015,29 @@ def _run_workspace_command(argv: list[str]) -> int:
     p_verify = sub.add_parser("verify-export")
     p_verify.add_argument("--bundle-dir", type=Path, required=True)
 
+    p_transport = sub.add_parser("inspect-transport", allow_abbrev=False)
+    for option in (
+        "journal",
+        "dispatch-grant",
+        "snapshot",
+        "snapshot-grant",
+        "selection",
+    ):
+        p_transport.add_argument("--" + option, type=Path, required=True)
+    p_transport.add_argument("--selection-digest", required=True)
+    p_transport.add_argument("--approved-policy", required=True)
+    p_transport.add_argument("--repo", action="append", default=[], metavar="ID=DIR")
+
     try:
         args = parser.parse_args(argv)
         if args.action == "capabilities":
             payload: Any = review_sensei_capability_matrix()
         elif args.action == "verify-export":
             payload = verify_read_only_export(args.bundle_dir)
+        elif args.action == "inspect-transport":
+            from .transport_checkpoint import inspect_transport
+
+            return inspect_transport(args)
         else:
             resolved = resolve_sensei_root(
                 explicit_roots=args.sensei_dir,

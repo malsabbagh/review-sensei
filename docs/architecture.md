@@ -19,6 +19,10 @@ omitted metadata.
 
 [ADR 0168](adr/0168-advisory-architecture-audit.md) isolates the opt-in audit from PR delivery. Its core maps immutable Git objects and approved scoped rules to advisory evidence. Manager owns scheduling, QA owns independent assurance and Code owns explicitly authorized candidate work.
 
+[ADR 0177](adr/0177-offline-knowledge-snapshots.md) defines an optional local reader for independently granted knowledge projections. Native policy and verdicts remain under ReviewSensei's pinned-source audit.
+
+[ADR 0179](adr/0179-opt-in-native-transport-intents.md) defines explicit local primary request admission, atomic native claims and usage reconciliation. The host owns credentials and effect recovery.
+
 ## Optional PR repair exchange
 
 [ADR 0155](adr/0155-pr-autofix-exchange.md) proposes a direct,
@@ -122,6 +126,11 @@ stage-input projection (`project_stage_input`), and closed
 encoding, cache-key calculation, and provider dispatch. Outer hosts (such as
 Daybreak) may compose additional `LocalTextSanitizer` implementations via
 `sanitization_scope`. See [ADR 0165](adr/0165-local-model-bound-sanitization.md).
+A host may also bind an optional task-local structured privacy adapter. Request
+packing measures its immutable projection, then the HTTP adapter independently
+verifies the final body, destination, non-authentication headers and current
+grant. [ADR 0178](adr/0178-opt-in-outbound-privacy.md)
+
 `review-sensei-github` owns PR verification, trusted policy and inventory,
 final host instructions, single-writer fencing, ledger persistence, restart
 accounting and approval eligibility. [ADR 0147](adr/0147-serialized-review-request-admission.md)

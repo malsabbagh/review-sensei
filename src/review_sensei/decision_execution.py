@@ -9,6 +9,7 @@ from .budgets import MAX_TOTAL_OUTPUT_BYTES
 from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .errors import ReviewInputError
+from .outbound_privacy import OutboundPrivacyRefused, require_model_response_clean
 from .outcomes import ResourceBudgetTracker
 from .provider_usage import (
     admit_provider_usage,
@@ -107,7 +108,7 @@ class DecisionExecution:
         decision_api: bool,
         stage_limits: StageLimits = StageLimits(),
     ) -> str:
-        check_decision_body(payload)
+        payload = check_decision_body(payload)
         with self.tracker.dispatch_lock:
             if not decision_api and self.tracker.admit_stage(stage_limits):
                 raise DecisionUnavailable(
@@ -129,7 +130,16 @@ class DecisionExecution:
         if decision_api and isinstance(raw, str):
             mark_provider_response_received()
         with self.tracker.dispatch_lock:
-            return self._settle(raw, response_limit)
+            settled = self._settle(raw, response_limit)
+        if decision_api:
+            try:
+                require_model_response_clean(settled, surface="decision_response")
+            except OutboundPrivacyRefused:
+                raise DecisionUnavailable(
+                    DecisionReason.UNKNOWN,
+                    "decision response privacy verification refused",
+                ) from None
+        return settled
 
     def _reserve(self, payload: str, *, decision_api: bool) -> int:
         if self._output_bound_exceeded:

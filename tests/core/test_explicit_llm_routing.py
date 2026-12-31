@@ -1,11 +1,13 @@
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 
 from review_sensei import cli
+from review_sensei.budgets import COMPLETE_TEXT_CONTRACT, ProviderCapabilities
 from review_sensei.configuration import (
     ConfigurationError,
     load_configuration,
@@ -15,8 +17,10 @@ from review_sensei.configuration import (
 )
 from review_sensei.llm_routing import (
     LLMRouteError,
+    NativeTransportPolicy,
     RouteLayer,
     RouteValue,
+    TransportRequest,
     validate_stage_ids,
 )
 
@@ -42,6 +46,187 @@ llm:
         primary-custom-stage:
           model: shared-stage
 """
+
+
+def _native_transport_policy(provider, options):
+    model, transport, endpoint = {
+        "ollama": ("fixture:1", "api", "https://synthetic.example"),
+        "openai": ("gpt-6.2-sol", "api", "https://api.openai.com/v1/chat/completions"),
+        "openrouter": (
+            "openai/fixture",
+            "api",
+            "https://openrouter.ai/api/v1/chat/completions",
+        ),
+        "codex": ("fixture", "native-cli", "native-cli://codex"),
+    }[provider]
+    route = TransportRequest(
+        provider, model, transport, "synthetic", "operator", options=options
+    )
+    return NativeTransportPolicy(route, endpoint)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        pytest.param("https://[::1", id="unclosed-bracket"),
+        pytest.param("https://[fixture.invalid]/api", id="invalid-bracketed-host"),
+        pytest.param("https://fixture.invalid:bad/api", id="nonnumeric-port"),
+        pytest.param("https://fixture.invalid:65536/api", id="out-of-range-port"),
+        pytest.param("https://fixture.invalid:/api", id="empty-port"),
+        pytest.param("", id="empty-url"),
+    ],
+)
+def test_native_transport_policy_refuses_malformed_endpoint_before_compatibility(
+    endpoint,
+):
+    policy = replace(_native_transport_policy("ollama", ()), endpoint=endpoint)
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    with pytest.raises(
+        LLMRouteError, match="^transport_route_denied: unsupported native destination$"
+    ):
+        policy.resolve(policy.selection, adapter=adapter)
+
+    adapter.is_compatible.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("provider", "endpoint"),
+    [
+        ("ollama", "http://[::1]:11434/api"),
+        ("ollama", "https://fixture.invalid/api"),
+        ("codex", "native-cli://codex"),
+    ],
+)
+def test_native_transport_policy_preserves_supported_destinations(provider, endpoint):
+    policy = replace(_native_transport_policy(provider, ()), endpoint=endpoint)
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    assert policy.resolve(policy.selection, adapter=adapter) == policy.resolve(
+        policy.selection
+    )
+    adapter.is_compatible.assert_called_once_with(policy.selection)
+
+
+@pytest.mark.parametrize(
+    "token_policy",
+    [None, ProviderCapabilities(context_tokens=4096, max_output_tokens=256)],
+)
+def test_native_transport_policy_requires_qualified_tokens_even_if_caller_omits_them(
+    token_policy,
+):
+    base = _native_transport_policy("ollama", ())
+    policy = replace(
+        base,
+        selection=replace(base.selection, required=("token-limit",)),
+        capabilities=frozenset({"token-limit"}),
+        token_policy=token_policy,
+    )
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    with pytest.raises(
+        LLMRouteError,
+        match="^transport_route_denied: native token limit is unqualified$",
+    ):
+        policy.resolve(base.selection, adapter=adapter)
+    adapter.is_compatible.assert_not_called()
+
+
+def test_native_transport_policy_keeps_capability_minimums_and_adds_caller_requirements():
+    base = replace(
+        _native_transport_policy("ollama", ()),
+        endpoint="https://synthetic.example/api/generate",
+    )
+    policy = replace(
+        base,
+        selection=replace(base.selection, required=("complete-text", "token-limit")),
+        capabilities=frozenset({"complete-text", "json-mode", "token-limit"}),
+        token_policy=ProviderCapabilities(
+            context_tokens=4096,
+            max_output_tokens=256,
+            qualified=True,
+            provider_name=base.selection.provider,
+            model=base.selection.model,
+            endpoint=base.endpoint,
+            completion_contract=COMPLETE_TEXT_CONTRACT,
+        ),
+    )
+    incoming = replace(base.selection, required=("json-mode",))
+    effective = replace(
+        incoming, required=("complete-text", "json-mode", "token-limit")
+    )
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    digest = policy.resolve(incoming, adapter=adapter)
+    adapter.is_compatible.assert_called_once_with(effective)
+    assert digest == policy.resolve(effective)
+    assert digest != policy.resolve(policy.selection)
+
+
+def test_native_transport_policy_refuses_unavailable_minimum_capability():
+    base = _native_transport_policy("ollama", ())
+    policy = replace(
+        base,
+        selection=replace(base.selection, required=("complete-text",)),
+        capabilities=frozenset({"json-mode"}),
+    )
+    incoming = replace(base.selection, required=("json-mode",))
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    with pytest.raises(
+        LLMRouteError,
+        match="^transport_route_denied: route or capability differs from native policy$",
+    ):
+        policy.resolve(incoming, adapter=adapter)
+    adapter.is_compatible.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("provider", "option"),
+    [
+        ("ollama", ("api_key", "synthetic-canary")),
+        ("ollama", ("max_output_tokens", True)),
+        ("ollama", ("reasoning_effort", "low")),
+        ("ollama", ("json_mode", "true")),
+        ("openai", ("reasoning_effort", "synthetic-canary")),
+        ("openrouter", ("upstream", "https://synthetic.example")),
+        ("codex", ("reasoning_effort", "synthetic-canary")),
+        ("codex", ("max_output_tokens", 32)),
+    ],
+)
+def test_native_transport_policy_refuses_undeclared_public_options(provider, option):
+    policy = _native_transport_policy(provider, (option,))
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    with pytest.raises(LLMRouteError, match="transport_route_denied") as error:
+        policy.resolve(policy.selection, adapter=adapter)
+
+    adapter.is_compatible.assert_not_called()
+    assert "synthetic-canary" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("provider", "options"),
+    [
+        ("ollama", (("json_mode", False), ("max_output_tokens", 32))),
+        ("openai", (("reasoning_effort", "medium"),)),
+        ("openrouter", (("upstream", "openai"),)),
+    ],
+)
+def test_native_transport_policy_accepts_declared_public_options(provider, options):
+    policy = _native_transport_policy(provider, options)
+    route = policy.selection
+    adapter = Mock()
+    adapter.is_compatible.return_value = True
+
+    assert policy.resolve(route, adapter=adapter) == policy.resolve(route)
+    adapter.is_compatible.assert_called_once_with(route)
 
 
 def configuration(tmp_path: Path, native: str | None, shared: str | None):

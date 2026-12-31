@@ -175,3 +175,14 @@ def plan(q: Record, inv: Inventory, budget: int) -> Record:
             for rid, p in inv.obligations
         ],
     )
+
+
+def impact_plan_summary(native_plan: Record) -> Record:
+    """Expose native plan coverage without names from the private inventory."""
+    return dict(
+        totals=native_plan["totals"],
+        batches=len(native_plan["batches"]),
+        obligations=len(native_plan["obligations"]),
+        gaps=len(native_plan["gaps"]),
+        provider_calls=native_plan["provider_calls"],
+    )

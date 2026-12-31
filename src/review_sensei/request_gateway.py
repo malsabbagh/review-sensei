@@ -17,6 +17,7 @@ from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
 from urllib.parse import urlsplit
 
 from .errors import ReviewInputError
+from .outbound_privacy import privacy_run
 
 RequestChannel = Literal["primary_llm", "decision_api", "decision_verify_llm"]
 VALID_REQUEST_CHANNELS: frozenset[str] = frozenset(
@@ -369,6 +370,7 @@ class RequestExecutionGateway:
         # Do not share responses when the sanitized route is absent.
         cache_enabled = (
             allow_cache
+            and privacy_run() is None
             and bool(cache_key.endpoint.strip())
             and not isinstance(store, NullRequestCache)
         )

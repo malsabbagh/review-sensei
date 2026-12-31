@@ -7,7 +7,7 @@ import json
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .contract import (
     CONTRACT_VERSION,
@@ -22,6 +22,7 @@ from .contract import (
     TIMELINE_MARKDOWN_FILENAME,
     WORKSPACE_LAYOUT_VERSION,
     WORKSPACE_ROOT_FILENAME,
+    NativeEvidenceBinding,
     WorkspaceContractError,
     _atomic_write_bytes,
     _load_json_no_symlink,
@@ -37,6 +38,9 @@ from .contract import (
     validate_run_manifest,
     validate_workspace_root_manifest,
 )
+
+if TYPE_CHECKING:
+    from ..transport_intent import DispatchGrant, DispatchJournal
 
 
 def ensure_run_subdirs(rdir: Path) -> None:
@@ -765,3 +769,42 @@ def write_derived_status_views(
             rendered_md.encode("utf-8"),
         )
     return derived
+
+
+def inspect_native_dispatch(
+    journal: DispatchJournal,
+    grant: DispatchGrant,
+    current_evidence: NativeEvidenceBinding,
+) -> dict[str, str]:
+    """Project a redacted, read-only status from freshly verified commitments.
+
+    Rebuild ``current_evidence`` from the pinned inputs with
+    ``prepare_native_evidence_binding`` for each inspection. This helper
+    compares the resulting binding with the grant before reading the journal.
+    """
+    _require(
+        grant.checkpoint == current_evidence.digest
+        and grant.packet_digest == current_evidence.request_digest,
+        "transport_checkpoint_changed",
+        "The required private checkpoint has changed.",
+    )
+    status, _ = journal.observe(grant)
+    next_action = {
+        "unclaimed": "inspect",
+        "pending": "hold",
+        "not_sent": "inspect",
+        # A settled usage receipt verifies accounting only.
+        "response_received": "inspect",
+    }.get(status)
+    _require(
+        next_action is not None,
+        "transport_checkpoint_invalid",
+        "Invalid native dispatch state.",
+    )
+    assert next_action is not None
+    return {
+        "schema": "review-sensei.private-dispatch-status/1",
+        "state": status,
+        "next_action": next_action,
+        "authority": "inspect_only",
+    }

@@ -93,3 +93,71 @@ output, rejected tool activity, durable local replay and hosted refusal.
 Those fixture results do not qualify real external accounts or current model
 availability. Live native qualification and Daybreak security assessment are
 separate from the deterministic CI.
+
+## Embed one explicitly granted primary call
+
+1. Resolve `TransportRequest` against the selected `NativeTransportPolicy`
+   in `review_sensei.llm_routing`. The optional `RouteCompatibility` checker
+   sees public route metadata only. Load credentials through the native
+   provider after resolution.
+2. Create a `DispatchJournal` in an owner-only POSIX directory. Fix the
+   task's call and byte limits at creation. Bind the screened packet with
+   `pack_primary` and `primary_intent_digest` in `review_sensei.request_packing`.
+3. Issue a single-use `DispatchGrant`. Create a `DispatchGrantFence` for that
+   exact grant and supply it with the current-grant check, route and journal in
+   `AdaptedDispatch`. Pass it and the plan to `dispatch_primary`. For scoped
+   HTTP, also supply the
+   [joint authorization callback](data-handling.md#optional-final-outbound-verification).
+
+```python
+from review_sensei.transport_intent import AdaptedDispatch, DispatchGrantFence
+
+fence = DispatchGrantFence(grant)
+adapted = AdaptedDispatch(policy, route, grant, journal, grant_is_current, fence=fence)
+```
+
+The host retains the fence and synchronously calls `fence.revoke()` when it
+withdraws the grant. Share that same fence with every user of the grant.
+Revocation is permanent. A new authorization requires a new grant and fence.
+The synchronous host check runs outside the tracker lock and journal
+transaction. Its elapsed time counts against the deadline. ReviewSensei
+checks the local fence inside the transaction and at final authorization,
+including after the joint callback when outbound privacy is active.
+An exchange already released remains subject to ordinary settlement.
+
+Each new attempt must pass call, retry, output and deadline checks. To use
+the standalone route for new calls, omit the adapted context. This is a
+local API with no hosted workflow change or command-line activation flag.
+
+## Inspect a checkpointed transport attempt
+
+Before dispatch, call `prepare_native_evidence_binding` with the original
+snapshot, independent grant, pinned roots, selection bytes and digest,
+approved policy digest and screened request digest. Set
+`DispatchGrant.checkpoint` to the binding digest and call
+`DispatchJournal.bind_checkpoint`. This private binding leaves workspace v1
+unchanged.
+
+```sh
+review-sensei workspace inspect-transport --journal "$journal" \
+  --dispatch-grant "$dispatch_grant" --snapshot "$snapshot" \
+  --snapshot-grant "$snapshot_grant" --selection "$selection" \
+  --selection-digest "$selection_digest" --approved-policy "$policy_digest" \
+  --repo "app=$app_dir"
+```
+
+The inspector rechecks the evidence and returns a redacted result with
+`inspect_only` authority. It never dispatches, approves or publishes.
+
+| State | Next action | Meaning |
+| --- | --- | --- |
+| `unclaimed` | `inspect` | No recorded claim |
+| `not_sent` | `inspect` | Confirmed refusal before send |
+| `pending` | `hold` | Keep the reservation until an independent native receipt settles it |
+| `response_received` | `inspect` | Usage settled. Replay requires separately verified review content |
+| `unverified` | `hold` | The original evidence or journal could not be verified |
+
+Retain the original grant, inputs, journal and continuity file. A copy has
+a different identity. Changes to scope, tree, policy or selection require
+new admission. Follow the [recovery rules](adr/0179-opt-in-native-transport-intents.md)
+before any restore or purge.

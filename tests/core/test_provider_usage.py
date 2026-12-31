@@ -1,6 +1,8 @@
 """Offline physical dispatch and provider usage fixtures."""
 
+import json
 from contextlib import nullcontext
+from dataclasses import replace
 from decimal import Decimal
 from urllib.error import HTTPError
 
@@ -19,8 +21,10 @@ from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import (
     TOKEN_FIELDS,
+    DispatchUsage,
     ProviderCharge,
     capture_provider_usage,
+    reconcile_dispatch_usage,
 )
 from review_sensei.providers.decision import (
     OllamaDecisionProvider,
@@ -65,6 +69,95 @@ def ollama(model, wire):
     return OllamaProvider(
         model=model,
         opener=lambda request, timeout, context: wire(request, timeout=timeout),
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("stage", None),
+        ("provider", None),
+        ("stage", ""),
+        ("provider", "invalid@fixture"),
+        ("stage", "x" * 65),
+        ("provider", "x" * 129),
+        ("grant_binding", "invalid"),
+    ],
+)
+def test_dispatch_receipt_requires_valid_identity(field, value):
+    fields = dict(
+        task="a" * 64,
+        stage="primary",
+        request="b" * 64,
+        attempt=1,
+        provider="fixture",
+        state="response_received",
+    )
+    fields[field] = value
+    with pytest.raises(ReviewInputError, match="transport_receipt_invalid") as refused:
+        DispatchUsage(**fields)
+    assert refused.value.diagnostic == "transport_receipt_invalid"
+
+
+@pytest.mark.parametrize("state", ("not_sent", "response_received"))
+def test_dispatch_receipt_keeps_unknown_telemetry(state):
+    receipt = DispatchUsage("a" * 64, "primary", "b" * 64, 1, "fixture", state)
+    row = json.loads(receipt.to_json())
+    assert row["schema"] == "review-sensei.dispatch-usage/1"
+    assert "grant_binding" not in row
+    assert (row["stage"], row["provider"], row["state"]) == (
+        "primary",
+        "fixture",
+        state,
+    )
+    assert all(
+        row[field] is None
+        for field in ("tokens", "token_basis", "charge", "estimate", "price_version")
+    )
+
+
+@pytest.fixture
+def legacy_charged_receipt():
+    return DispatchUsage(
+        "a" * 64,
+        "primary",
+        "b" * 64,
+        1,
+        "fixture",
+        "response_received",
+        charge=ProviderCharge.from_report("0.01", "USD"),
+    )
+
+
+@pytest.mark.parametrize("legacy_first", [True, False], ids=["v1-first", "v2-first"])
+def test_dispatch_receipt_reconciliation_rejects_ambiguous_versions(
+    legacy_charged_receipt, legacy_first
+):
+    bound = replace(legacy_charged_receipt, grant_binding="c" * 64)
+    receipts = (
+        (legacy_charged_receipt, bound)
+        if legacy_first
+        else (bound, legacy_charged_receipt)
+    )
+    with pytest.raises(ReviewInputError, match="^transport_receipt_conflict$"):
+        reconcile_dispatch_usage(iter(receipts))
+
+
+def test_dispatch_receipt_reconciliation_preserves_replays_and_distinct_attempts(
+    legacy_charged_receipt,
+):
+    bound = replace(legacy_charged_receipt, grant_binding="c" * 64)
+    other_grant = replace(bound, grant_binding="d" * 64)
+    unrelated = replace(legacy_charged_receipt, attempt=2)
+
+    assert reconcile_dispatch_usage([legacy_charged_receipt] * 2) == (
+        legacy_charged_receipt,
+    )
+    assert reconcile_dispatch_usage([bound, bound]) == (bound,)
+    assert reconcile_dispatch_usage([other_grant, bound, unrelated, unrelated]) == (
+        unrelated,
+        bound,
+        other_grant,
     )
 
 

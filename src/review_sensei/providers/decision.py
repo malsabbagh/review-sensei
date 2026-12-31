@@ -6,8 +6,9 @@ import json
 import os
 import ssl
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from decimal import Decimal, InvalidOperation, localcontext
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -23,6 +24,7 @@ from ..decision_diagnostics import (
 from ..decision_execution import DecisionExecution
 from ..decision_provider import canonical
 from ..errors import ProviderError, ReviewInputError
+from ..outbound_privacy import Path, privacy_run
 from ..provider_usage import (
     ProviderCharge,
     mark_provider_response_received,
@@ -33,9 +35,12 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    RequestHeld,
+    authorize_http_send,
     consume_transport,
     decision_adapter,
     observes_provider_transport,
+    verify_http_outbound,
 )
 from ..review_decision_contract import (
     ReviewDecisionAnswer,
@@ -53,17 +58,27 @@ from .systemone import (
     native_decision_response,
     system_one_answers,
 )
-from .transport import DestinationBoundHTTPSHandler, read_bounded_body
+from .transport import (
+    CancellationSafeHTTPHandler,
+    DestinationBoundHTTPSHandler,
+    read_bounded_http_body,
+    response_read_deadline,
+)
 
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, new):
+        if fp is not None:
+            with suppress(OSError):
+                fp.close()
         raise ProviderError("decision endpoint redirected")
 
 
 class _DecisionHTTP:
     name: str
     path: str
+    privacy_paths: tuple[Path, ...]
+    privacy_json_strings: tuple[Path, ...] = ()
 
     def __init__(
         self,
@@ -100,6 +115,8 @@ class _DecisionHTTP:
             self.model,
             self.endpoint,
             self.serialize_request(request).encode("utf-8"),
+            privacy_paths=self.privacy_paths,
+            privacy_json_strings=self.privacy_json_strings,
         )
 
     def _payload(self, request: ReviewDecisionRequest) -> dict:
@@ -112,10 +129,15 @@ class _DecisionHTTP:
 
         def send(timeout: float, maximum: int) -> str:
             opener = self._opener
+            builtin_opener = opener is None
+            if opener is not None and privacy_run() is not None:
+                raise RequestHeld("sanitization_unavailable")
             if opener is None:
                 if self.name == "ollama":
                     # Environment proxy variables cannot turn local-only into egress.
-                    opener = build_opener(ProxyHandler({}), _NoRedirect()).open
+                    opener = build_opener(
+                        ProxyHandler({}), _NoRedirect(), CancellationSafeHTTPHandler()
+                    ).open
                 else:
                     try:
                         context = ssl.create_default_context(
@@ -140,22 +162,25 @@ class _DecisionHTTP:
             request = Request(
                 encoded.endpoint, data=data, headers=headers, method="POST"
             )
+            outbound = verify_http_outbound(request, timeout)
             try:
-                mark_provider_sent()
-                with opener(request, timeout=timeout) as response:
-                    mark_provider_response_received()
-                    if getattr(response, "status", 200) != 200:
-                        raise DecisionUnavailable(
-                            DecisionReason.HTTP_ERROR,
-                            "decision HTTP response was unsuccessful",
+                timeout = authorize_http_send(outbound)
+                with response_read_deadline(
+                    timeout if builtin_opener else None,
+                    deadline_limit=outbound.deadline,
+                ):
+                    mark_provider_sent(preauthorized=True)
+                    with opener(request, timeout=timeout) as response:
+                        mark_provider_response_received()
+                        if getattr(response, "status", 200) != 200:
+                            raise DecisionUnavailable(
+                                DecisionReason.HTTP_ERROR,
+                                "decision HTTP response was unsuccessful",
+                            )
+                        raw = read_bounded_http_body(
+                            response, maximum, label="decision"
                         )
-                    raw = read_bounded_body(
-                        response, maximum, label="decision response"
-                    )
-                    # Sized HTTPResponse reads can return EOF with declared bytes outstanding.
-                    if isinstance(response, HTTPResponse) and response.length:
-                        raise ProviderError("decision HTTP response was truncated")
-                    return raw.decode("utf-8", errors="strict")
+                        return raw.decode("utf-8", errors="strict")
             except HTTPError as exc:
                 mark_provider_response_received()
                 exc.close()
@@ -227,6 +252,11 @@ class _DecisionHTTP:
 class OllamaDecisionProvider(_DecisionHTTP):
     name = "ollama"
     path = "/generate"
+    privacy_paths = (
+        ("prompt", "untrusted_state"),
+        ("prompt", "questions", "*", "description"),
+    )
+    privacy_json_strings = (("prompt",), ("prompt", "untrusted_state"))
 
     def _payload(self, request: ReviewDecisionRequest) -> dict:
         schema = {
@@ -309,6 +339,7 @@ def _choice_instructions(q: ReviewDecisionQuestion) -> str:
 
 class _SystemOneDecisionProvider(_RemoteDecisionHTTP):
     path = "/systemone"
+    privacy_paths = (("state",), ("questions", "*", "instructions"))
 
     def _routing(self) -> dict:
         return {}
@@ -386,6 +417,10 @@ class OpenAIDecisionProvider(_RemoteDecisionHTTP):
 
     name = "openai"
     path = "/decisions"
+    privacy_paths = (
+        ("input", 0, "content", 0, "data"),
+        ("questions", "*", "instructions"),
+    )
 
     def _payload(self, request: ReviewDecisionRequest) -> dict:
         # Nest the complete structured evidence in user data. A field named

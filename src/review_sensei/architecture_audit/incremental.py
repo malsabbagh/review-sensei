@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
-from collections import defaultdict
 from collections.abc import Mapping
 from importlib import metadata
 from pathlib import Path
@@ -13,7 +12,7 @@ from pathlib import Path
 from .checks import Route, assemble, check, validate_evidence
 from .contract import VERSION, Record, canonical, digest, index, read, require
 from .git import git
-from .inventory import Inventory
+from .inventory import Inventory, transitive_callers
 from .planner import lens
 
 CACHE_REVISION = 5
@@ -33,17 +32,11 @@ def save(path: Path, record: Record) -> None:
 def changed(old: Record, new: Record) -> set[str]:
     """Transitive consumers in either graph, including removed endpoints."""
     affected = {p for p in old.keys() | new.keys() if old.get(p) != new.get(p)}
-    consumers = defaultdict(set)
-    for graph in old, new:
-        for path, node in graph.items():
-            for target in node["edges"]:
-                consumers[target].add(path)
-    pending = list(affected)
-    while pending:
-        for path in consumers[pending.pop()] - affected:
-            affected.add(path)
-            pending.append(path)
-    return affected
+    return transitive_callers(
+        affected,
+        {path: node["edges"] for path, node in old.items()},
+        {path: node["edges"] for path, node in new.items()},
+    )
 
 
 def identity(q: Record, route: Route) -> Record:

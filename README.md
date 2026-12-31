@@ -201,6 +201,11 @@ record](docs/protocol/review/v1/typed-cli.md) for a trusted local runner.
 It distinguishes an explicit empty typed finding list from a missing list.
 Ordinary reviews and GitHub approval do not use this route.
 
+Python hosts can opt one review job into
+[final outbound privacy verification](docs/data-handling.md#optional-final-outbound-verification)
+before invoking the local CLI entry point. Ordinary shell invocations use
+the built-in local sanitizer.
+
 The local `review-sensei` CLI uses these exit codes for scripts.
 
 | Code | Meaning |

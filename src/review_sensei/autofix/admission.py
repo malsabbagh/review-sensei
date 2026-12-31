@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 from typing import NoReturn
 
 from ..errors import ReviewInputError
+from ..outbound_privacy import require_outbound_clean
 from ..sanitization import sanitize_autofix_context
 from .contract import REQUEST, Document, digest, operation_key, validate_request
 
@@ -184,4 +185,5 @@ class Admission:
             sanitized["operation_key"] = operation_key(sanitized)
             request = sanitized
         validate_request(request, now=now)
+        require_outbound_clean(request, surface="autofix_handoff")
         return request

@@ -74,6 +74,80 @@ state. Its checksum detects accidental corruption. Never import an untrusted
 cache. Retain the exact original request, report, execution receipt, approved
 digest, package digest and Git objects separately.
 
+## Preview an offline knowledge snapshot
+
+Use an explicitly supplied artifact and a separate grant from the trusted
+operator. Bind each repository ID to its permitted local Git root.
+
+```sh
+review-sensei knowledge-snapshot preview --snapshot "$snapshot" --grant "$grant" \
+  --repo "app=$app_dir" --repo "peer=$peer_dir"
+```
+
+A `sensei.knowledge/1` manifest contains `producer`, `extractor`,
+`scope_digest`, `policy_digest`, a sorted `repositories` vector
+(`id`, `commit`, `tree`), `coverage`, `redaction`, `omissions`, `facts` and
+`digest`. A fact contains `id`, `repo`, `path`, `blob`, inclusive one-based
+`start` and `end` lines, `kind`, `subject`, `target`, `origin`, `confidence`
+and `evidence_digest`. These fields are illustrated by the synthetic
+[two-repository test](../tests/core/test_sensei_core_1.py) and its
+[manifest builder](../tests/support/synthetic_knowledge.py).
+
+The grant pins the producer, extractor, scope digest, policy digest and
+repository vector independently. It also supplies a `paths` mapping from each
+repository ID to its exact allowed relative paths, and an independently
+obtained `snapshot_digest`. Keep the grant outside producer control. A changed
+grant requires a new projection. A digest is a content pin, never permission.
+
+The preview emits a redacted JSON status and counters. Exit 0 requires
+`verified`. Exit 2 indicates `incomplete`, `stale`, `incompatible`, `denied`
+or `invalid`. The same preview is available as
+`review_sensei.core_snapshot.verify_snapshot(raw, grant=grant, roots=roots)`.
+Verification covers the artifact and cited Git bytes. It confers no rule
+approval, finding disposition or authority to dispatch. Omit the preview for
+new runs that do not use external snapshots. Existing audit requests and
+receipts are self-contained.
+
+## Expand a pinned diff with advisory impact leads
+
+Select the snapshot and grant together with independently trusted subject base
+commit and tree IDs. The existing audit request pins the candidate and peers.
+The grant's repository vector and policy digest must match that request.
+
+```sh
+review-sensei architecture-audit --request "$request" --approved-baseline "$owner_pin" \
+  --repo "app=$app_dir" --repo "peer=$peer_dir" \
+  --knowledge-snapshot "$snapshot" --knowledge-grant "$grant" \
+  --impact-base "$base_commit" --impact-base-tree "$base_tree"
+```
+
+The JSON impact result includes native diff paths, required paths and
+supplemental leads. It reports how many required paths lacked observed snapshot
+facts and how many relevant cited leads could not be confirmed. The planner
+uses the old and new native import graphs and source/test grouping. Both
+endpoints of a rename stay in the file inventory. Simple absolute Python
+imports and unambiguous imported calls can corroborate supplemental leads
+in permitted local and peer files when the pinned root and `src/` layouts
+identify a unique module owner. A competing module or package prefix leaves
+the citation unconfirmed, even when the competitor is unchanged. Ownership is
+checked against Git tree metadata from the pinned repositories. Passing an
+imported receiver to an unresolved call withholds call evidence for that
+receiver and its descendants. Other imports and independent calls can still
+corroborate leads. A corroborated lead remains advisory.
+
+The optional `--plan` reports counts from the native plan. An audit reports
+native execution, coverage and finding counts and retry bounds. Impact output
+lists only grant-permitted paths backed by eligible sources. Native cache and
+execution receipt files remain private and carry the evidence used by the
+standalone audit. Keep using the standalone audit for complete native findings
+and replay. The impact summary supplies no PR approval or verdict authority.
+
+A refused required snapshot exits 2 before cache or receipt writes. Incomplete
+native discovery, including a diff over the inventory budget or a missing base,
+forces the full authorized candidate audit and leaves the impact coverage
+incomplete. A mismatched base tree is refused. Omit all four impact options to
+use the standalone audit for new jobs. The impact options use static JSON mode.
+
 ## Interpret the evidence
 
 Exit 0 means a document was produced. Exit 2 indicates refusal. A partial

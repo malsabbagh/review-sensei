@@ -35,12 +35,16 @@ import certifi
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..llm_routing import LLMRouteError
 from ..models import ProviderRequest, ProviderResponse
+from ..outbound_privacy import privacy_run, require_model_response_clean
 from ..provider_usage import mark_provider_response_received, mark_provider_sent
 from ..request_packing import (
     EncodedRequest,
+    RequestHeld,
+    authorize_http_send,
     consume_transport,
     observes_provider_transport,
     primary_adapter,
+    verify_http_outbound,
 )
 from ..stage_limits import (
     GENERATION_POLICY,
@@ -335,6 +339,9 @@ class _NoRedirect(HTTPRedirectHandler):
     """Reject redirects so the configured bearer token cannot be forwarded."""
 
     def redirect_request(self, req, fp, code, msg, headers, new):
+        if fp is not None:
+            with suppress(OSError):
+                fp.close()
         raise ProviderError("OpenAI-compatible endpoint redirected")
 
 
@@ -606,6 +613,7 @@ class OpenAICompatibleProvider:
             self.endpoint,
             json.dumps(payload).encode("utf-8"),
             output_tokens,
+            privacy_paths=(("messages", 0, "content"),),
         )
 
     @observes_provider_transport
@@ -649,31 +657,33 @@ class OpenAICompatibleProvider:
         timeout: float,
         evidence: ChatEvidence,
     ) -> ProviderResponse:
+        builtin_opener = self._opener is urlopen
+        open_response = (
+            self._safe_opener.open if builtin_opener else self._call_custom_opener
+        )
+        outbound = verify_http_outbound(http_request, timeout)
         opened = False
         verified_head = not self._require_completion_metadata
         try:
+            if self._require_completion_metadata and not builtin_opener:
+                raise ProviderError("Hosted Chat requires the built-in HTTPS transport")
+            timeout = authorize_http_send(outbound)
+            if not builtin_opener or self._opener is not urlopen:
+                if privacy_run() is not None:
+                    raise RequestHeld("sanitization_unavailable")
+                if outbound.has_dispatch_fence:
+                    raise RequestHeld("transport_route_denied")
             with response_read_deadline(
-                timeout if self._require_completion_metadata else None
+                timeout if builtin_opener else None, deadline_limit=outbound.deadline
             ):
-                if self._opener is urlopen:
-                    try:
-                        mark_provider_sent()
-                        response_ctx = self._safe_opener.open(
-                            http_request, timeout=timeout
-                        )
-                    except HTTPError as error:
+                mark_provider_sent(preauthorized=True)
+                try:
+                    response_ctx = open_response(http_request, timeout=timeout)
+                except HTTPError as error:
+                    if builtin_opener:
                         # Check the reader while the request deadline is live.
                         verified_head = verified_head or _verified_error_head(error)
-                        raise
-                elif self._require_completion_metadata:
-                    raise ProviderError(
-                        "Hosted Chat requires the built-in HTTPS transport"
-                    )
-                else:
-                    mark_provider_sent()
-                    response_ctx = self._call_custom_opener(
-                        http_request, timeout=timeout
-                    )
+                    raise
                 opened = True
                 evidence.category = "response_read"
                 with response_ctx as response:
@@ -781,6 +791,7 @@ class OpenAICompatibleProvider:
                     "OpenAI-compatible request failed", transient=True
                 ) from None
             raise ProviderError("OpenAI-compatible request failed") from None
+        require_model_response_clean(body, surface="model_response")
         data, text = evidence.decode(body)
         try:
             validate_bounded_text(

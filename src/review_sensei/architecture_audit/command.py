@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from ..configuration import ProviderEnvironment, load_configuration, resolve_inference
+from ..core_snapshot import read_snapshot_file, read_snapshot_grant
 from ..errors import ReviewSenseiError
 from ..llm_routing import review_route_environment_names
 from ..presentation import escape_markdown_label
@@ -20,9 +21,10 @@ from ..providers.registry import (
 from ..validation import read_bounded_utf8
 from .checks import Route, replay, validate_execution
 from .contract import Record, digest, read, require, validate_request
+from .impact import audit_impact, audit_summary, native_impact
 from .incremental import CACHE_REVISION, run, save
 from .inventory import inventory
-from .planner import plan
+from .planner import impact_plan_summary, plan
 
 
 def configure(args: argparse.Namespace, q: Record) -> Route:
@@ -210,6 +212,14 @@ def main(argv: list[str]) -> int:
     modes.add_argument("--verify", type=Path)
     p.add_argument("--report-digest")
     p.add_argument(
+        "--knowledge-snapshot", type=Path, help="Require this offline snapshot"
+    )
+    p.add_argument(
+        "--knowledge-grant", type=Path, help="Independent local snapshot grant"
+    )
+    p.add_argument("--impact-base", metavar="COMMIT")
+    p.add_argument("--impact-base-tree", metavar="TREE")
+    p.add_argument(
         "--cache",
         type=Path,
         help="Private reusable complete evidence outside subject trees",
@@ -311,11 +321,35 @@ def main(argv: list[str]) -> int:
             key, _, value = binding.partition("=")
             require(key and value and key not in roots, "invalid binding")
             roots[key] = Path(value)
+        knowledge_inputs = (
+            args.knowledge_snapshot,
+            args.knowledge_grant,
+            args.impact_base,
+            args.impact_base_tree,
+        )
+        with_impact = any(value is not None for value in knowledge_inputs)
+        require(
+            not with_impact
+            or (
+                all(value is not None for value in knowledge_inputs)
+                and args.format == "json"
+                and q["profile"] == "static-v1"
+                and not args.verify
+                and not args.compare
+            ),
+            "impact requires a snapshot, grant, base pins and static JSON output",
+        )
+        knowledge_files = [
+            path.resolve()
+            for path in (args.knowledge_snapshot, args.knowledge_grant)
+            if path
+        ]
         outputs = [path.resolve() for path in [args.cache, args.receipt] if path]
         require(
             len(set(outputs)) == len(outputs)
             and all(
-                path != args.request.resolve()
+                path not in knowledge_files
+                and path != args.request.resolve()
                 and (not args.compare or path != args.compare.resolve())
                 and (
                     not args.previous_request or path != args.previous_request.resolve()
@@ -335,6 +369,21 @@ def main(argv: list[str]) -> int:
         )
         require(not (args.verify and outputs), "replay is read-only")
         inv = inventory(q, roots)
+        impact = None
+        if with_impact:
+            native = native_impact(
+                q, roots, inv, args.impact_base, args.impact_base_tree
+            )
+            impact = audit_impact(
+                q,
+                native,
+                read_snapshot_file(args.knowledge_snapshot),
+                read_snapshot_grant(args.knowledge_grant),
+                roots,
+            )
+            if impact["status"] != "verified":
+                print(json.dumps(impact, sort_keys=True))
+                return 2
         if args.plan:
             require(args.format == "json", "plan requires JSON")
             result = plan(q, inv, args.max_bytes)
@@ -454,7 +503,7 @@ def main(argv: list[str]) -> int:
                     inv,
                     route,
                     args.cache,
-                    args.full,
+                    args.full or (impact is not None and bool(impact["gaps"])),
                     previous_retry_assessments=prev_retry_by_rule,
                 )
                 if previous is not None:
@@ -498,6 +547,16 @@ def main(argv: list[str]) -> int:
                 if previous is None:
                     raise ValueError("missing report")
                 result = previous
+        if impact is not None:
+            result = dict(
+                schema="architecture-impact/v1",
+                impact=impact,
+                **(
+                    {"plan": impact_plan_summary(result)}
+                    if args.plan
+                    else {"audit": audit_summary(result), "native_run": receipt["run"]}
+                ),
+            )
         print(
             markdown(result, q)
             if args.format == "markdown"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import ssl
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPException
 from typing import Any, TypeGuard
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -14,6 +14,7 @@ import certifi
 from ..decision_provider import canonical
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
+from ..outbound_privacy import require_model_response_clean
 from ..provider_usage import (
     mark_provider_response_received,
     mark_provider_sent,
@@ -23,9 +24,11 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    authorize_http_send,
     consume_transport,
     observes_provider_transport,
     primary_adapter,
+    verify_http_outbound,
 )
 from ..review_decision_contract import strict_json
 from ..stage_limits import (
@@ -38,7 +41,8 @@ from .transport import (
     DestinationBoundHTTPSHandler,
     bounded_transport_timeout,
     parse_retry_after_seconds,
-    read_bounded_body,
+    read_bounded_http_body,
+    response_read_deadline,
     urllib_error_is_transient,
 )
 
@@ -94,26 +98,29 @@ class GeminiAPI:
             headers={"Content-Type": "application/json", "x-goog-api-key": self._key},
             method="POST",
         )
+        open_response = self._opener.open
+        outbound = verify_http_outbound(request, timeout)
         opened = False
         try:
-            mark_provider_sent()
-            response_ctx = self._opener.open(request, timeout=timeout)
-            opened = True
-            with response_ctx as response:
-                mark_provider_response_received()
-                if response.status != 200:
-                    raise ProviderError("Gemini HTTP response was unsuccessful")
-                raw = read_bounded_body(response, maximum, label="Gemini response")
-                if isinstance(response, HTTPResponse) and response.length:
-                    raise ProviderError("Gemini HTTP response was truncated")
-                return raw.decode("utf-8", errors="strict")
+            timeout = authorize_http_send(outbound)
+            with response_read_deadline(timeout, deadline_limit=outbound.deadline):
+                mark_provider_sent(preauthorized=True)
+                response_ctx = open_response(request, timeout=timeout)
+                opened = True
+                with response_ctx as response:
+                    mark_provider_response_received()
+                    if response.status != 200:
+                        raise ProviderError("Gemini HTTP response was unsuccessful")
+                    raw = read_bounded_http_body(response, maximum, label="Gemini")
+                    return raw.decode("utf-8", errors="strict")
         except HTTPError as exc:
             mark_provider_response_received()
             exc.close()
-            failure = ProviderError if opened else ProviderHTTPRejected
+            rejected = outbound.direct_rejection(exc.code, opened=opened)
+            failure = ProviderHTTPRejected if rejected else ProviderError
             raise failure(
                 f"Gemini request failed with HTTP {exc.code}",
-                transient=exc.code == 429 or 500 <= exc.code < 600,
+                transient=rejected and exc.code in {429, 503},
                 retry_after_seconds=parse_retry_after_seconds(exc),
             ) from None
         except URLError as exc:
@@ -229,6 +236,7 @@ class GeminiProvider:
             f"{GEMINI_BASE_URL}/models/{model}:generateContent",
             canonical(payload).encode("utf-8"),
             allowance,
+            privacy_paths=(("contents", 0, "parts", 0, "text"),),
         )
 
     @observes_provider_transport
@@ -247,6 +255,7 @@ class GeminiProvider:
             timeout,
             request.max_response_bytes,
         )
+        require_model_response_clean(raw, surface="model_response")
         try:
             value = strict_json(raw)
             if not isinstance(value, dict):

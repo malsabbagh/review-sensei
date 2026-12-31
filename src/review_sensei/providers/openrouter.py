@@ -17,8 +17,10 @@ import ssl
 import stat
 import unicodedata
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -36,6 +38,7 @@ from ..models import (
     ProviderRequest,
     ProviderResponse,
 )
+from ..outbound_privacy import privacy_run, require_model_response_clean
 from ..provider_usage import (
     ProviderCharge,
     chat_token_usage,
@@ -46,9 +49,12 @@ from ..provider_usage import (
 )
 from ..request_packing import (
     EncodedRequest,
+    RequestHeld,
+    authorize_http_send,
     consume_transport,
     observes_provider_transport,
     primary_adapter,
+    verify_http_outbound,
 )
 from ..stage_limits import (
     GENERATION_POLICY,
@@ -62,7 +68,8 @@ from .transport import (
     DestinationBoundHTTPSHandler,
     bounded_transport_timeout,
     parse_retry_after_seconds,
-    read_bounded_body,
+    read_bounded_http_body,
+    response_read_deadline,
     urllib_error_is_transient,
 )
 
@@ -177,11 +184,10 @@ class OpenRouterRoutingPolicy:
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, new):
+        if fp is not None:
+            with suppress(OSError):
+                fp.close()
         raise ProviderError("OpenRouter endpoint redirected")
-
-
-def _http_failure_is_transient(code: int) -> bool:
-    return code in {408, 425, 429} or 500 <= code < 600
 
 
 def _validate_openrouter_header_value(value: str, *, label: str) -> None:
@@ -453,6 +459,7 @@ class OpenRouterProvider:
             self.endpoint,
             json.dumps(payload).encode("utf-8"),
             output_tokens,
+            privacy_paths=(("messages", 0, "content"),),
         )
 
     @observes_provider_transport
@@ -477,33 +484,48 @@ class OpenRouterProvider:
             method="POST",
         )
 
+        builtin_opener = self._test_opener is None
+        open_response = (
+            self._safe_opener.open if builtin_opener else self._call_test_opener
+        )
+        outbound = verify_http_outbound(http_request, timeout)
         opened = False
         try:
-            mark_provider_sent()
-            if self._test_opener is None:
-                response_ctx = self._safe_opener.open(http_request, timeout=timeout)
-            else:
-                response_ctx = self._call_test_opener(http_request, timeout=timeout)
-            opened = True
-            with response_ctx as response:
-                mark_provider_response_received()
-                body = read_bounded_body(
-                    response,
-                    request.max_response_bytes,
-                    label="OpenRouter response",
-                )
+            timeout = authorize_http_send(outbound)
+            if not builtin_opener or self._test_opener is not None:
+                if privacy_run() is not None:
+                    raise RequestHeld("sanitization_unavailable")
+                if outbound.has_dispatch_fence:
+                    raise RequestHeld("transport_route_denied")
+            with response_read_deadline(
+                timeout if builtin_opener else None, deadline_limit=outbound.deadline
+            ):
+                mark_provider_sent(preauthorized=True)
+                response_ctx = open_response(http_request, timeout=timeout)
+                opened = True
+                with response_ctx as response:
+                    mark_provider_response_received()
+                    body = read_bounded_http_body(
+                        response,
+                        request.max_response_bytes,
+                        label="OpenRouter",
+                    )
         except ProviderError:
             raise
         except HTTPError as exc:
             mark_provider_response_received()
-            failure = ProviderError if opened else ProviderHTTPRejected
+            rejected = outbound.direct_rejection(exc.code, opened=opened)
+            failure = ProviderHTTPRejected if rejected else ProviderError
+            with suppress(OSError):
+                exc.close()
             raise failure(
                 f"OpenRouter request failed with HTTP {exc.code}",
-                transient=_http_failure_is_transient(exc.code),
+                transient=rejected and exc.code in {408, 425, 429, 503},
                 retry_after_seconds=parse_retry_after_seconds(exc),
             ) from exc
         except (TimeoutError, URLError) as exc:
-            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+            cause = exc.reason if isinstance(exc, URLError) else exc
+            if isinstance(cause, TimeoutError) or "timed out" in str(exc).lower():
                 raise ProviderError(
                     "OpenRouter request timed out", transient=True
                 ) from exc
@@ -513,7 +535,7 @@ class OpenRouterProvider:
             ) from exc
         except TypeError as exc:
             raise ProviderError("OpenRouter response could not be opened") from exc
-        except OSError as exc:
+        except (HTTPException, OSError) as exc:
             if "timed out" in str(exc).lower():
                 raise ProviderError(
                     "OpenRouter request timed out", transient=True
@@ -524,6 +546,7 @@ class OpenRouterProvider:
                 ) from exc
             raise ProviderError("OpenRouter request failed") from exc
 
+        require_model_response_clean(body, surface="model_response")
         try:
             body_text = body.decode("utf-8", errors="strict")
             with localcontext() as context:

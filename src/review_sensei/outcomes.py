@@ -25,6 +25,7 @@ from typing import Mapping
 
 from .broker_diagnostics import outcome_broker_diagnostic
 from .errors import ReviewInputError
+from .outbound_privacy import privacy_run, require_outbound_clean
 from .schemas import validate_public_document
 from .stage_limits import MAX_STAGE_RETRIES, StageLimits
 from .validation import (
@@ -761,6 +762,12 @@ def emit_host_outcome(outcome: RunOutcome, *, output_path: Path | None = None) -
         diagnostic=sanitize_diagnostic(outcome.diagnostic),
         stage_summary=stages,
     )
+    if privacy_run() is not None:
+        require_outbound_clean(outcome.to_dict(), surface="review_outcome")
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            require_outbound_clean(
+                render_actions_summary(outcome), surface="actions_summary"
+            )
     if outcome.diagnostic is not None:
         reason = stages.get("baseline_recovery")
         print(

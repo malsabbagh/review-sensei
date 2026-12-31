@@ -518,7 +518,8 @@ class ProviderDeadlineContractTests(unittest.TestCase):
                         model="qwen3.5:4b", timeout_seconds=10, opener=opener
                     )
                 )
-                run = service.run(ReviewRequest(diff=DIFF), tracker=tracker)
+                with patch("review_sensei.request_packing.monotonic", clock):
+                    run = service.run(ReviewRequest(diff=DIFF), tracker=tracker)
                 self.assert_pending(run, "legacy", diagnostic)
                 self.assertEqual(calls, [1.0])
                 self.assertEqual(run.outcome.provider_calls, 1)
@@ -550,6 +551,7 @@ class ProviderDeadlineContractTests(unittest.TestCase):
             [
                 sys.executable,
                 "-I",
+                "-B",
                 "-c",
                 bootstrap,
                 str(Path(review_sensei.__file__).resolve().parent.parent),

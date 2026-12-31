@@ -362,6 +362,8 @@ def test_cli_stage_budget_only_override_freezes_exact_wire_and_effective_preview
         "review_sensei.providers.registry.OpenAICompatibleProvider",
         partial(OpenAICompatibleProvider, opener=offline),
     )
+    # The offline exchange consumes no time from the configured stage timeout.
+    monkeypatch.setattr("review_sensei.request_packing.monotonic", lambda: 0.0)
     assert cli.main(["--diff", str(diff), "--no-learning-proposals", *argv]) == 0, (
         capsys.readouterr().err
     )

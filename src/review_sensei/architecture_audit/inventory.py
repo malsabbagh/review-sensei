@@ -7,6 +7,7 @@ import re
 import tomllib
 import warnings
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -20,6 +21,14 @@ EXCLUDED = {"vendor", "node_modules", "generated", ".venv", "dist", "__pycache__
 
 
 Key = tuple[str, str]
+
+
+def source_exclusion(path: str) -> str:
+    if EXCLUDED.intersection(PurePosixPath(path).parts) or ".generated." in path:
+        return "vendor_or_generated"
+    if _is_secret_like(Path(path)):
+        return "sensitive_path"
+    return ""
 
 
 def module_name(path: str) -> str | None:
@@ -245,6 +254,24 @@ def resolve(files: dict[str, Source]) -> None:
                 s.reason = s.reason or "unresolved_relative_import"
 
 
+def transitive_callers(
+    seeds: Iterable[str], *graphs: Mapping[str, Iterable[str]]
+) -> set[str]:
+    """Walk native reverse edges in the old and new graph."""
+    reached = set(seeds)
+    callers = defaultdict(set)
+    for graph in graphs:
+        for source, edges in graph.items():
+            for target in edges:
+                callers[target].add(source)
+    pending = list(reached)
+    while pending:
+        for caller in callers[pending.pop()] - reached:
+            reached.add(caller)
+            pending.append(caller)
+    return reached
+
+
 @dataclass
 class Inventory:
     files: dict[str, Source]
@@ -296,10 +323,8 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
         s = files[path] = Source(path, mode, oid)
         if mode not in {"100644", "100755"}:
             s.reason = "symlink_or_submodule"
-        elif EXCLUDED.intersection(PurePosixPath(path).parts) or ".generated." in path:
-            s.reason = "vendor_or_generated"
-        elif _is_secret_like(Path(path)):
-            s.reason = "sensitive_path"
+        else:
+            s.reason = source_exclusion(path)
     ids = sorted({s.oid for s in files.values() if not s.reason})
     try:
         blobs = read_blobs(roots[repo], ids) if ids else {}

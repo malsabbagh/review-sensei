@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import os
+import selectors
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
+from collections.abc import Callable
+from contextlib import ExitStack
 from functools import cache
 from pathlib import Path
+from typing import IO
 
 from ..context import MAX_CONTEXT_FILE_BYTES, RepositoryContextStore
 from ..stages import ContextDocumentSource
@@ -16,6 +23,12 @@ from .contract import Record, require
 
 MAX_BLOB = 4 * 1024 * 1024
 MAX_TOTAL = 128 * 1024 * 1024
+_GIT_TIMEOUT = 60
+_READ_CHUNK = 65536
+
+
+class GitOutputLimit(ValueError):
+    """A local Git inventory exceeded its byte ceiling."""
 
 
 @cache
@@ -24,6 +37,79 @@ def git_executable() -> str:
     if not executable:
         raise ValueError("Git unavailable")
     return str(Path(executable).absolute())
+
+
+def _windows_pipe_reader(fd: int) -> Callable[[int, float], bytes]:
+    # Windows selectors cannot wait on pipes. Read only bytes known to be
+    # available so an inherited writer can never strand a blocked reader.
+    if sys.platform != "win32":
+        raise OSError("Windows pipe reader unavailable")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    peek = ctypes.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    peek.argtypes = (
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+        wintypes.LPDWORD,
+    )
+    peek.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(fd)
+
+    def read(size: int, deadline: float) -> bytes:
+        available = wintypes.DWORD()
+        while time.monotonic() < deadline:
+            if not peek(handle, None, 0, None, ctypes.byref(available), None):
+                error = ctypes.get_last_error()
+                if error in (109, 233):  # ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED
+                    return b""
+                raise ctypes.WinError(error)
+            if available.value:
+                return os.read(fd, min(size, available.value))
+            time.sleep(max(0.0, min(0.001, deadline - time.monotonic())))
+        raise TimeoutError
+
+    return read
+
+
+def _read_bounded(
+    read: Callable[[int, float], bytes], limit: int, deadline: float
+) -> bytes:
+    raw = bytearray()
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        remaining = limit - len(raw)
+        chunk = read(min(_READ_CHUNK, remaining + 1), deadline)
+        if not chunk:
+            return bytes(raw)
+        if len(chunk) > remaining:
+            raise GitOutputLimit("Git inventory over limit")
+        raw.extend(chunk)
+
+
+def _read_stdout(stdout: IO[bytes], limit: int, deadline: float) -> bytes:
+    fd = stdout.fileno()
+    if sys.platform == "win32":
+        return _read_bounded(_windows_pipe_reader(fd), limit, deadline)
+    os.set_blocking(fd, False)
+    with selectors.DefaultSelector() as ready:
+        ready.register(fd, selectors.EVENT_READ)
+
+        def read(size: int, deadline: float) -> bytes:
+            while time.monotonic() < deadline:
+                if ready.select(max(0.0, deadline - time.monotonic())):
+                    try:
+                        return os.read(fd, size)
+                    except BlockingIOError:
+                        continue
+            raise TimeoutError
+
+        return _read_bounded(read, limit, deadline)
 
 
 def git(
@@ -38,24 +124,54 @@ def git(
         GIT_OPTIONAL_LOCKS="0",
         GIT_ALLOW_PROTOCOL="",
     )
-    with tempfile.TemporaryFile() as output:
-        try:
-            subprocess.run(
-                [git_executable(), *args],
-                cwd=root,
-                input=data,
-                stdout=output,
-                stderr=subprocess.DEVNULL,
-                check=True,
-                env=env,
-                timeout=60,
+    if limit < 0:
+        raise ValueError("invalid Git output limit")
+    deadline = time.monotonic() + _GIT_TIMEOUT
+    try:
+        with ExitStack() as stack:
+            stdin: int | IO[bytes] = subprocess.DEVNULL
+            if data:
+                # Git can emit a batch reply before reading the remaining input.
+                batch = stack.enter_context(tempfile.TemporaryFile())
+                batch.write(data)
+                batch.seek(0)
+                stdin = batch
+            child = stack.enter_context(
+                subprocess.Popen(
+                    [git_executable(), *args],
+                    cwd=root,
+                    stdin=stdin,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                    env=env,
+                    start_new_session=sys.platform != "win32",
+                )
             )
-        except (OSError, subprocess.SubprocessError):
-            raise ValueError("Git object unavailable") from None
-        output.seek(0)
-        raw = output.read(limit + 1)
-    require(len(raw) <= limit, "Git inventory over limit")
-    return raw
+            try:
+                assert child.stdout is not None
+                raw = _read_stdout(child.stdout, limit, deadline)
+                if child.wait(timeout=max(0.0, deadline - time.monotonic())) != 0:
+                    raise ValueError("Git object unavailable")
+                return raw
+            finally:
+                if child.returncode is None:
+                    try:
+                        if sys.platform != "win32":
+                            # Signal the isolated group before reaping its leader.
+                            # A descendant may still hold the pipe after it exits.
+                            try:
+                                os.killpg(child.pid, signal.SIGKILL)
+                            except (ProcessLookupError, PermissionError):
+                                # Some sandboxes deny group signals. Reap the direct
+                                # child without replacing the original read failure.
+                                pass
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                        child.wait()
+    except (OSError, TimeoutError, subprocess.SubprocessError):
+        raise ValueError("Git object unavailable") from None
 
 
 def validate_roots(roots: dict[str, Path]) -> None:
@@ -93,7 +209,15 @@ def entries(
             git(root, "rev-parse", commit + "^{tree}").strip() == tree.encode(),
             "wrong tree",
         )
-    args = ["--", ":(literal)" + path] if path else []
+    return literal_entries(root, commit, [path] if path else None)
+
+
+def literal_entries(
+    root: Path, commit: str, paths: list[str] | None
+) -> dict[str, tuple[str, str]]:
+    if paths == []:
+        return {}
+    args = ["--", *(":(literal)" + path for path in paths)] if paths else []
     result = {}
     for item in git(root, "ls-tree", "-rz", commit, *args).split(b"\0"):
         if not item:
@@ -107,7 +231,9 @@ def entries(
     return dict(sorted(result.items()))
 
 
-def read_blobs(root: Path, ids: list[str]) -> dict[str, bytes]:
+def read_blobs(
+    root: Path, ids: list[str], *, total_limit: int = MAX_TOTAL
+) -> dict[str, bytes]:
     """Check sizes first and batch object reads without per-file processes."""
     if not ids:
         return {}
@@ -123,7 +249,7 @@ def read_blobs(root: Path, ids: list[str]) -> dict[str, bytes]:
         if len(fields) != 3 or fields[:2] != [oid, "blob"]:
             continue
         size = int(fields[2])
-        if size <= MAX_BLOB and total + size <= MAX_TOTAL:
+        if size <= MAX_BLOB and total + size <= total_limit:
             wanted.append(oid)
             total += size
     blobs = {}
