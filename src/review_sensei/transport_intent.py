@@ -281,6 +281,40 @@ class DispatchJournal:
         self.path = path.absolute()
         self._continuity_path = self.path.with_name(self.path.name + ".continuity")
 
+    @contextmanager
+    def _dispatch_guard(self) -> Iterator[None]:
+        """Exclude recovery while a native dispatch owns the original journal."""
+        fd = None
+        try:
+            try:
+                _private(self.path.parent, directory=True, code=_CONTINUITY_INVALID)
+                _private(
+                    self._continuity_path, directory=False, code=_CONTINUITY_INVALID
+                )
+                import fcntl
+
+                # Use the existing witness inode, outside SQLite's locking protocol.
+                fd = os.open(
+                    self._continuity_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                )
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                witness = _private(
+                    self._continuity_path, directory=False, code=_CONTINUITY_INVALID
+                )
+                _require(os.path.samestat(os.fstat(fd), witness), _CONTINUITY_INVALID)
+            except BlockingIOError:
+                raise ReviewInputError(
+                    "transport_sender_active", diagnostic="transport_sender_active"
+                ) from None
+            except OSError:
+                raise ReviewInputError(
+                    _CONTINUITY_INVALID, diagnostic=_CONTINUITY_INVALID
+                ) from None
+            yield
+        finally:
+            if fd is not None:
+                os.close(fd)
+
     @classmethod
     def create(
         cls,
@@ -730,7 +764,7 @@ class DispatchJournal:
             ),
             "transport_receipt_invalid",
         )
-        serialized = replace(receipt, grant_binding=binding).to_json()
+        serialized = receipt.to_json()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             journal, task, _, _, _, inventory = self._settings(db)
@@ -756,7 +790,7 @@ class DispatchJournal:
                 else 0
             )
             if debit.state != "pending":
-                # Earlier settlements remain immutable and can still be replayed.
+                # The exact recorded receipt can replay, including a legacy receipt.
                 _require(
                     (debit.state, debit.output_bytes) == (receipt.state, spent)
                     and (
@@ -767,6 +801,7 @@ class DispatchJournal:
                     "transport_receipt_conflict",
                 )
                 return
+            _require(receipt.grant_binding == binding, "transport_receipt_invalid")
             settled = _Debit(
                 grant.request,
                 grant.attempt,
@@ -809,12 +844,14 @@ class DispatchJournal:
             [DispatchGrant, DispatchUsage, int | None], bool
         ],
     ) -> None:
-        """Only a trusted native receipt can release an unsettled reservation."""
-        _require(
-            verify_native_receipt(grant, receipt, output_bytes) is True,
-            "transport_receipt_unverified",
-        )
-        self._settle(grant, receipt, output_bytes=output_bytes)
+        """Settle the exact native receipt after the original sender has stopped."""
+        # Keep the sender excluded from evidence sampling through the durable write.
+        with self._dispatch_guard():
+            _require(
+                verify_native_receipt(grant, receipt, output_bytes) is True,
+                "transport_receipt_unverified",
+            )
+            self._settle(grant, receipt, output_bytes=output_bytes)
 
 
 def _wire_options(
@@ -946,7 +983,7 @@ def _wire_options(
 class AdaptedDispatch:
     """Explicit single-attempt context for a trusted embedding host.
 
-    `grant_is_current` runs synchronously outside native locks. The host must
+    `grant_is_current` runs outside tracker locks and SQLite transactions. The host must
     revoke the local fence synchronously when it withdraws the grant.
     """
 

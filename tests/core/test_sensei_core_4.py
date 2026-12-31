@@ -3,7 +3,9 @@
 import io
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 from urllib.error import URLError
 
@@ -526,6 +528,62 @@ def test_revoked_http_grant_settles_without_sending(tmp_path, monkeypatch, revok
 
 
 @requires_posix_journal
+def test_recovery_cannot_settle_while_sender_waits_for_host_authorization(
+    tmp_path, monkeypatch
+):
+    journal = _native_journal(tmp_path)
+    provider = _native_ollama(monkeypatch, API())
+    entered, release = Event(), Event()
+
+    def current(grant):
+        assert DispatchJournal(journal.path).observe(grant) == ("pending", None)
+        entered.set()
+        assert release.wait(5)
+        return True
+
+    _, _, adapted = _prepare(provider, journal, current=current)
+    grant = adapted.grant
+    recovery = DispatchJournal(journal.path)
+    receipt = DispatchUsage(
+        grant.task,
+        grant.stage,
+        grant.request,
+        grant.attempt,
+        "ollama",
+        "not_sent",
+        grant_binding=grant.binding,
+    )
+    verified = []
+
+    def verify(*args):
+        verified.append(args)
+        return True
+
+    def await_authorization():
+        with journal._dispatch_guard():
+            journal.claim(grant, input_bytes=16)
+            adapted.require_current(lambda: 1.0)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        sender = executor.submit(await_authorization)
+        try:
+            assert entered.wait(5)
+            with pytest.raises(ReviewInputError, match="^transport_sender_active$"):
+                recovery.reconcile(
+                    grant, receipt, output_bytes=0, verify_native_receipt=verify
+                )
+            assert verified == []
+            assert recovery.observe(grant) == ("pending", None)
+        finally:
+            release.set()
+        sender.result(timeout=5)
+
+    recovery.reconcile(grant, receipt, output_bytes=0, verify_native_receipt=verify)
+    assert verified == [(grant, receipt, 0)]
+    assert recovery.observe(grant) == ("not_sent", receipt.to_json())
+
+
+@requires_posix_journal
 @pytest.mark.parametrize("legacy_settlement", [False, True])
 def test_lost_response_holds_until_verified_native_receipt(
     tmp_path, monkeypatch, legacy_settlement
@@ -572,7 +630,16 @@ def test_lost_response_holds_until_verified_native_receipt(
     assert journal.observe(next_attempt.grant) == ("unclaimed", None)
     assert len(api.requests) == 1
 
-    expected_receipt = replace(receipt, grant_binding=adapted.grant.binding)
+    with pytest.raises(ReviewInputError, match="^transport_receipt_invalid$"):
+        journal.reconcile(
+            adapted.grant,
+            receipt,
+            output_bytes=51,
+            verify_native_receipt=lambda *_: True,
+        )
+    assert journal.observe(adapted.grant) == ("pending", None)
+    bound_receipt = replace(receipt, grant_binding=adapted.grant.binding)
+    expected_receipt = bound_receipt
     if legacy_settlement:
         # Write a settled v1 receipt as the previous implementation did.
         encode = DispatchUsage.to_json
@@ -584,7 +651,7 @@ def test_lost_response_holds_until_verified_native_receipt(
             )
             journal.reconcile(
                 adapted.grant,
-                receipt,
+                bound_receipt,
                 output_bytes=51,
                 verify_native_receipt=lambda *_: True,
             )
@@ -593,10 +660,18 @@ def test_lost_response_holds_until_verified_native_receipt(
     for _ in range(2):
         journal.reconcile(
             adapted.grant,
-            receipt,
+            expected_receipt,
             output_bytes=51,
             verify_native_receipt=lambda *args: True,
         )
+    if not legacy_settlement:
+        with pytest.raises(ReviewInputError, match="^transport_receipt_conflict$"):
+            journal.reconcile(
+                adapted.grant,
+                receipt,
+                output_bytes=51,
+                verify_native_receipt=lambda *_: True,
+            )
     assert journal.observe(adapted.grant) == (
         "response_received",
         expected_receipt.to_json(),
