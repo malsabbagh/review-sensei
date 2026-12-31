@@ -275,8 +275,9 @@ def test_lost_ack_and_damaged_binding_cannot_dispatch_again(
     assert main(args) == 2
     assert json.loads(capsys.readouterr().out)["state"] == "pending"
     assert adapted.journal.path.read_bytes() == original
+    retry_plan = pack_primary(provider, request, require_wire=True)
     with pytest.raises(ReviewInputError, match="consumed"):
-        _send(provider, request, plan, adapted)
+        _send(provider, request, retry_plan, adapted)
     assert len(api.requests) == 1
 
     # Lose the attempt row deliberately while retaining the checkpoint marker.
@@ -285,7 +286,7 @@ def test_lost_ack_and_damaged_binding_cannot_dispatch_again(
     assert main(args) == 2
     assert json.loads(capsys.readouterr().out)["state"] == "unverified"
     with pytest.raises(ReviewInputError, match="consumed"):
-        _send(provider, request, plan, adapted)
+        _send(provider, request, retry_plan, adapted)
     assert len(api.requests) == 1
 
 
@@ -536,11 +537,12 @@ def test_missing_uncheckpointed_claim_never_reopens_dispatch_budget(
     adapted = replace(adapted, journal=reopened)
     new_grant = replace(grant, request="d" * 64)
     new_claim = replace(adapted, grant=new_grant, fence=DispatchGrantFence(new_grant))
+    retry_plan = pack_primary(provider, request, require_wire=True)
     for context in (adapted, new_claim):
         with pytest.raises(ReviewInputError, match="transport_accounting_invalid"):
             reopened.observe(context.grant)
         with pytest.raises(ReviewInputError, match="transport_accounting_invalid"):
-            _send(provider, request, plan, context)
+            _send(provider, request, retry_plan, context)
     receipt = DispatchUsage(
         grant.task, grant.stage, grant.request, grant.attempt, "ollama", "not_sent"
     )
