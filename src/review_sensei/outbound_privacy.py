@@ -7,7 +7,7 @@ from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlsplit
 
 from .errors import ReviewInputError
@@ -18,6 +18,9 @@ from .sanitization import (
     current_sanitization_surface,
     sanitize_structured_value,
 )
+
+if TYPE_CHECKING:
+    from .transport_intent import DispatchGrant
 
 Path = tuple[str | int, ...]
 
@@ -65,14 +68,24 @@ class _PrivacyRun:
     policy: object = field(repr=False)
     destinations: frozenset[str] = field(repr=False)
     grant_is_current: Callable[[str], bool] = field(repr=False)
+    combined_send_is_current: Callable[[str, DispatchGrant], bool] | None = field(
+        default=None, repr=False
+    )
     active: bool = True
     identity: object = field(default_factory=object, init=False, repr=False)
 
-    def check_destination(self, endpoint: str) -> None:
+    def check_destination(
+        self, endpoint: str, *, dispatch_grant: DispatchGrant | None = None
+    ) -> None:
         try:
             if not self.active or endpoint not in self.destinations:
                 raise _refused()
-            if self.grant_is_current(endpoint) is not True:
+            if dispatch_grant is None:
+                current = self.grant_is_current(endpoint)
+            else:
+                authorize = self.combined_send_is_current
+                current = authorize is not None and authorize(endpoint, dispatch_grant)
+            if current is not True:
                 raise _refused()
         except Exception:
             raise _refused() from None
@@ -126,17 +139,27 @@ def outbound_privacy_scope(
     destinations: Collection[str],
     grant_is_current: Callable[[str], bool],
     policy: object = None,
+    combined_send_is_current: Callable[[str, DispatchGrant], bool] | None = None,
 ) -> Iterator[None]:
     """Bind a fresh local session, immutable host policy and live grant for one job.
 
+    When composed with a native dispatch grant, the combined callback must
+    authorize this scope's destination and that grant as one decision.
     The session context must release its mappings on exit. An enclosing job
     cannot replace its selected adapter or destinations in a nested call.
     """
-    if _CURRENT.get() is not None:
+    if _CURRENT.get() is not None or (
+        combined_send_is_current is not None and not callable(combined_send_is_current)
+    ):
         raise _refused()
     with session as selected:
         run = _PrivacyRun(
-            selected, require_clean, policy, frozenset(destinations), grant_is_current
+            selected,
+            require_clean,
+            policy,
+            frozenset(destinations),
+            grant_is_current,
+            combined_send_is_current=combined_send_is_current,
         )
         token = _CURRENT.set(run)
         try:

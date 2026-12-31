@@ -7,7 +7,6 @@ import pytest
 
 from review_sensei.decision_diagnostics import DecisionUnavailable
 from review_sensei.decision_execution import DecisionExecution
-from review_sensei.errors import ReviewInputError
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
@@ -41,7 +40,7 @@ from tests.core.test_sensei_core_4 import (
 
 
 @requires_posix_journal
-def test_privacy_send_callback_can_revoke_the_one_use_dispatch_grant(
+def test_combined_send_authority_can_revoke_the_one_use_dispatch_grant(
     tmp_path, monkeypatch
 ):
     http = HTTP({"response": TEXT})
@@ -59,23 +58,25 @@ def test_privacy_send_callback_can_revoke_the_one_use_dispatch_grant(
         in_send = True
         return authorize(outbound)
 
-    def privacy_grant(_endpoint):
+    def combined_send(endpoint, grant):
         nonlocal grant_live
-        if in_send:
-            grant_live = False
-        return True
+        assert in_send and endpoint == provider.endpoint
+        grant_live = False
+        send_checks.append((grant, grant_live))
+        return grant_live
 
-    def current(grant):
-        if in_send:
-            send_checks.append((grant, grant_live))
+    def current(_grant):
+        assert not in_send
         return grant_live
 
     monkeypatch.setattr(ollama, "authorize_http_send", final_send)
-    with PrivacyDouble().scope(provider.endpoint, grant=privacy_grant):
+    with PrivacyDouble().scope(
+        provider.endpoint, combined_send_is_current=combined_send
+    ):
         request, plan, adapted = _prepare(provider, journal, current=current)
         with (
             capture_provider_usage() as usage,
-            pytest.raises(ReviewInputError, match="^transport_grant_changed$"),
+            pytest.raises(RequestHeld, match="sanitization_unavailable"),
         ):
             dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
 

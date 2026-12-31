@@ -27,6 +27,13 @@ explicit grant at primary dispatch. Supported transports use instrumented
 native HTTP and CLI adapters. Hosted workflow, approval, retry and usage
 publication contracts keep their existing entry points.
 
+When an adapted HTTP dispatch runs inside an outbound privacy scope, the host
+must supply that scope's `combined_send_is_current(endpoint, dispatch_grant)`
+authority. It checks the current privacy and dispatch grants in one decision
+for the exact destination and grant. QA holds before claiming an intent when
+the authority is missing, and checks scope, request integrity and the deadline
+again after an approved final decision.
+
 ## Consequences
 
 An uncertain attempt holds the original reservation. Later observations need

@@ -53,7 +53,7 @@ if TYPE_CHECKING:
         ReviewDecisionRequest,
         ReviewDecisionResponse,
     )
-    from .transport_intent import AdaptedDispatch
+    from .transport_intent import AdaptedDispatch, DispatchGrant
 
 from .request_gateway import (
     DEFAULT_REQUEST_GATEWAY,
@@ -393,6 +393,7 @@ def pack_primary(
 class _Attempt:
     plan: PlannedRequest
     remaining_seconds: Callable[[], float]
+    dispatch_grant: DispatchGrant | None = None
     consumed: bool = False
     http_verified: bool = False
     lock: LockType = field(default_factory=Lock)
@@ -479,6 +480,8 @@ def verify_http_outbound(request: Request, timeout: float) -> _VerifiedHTTP:
         attempt,
     )
     if run is None:
+        if attempt is not None and attempt.plan._privacy is not None:
+            raise RequestHeld("sanitization_unavailable")
         return outbound
     if attempt is None or not attempt.consumed or attempt.http_verified:
         raise RequestHeld("request_admission_mismatch")
@@ -552,16 +555,16 @@ def authorize_http_send(outbound: _VerifiedHTTP) -> float:
         _require_http_integrity(outbound)
         return bound_send_timeout(outbound.deadline - monotonic())
 
+    if attempt is None:
+        raise RequestHeld("request_admission_mismatch")
     try:
-        run.check_destination(outbound.endpoint)
+        run.check_destination(outbound.endpoint, dispatch_grant=attempt.dispatch_grant)
     except SanitizationUnavailableError:
         raise RequestHeld("sanitization_unavailable") from None
-    # The destination callback can take time or revoke the one-use grant.
-    require_provider_send_authorized()
     if privacy_run() is not run or not run.active:
         raise RequestHeld("sanitization_unavailable")
     _require_http_integrity(outbound)
-    if attempt is None or _attempt.get() is not attempt:
+    if _attempt.get() is not attempt:
         raise RequestHeld("request_admission_mismatch")
     with attempt.lock:
         if attempt.http_verified:
@@ -670,6 +673,7 @@ def dispatch(
     send: Callable[[float], T],
     *,
     adapter: object = None,
+    dispatch_grant: DispatchGrant | None = None,
 ) -> T:
     """Arm one transport admission after the original caller's budget debit."""
     _require_privacy_http_adapter(adapter)
@@ -689,7 +693,7 @@ def dispatch(
         plan._use.claimed = True
     if plan.wire is None:
         return send(remaining)
-    attempt = _Attempt(plan, remaining_seconds)
+    attempt = _Attempt(plan, remaining_seconds, dispatch_grant=dispatch_grant)
     token = _attempt.set(attempt)
     try:
         result = send(remaining)
@@ -705,6 +709,8 @@ def _complete_primary_sanitized(
     request: ProviderRequest,
     plan: PlannedRequest,
     remaining_seconds: Callable[[], float],
+    *,
+    dispatch_grant: DispatchGrant | None = None,
 ) -> ProviderResponse:
     if plan.input_bytes > route_input_ceiling(provider, plan.window):
         raise RequestHeld("prompt_budget")
@@ -725,7 +731,9 @@ def _complete_primary_sanitized(
         report_primary_response(response)
         return response
 
-    return dispatch(plan, remaining_seconds, send, adapter=complete)
+    return dispatch(
+        plan, remaining_seconds, send, adapter=complete, dispatch_grant=dispatch_grant
+    )
 
 
 def complete_primary(
@@ -1026,6 +1034,9 @@ def dispatch_primary(
     """Meter a completed inline response or conservatively retain unknown usage."""
     _require_privacy_http_adapter(provider.complete, owner=provider)
     if adapted is not None:
+        run = privacy_run()
+        if run is not None and run.combined_send_is_current is None:
+            raise RequestHeld("sanitization_unavailable")
         if (
             legacy_callback
             or plan is None
@@ -1153,7 +1164,11 @@ def dispatch_primary(
                 if adapted is not None:
                     adapted.require_current()
                 response = _complete_primary_sanitized(
-                    provider, sanitized, plan, tracker.remaining_seconds
+                    provider,
+                    sanitized,
+                    plan,
+                    tracker.remaining_seconds,
+                    dispatch_grant=adapted.grant if adapted else None,
                 )
         except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
             rejected_http = plan.wire is not None and isinstance(

@@ -170,7 +170,16 @@ def test_same_size_changed_original_body_does_not_consume_grant(
     assert original_wire.digest != stale_wire.digest
     witness = journal.path.with_suffix(".sqlite.continuity")
     before = witness.read_bytes()
-    scope = PrivacyDouble().scope(provider.endpoint) if projected else nullcontext()
+    scope = (
+        PrivacyDouble().scope(
+            provider.endpoint,
+            combined_send_is_current=lambda endpoint, grant: (
+                endpoint == provider.endpoint and grant == adapted.grant
+            ),
+        )
+        if projected
+        else nullcontext()
+    )
     with scope:
         plan = pack_primary(provider, request, require_wire=True)
         wire = plan.wire

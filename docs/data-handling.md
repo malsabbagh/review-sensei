@@ -108,6 +108,14 @@ separate session for each job and clears its pseudonym state on scope exit.
 Disable this integration for new jobs by omitting the scope. Existing jobs
 retain their selected policy until completion or grant revocation.
 
+To use the same job with a one-use native HTTP dispatch grant, supply
+`combined_send_is_current(endpoint, dispatch_grant)` on the privacy scope.
+Bind the callback to that job and return `True` only when one authorization
+decision approves both the job's privacy grant for the exact endpoint and the
+supplied dispatch grant. QA checks the individual grants during admission and
+uses the combined decision at the final send. A missing callback holds before
+claiming the dispatch grant. A refused or unavailable decision holds the send.
+
 | Surface | Verification point |
 | --- | --- |
 | Ollama HTTP, OpenAI-compatible, OpenRouter and Gemini text review | Assembled POST and non-authentication headers before the opener. Includes original review passes, PR metadata, diff hunks, summaries, conversations, follow-ups and corrections using these adapters. |

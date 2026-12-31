@@ -12,7 +12,7 @@ from review_sensei import request_packing
 from review_sensei.models import ProviderRequest
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.provider_usage import capture_provider_usage
-from review_sensei.providers import ollama
+from review_sensei.providers import ollama, transport
 from review_sensei.providers.ollama import OllamaProvider
 from review_sensei.request_packing import RequestHeld, dispatch_primary
 from tests.core.test_sensei_core_3 import PrivacyDouble
@@ -23,6 +23,11 @@ requires_posix = pytest.mark.skipif(
 )
 
 
+def _use_clock(monkeypatch, clock):
+    monkeypatch.setattr(request_packing, "monotonic", clock)
+    monkeypatch.setattr(transport, "monotonic", clock)
+
+
 @pytest.fixture
 def http(monkeypatch):
     provider = OllamaProvider(model="synthetic:1", timeout_seconds=6)
@@ -30,7 +35,7 @@ def http(monkeypatch):
     sent = []
 
     def open_response(request, *, timeout):
-        sent.append((request, timeout))
+        sent.append((request, timeout, transport._RESPONSE_DEADLINE.get()))
         return io.BytesIO(json.dumps({"response": TEXT}).encode())
 
     monkeypatch.setattr(provider._safe_opener, "open", open_response)
@@ -41,13 +46,14 @@ def http(monkeypatch):
 @pytest.mark.parametrize(
     ("change", "diagnostic"),
     [
-        ("privacy_grant", "sanitization_unavailable"),
+        ("privacy_revokes_dispatch", "sanitization_unavailable"),
+        ("dispatch_revokes_privacy", "sanitization_unavailable"),
+        ("authority_unavailable", "sanitization_unavailable"),
         ("privacy_scope", "sanitization_unavailable"),
         ("body", "request_admission_mismatch"),
         ("header", "request_admission_mismatch"),
         ("proxy", "request_admission_mismatch"),
-        ("final_privacy_mutation", "request_admission_mismatch"),
-        ("final_privacy_closure", "sanitization_unavailable"),
+        ("method", "request_admission_mismatch"),
         ("opener", "sanitization_unavailable"),
         ("none", None),
     ],
@@ -57,8 +63,12 @@ def test_final_http_boundary_rechecks_privacy_and_sealed_request(
 ):
     provider, sent = http
     requests = []
-    final_authorizations = []
+    in_final_send = False
+    checked = []
+    exercised = set()
+    live = {"privacy": True, "dispatch": True}
     original_request = ollama.Request
+    authorize = ollama.authorize_http_send
 
     def capture_request(*args, **kwargs):
         request = original_request(*args, **kwargs)
@@ -68,15 +78,36 @@ def test_final_http_boundary_rechecks_privacy_and_sealed_request(
     def unexpected_opener(*args, **kwargs):
         pytest.fail("the send callback replaced the selected HTTP opener")
 
+    def final_send(outbound):
+        nonlocal in_final_send
+        in_final_send = True
+        try:
+            return authorize(outbound)
+        finally:
+            in_final_send = False
+
     monkeypatch.setattr(ollama, "Request", capture_request)
+    monkeypatch.setattr(ollama, "authorize_http_send", final_send)
     with ExitStack() as scope:
 
-        def current(_grant):
-            if not requests:
-                return True
-            final_authorizations.append(True)
+        def individual_grant(name):
+            assert not in_final_send, "composed sends must use the combined authority"
+            return live[name]
+
+        def combined_send(endpoint, grant):
+            assert in_final_send
+            checked.append((endpoint, grant))
+            if change == "none":
+                return all(live.values())
+            exercised.add(change)
             request = requests[-1]
-            if change == "privacy_scope":
+            if change == "privacy_revokes_dispatch":
+                live["dispatch"] = False
+            elif change == "dispatch_revokes_privacy":
+                live["privacy"] = False
+            elif change == "authority_unavailable":
+                raise RuntimeError("synthetic authority unavailable")
+            elif change == "privacy_scope":
                 scope.close()
             elif change == "body":
                 request.data = b'{"prompt":"changed after screening"}'
@@ -84,24 +115,25 @@ def test_final_http_boundary_rechecks_privacy_and_sealed_request(
                 request.add_unredirected_header("X-Synthetic", "changed")
             elif change == "proxy":
                 request._tunnel_host = "unapproved.synthetic.example"
+            elif change == "method":
+                request.method = "GET"
             elif change == "opener":
                 provider._opener = unexpected_opener
                 provider._safe_opener = SimpleNamespace(open=unexpected_opener)
-            return True
-
-        def privacy_current(_endpoint):
-            if not final_authorizations:
-                return True
-            if change == "final_privacy_mutation":
-                requests[-1].method = "GET"
-            elif change == "final_privacy_closure":
-                scope.close()
-            return change != "privacy_grant"
+            return all(live.values())
 
         privacy = PrivacyDouble()
-        scope.enter_context(privacy.scope(provider.endpoint, grant=privacy_current))
+        scope.enter_context(
+            privacy.scope(
+                provider.endpoint,
+                grant=lambda _: individual_grant("privacy"),
+                combined_send_is_current=combined_send,
+            )
+        )
         journal = _native_journal(tmp_path)
-        request, plan, adapted = _prepare(provider, journal, current=current)
+        request, plan, adapted = _prepare(
+            provider, journal, current=lambda _: individual_grant("dispatch")
+        )
         tracker = ResourceBudgetTracker(ResourceBudget.create(timeout_ms=30_000))
         with capture_provider_usage() as usage:
             if diagnostic is None:
@@ -122,21 +154,79 @@ def test_final_http_boundary_rechecks_privacy_and_sealed_request(
                 assert observation.state == "not_dispatched"
                 assert observation.dispatched_at_ms is None
                 assert journal.observe(adapted.grant)[0] == "not_sent"
-        assert final_authorizations == [True]
+                assert exercised == {change}
+        assert checked == [(provider.endpoint, adapted.grant)]
+        assert live == {
+            "privacy": change != "dispatch_revokes_privacy",
+            "dispatch": change != "privacy_revokes_dispatch",
+        }
         assert tracker.response_bytes_reserved == 0
 
 
 @requires_posix
-@pytest.mark.parametrize(
-    ("screening", "adapted_grant", "privacy_grant", "remaining"),
-    [(7, 0, 0, None), (2, 2, 2, None), (1, 2, 1, 2)],
-)
-def test_screening_and_both_grants_share_the_http_send_deadline(
-    tmp_path, monkeypatch, http, screening, adapted_grant, privacy_grant, remaining
+def test_composed_send_without_combined_authority_holds_before_claim(tmp_path, http):
+    provider, sent = http
+    journal = _native_journal(tmp_path)
+    tracker = ResourceBudgetTracker(ResourceBudget.create())
+    with PrivacyDouble().scope(provider.endpoint):
+        request, plan, adapted = _prepare(provider, journal)
+        with (
+            capture_provider_usage() as usage,
+            pytest.raises(RequestHeld, match="sanitization_unavailable"),
+        ):
+            dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+    assert sent == []
+    assert usage.snapshot() == ()
+    assert journal.observe(adapted.grant) == ("unclaimed", None)
+    assert tracker.provider_calls == tracker.response_bytes_reserved == 0
+
+
+@requires_posix
+def test_composed_send_cannot_fall_back_when_privacy_closes_during_assembly(
+    tmp_path, monkeypatch, http
 ):
     provider, sent = http
-    now = 100.0
+    journal = _native_journal(tmp_path)
+    tracker = ResourceBudgetTracker(ResourceBudget.create())
+    request_type = ollama.Request
+
+    with ExitStack() as scope:
+
+        def close_during_assembly(*args, **kwargs):
+            request = request_type(*args, **kwargs)
+            scope.close()
+            return request
+
+        def unexpected_authorization(*_):
+            pytest.fail("a closed privacy scope cannot authorize a send")
+
+        monkeypatch.setattr(ollama, "Request", close_during_assembly)
+        scope.enter_context(
+            PrivacyDouble().scope(
+                provider.endpoint, combined_send_is_current=unexpected_authorization
+            )
+        )
+        request, plan, adapted = _prepare(provider, journal)
+        with pytest.raises(RequestHeld, match="sanitization_unavailable"):
+            dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
+
+    assert sent == []
+    assert journal.observe(adapted.grant)[0] == "not_sent"
+    assert tracker.response_bytes_reserved == 0
+
+
+@requires_posix
+@pytest.mark.parametrize(
+    ("screening", "combined_grant", "remaining"),
+    [(7, 0, None), (2, 4, None), (1, 3, 2)],
+)
+def test_screening_and_both_grants_share_the_http_send_deadline(
+    tmp_path, monkeypatch, http, screening, combined_grant, remaining
+):
+    provider, sent = http
+    start = now = 100.0
     screened = False
+    checked = []
 
     def verify(packet):
         nonlocal now, screened
@@ -144,28 +234,25 @@ def test_screening_and_both_grants_share_the_http_send_deadline(
             screened = True
             now += screening
 
-    def current(_grant):
+    def combined_send(endpoint, grant):
         nonlocal now
-        if screened:
-            now += adapted_grant
-        return True
-
-    def privacy_current(_endpoint):
-        nonlocal now
-        if screened:
-            now += privacy_grant
+        assert screened
+        checked.append((endpoint, grant))
+        now += combined_grant
         return True
 
     def clock():
         return now
 
-    monkeypatch.setattr(request_packing, "monotonic", clock)
+    _use_clock(monkeypatch, clock)
     tracker = ResourceBudgetTracker(
         ResourceBudget.create(timeout_ms=30_000), monotonic=clock
     )
-    with PrivacyDouble(verify=verify).scope(provider.endpoint, grant=privacy_current):
+    with PrivacyDouble(verify=verify).scope(
+        provider.endpoint, combined_send_is_current=combined_send
+    ):
         journal = _native_journal(tmp_path)
-        request, plan, adapted = _prepare(provider, journal, current=current)
+        request, plan, adapted = _prepare(provider, journal)
         if remaining is None:
             with pytest.raises(RequestHeld, match="deadline_exceeded"):
                 dispatch_primary(provider, request, tracker, plan=plan, adapted=adapted)
@@ -176,22 +263,29 @@ def test_screening_and_both_grants_share_the_http_send_deadline(
                 provider, request, tracker, plan=plan, adapted=adapted
             )
             assert response.text == TEXT
-            [(_, timeout)] = sent
+            [(_, timeout, deadline)] = sent
             assert timeout == remaining
+            assert deadline == start + provider.timeout_seconds
     assert screened
+    assert checked == (
+        []
+        if screening >= provider.timeout_seconds
+        else [(provider.endpoint, adapted.grant)]
+    )
 
 
 def test_privacy_only_debits_screening_from_the_provider_timeout(monkeypatch, http):
     provider, sent = http
-    now = 100.0
+    start = now = 100.0
 
     def verify(packet):
         nonlocal now
         if packet["surface"] == "model_request":
             now += 2
 
-    monkeypatch.setattr(request_packing, "monotonic", lambda: now)
+    _use_clock(monkeypatch, lambda: now)
     with PrivacyDouble(verify=verify).scope(provider.endpoint):
         assert provider.complete(ProviderRequest("Synthetic review")).text == TEXT
-    [(_, timeout)] = sent
+    [(_, timeout, deadline)] = sent
     assert timeout == 4
+    assert deadline == start + provider.timeout_seconds
