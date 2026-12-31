@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sqlite3
 from dataclasses import asdict, replace
 
@@ -17,6 +18,11 @@ from review_sensei.workspace_checkpoint.local_session import (
 from review_sensei.workspace_checkpoint.timeline import inspect_native_dispatch
 from tests.core.test_sensei_core_4 import API, _native_journal, _prepare, _send
 from tests.support.synthetic_knowledge import commit, encode, fact, init, projection
+
+pytestmark = pytest.mark.skipif(
+    os.name != "posix",
+    reason="native dispatch checkpoint replay requires a POSIX journal",
+)
 
 
 @pytest.fixture

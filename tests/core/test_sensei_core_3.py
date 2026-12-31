@@ -492,7 +492,8 @@ def test_cli_screens_rendered_export_before_write_and_leaves_diff_untouched(
     config = tmp_path / ".reviewsensei.yml"
     config.write_text("schema: 1\ndecision:\n  enabled: false\n", encoding="utf-8")
     diff = tmp_path / "review.patch"
-    diff.write_text(PATCH, encoding="utf-8")
+    diff_bytes = PATCH.encode("utf-8")
+    diff.write_bytes(diff_bytes)
     output = tmp_path / "review.json"
 
     args = [
@@ -519,12 +520,12 @@ def test_cli_screens_rendered_export_before_write_and_leaves_diff_untouched(
         assert cli.main(args) != 0
     assert http.requests
     assert not output.exists()
-    assert diff.read_text(encoding="utf-8") == PATCH
+    assert diff.read_bytes() == diff_bytes
     _assert_clean(capsys.readouterr().err)
     with PrivacyDouble().scope(provider.endpoint):
         assert cli.main(args) == 0
     _assert_clean(output.read_text(encoding="utf-8"))
-    assert diff.read_text(encoding="utf-8") == PATCH
+    assert diff.read_bytes() == diff_bytes
 
 
 def test_unqualified_hosted_writer_stops_at_entry(monkeypatch):

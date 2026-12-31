@@ -2,11 +2,14 @@
 
 import io
 import json
+import os
 from dataclasses import replace
+from types import SimpleNamespace
 from urllib.error import URLError
 
 import pytest
 
+from review_sensei import transport_intent
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.llm_routing import NativeTransportPolicy, TransportRequest
 from review_sensei.models import ProviderRequest
@@ -38,6 +41,12 @@ TASK = "1" * 64
 REQUEST = "2" * 64
 PROMPT = "Review this synthetic line containing test@example.invalid"
 TEXT = '{"summary": "Synthetic review", "comments": []}'
+
+
+requires_posix_journal = pytest.mark.skipif(
+    os.name != "posix",
+    reason="native dispatch journals require POSIX ownership and modes",
+)
 
 
 class API:
@@ -113,6 +122,7 @@ def _send(provider, request, plan, adapted=None, *, budget=None):
     )
 
 
+@requires_posix_journal
 def test_api_equivalence_one_use_and_usage(tmp_path):
     api = API()
     provider = OllamaProvider(model="synthetic:1", opener=api)
@@ -158,16 +168,48 @@ def test_api_equivalence_one_use_and_usage(tmp_path):
     assert len(api.requests) == 3
 
 
+def test_native_journal_refuses_unqualified_platform_without_writing(
+    tmp_path, monkeypatch
+):
+    if os.name == "posix":
+        monkeypatch.setattr(transport_intent, "os", SimpleNamespace(name="nt"))
+    with pytest.raises(ReviewInputError, match="transport_journal_unavailable"):
+        DispatchJournal.create(
+            tmp_path / "dispatch.sqlite",
+            task=TASK,
+            max_calls=1,
+            max_input_bytes=128,
+            max_output_bytes=128,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_native_route_rejects_unsupported_capabilities_without_a_journal():
+    route = TransportRequest(
+        "ollama",
+        "synthetic:1",
+        "api",
+        "local-fixture",
+        "operator",
+        required=("complete-text",),
+    )
+    policy = NativeTransportPolicy(
+        route, "http://127.0.0.1:11434/api/generate", frozenset({"complete-text"})
+    )
+    assert policy.resolve(route, adapter=CompatibilityDouble()) == policy.resolve(route)
+    denied = replace(route, required=("imaginary-feature",))
+    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+        policy.resolve(denied)
+    with pytest.raises(ReviewInputError, match="transport_route_denied"):
+        policy.resolve(route, adapter=CompatibilityDouble(False))
+
+
+@requires_posix_journal
 def test_refusals_precede_dispatch_and_debit(tmp_path):
     api = API()
     provider = OllamaProvider(model="synthetic:1", opener=api)
     journal = _native_journal(tmp_path, calls=0)
     request, plan, adapted = _prepare(provider, journal)
-    denied = replace(adapted.request, required=("imaginary-feature",))
-    with pytest.raises(ReviewInputError, match="transport_route_denied"):
-        adapted.policy.resolve(denied)
-    with pytest.raises(ReviewInputError, match="transport_route_denied"):
-        adapted.policy.resolve(adapted.request, adapter=CompatibilityDouble(False))
     with pytest.raises(ReviewInputError, match="provider_call_limit"):
         _send(
             provider,
@@ -192,6 +234,7 @@ def test_refusals_precede_dispatch_and_debit(tmp_path):
     assert api.requests == []
 
 
+@requires_posix_journal
 def test_lost_response_holds_until_verified_native_receipt(tmp_path):
     api = API()
     api.lose = True
@@ -240,6 +283,7 @@ def test_lost_response_holds_until_verified_native_receipt(tmp_path):
     assert len(api.requests) == 1
 
 
+@requires_posix_journal
 def test_actual_native_cli_parity_and_launch_refusal(tmp_path, monkeypatch):
     binding, calls, model, effort = _binding(tmp_path, monkeypatch, "codex")
     provider = NativeCLIProvider(
