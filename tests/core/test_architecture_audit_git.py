@@ -1,7 +1,11 @@
 """Exercise the audit Git stream and deadline with real offline child processes."""
 
+import os
+import signal
 import subprocess
 import sys
+import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -80,3 +84,44 @@ def test_nonzero_exit_keeps_safe_failure(tmp_path, child_processes):
     with pytest.raises(ValueError, match="^Git object unavailable$"):
         git_io.git(tmp_path, "-I", "-B", "-c", command)
     assert child_processes[0].returncode == 7
+
+
+def test_deadline_when_exited_git_leaves_stdout_inherited(
+    tmp_path, monkeypatch, child_processes
+):
+    monkeypatch.setattr(git_io, "_GIT_TIMEOUT", 1.25)
+    if os.name == "posix":
+        kill_group = Mock(wraps=os.killpg)
+        monkeypatch.setattr(git_io.os, "killpg", kill_group)
+    closed = tmp_path / "pipe-closed"
+    # The inherited writer lives well past the deadline and exits on a broken
+    # pipe, including on Windows where the caller closes the read handle.
+    writer = (
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "for _ in range(160):\n"
+        "    time.sleep(0.025)\n"
+        "    try:\n"
+        "        os.write(1, b'x')\n"
+        "    except OSError:\n"
+        f"        Path({str(closed)!r}).touch()\n"
+        "        break\n"
+    )
+    command = (
+        "import subprocess, sys; "
+        f"subprocess.Popen([sys.executable, '-I', '-B', '-c', {writer!r}])"
+    )
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="^Git object unavailable$"):
+        git_io.git(tmp_path, "-I", "-B", "-c", command)
+    assert time.monotonic() - started < 3.0
+    (child,) = child_processes
+    assert child.returncode == 0
+    assert child.stdout is not None and child.stdout.closed
+    if os.name == "posix":
+        kill_group.assert_called_once_with(child.pid, signal.SIGKILL)
+    else:
+        end = time.monotonic() + 1.0
+        while not closed.exists() and time.monotonic() < end:
+            time.sleep(0.025)
+        assert closed.is_file()
