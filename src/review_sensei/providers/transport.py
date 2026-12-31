@@ -14,7 +14,7 @@ from contextvars import Context, ContextVar
 from functools import partial
 from threading import TIMEOUT_MAX, BoundedSemaphore, Thread
 from time import monotonic
-from typing import Any, cast
+from typing import Any
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPHandler, HTTPSHandler, Request
@@ -122,22 +122,86 @@ def read_bounded_body(response: Any, maximum: int, *, label: str) -> bytearray:
     return body
 
 
-class _ChunkedResponseReader:
-    """Keep the existing stream and reject premature EOF in chunk framing."""
+# Bound framing separately from the decoded response, as in the hosted Chat reader.
+_CHUNK_FRAMING_BYTES = 64 * 1024
+_TRAILER_BYTES = 16 * 1024
+_HTTP_TOKEN = rb"[!#$%&'*+.^_`|~0-9A-Za-z-]++"
+_QUOTED_CHUNK_VALUE = (
+    rb'"(?:[\t !#-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*+"'
+)
+_CHUNK_HEADER = re.compile(
+    rb"([0-9a-fA-F]++)"
+    rb"(?:[ \t]*+;[ \t]*+"
+    + _HTTP_TOKEN
+    + rb"(?:[ \t]*+=[ \t]*+(?:"
+    + _HTTP_TOKEN
+    + rb"|"
+    + _QUOTED_CHUNK_VALUE
+    + rb"))?)*+\r\n"
+)
+_FIELD_LINE = re.compile(_HTTP_TOKEN + rb":[\t \x21-\x7e\x80-\xff]*\r\n")
+_FRAMING_TRAILERS = frozenset(
+    {
+        b"content-encoding",
+        b"content-length",
+        b"content-range",
+        b"content-type",
+        b"transfer-encoding",
+    }
+)
 
-    def __init__(self, stream: io.BufferedReader, label: str) -> None:
-        self._stream = stream
-        self._label = label
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._stream, name)
+def _read_chunked_body(
+    response: http.client.HTTPResponse, maximum: int, *, label: str
+) -> bytearray:
+    """Read exact chunk frames from the existing deadline-aware stream."""
+    stream = response.fp
+    if stream is None:
+        raise ProviderError(f"{label} HTTP response was truncated")
+    body = bytearray()
+    remaining = _CHUNK_FRAMING_BYTES
+    while True:
+        header = stream.readline(remaining)
+        if not header.endswith(b"\r\n"):
+            raise ProviderError(
+                f"{label} HTTP response was truncated"
+            ) from http.client.IncompleteRead(b"")
+        match = _CHUNK_HEADER.fullmatch(header)
+        if match is None:
+            raise ProviderError(f"{label} response has an invalid HTTP chunk header")
+        remaining -= len(header)
+        size = int(match[1], 16)
+        if size == 0:
+            break
+        if size > maximum - len(body):
+            raise ProviderError(f"{label} response exceeded the configured size limit")
+        if remaining < 2:
+            raise ProviderError(
+                f"{label} response exceeded the HTTP chunk framing limit"
+            )
+        chunk = stream.read(size)
+        if len(chunk) != size:
+            raise ProviderError(
+                f"{label} HTTP response was truncated"
+            ) from http.client.IncompleteRead(b"")
+        if stream.read(2) != b"\r\n":
+            raise ProviderError(f"{label} response has an invalid HTTP chunk delimiter")
+        remaining -= 2
+        body.extend(chunk)
 
-    def readline(self, size: int = -1, /) -> bytes:
-        line = self._stream.readline(size)
-        # http.client otherwise accepts EOF or a bare LF as the end of trailers.
+    remaining = _TRAILER_BYTES
+    while True:
+        line = stream.readline(remaining)
+        if line == b"\r\n":
+            return body
         if not line.endswith(b"\r\n"):
-            raise ProviderError(f"{self._label} HTTP response was truncated")
-        return line
+            raise ProviderError(f"{label} HTTP response was truncated")
+        if (
+            not _FIELD_LINE.fullmatch(line)
+            or line.partition(b":")[0].lower() in _FRAMING_TRAILERS
+        ):
+            raise ProviderError(f"{label} response has an invalid HTTP trailer")
+        remaining -= len(line)
 
 
 def read_bounded_http_body(response: Any, maximum: int, *, label: str) -> bytearray:
@@ -148,8 +212,15 @@ def read_bounded_http_body(response: Any, maximum: int, *, label: str) -> bytear
     if response.headers.defects:
         raise ProviderError(f"{label} response has malformed HTTP headers")
     lengths = response.headers.get_all("Content-Length", [])
-    if len(lengths) > 1 or (lengths and response.headers.get_all("Transfer-Encoding")):
+    transfers = response.headers.get_all("Transfer-Encoding", [])
+    if len(lengths) > 1 or len(transfers) > 1 or (lengths and transfers):
         raise ProviderError(f"{label} response has ambiguous HTTP framing")
+    if transfers:
+        if response.version != 11 or transfers[0].strip(" \t").lower() != "chunked":
+            raise ProviderError(
+                f"{label} response has an unsupported HTTP Transfer-Encoding"
+            )
+        return _read_chunked_body(response, maximum, label=label)
 
     length = None
     if lengths:
@@ -161,12 +232,6 @@ def read_bounded_http_body(response: Any, maximum: int, *, label: str) -> bytear
         # Bound the declaration without converting arbitrary header digits to int.
         if (len(length), length) > (len(ceiling), ceiling):
             raise ProviderError(f"{label} response exceeded the configured size limit")
-
-    if response.chunked:
-        stream = response.fp
-        if stream is None:
-            raise ProviderError(f"{label} HTTP response was truncated")
-        response.fp = cast(io.BufferedReader, _ChunkedResponseReader(stream, label))
 
     body = read_bounded_body(response, maximum, label=f"{label} response")
     if response.length or (length is not None and length != str(len(body))):
@@ -238,7 +303,6 @@ class _DeadlineReader(io.RawIOBase):
 
 
 _STATUS_LINE = re.compile(rb"HTTP/1\.[01] ([1-5][0-9]{2}) [\t \x21-\x7e\x80-\xff]*\r\n")
-_FIELD_LINE = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+:[\t \x21-\x7e\x80-\xff]*\r\n")
 
 
 _MAX_RESPONSE_HEAD_BYTES = 64 * 1024
