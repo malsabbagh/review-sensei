@@ -4436,12 +4436,22 @@ export class V6PrCoordinatorEngine {
         initialPageSize,
         maxRequests: scanMaxRequests,
         nowMs: this.clock.nowMs(),
+        allowOversizedNonLedgerBodies: true,
       },
     );
 
     const scannedVerifiedLedger = new Map<number, ParsedPrLedgerRecord>();
     for (const comment of page.comments) {
       if (comment.userType !== "Bot" || comment.login.toLowerCase() !== botLogin.toLowerCase()) {
+        continue;
+      }
+      if (comment.bodyOversized === true) {
+        if (
+          comment.oversizedContainsLedgerMarker === true ||
+          comment.body.includes("<!-- reviewsensei:v6:record ")
+        ) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
         continue;
       }
       if (!comment.body.includes("<!-- reviewsensei:v6:record ")) {
@@ -4613,7 +4623,12 @@ export class V6PrCoordinatorEngine {
               pullRequest,
               sinceIso,
               edge.readToken,
-              { startPage: 1, initialPageSize: 100, nowMs: this.clock.nowMs() },
+              {
+                startPage: 1,
+                initialPageSize: 100,
+                nowMs: this.clock.nowMs(),
+                allowOversizedNonLedgerBodies: true,
+              },
             );
             if (fullScan.truncated || fullScan.incomplete) {
               throw new Error("v6_lease_reconciliation_evidence_invalid");
@@ -4632,6 +4647,9 @@ export class V6PrCoordinatorEngine {
             )
           ) {
             return false;
+          }
+          if (comment.bodyOversized === true) {
+            throw new Error("v6_lease_reconciliation_evidence_invalid");
           }
           const nonLedgerBody = comment.body
             .split(/\r?\n/)

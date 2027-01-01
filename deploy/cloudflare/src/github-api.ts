@@ -130,6 +130,8 @@ export interface InstallationToken {
 export interface LiveIssueComment {
   id: number;
   body: string;
+  bodyOversized?: boolean;
+  oversizedContainsLedgerMarker?: boolean;
   login: string;
   userType: string;
   association: string;
@@ -138,6 +140,7 @@ export interface LiveIssueComment {
 
 export interface IssueCommentsScanOptions {
   maxBodyBytes?: number;
+  allowOversizedNonLedgerBodies?: boolean;
   maxRequests?: number;
   maxComments?: number;
   startPage?: number;
@@ -1080,6 +1083,7 @@ export class GitHubApi {
     expectedIssueUrl: string,
     maxBodyBytes: number,
     expectedId?: number,
+    allowOversizedNonLedgerBodies = false,
   ): LiveIssueComment {
     if (!isObject(raw)) {
       throw new Error("github_issue_comment_response_invalid");
@@ -1095,7 +1099,6 @@ export class GitHubApi {
       id <= 0 ||
       (expectedId !== undefined && id !== expectedId) ||
       typeof body !== "string" ||
-      new TextEncoder().encode(body).byteLength > maxBodyBytes ||
       typeof association !== "string" ||
       issueUrl !== expectedIssueUrl ||
       !isObject(user) ||
@@ -1106,12 +1109,21 @@ export class GitHubApi {
     ) {
       throw new Error("github_issue_comment_response_invalid");
     }
+    const bodyBytes = new TextEncoder().encode(body).byteLength;
+    const bodyOversized = bodyBytes > maxBodyBytes;
+    if (bodyOversized && !allowOversizedNonLedgerBodies) {
+      throw new Error("github_issue_comment_response_invalid");
+    }
+    const oversizedContainsLedgerMarker =
+      bodyOversized && body.includes("<!-- reviewsensei:v6:record ");
     const performedViaAppId = isObject(raw.performed_via_github_app)
       ? this.optionalPositiveId(raw.performed_via_github_app.id)
       : null;
     return {
       id,
-      body,
+      body: bodyOversized ? "" : body,
+      ...(bodyOversized ? { bodyOversized: true } : {}),
+      ...(oversizedContainsLedgerMarker ? { oversizedContainsLedgerMarker: true } : {}),
       login: user.login,
       userType: user.type,
       association,
@@ -1189,6 +1201,7 @@ export class GitHubApi {
     const startPage = options.startPage ?? 1;
     const initialPageSize = options.initialPageSize ?? 100;
     const nowMs = options.nowMs ?? Date.now();
+    const allowOversizedNonLedgerBodies = options.allowOversizedNonLedgerBodies === true;
 
     if (
       !Number.isSafeInteger(pullRequest) ||
@@ -1332,7 +1345,13 @@ export class GitHubApi {
           ? response.hasNextPage === true
           : response.data.length >= size;
       const items = response.data.map((entry) =>
-        this.parseIssueCommentObject(entry, expectedIssueUrl, maxBodyBytes),
+        this.parseIssueCommentObject(
+          entry,
+          expectedIssueUrl,
+          maxBodyBytes,
+          undefined,
+          allowOversizedNonLedgerBodies,
+        ),
       );
       return {
         kind: "ok",
