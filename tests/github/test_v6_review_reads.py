@@ -377,3 +377,163 @@ class ReviewReadTests(unittest.TestCase):
             client.total_requests_for(CredentialKind.WORKFLOW_GITHUB_TOKEN), 2
         )
         self.assertEqual(client.total_requests_for(CredentialKind.APP_BROKER), 0)
+
+    def test_git_inventory_retries_transient_reads_but_not_rate_limits(self) -> None:
+        from review_sensei_github.errors import GitHubHTTPTransientError
+        from review_sensei_github.v6_fresh_analysis.git_inventory import (
+            _execute_read_with_transient_retry,
+        )
+        from review_sensei_github.v6_fresh_analysis.models import (
+            _ReadOnlyAppTransport,
+        )
+
+        class FlakyTransport:
+            def __init__(self, outcomes):
+                self._outcomes = list(outcomes)
+                self.calls = 0
+
+            def request(self, method, path, **kwargs):
+                self.calls += 1
+                outcome = self._outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+        sleeps: list[float] = []
+        sha = "a" * 40
+        transport = FlakyTransport(
+            [
+                GitHubHTTPTransientError("GitHub HTTP request failed (URLError)"),
+                GitHubHTTPTransientError("GitHub HTTP request failed (TimeoutError)"),
+                (200, {}, {"content": "", "encoding": "utf-8"}),
+            ]
+        )
+        client = DualCredentialGitHubClient(
+            workflow_token_transport=transport,
+            broker_app_transport=_ReadOnlyAppTransport(),
+        )
+        resp = _execute_read_with_transient_retry(
+            client,
+            "git_blob",
+            path=f"/repos/o/r/git/blobs/{sha}",
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            clock=lambda: 100.0,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(transport.calls, 3)
+        self.assertEqual(sleeps, [0.25, 0.5])
+
+        # Rate limits subclass GitHubHTTPTransientError and must never be retried here.
+        rl_sleeps: list[float] = []
+        rl_transport = FlakyTransport(
+            [
+                GitHubHTTPRateLimitError(
+                    "rate limited",
+                    credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN.value,
+                    rate_limit_kind="secondary",
+                    remaining=0,
+                    reset_epoch=200,
+                    resource="core",
+                    http_status=429,
+                    endpoint_id="git_blob",
+                )
+            ]
+        )
+        rl_client = DualCredentialGitHubClient(
+            workflow_token_transport=rl_transport,
+            broker_app_transport=_ReadOnlyAppTransport(),
+        )
+        with self.assertRaises(GitHubHTTPRateLimitError):
+            _execute_read_with_transient_retry(
+                rl_client,
+                "git_blob",
+                path=f"/repos/o/r/git/blobs/{sha}",
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                clock=lambda: 100.0,
+                sleep_fn=rl_sleeps.append,
+            )
+        self.assertEqual(rl_transport.calls, 1)
+        self.assertEqual(rl_sleeps, [])
+
+        # Exhausting all 4 attempts re-raises GitHubHTTPTransientError.
+        ex_sleeps: list[float] = []
+        ex_transport = FlakyTransport(
+            [
+                GitHubHTTPTransientError("GitHub HTTP request failed (URLError)")
+                for _ in range(4)
+            ]
+        )
+        ex_client = DualCredentialGitHubClient(
+            workflow_token_transport=ex_transport,
+            broker_app_transport=_ReadOnlyAppTransport(),
+        )
+        with self.assertRaises(GitHubHTTPTransientError):
+            _execute_read_with_transient_retry(
+                ex_client,
+                "git_blob",
+                path=f"/repos/o/r/git/blobs/{sha}",
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                clock=lambda: 100.0,
+                sleep_fn=ex_sleeps.append,
+            )
+        self.assertEqual(ex_transport.calls, 4)
+        self.assertEqual(ex_sleeps, [0.25, 0.5, 1.0])
+
+    def test_merge_base_fetch_cap_charges_transient_retry_attempts(self) -> None:
+        from unittest.mock import patch
+
+        from review_sensei_github.errors import GitHubHTTPTransientError
+        from review_sensei_github.v6_fresh_analysis import git_inventory
+        from review_sensei_github.v6_fresh_analysis.models import (
+            V6FreshAnalysisError,
+            _ReadOnlyAppTransport,
+        )
+
+        class FlakyTransport:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def request(self, method, path, **kwargs):
+                self.calls += 1
+                if self.calls <= 2:
+                    raise GitHubHTTPTransientError(
+                        "GitHub HTTP request failed (URLError)"
+                    )
+                return (
+                    200,
+                    {},
+                    {"parents": [], "committer": {"date": "2027-01-01T00:00:00Z"}},
+                )
+
+        transport = FlakyTransport()
+        client = DualCredentialGitHubClient(
+            workflow_token_transport=transport,
+            broker_app_transport=_ReadOnlyAppTransport(),
+        )
+        with (
+            patch.object(git_inventory, "_MAX_LCA_COMMIT_FETCHES", 2),
+            patch.object(git_inventory.time, "sleep"),
+            self.assertRaises(V6FreshAnalysisError) as raised,
+        ):
+            git_inventory._resolve_merge_base_via_git_commits(
+                read_client=client,
+                owner="o",
+                repo="r",
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                clock=lambda: 100.0,
+            )
+        self.assertEqual(
+            raised.exception.diagnostic, "v6_merge_base_ancestry_incomplete"
+        )
+        self.assertEqual(transport.calls, 2)

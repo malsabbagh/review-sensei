@@ -68,6 +68,8 @@ from review_sensei.validation import (
 
 from ..errors import (
     GitHubHTTPError,
+    GitHubHTTPRateLimitError,
+    GitHubHTTPTransientError,
     GitHubResponseTooLargeError,
 )
 from ..v6_blob_diff import BlobLineEvidence
@@ -85,7 +87,11 @@ from ..v6_recovery_ledger import (
     canonical_sha256,
 )
 from ..v6_review_reads import RAW_BLOB_MEDIA, GitBlob, complete_tree_entries
-from ..v6_transport import DualCredentialGitHubClient, DualCredentialTransport
+from ..v6_transport import (
+    DualCredentialGitHubClient,
+    DualCredentialResponse,
+    DualCredentialTransport,
+)
 from .models import (
     _ALLOWED_ENV_KEYS,
     _BACKEND_ADAPTERS,
@@ -105,6 +111,49 @@ from .models import (
     _ReadOnlyAppTransport,
     _TreeEntry,
 )
+
+_TRANSIENT_READ_MAX_ATTEMPTS = 4
+_TRANSIENT_READ_BASE_BACKOFF_SECONDS = 0.25
+
+
+def _execute_read_with_transient_retry(
+    read_client: DualCredentialGitHubClient,
+    endpoint_id: str,
+    *,
+    path: str,
+    event: GitHubEventKind,
+    visibility: RepositoryVisibility,
+    granted_scopes: Collection[str],
+    clock: Callable[[], float],
+    headers: Mapping[str, str] | None = None,
+    max_attempts: int = _TRANSIENT_READ_MAX_ATTEMPTS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    before_attempt: Callable[[], None] | None = None,
+) -> DualCredentialResponse:
+    """Execute a read-only WORKFLOW_GITHUB_TOKEN GET with bounded transient retries."""
+
+    for attempt in range(max_attempts):
+        if before_attempt is not None:
+            before_attempt()
+        try:
+            return read_client.execute(
+                endpoint_id,
+                method="GET",
+                path=path,
+                headers=headers,
+                event=event,
+                visibility=visibility,
+                granted_scopes=granted_scopes,
+                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                now_epoch=clock(),
+            )
+        except GitHubHTTPRateLimitError:
+            raise
+        except GitHubHTTPTransientError:
+            if attempt + 1 >= max_attempts:
+                raise
+            sleep_fn(_TRANSIENT_READ_BASE_BACKOFF_SECONDS * (2**attempt))
+    raise AssertionError("unreachable")
 
 
 def filtered_hosted_environ(
@@ -425,15 +474,14 @@ def verify_live_pr_head(
         broker_app_transport=_ReadOnlyAppTransport(),
         is_ghec=is_ghec,
     )
-    pr_resp = read_client.execute(
+    pr_resp = _execute_read_with_transient_retry(
+        read_client,
         "pr_metadata",
-        method="GET",
         path=f"/repos/{owner}/{repo}/pulls/{pull_request}",
         event=event,
         visibility=visibility,
         granted_scopes=granted_scopes,
-        credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-        now_epoch=clock(),
+        clock=clock,
     )
     if pr_resp.status != 200 or not isinstance(pr_resp.body, Mapping):
         raise ReviewInputError(
@@ -532,22 +580,26 @@ def _resolve_merge_base_via_git_commits(
         nonlocal fetches
         if commit_sha in parents_cache:
             return parents_cache[commit_sha], commit_ts[commit_sha]
-        if fetches >= _MAX_LCA_COMMIT_FETCHES:
-            raise V6FreshAnalysisError(
-                "v6_merge_base_ancestry_incomplete",
-                f"commit ancestry fetch cap ({_MAX_LCA_COMMIT_FETCHES}) exceeded at {commit_sha}",
-            )
-        fetches += 1
+
+        def _charge_commit_fetch() -> None:
+            nonlocal fetches
+            if fetches >= _MAX_LCA_COMMIT_FETCHES:
+                raise V6FreshAnalysisError(
+                    "v6_merge_base_ancestry_incomplete",
+                    f"commit ancestry fetch cap ({_MAX_LCA_COMMIT_FETCHES}) exceeded at {commit_sha}",
+                )
+            fetches += 1
+
         try:
-            resp = read_client.execute(
+            resp = _execute_read_with_transient_retry(
+                read_client,
                 "git_commit",
-                method="GET",
                 path=f"/repos/{owner}/{repo}/git/commits/{commit_sha}",
                 event=event,
                 visibility=visibility,
                 granted_scopes=granted_scopes,
-                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-                now_epoch=clock(),
+                clock=clock,
+                before_attempt=_charge_commit_fetch,
             )
         except (GitHubResponseTooLargeError, GitHubHTTPError) as exc:
             raise V6FreshAnalysisError(
@@ -687,15 +739,14 @@ def _fetch_compare_and_merge_base(
     compare_too_large = False
 
     try:
-        resp = read_client.execute(
+        resp = _execute_read_with_transient_retry(
+            read_client,
             "pr_compare",
-            method="GET",
             path=compare_path,
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
-            credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-            now_epoch=clock(),
+            clock=clock,
         )
         if resp.status == 200 and isinstance(resp.body, Mapping):
             compare_json = resp.body
@@ -713,15 +764,14 @@ def _fetch_compare_and_merge_base(
 
     # First fallback: Compare page=2 omits files[] while still returning merge_base_commit.sha.
     try:
-        page2_resp = read_client.execute(
+        page2_resp = _execute_read_with_transient_retry(
+            read_client,
             "pr_compare",
-            method="GET",
             path=f"{compare_path}?per_page=1&page=2",
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
-            credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-            now_epoch=clock(),
+            clock=clock,
         )
         if page2_resp.status == 200 and isinstance(page2_resp.body, Mapping):
             mb2_info = page2_resp.body.get("merge_base_commit")
@@ -762,15 +812,14 @@ def _fetch_complete_tree(
     blobs: dict[str, _TreeEntry] = {}
     need_dir_walk = False
     try:
-        resp = read_client.execute(
+        resp = _execute_read_with_transient_retry(
+            read_client,
             "git_tree",
-            method="GET",
             path=f"/repos/{owner}/{repo}/git/trees/{root_sha}?recursive=1",
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
-            credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-            now_epoch=clock(),
+            clock=clock,
         )
         if resp.status != 200 or not isinstance(resp.body, Mapping):
             raise V6FreshAnalysisError(
@@ -806,15 +855,14 @@ def _fetch_complete_tree(
             continue
         visited_trees.add((prefix, tree_sha))
         try:
-            resp = read_client.execute(
+            resp = _execute_read_with_transient_retry(
+                read_client,
                 "git_tree",
-                method="GET",
                 path=f"/repos/{owner}/{repo}/git/trees/{tree_sha}",
                 event=event,
                 visibility=visibility,
                 granted_scopes=granted_scopes,
-                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-                now_epoch=clock(),
+                clock=clock,
             )
         except (GitHubResponseTooLargeError, GitHubHTTPError) as exc:
             raise V6FreshAnalysisError(
@@ -877,16 +925,15 @@ def _fetch_blob_text_or_binary(
     """Return ``(decoded_text, None)`` or ``(None, reason)`` for binary/oversized blobs."""
 
     try:
-        resp = read_client.execute(
+        resp = _execute_read_with_transient_retry(
+            read_client,
             "git_blob",
-            method="GET",
             path=f"/repos/{owner}/{repo}/git/blobs/{sha}",
             headers={"Accept": RAW_BLOB_MEDIA},
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
-            credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-            now_epoch=clock(),
+            clock=clock,
         )
     except GitHubResponseTooLargeError:
         return None, "blob_response_too_large"
@@ -1289,16 +1336,15 @@ def _fetch_compare_diff_records(
     if not compare_files_complete:
         return compare_diff_records_by_path
     try:
-        diff_resp = read_client.execute(
+        diff_resp = _execute_read_with_transient_retry(
+            read_client,
             "pr_compare",
-            method="GET",
             path=f"/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}",
             headers={"Accept": "application/vnd.github.v3.diff"},
             event=event,
             visibility=visibility,
             granted_scopes=granted_scopes,
-            credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-            now_epoch=clock(),
+            clock=clock,
         )
         if (
             diff_resp.status == 200
