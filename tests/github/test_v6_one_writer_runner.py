@@ -6255,44 +6255,36 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             opener=coord_store.opener,
             clock=lambda: now,
         )
+
+        class _ThrottledAdmissionTransport(_ScriptedTransport):
+            def request(
+                self,
+                method: str,
+                path: str,
+                **kwargs: Any,
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if method == "GET" and path.startswith(
+                    f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments"
+                ):
+                    return (
+                        403,
+                        {
+                            "x-ratelimit-remaining": "0",
+                            "x-ratelimit-reset": str(int(resume_epoch)),
+                        },
+                        {"message": "API rate limit exceeded"},
+                    )
+                return super().request(method, path, **kwargs)
+
         with tempfile.TemporaryDirectory() as tmpdir:
             summary_path = Path(tmpdir) / "step-summary.md"
+            summary_with_check_path = Path(tmpdir) / "step-summary-with-check.md"
             runner = V6PilotRunner(
                 coordinator=coord_client,
-                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                workflow_token_transport=_ThrottledAdmissionTransport(pr.handle_wf),
                 app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
                 clock=lambda: now,
             )
-            paused_no_check = V6PilotRunOutcome(
-                status="paused",
-                diagnostic="rate_limit_wait_exceeds_in_job_cap",
-                recovery_outcome=RecoveryPaused(
-                    operation_id="op-adm-pause",
-                    resume_after_epoch=resume_epoch,
-                    checkpoint_state=None,
-                    reason="rate_limit_wait_exceeds_in_job_cap",
-                    throttled_credential="workflow_github_token",
-                    operation_model_calls_unknown=True,
-                ),
-                operation_model_calls_total="unknown",
-            )
-            cfg = V6PilotRunConfig(
-                owner=OWNER,
-                repo=REPO,
-                repository_id=REPO_ID,
-                pull_request=PR_NUMBER,
-                head_sha=HEAD_A,
-                operation_id="op-adm-pause",
-                step_summary_sink=summary_path,
-            )
-            runner._write_outcome(cfg, paused_no_check)
-            summary = summary_path.read_text(encoding="utf-8")
-            self.assertIn("### ReviewSensei: GitHub throttle", summary)
-            self.assertIn("rate_limit_wait_exceeds_in_job_cap", summary)
-            self.assertIn("workflow_github_token", summary)
-            self.assertIn("2027-01-01T07:28:18Z", summary)
-            self.assertIn("No ReviewSensei check run was published", summary)
-
             policy_dir = Path(tmpdir) / "policy"
             policy_dir.mkdir()
             (policy_dir / ".reviewsensei.yml").write_text(
@@ -6327,8 +6319,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            paused_with_check = replace(paused_no_check, check_run_id=12345)
-            cli_args = [
+            base_cli_args = [
                 "--repository",
                 f"{OWNER}/{REPO}",
                 "--repository-id",
@@ -6337,13 +6328,17 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 str(PR_NUMBER),
                 "--head-sha",
                 HEAD_A,
+                "--expected-app-id",
+                str(APP_ID),
+                "--step-summary-path",
+                str(summary_path),
                 "--policy-root",
                 str(policy_dir),
                 "--workflow-event-path",
                 str(event_path),
                 "--analyze-fresh-pr",
-                "--require-published-verdict",
             ]
+            cli_args = [*base_cli_args, "--require-published-verdict"]
             fake_op = mock.Mock(
                 operation="review",
                 head_sha=HEAD_A,
@@ -6363,7 +6358,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 mock.patch.dict(os.environ, cli_env),
                 mock.patch(
                     "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
-                    return_value=_ScriptedTransport(pr.handle_wf),
+                    return_value=_ThrottledAdmissionTransport(pr.handle_wf),
                 ),
                 mock.patch(
                     "review_sensei_github.v6_pilot_runner.read_workflow_event",
@@ -6371,11 +6366,69 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 ),
                 mock.patch(
                     "review_sensei_github.v6_pilot_runner.run_v6_pilot",
-                    return_value=paused_no_check,
+                    side_effect=lambda cfg, **_kw: runner.run(cfg),
                 ),
                 redirect_stdout(io.StringIO()),
             ):
                 rc_no_check = run_v6_pilot_cli(cli_args)
+            self.assertEqual(rc_no_check, 1)
+            self.assertEqual(pr.check_runs, [])
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("### ReviewSensei: GitHub throttle", summary)
+            self.assertIn("rate_limit_wait_exceeds_in_job_cap", summary)
+            self.assertIn("workflow_github_token", summary)
+            self.assertIn("2027-01-01T07:28:18Z", summary)
+            self.assertIn("No ReviewSensei check run was published", summary)
+            self.assertIn("re-run failed jobs", summary)
+
+            with (
+                mock.patch.dict(os.environ, cli_env),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                    return_value=_ThrottledAdmissionTransport(pr.handle_wf),
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.read_workflow_event",
+                    return_value=fake_op,
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    side_effect=lambda cfg, **_kw: runner.run(cfg),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_without_req = run_v6_pilot_cli(base_cli_args)
+            self.assertEqual(rc_without_req, 0)
+
+            paused_with_check = V6PilotRunOutcome(
+                status="paused",
+                diagnostic="rate_limit_wait_exceeds_in_job_cap",
+                check_run_id=12345,
+                recovery_outcome=RecoveryPaused(
+                    operation_id="op-adm-pause",
+                    resume_after_epoch=resume_epoch,
+                    checkpoint_state=None,
+                    reason="rate_limit_wait_exceeds_in_job_cap",
+                    throttled_credential="workflow_github_token",
+                    operation_model_calls_unknown=True,
+                ),
+                operation_model_calls_total="unknown",
+            )
+            cfg_with_check = V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-adm-pause",
+                step_summary_sink=summary_with_check_path,
+            )
+            runner._write_outcome(cfg_with_check, paused_with_check)
+            summary_with_check = summary_with_check_path.read_text(encoding="utf-8")
+            self.assertIn("### ReviewSensei: GitHub throttle", summary_with_check)
+            self.assertIn("@reviewsensei review", summary_with_check)
+            self.assertNotIn("re-run failed jobs", summary_with_check)
+
             with (
                 mock.patch.dict(os.environ, cli_env),
                 mock.patch(
@@ -6393,7 +6446,6 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()),
             ):
                 rc_with_check = run_v6_pilot_cli(cli_args)
-            self.assertEqual(rc_no_check, 1)
             self.assertEqual(rc_with_check, 0)
 
     def test_stale_head_orphaned_intent_recovers_across_push_and_rescan_and_fails_closed(

@@ -1077,12 +1077,17 @@ class V6PilotRunner:
                     if outcome.check_run_id is None
                     else ""
                 )
+                retry_instruction = (
+                    "Wait until the retry window passes, then re-run failed jobs or "
+                    "comment `@reviewsensei review`.\n"
+                    if outcome.check_run_id is None
+                    else "Wait until the retry window passes, then comment `@reviewsensei review`.\n"
+                )
                 write_v6_step_summary(
                     "### ReviewSensei: GitHub throttle\n\n"
                     f"Review paused before completion (`{reason}`){cred}.\n\n"
                     f"{resume_line}{check_note}"
-                    "Wait until the retry window passes, then re-run failed jobs or "
-                    "comment `@reviewsensei review`.\n",
+                    f"{retry_instruction}",
                     sink=config.step_summary_sink,
                 )
         if outcome.post_delivery_diagnostics:
