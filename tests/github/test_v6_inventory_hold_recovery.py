@@ -4574,13 +4574,25 @@ def _seed_deferred_parts_for_review(
     batch_id,
     include_outcome=True,
     corrupt_outcome=False,
-    before_comment_id=None,
+    reverse_order=False,
+    wrong_output_digest=False,
+    before_result=False,
 ):
+    from review_sensei_github.v6_deferred_decision import originating_output_digest
+
+    out_rec = next(
+        rec
+        for _, rec in _records(h, BatchOutputRecord)
+        if rec.operation_id == op and rec.batch_id == batch_id
+    )
+    out_sha = originating_output_digest(out_rec, out_rec.decision_pass)
+    if wrong_output_digest:
+        out_sha = "f" * 64
     prefix = f"deferred-decision:{op}:"
     scope = {
         "originating_batch_id": batch_id,
-        "originating_output_record_id": f"batch-output:{op}:{batch_id}:1",
-        "originating_output_sha256": "1" * 64,
+        "originating_output_record_id": out_rec.record_id,
+        "originating_output_sha256": out_sha,
     }
     origin = ReassessmentPartRecord(
         record_id=f"{prefix}origin:{batch_id}",
@@ -4629,23 +4641,45 @@ def _seed_deferred_parts_for_review(
         },
         binding="3" * 64 if corrupt_outcome else intent_binding,
     )
-    recs = [origin, window, intent] + ([outcome] if include_outcome else [])
-    if before_comment_id is None:
+    if reverse_order:
+        recs = [origin, window, outcome, intent]
+    else:
+        recs = [origin, window, intent] + ([outcome] if include_outcome else [])
+    if not before_result:
         for rec in recs:
             h.pr.add_comment(format_v6_record_comment(rec))
     else:
-        idx = next(
-            i for i, c in enumerate(h.pr.comments) if c["id"] == before_comment_id
+        # Insert deferred parts strictly after the originating batch output
+        # and strictly before the published result/intent/receipt comments.
+        out_idx = next(
+            i
+            for i, c in enumerate(h.pr.comments)
+            if any(
+                isinstance(r, BatchOutputRecord) and r.record_id == out_rec.record_id
+                for r in extract_v6_record_markers(c["body"])
+            )
         )
-        for offset, rec in enumerate(recs):
-            row = deepcopy(h.pr.comments[idx])
-            row["id"] = h.pr.comments[idx]["id"] - len(recs) + offset
-            row["body"] = format_v6_record_comment(rec)
-            h.pr.comments.insert(idx + offset, row)
+        tail = h.pr.comments[out_idx + 1 :]
+        h.pr.comments = h.pr.comments[: out_idx + 1]
+        for rec in recs:
+            h.pr.add_comment(format_v6_record_comment(rec))
+        for old_comment in tail:
+            new_row = h.pr.add_comment(old_comment["body"])
+            if h.store.owner_comment_id == old_comment["id"]:
+                h.store.owner_comment_id = new_row["id"]
     return recs
 
 
-@pytest.mark.parametrize("case", ["valid", "unconfirmed_intent", "orphan_outcome"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "unconfirmed_intent",
+        "orphan_outcome",
+        "reversed_order",
+        "wrong_output_digest",
+    ],
+)
 def test_preplan_hold_after_review_with_deferred_decision_parts(hosted, case):
     h = hosted
     assert _run(h, "a" * 40, blocking=True)[0] == 0
@@ -4658,6 +4692,9 @@ def test_preplan_hold_after_review_with_deferred_decision_parts(hosted, case):
         batch_id=batch_id,
         include_outcome=case != "unconfirmed_intent",
         corrupt_outcome=case == "orphan_outcome",
+        reverse_order=case == "reversed_order",
+        wrong_output_digest=case == "wrong_output_digest",
+        before_result=True,
     )
     _held(h)
     if case == "valid":
@@ -4666,6 +4703,44 @@ def test_preplan_hold_after_review_with_deferred_decision_parts(hosted, case):
         assert h.store.state == "IDLE" and result["lease_released"]
     else:
         _assert_blocked(h, head=NEW)
+
+
+def test_prior_ownerless_hold_rejects_command_only_successor(hosted):
+    """RS-788FD6: an older ownerless hold followed only by a command owner stays blocked."""
+    h = hosted
+    _make_ownerless_preplan_hold(h)
+    # Seed a command owner as gen 3 (immediately after ownerless gen 2), then a
+    # pre-plan hold on gen 4. Gen 2 has no automatic review successor.
+    _seed_command_reply(
+        h, HELD, command_id=901, effect_kind="issue_reply", effect_id=9901
+    )
+    prev_owner_row, prev_owner = _records(h, OwnerMarkerRecord)[-1]
+    gen = prev_owner.generation + 1
+    epoch = prev_owner.lease_epoch + 1
+    head_c = "c" * 40
+    op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{head_c[:12]}:pr_review_publish"
+    hold_rec = DurableHoldRecord(
+        record_id=f"hold:{op}:{gen}:{epoch}",
+        slot_key=h.store.slot_key,
+        generation=gen,
+        lease_epoch=epoch,
+        operation_id=op,
+        pr_head_sha=head_c,
+        reason_code=INTERRUPTED[0],
+        missing_evidence=(INTERRUPTED[1],),
+        held_at="2025-11-29T01:33:20Z",
+        resolved_by_record_id=None,
+    )
+    h.pr.add_comment(format_v6_record_comment(hold_rec))
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.generation = gen
+    h.store.lease_epoch = epoch
+    h.store.owner_head_sha = head_c
+    h.store.owner_comment_id = prev_owner_row["id"]
+    h.store.owner_record_sha256 = canonical_sha256(record_to_dict(prev_owner))
+    h.store.calls.clear()
+    _assert_blocked(h, head=NEW)
 
 
 @pytest.mark.parametrize("case", ["valid", "tampered_check"])

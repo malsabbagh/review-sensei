@@ -17,6 +17,7 @@ from ..v6_deferred_decision import (
     _request_key,
     deferred_decision_call_summary,
     deferred_decision_prefix,
+    originating_output_digest,
 )
 from ..v6_pagination import PaginatedRecord
 from ..v6_recovery_ledger import (
@@ -275,9 +276,14 @@ def _verify_deferred_decision_parts(
     ]
     if not deferred:
         return True
-    intents_by_key: dict[tuple[str, int, str], Any] = {}
-    outcomes_by_key: dict[tuple[str, int, str], Any] = {}
+    outputs_by_id = {
+        o.record_id: o for o in ledger.batch_outputs if o.operation_id == op
+    }
+    intents_by_key: dict[tuple[str, int, str], tuple[int, Any]] = {}
+    outcomes_by_key: dict[tuple[str, int, str], tuple[int, Any]] = {}
     seen_singleton_ids: set[str] = set()
+    origin_output_by_batch: dict[str, tuple[str, str]] = {}
+    part_outputs: list[tuple[str, str, str]] = []
     for part in deferred:
         payload = part.part_payload
         kind = payload.get("kind")
@@ -285,6 +291,7 @@ def _verify_deferred_decision_parts(
         if (
             part.pr_head_sha != owner.pr_head_sha
             or kind not in {"origin", "window", "intent", "outcome"}
+            or not isinstance(batch_id, str)
             or batch_id not in prompts
         ):
             return False
@@ -295,25 +302,57 @@ def _verify_deferred_decision_parts(
             or (upper_bound_cid is not None and not part_cid < upper_bound_cid)
         ):
             return False
+        if kind in {"origin", "window", "intent"}:
+            orig_out_id = payload.get("originating_output_record_id")
+            orig_out_sha = payload.get("originating_output_sha256")
+            if (
+                not isinstance(orig_out_id, str)
+                or not isinstance(orig_out_sha, str)
+                or orig_out_id not in outputs_by_id
+            ):
+                return False
+            out_rec = outputs_by_id[orig_out_id]
+            out_cid = _comment_id(ledger, request, out_rec)
+            if (
+                out_rec.batch_id != batch_id
+                or out_cid is None
+                or not 0 < plan_cid < out_cid < part_cid
+                or orig_out_sha
+                != originating_output_digest(out_rec, out_rec.decision_pass)
+            ):
+                return False
+            part_outputs.append((batch_id, orig_out_id, orig_out_sha))
         if kind in {"origin", "window"}:
             expected_id = f"{prefix}{kind}:{batch_id}"
             if part.record_id != expected_id or expected_id in seen_singleton_ids:
                 return False
             seen_singleton_ids.add(expected_id)
+            if kind == "origin":
+                origin_output_by_batch[batch_id] = (
+                    payload["originating_output_record_id"],
+                    payload["originating_output_sha256"],
+                )
         elif kind == "intent":
             key = _request_key(payload)
             if key is None or key in intents_by_key:
                 return False
-            intents_by_key[key] = part
+            intents_by_key[key] = (part_cid, part)
         elif kind == "outcome":
             key = _request_key(payload)
             if key is None or key in outcomes_by_key:
                 return False
-            outcomes_by_key[key] = part
-    for key, outcome in outcomes_by_key.items():
-        intent = intents_by_key.get(key)
+            outcomes_by_key[key] = (part_cid, part)
+    for batch_id, orig_out_id, orig_out_sha in part_outputs:
+        expected_out = origin_output_by_batch.get(batch_id)
+        if expected_out is not None and expected_out != (orig_out_id, orig_out_sha):
+            return False
+    for key, (outcome_cid, outcome) in outcomes_by_key.items():
+        intent_entry = intents_by_key.get(key)
+        if intent_entry is None:
+            return False
+        intent_cid, intent = intent_entry
         if (
-            intent is None
+            not intent_cid < outcome_cid
             or outcome.binding != intent.binding
             or outcome.part_payload.get("intent_record_id") != intent.record_id
         ):
@@ -748,23 +787,29 @@ def _published_history(
             ):
                 return None
         if deferred_parts:
-            bound_ok, upper_bound_cid = _interaction_upper_bound_cid(
-                ledger,
-                request=request,
-                target_generation=target_generation,
-                target_hold=target_hold,
-                owner=owner,
-                target_ownerless=target_ownerless,
-                prior_ownerless_hold_cids=prior_ownerless_hold_cids,
+            settlement_bound = (
+                min(
+                    (
+                        cid
+                        for cid in (
+                            *root.part_comment_ids,
+                            _comment_id(ledger, request, root),
+                        )
+                        if cid is not None
+                    ),
+                    default=None,
+                )
+                if isinstance(root, ResultManifestRecord)
+                else _comment_id(ledger, request, root)
             )
-            if not bound_ok or not _verify_deferred_decision_parts(
+            if settlement_bound is None or not _verify_deferred_decision_parts(
                 ledger,
                 request=request,
                 op=op,
                 owner=owner,
                 plan_cid=_comment_id(ledger, request, plan),
                 prompts=prompts,
-                upper_bound_cid=upper_bound_cid,
+                upper_bound_cid=settlement_bound,
             ):
                 return None
         if {
@@ -1615,6 +1660,13 @@ def _published_history(
     for prior_hold in prior_ownerless_preplan_holds:
         prior_op = prior_hold.operation_id
         auto_prior_op = f"{prefix}{prior_hold.pr_head_sha[:12]}:pr_review_publish"
+        successor = next(
+            (o for o in owners if o.generation == prior_hold.generation + 1), None
+        )
+        prior_hold_cid = prior_ownerless_hold_cids.get(prior_hold.generation)
+        successor_cid = (
+            _comment_id(ledger, request, successor) if successor is not None else None
+        )
         if (
             prior_hold.pr_head_sha == request.ownership_proof.pr_head_sha
             or prior_hold.pr_head_sha == target_head
@@ -1642,6 +1694,15 @@ def _published_history(
                 r.writer_epoch == prior_hold.lease_epoch or r.operation_id == prior_op
                 for r in ledger.receipts
             )
+            or successor is None
+            or successor.pr_head_sha == prior_hold.pr_head_sha
+            or successor.operation_id == prior_op
+            or successor.operation_id
+            != f"{prefix}{successor.pr_head_sha[:12]}:pr_review_publish"
+            or successor.operation_id not in review_owners
+            or prior_hold_cid is None
+            or successor_cid is None
+            or not prior_hold_cid < successor_cid
         ):
             return None
         try:
@@ -2030,7 +2091,7 @@ def prove_inventory_hold(
     elif slot is not None:
         if request.has_active_write_lease or (
             not _ownerless_slot_matches(slot, hold, ledger, earlier_owners)
-            if ownerless
+            if owner is None
             else not _slot_matches(slot, owner, ledger)
         ):
             return None
@@ -2116,7 +2177,7 @@ def prove_inventory_hold(
             not in history.prior_interaction_check_receipt_effects
         )
     ]
-    if ownerless:
+    if owner is None:
         if intents or receipts:
             return None
         hold_cid = _comment_id(ledger, request, hold)
