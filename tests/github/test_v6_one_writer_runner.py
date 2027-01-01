@@ -6237,6 +6237,165 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             ("review_publish", "check_publish", "thread_resolve"),
         )
 
+    def test_admission_pause_writes_step_summary_and_fails_cli_without_check_run(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        from review_sensei_github.v6_pilot_runner import V6PilotRunOutcome
+        from review_sensei_github.v6_recovery_engine import RecoveryPaused
+
+        now = 1_798_786_436.0
+        resume_epoch = 1_798_788_498.0
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        coord_client = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "oidc-jwt-token",
+            opener=coord_store.opener,
+            clock=lambda: now,
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary_path = Path(tmpdir) / "step-summary.md"
+            runner = V6PilotRunner(
+                coordinator=coord_client,
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: now,
+            )
+            paused_no_check = V6PilotRunOutcome(
+                status="paused",
+                diagnostic="rate_limit_wait_exceeds_in_job_cap",
+                recovery_outcome=RecoveryPaused(
+                    operation_id="op-adm-pause",
+                    resume_after_epoch=resume_epoch,
+                    checkpoint_state=None,
+                    reason="rate_limit_wait_exceeds_in_job_cap",
+                    throttled_credential="workflow_github_token",
+                    operation_model_calls_unknown=True,
+                ),
+                operation_model_calls_total="unknown",
+            )
+            cfg = V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id="op-adm-pause",
+                step_summary_sink=summary_path,
+            )
+            runner._write_outcome(cfg, paused_no_check)
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("### ReviewSensei: GitHub throttle", summary)
+            self.assertIn("rate_limit_wait_exceeds_in_job_cap", summary)
+            self.assertIn("workflow_github_token", summary)
+            self.assertIn("2027-01-01T07:28:18Z", summary)
+            self.assertIn("No ReviewSensei check run was published", summary)
+
+            policy_dir = Path(tmpdir) / "policy"
+            policy_dir.mkdir()
+            (policy_dir / ".reviewsensei.yml").write_text(
+                "schema: 1\ngithub:\n  writes: true\n", encoding="utf-8"
+            )
+            event_path = Path(tmpdir) / "pr-event.json"
+            event_path.write_text(
+                json.dumps(
+                    {
+                        "action": "synchronize",
+                        "repository": {
+                            "id": REPO_ID,
+                            "full_name": f"{OWNER}/{REPO}",
+                            "owner": {"login": OWNER},
+                            "name": REPO,
+                            "private": True,
+                        },
+                        "pull_request": {
+                            "number": PR_NUMBER,
+                            "head": {
+                                "sha": HEAD_A,
+                                "ref": "feat/test",
+                                "repo": {"id": REPO_ID, "full_name": f"{OWNER}/{REPO}"},
+                            },
+                            "base": {
+                                "sha": pr.base_sha,
+                                "ref": "main",
+                                "repo": {"id": REPO_ID, "full_name": f"{OWNER}/{REPO}"},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            paused_with_check = replace(paused_no_check, check_run_id=12345)
+            cli_args = [
+                "--repository",
+                f"{OWNER}/{REPO}",
+                "--repository-id",
+                str(REPO_ID),
+                "--pull-request",
+                str(PR_NUMBER),
+                "--head-sha",
+                HEAD_A,
+                "--policy-root",
+                str(policy_dir),
+                "--workflow-event-path",
+                str(event_path),
+                "--analyze-fresh-pr",
+                "--require-published-verdict",
+            ]
+            fake_op = mock.Mock(
+                operation="review",
+                head_sha=HEAD_A,
+                base_sha=pr.base_sha,
+                source_id=None,
+                full_rescan=False,
+                review_remaining=False,
+                verify=lambda: None,
+            )
+            cli_env = {
+                "GITHUB_TOKEN": "ghp_test_token",
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REPOSITORY": f"{OWNER}/{REPO}",
+                "GITHUB_REPOSITORY_ID": str(REPO_ID),
+            }
+            with (
+                mock.patch.dict(os.environ, cli_env),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                    return_value=_ScriptedTransport(pr.handle_wf),
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.read_workflow_event",
+                    return_value=fake_op,
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    return_value=paused_no_check,
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_no_check = run_v6_pilot_cli(cli_args)
+            with (
+                mock.patch.dict(os.environ, cli_env),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                    return_value=_ScriptedTransport(pr.handle_wf),
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.read_workflow_event",
+                    return_value=fake_op,
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    return_value=paused_with_check,
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_with_check = run_v6_pilot_cli(cli_args)
+            self.assertEqual(rc_no_check, 1)
+            self.assertEqual(rc_with_check, 0)
+
     def test_stale_head_orphaned_intent_recovers_across_push_and_rescan_and_fails_closed(
         self,
     ) -> None:

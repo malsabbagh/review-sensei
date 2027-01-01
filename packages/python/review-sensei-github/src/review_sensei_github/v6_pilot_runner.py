@@ -1033,18 +1033,56 @@ class V6PilotRunner:
         self, config: V6PilotRunConfig, outcome: V6PilotRunOutcome
     ) -> V6PilotRunOutcome:
         paused = outcome.recovery_outcome
-        if (
-            outcome.status == "paused"
-            and isinstance(paused, RecoveryPaused)
-            and paused.workflow_checkpoint is not None
-        ):
-            target = throttle_rerun_target(
-                paused.workflow_checkpoint, repository=f"{config.owner}/{config.repo}"
-            )
-            if target is not None:
-                outcome = replace(outcome, throttle_rerun=target)
+        if outcome.status == "paused" and isinstance(paused, RecoveryPaused):
+            emitted_throttle_summary = False
+            if paused.workflow_checkpoint is not None:
+                target = throttle_rerun_target(
+                    paused.workflow_checkpoint,
+                    repository=f"{config.owner}/{config.repo}",
+                )
+                if target is not None:
+                    outcome = replace(outcome, throttle_rerun=target)
+                    write_v6_step_summary(
+                        "### ReviewSensei: GitHub throttle\n\n"
+                        + target.guidance()
+                        + "\n",
+                        sink=config.step_summary_sink,
+                    )
+                    emitted_throttle_summary = True
+            if not emitted_throttle_summary:
+                reason = paused.reason or "rate_limited"
+                cred = (
+                    f" (`{paused.throttled_credential}`)"
+                    if paused.throttled_credential
+                    else ""
+                )
+                resume_line = ""
+                try:
+                    if math.isfinite(paused.resume_after_epoch):
+                        resume_iso = (
+                            datetime.fromtimestamp(
+                                paused.resume_after_epoch, tz=timezone.utc
+                            )
+                            .isoformat(timespec="seconds")
+                            .replace("+00:00", "Z")
+                        )
+                        resume_line = (
+                            f"Earliest retry: `{resume_iso}` "
+                            f"(epoch `{int(paused.resume_after_epoch)}`).\n\n"
+                        )
+                except (OverflowError, OSError, ValueError):
+                    resume_line = ""
+                check_note = (
+                    "No ReviewSensei check run was published for this pause.\n\n"
+                    if outcome.check_run_id is None
+                    else ""
+                )
                 write_v6_step_summary(
-                    "### ReviewSensei: GitHub throttle\n\n" + target.guidance() + "\n",
+                    "### ReviewSensei: GitHub throttle\n\n"
+                    f"Review paused before completion (`{reason}`){cred}.\n\n"
+                    f"{resume_line}{check_note}"
+                    "Wait until the retry window passes, then re-run failed jobs or "
+                    "comment `@reviewsensei review`.\n",
                     sink=config.step_summary_sink,
                 )
         if outcome.post_delivery_diagnostics:
@@ -6165,5 +6203,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     if config.require_published_verdict:
         if outcome.status == "completed":
             return 0 if outcome.published_review_verdict in (0, 1, 2) else 1
-        return 0 if outcome.status in {"analyzed", "paused", "skipped"} else 1
+        if outcome.status == "paused":
+            return 0 if outcome.check_run_id is not None else 1
+        return 0 if outcome.status in {"analyzed", "skipped"} else 1
     return 0 if outcome.status in {"analyzed", "completed", "paused", "skipped"} else 1
