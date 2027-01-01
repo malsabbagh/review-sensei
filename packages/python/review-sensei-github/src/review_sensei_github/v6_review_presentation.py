@@ -170,7 +170,6 @@ def _decorate_saved_rows(review_body: str, envelope: Mapping[str, Any]) -> str:
 
 _REVIEW_NOTES_PREVIEW_CHARS = 600
 _REVIEW_NOTES_WORD_PREVIEW_CHARS = 500
-_UNESCAPED_HTML_START_RE = re.compile(r"(?P<bs>\\*)<(?=[/!?A-Za-z])")
 _ANY_FENCE_DELIMITER_RE = re.compile(r"`{3,}|~{3,}")
 _CONTAINER_LINE_RE = re.compile(r"^ {0,3}(?:>|[-+*]|\d{1,9}[.)])(?: |$)")
 _GUIDANCE_HEADING_PREFIX = "### Text requiring human assessment\n\n"
@@ -215,13 +214,29 @@ Post each command as a new, unedited **single-line standalone PR comment** (one 
 
 
 def _neutralize_raw_html(text: str) -> str:
-    """Escape unescaped HTML tag/comment openers while leaving \\< intact."""
-    return _UNESCAPED_HTML_START_RE.sub(
-        lambda m: (
-            m.group(0) if len(m.group("bs")) % 2 == 1 else f"{m.group('bs')}&lt;"
-        ),
-        text,
-    )
+    """Escape unescaped HTML tag/comment openers in linear time."""
+    out: list[str] = []
+    backslashes = 0
+    n = len(text)
+    for i, ch in enumerate(text):
+        if ch == "\\":
+            backslashes += 1
+            out.append(ch)
+            continue
+        if (
+            ch == "<"
+            and backslashes % 2 == 0
+            and i + 1 < n
+            and (
+                text[i + 1] in "/!?"
+                or (text[i + 1].isascii() and text[i + 1].isalpha())
+            )
+        ):
+            out.append("&lt;")
+        else:
+            out.append(ch)
+        backslashes = 0
+    return "".join(out)
 
 
 def _quote_alert(alert: str, title: str, body: str) -> str:

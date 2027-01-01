@@ -1548,6 +1548,15 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         even_bs = github_review_body(env, r"\\<!-- hidden")
         self.assertIn(r"\\&lt;!-- hidden", even_bs)
 
+        # Long backslash runs without an HTML opener must complete linearly.
+        long_bs = "\\" * 10_000 + "x"
+        self.assertIn(long_bs, github_review_body(env, long_bs))
+        long_even_comment = "\\" * 10_000 + "<!-- hidden"
+        self.assertIn(
+            "\\" * 10_000 + "&lt;!-- hidden",
+            github_review_body(env, long_even_comment),
+        )
+
     def test_v3_response_instructions_contract(self):
         from review_sensei_github.trigger import (
             _is_maintainer_command,
@@ -1566,22 +1575,89 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertFalse(_is_maintainer_command(V6_RESPONSE_INSTRUCTIONS))
 
     def test_historical_v2_envelope_replays_exact_legacy_layout(self):
-        finding = ReviewComment("rows.py", 1, "Keep the row.", blocking=True)
-        rows, _ = _review_result_to_unresolved_payload(
-            ReviewResult(
-                "Legacy notes.", (finding,), "fixture", review_status="complete"
-            ),
-            diff_sha256="e" * 64,
-            publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
+        expected_inline = (
+            "🔧 **Required fix** · 🟠 high severity · 🎯 lens: Correctness\n\n"
+            "**Keep the row.**\n\n"
+            "<!-- reviewsensei:instance:v1 "
+            "instance=f824ec9accc6ab640a3ef63f1b9ed4780476c293d84799ba38b692a397294760 "
+            "concern=b586428f92581da04e4a85c609c00c7f7cd387dd0a9fd87abab94af4d4810e80 -->\n\n"
+            "<!-- reviewsensei:finding:v2 repo=101 pr=12 "
+            f"head={HEAD_A} base={HEAD_B} "
+            "fingerprint=b586428f92581da04e4a85c609c00c7f7cd387dd0a9fd87abab94af4d4810e80 "
+            "state=new blocking=true -->"
         )
-        v2 = dict(rows[0])
-        v2["github_overview_v2"] = v2.pop(ReviewStyle.STRUCTURED.value)
-        body, _, _ = self.publish_saved(v2)
-        self.assertIn("### Required fixes", body)
-        self.assertNotIn("### 🔴 Required fixes", body)
-        self.assertTrue(body.endswith("### Review notes\n\nLegacy notes."))
-        self.assertNotIn("> [!TIP]", body)
-        self.assertNotIn(V6_RESPONSE_INSTRUCTIONS, body)
+        frozen_v2 = {
+            "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+            "github_overview_v2": (
+                "## ⚠️ Action needed · ReviewSensei\n\n"
+                "**Reported here** · 1 required fix"
+            ),
+            "review_summary": "Legacy notes.",
+            "review_body": (
+                "Legacy notes.\n\n"
+                "### Required fixes\n\n"
+                "#### RS-F824EC\n\n"
+                "**rows.py:1**\n\n"
+                "[required fix] [severity: high] [lens: Correctness]\n\n"
+                "Keep the row."
+            ),
+            "event": "COMMENT",
+            "comments": [
+                {
+                    "path": "rows.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": expected_inline,
+                }
+            ],
+            "finding_classification": "validated-inputs-v1",
+            "findings": [
+                {
+                    "path": "rows.py",
+                    "body": "Keep the row.",
+                    "line": 1,
+                    "severity": "high",
+                    "category": "correctness",
+                    "blocking": True,
+                    "side": "RIGHT",
+                    "effective_blocking": None,
+                    "needs_human": False,
+                }
+            ],
+            "file_inventory": [],
+            "provider": "fixture",
+            "model": None,
+            "review_status": "complete",
+            "content_digest": (
+                "09744a56bdc5425a694539abd4d883d3bc0daa0adedcbd53364db70071e8ff30"
+            ),
+            "prior_head_sha": None,
+            "resolved_finding_fingerprints": [],
+        }
+        expected_body = (
+            "## ⚠️ Action needed · ReviewSensei\n\n"
+            "**Reported here** · 1 required fix\n\n"
+            "### Required fixes\n\n"
+            "#### RS-F824EC\n\n"
+            "**rows.py:1**\n\n"
+            "[🔧 required fix] [🟠 severity: high] [🎯 lens: Correctness]\n\n"
+            "Keep the row.\n\n"
+            "### Review notes\n\n"
+            "Legacy notes."
+        )
+        body, inline, _ = self.publish_saved(frozen_v2)
+        self.assertEqual(body, expected_body)
+        self.assertEqual(
+            inline,
+            [
+                {
+                    "path": "rows.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": expected_inline,
+                }
+            ],
+        )
 
     def test_v3_published_prior_findings_round_trips_body_finding_and_split_continuation(
         self,
