@@ -13,6 +13,11 @@ from review_sensei.errors import ReviewSenseiError
 
 from ..checks import REVIEW_CHECK_EXTERNAL_ID, REVIEW_CHECK_NAME
 from ..v6_credential_matrix import GitHubEventKind
+from ..v6_deferred_decision import (
+    _request_key,
+    deferred_decision_call_summary,
+    deferred_decision_prefix,
+)
 from ..v6_pagination import PaginatedRecord
 from ..v6_recovery_ledger import (
     INVENTORY_FAILURE,
@@ -54,6 +59,7 @@ from .models import (
     _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS,
     _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE,
     _COMMAND_OWNER_OPERATION_RE,
+    _DEFERRED_DECISION_HOLD_REASON_CODES,
     _INTERRUPTED_FETCH,
     _MENTION_EFFECT,
     _RESCAN_OWNER_OPERATION_RE,
@@ -213,6 +219,8 @@ def _interaction_upper_bound_cid(
     target_generation: int,
     target_hold: DurableHoldRecord | None,
     owner: OwnerMarkerRecord,
+    target_ownerless: bool = False,
+    prior_ownerless_hold_cids: Mapping[int, int] | None = None,
 ) -> tuple[bool, int | None]:
     """Return the ledger comment ID starting the generation immediately after ``owner``."""
     next_gen = owner.generation + 1
@@ -222,6 +230,10 @@ def _interaction_upper_bound_cid(
             hold_owner_cid = ledger.owner_comment_ids_by_generation.get(
                 target_generation
             )
+            if target_ownerless:
+                if hold_cid is None or hold_owner_cid is not None:
+                    return False, None
+                return True, hold_cid
             if (
                 hold_cid is None
                 or hold_owner_cid is None
@@ -235,9 +247,79 @@ def _interaction_upper_bound_cid(
         return True, target_owner_cid
     if next_gen in ledger.owner_comment_ids_by_generation:
         return True, ledger.owner_comment_ids_by_generation[next_gen]
+    if prior_ownerless_hold_cids and next_gen in prior_ownerless_hold_cids:
+        return True, prior_ownerless_hold_cids[next_gen]
     if owner.generation < target_generation:
         return False, None
     return True, None
+
+
+def _verify_deferred_decision_parts(
+    ledger: _CollectedLedger,
+    *,
+    request: RecoveryRequest,
+    op: str,
+    owner: OwnerMarkerRecord,
+    plan_cid: int | None,
+    prompts: Mapping[str, str],
+    upper_bound_cid: int | None,
+) -> bool:
+    """Verify deferred-decision reassessment parts are bounded, scoped, and settled."""
+    if plan_cid is None:
+        return False
+    prefix = deferred_decision_prefix(op)
+    deferred = [
+        p
+        for p in ledger.assessment_parts
+        if p.operation_id == op and p.record_id.startswith(prefix)
+    ]
+    if not deferred:
+        return True
+    intents_by_key: dict[tuple[str, int, str], Any] = {}
+    outcomes_by_key: dict[tuple[str, int, str], Any] = {}
+    seen_singleton_ids: set[str] = set()
+    for part in deferred:
+        payload = part.part_payload
+        kind = payload.get("kind")
+        batch_id = payload.get("originating_batch_id")
+        if (
+            part.pr_head_sha != owner.pr_head_sha
+            or kind not in {"origin", "window", "intent", "outcome"}
+            or batch_id not in prompts
+        ):
+            return False
+        part_cid = _comment_id(ledger, request, part)
+        if (
+            part_cid is None
+            or not 0 < plan_cid < part_cid
+            or (upper_bound_cid is not None and not part_cid < upper_bound_cid)
+        ):
+            return False
+        if kind in {"origin", "window"}:
+            expected_id = f"{prefix}{kind}:{batch_id}"
+            if part.record_id != expected_id or expected_id in seen_singleton_ids:
+                return False
+            seen_singleton_ids.add(expected_id)
+        elif kind == "intent":
+            key = _request_key(payload)
+            if key is None or key in intents_by_key:
+                return False
+            intents_by_key[key] = part
+        elif kind == "outcome":
+            key = _request_key(payload)
+            if key is None or key in outcomes_by_key:
+                return False
+            outcomes_by_key[key] = part
+    for key, outcome in outcomes_by_key.items():
+        intent = intents_by_key.get(key)
+        if (
+            intent is None
+            or outcome.binding != intent.binding
+            or outcome.part_payload.get("intent_record_id") != intent.record_id
+        ):
+            return False
+    _, deferred_unknown, _ = deferred_decision_call_summary(deferred, op)
+    return not deferred_unknown
 
 
 def _verify_interaction_check_write(
@@ -355,8 +437,18 @@ def _published_partition(
         (op, "pr_review_publish", path, result.payload_sha256),
         (check.op, "check_run", check.path, check.digest),
     ):
-        intents = [i for i in ledger.intents if i.operation_id == operation]
-        receipts = [r for r in ledger.receipts if r.operation_id == operation]
+        intents = [
+            i
+            for i in ledger.intents
+            if i.operation_id == operation
+            and i.generation == owner.generation
+            and i.writer_epoch == owner.lease_epoch
+        ]
+        receipts = [
+            r
+            for r in ledger.receipts
+            if r.operation_id == operation and r.writer_epoch == owner.lease_epoch
+        ]
         if len(intents) != 1 or len(receipts) != 1:
             return None
         intent, receipt = intents[0], receipts[0]
@@ -390,6 +482,7 @@ def _published_history(
     target_head: str,
     target_hold: DurableHoldRecord | None,
     check: NativeCheck,
+    target_ownerless: bool = False,
 ) -> _VerifiedHistory | None:
     """Exclude unfinished work. Earlier receipted reviews retain their original costs and verdicts."""
     from ..v6_post_delivery import _hold_check_outcome
@@ -423,14 +516,31 @@ def _published_history(
     prior_preplan_hold_owners: dict[
         str, tuple[OwnerMarkerRecord, DurableHoldRecord]
     ] = {}
+    prior_ownerless_preplan_holds: list[DurableHoldRecord] = []
+    prior_ownerless_hold_cids: dict[int, int] = {}
     historical_check_only_owners: dict[str, OwnerMarkerRecord] = {}
     review_owners: dict[str, OwnerMarkerRecord] = {}
     holds_by_gen: dict[int, list[DurableHoldRecord]] = {}
+    owner_gens = {o.generation for o in owners}
     for h in ledger.holds:
         holds_by_gen.setdefault(h.generation, []).append(h)
     expected_holds: list[DurableHoldRecord] = (
         [target_hold] if target_hold is not None else []
     )
+    for gen, gen_holds in holds_by_gen.items():
+        if (
+            gen < target_generation
+            and gen not in owner_gens
+            and len(gen_holds) == 1
+            and gen_holds[0].reason_code in PREPLAN_HOLD_REASONS
+        ):
+            gh = gen_holds[0]
+            gh_cid = _comment_id(ledger, request, gh)
+            if gh_cid is None or gh_cid <= 0:
+                return None
+            prior_ownerless_preplan_holds.append(gh)
+            prior_ownerless_hold_cids[gen] = gh_cid
+            expected_holds.append(gh)
     for op, owner in by_op.items():
         if (
             op.startswith(f"{prefix}command:")
@@ -486,7 +596,10 @@ def _published_history(
                 and gen_hold.record_id
                 == f"hold:{op}:{gen_hold.generation}:{gen_hold.lease_epoch}"
             ):
-                if gen_hold.reason_code in _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS:
+                if gen_hold.reason_code in (
+                    _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS
+                    | _DEFERRED_DECISION_HOLD_REASON_CODES
+                ):
                     accounted_hold_owners[op] = (owner, gen_hold)
                     expected_holds.append(gen_hold)
                     continue
@@ -579,8 +692,6 @@ def _published_history(
         plan, digest, prompts = verified
         root = results_by_op[op]
         if isinstance(root, ResultManifestRecord):
-            if owner.generation <= target_generation:
-                return None
             result = _published_partition(
                 ledger,
                 request=request,
@@ -607,11 +718,18 @@ def _published_history(
             or _summarize_operation_provider_calls(ledger, operation_id=op)[1]
         ):
             return None
-        claims = [p for p in ledger.assessment_parts if p.operation_id == op]
-        if len(claims) > 1:
+        op_parts = [p for p in ledger.assessment_parts if p.operation_id == op]
+        def_prefix = deferred_decision_prefix(op)
+        carried_claims = [
+            p for p in op_parts if p.record_id.startswith(_CARRIED_FINDING_PREFIX)
+        ]
+        deferred_parts = [p for p in op_parts if p.record_id.startswith(def_prefix)]
+        if len(carried_claims) + len(deferred_parts) != len(op_parts):
             return None
-        if claims:
-            part = claims[0]
+        if len(carried_claims) > 1:
+            return None
+        if carried_claims:
+            part = carried_claims[0]
             # A persisted carried-finding intent precludes the legacy assumption
             # that a first review with no post-batch charge tag spent zero calls.
             # The normal accounting check above validates the counter's value.
@@ -627,6 +745,26 @@ def _published_history(
                 or part.part_payload.get("kind") != "packed-carried-finding-intent-v1"
                 or part.binding != canonical_sha256(part.part_payload)
                 or part.part_payload.get("plan_sha256") != digest
+            ):
+                return None
+        if deferred_parts:
+            bound_ok, upper_bound_cid = _interaction_upper_bound_cid(
+                ledger,
+                request=request,
+                target_generation=target_generation,
+                target_hold=target_hold,
+                owner=owner,
+                target_ownerless=target_ownerless,
+                prior_ownerless_hold_cids=prior_ownerless_hold_cids,
+            )
+            if not bound_ok or not _verify_deferred_decision_parts(
+                ledger,
+                request=request,
+                op=op,
+                owner=owner,
+                plan_cid=_comment_id(ledger, request, plan),
+                prompts=prompts,
+                upper_bound_cid=upper_bound_cid,
             ):
                 return None
         if {
@@ -673,6 +811,8 @@ def _published_history(
             target_generation=target_generation,
             target_hold=target_hold,
             owner=owner,
+            target_ownerless=target_ownerless,
+            prior_ownerless_hold_cids=prior_ownerless_hold_cids,
         )
         owner_cid = _comment_id(ledger, request, owner)
         if (
@@ -687,7 +827,6 @@ def _published_history(
         if (
             owner.pr_head_sha == request.ownership_proof.pr_head_sha
             or owner.pr_head_sha == target_head
-            or not ledger._accounted_unverified_batch_hold(prior_hold)
             or _summarize_operation_provider_calls(ledger, operation_id=op)[1]
         ):
             return None
@@ -706,6 +845,8 @@ def _published_history(
             target_generation=target_generation,
             target_hold=target_hold,
             owner=owner,
+            target_ownerless=target_ownerless,
+            prior_ownerless_hold_cids=prior_ownerless_hold_cids,
         )
         if (
             not bound_ok
@@ -716,6 +857,33 @@ def _published_history(
             or (upper_bound_cid is not None and not hold_cid < upper_bound_cid)
         ):
             return None
+        op_parts = [p for p in ledger.assessment_parts if p.operation_id == op]
+        if prior_hold.reason_code in _ACCOUNTED_UNVERIFIED_BATCH_HOLD_REASONS:
+            if op_parts or not ledger._accounted_unverified_batch_hold(prior_hold):
+                return None
+        else:
+            def_prefix = deferred_decision_prefix(op)
+            if (
+                any(not p.record_id.startswith(def_prefix) for p in op_parts)
+                or not ledger.prior_analysis_hold(
+                    prior_hold,
+                    slot_key=request.slot_key,
+                    generation=target_generation - 1,
+                    head_sha=target_head,
+                    operation_id=request.operation_id,
+                    fresh_pull_request_review=True,
+                )
+                or not _verify_deferred_decision_parts(
+                    ledger,
+                    request=request,
+                    op=op,
+                    owner=owner,
+                    plan_cid=plan_cid,
+                    prompts=_prompts,
+                    upper_bound_cid=hold_cid,
+                )
+            ):
+                return None
         if any(
             d.operation_id == op
             and (d.generation != owner.generation or d.plan_sha256 != digest)
@@ -837,6 +1005,8 @@ def _published_history(
             target_generation=target_generation,
             target_hold=target_hold,
             owner=owner,
+            target_ownerless=target_ownerless,
+            prior_ownerless_hold_cids=prior_ownerless_hold_cids,
         )
         if (
             not bound_ok
@@ -992,6 +1162,8 @@ def _published_history(
             target_generation=target_generation,
             target_hold=target_hold,
             owner=owner,
+            target_ownerless=target_ownerless,
+            prior_ownerless_hold_cids=prior_ownerless_hold_cids,
         )
         if (
             not bound_ok
@@ -1129,6 +1301,7 @@ def _published_history(
             owner.generation,
             allow_check_run_intents=True,
             allow_command_reply_intents=True,
+            allow_approval_intents=True,
         ):
             return None
         owner_cid = _comment_id(ledger, request, owner)
@@ -1138,6 +1311,8 @@ def _published_history(
             target_generation=target_generation,
             target_hold=target_hold,
             owner=owner,
+            target_ownerless=target_ownerless,
+            prior_ownerless_hold_cids=prior_ownerless_hold_cids,
         )
         if not bound_ok:
             return None
@@ -1155,6 +1330,7 @@ def _published_history(
         ):
             return None
         check_op = f"{prefix}{owner.pr_head_sha}:check"
+        approval_op = f"{prefix}{owner.pr_head_sha}:approval"
         op_intents = [
             i
             for i in ledger.intents
@@ -1165,6 +1341,13 @@ def _published_history(
         reply_intents = [i for i in op_intents if i.operation_id == op]
         op_receipts = [r for r in ledger.receipts if r.operation_id == op]
         extra_intents = [i for i in op_intents if i.operation_id != op]
+        check_intents = [i for i in extra_intents if i.operation_id == check_op]
+        approval_intents = [i for i in extra_intents if i.operation_id == approval_op]
+        if (
+            len(check_intents) + len(approval_intents) != len(extra_intents)
+            or len(approval_intents) > 1
+        ):
+            return None
         if len(reply_intents) > 1:
             return None
         if not reply_intents:
@@ -1231,11 +1414,55 @@ def _published_history(
             owner=owner,
             owner_cid=owner_cid,
             check_op=check_op,
-            extra_intents=extra_intents,
+            extra_intents=check_intents,
             upper_bound_cid=upper_bound_cid,
         )
         if not chk_ok:
             return None
+        if approval_intents:
+            approval_intent = approval_intents[0]
+            expected_review_path = (
+                f"/repos/{request.owner}/{request.repo}/pulls/"
+                f"{request.pull_request}/reviews"
+            )
+            if (
+                approval_intent.effect_kind != "pr_approval_publish"
+                or approval_intent.generation != owner.generation
+                or approval_intent.writer_epoch != owner.lease_epoch
+                or approval_intent.pr_head_sha != owner.pr_head_sha
+                or approval_intent.record_id
+                != f"intent:{approval_op}:{owner.lease_epoch}"
+                or approval_intent.target_location != expected_review_path
+            ):
+                return None
+            approval_receipts = [
+                r
+                for r in ledger.receipts
+                if r.operation_id == approval_op and r.writer_epoch == owner.lease_epoch
+            ]
+            if len(approval_receipts) != 1:
+                return None
+            approval_receipt = approval_receipts[0]
+            if (
+                approval_receipt.payload_sha256 != approval_intent.payload_sha256
+                or approval_receipt.record_id
+                != f"receipt:{approval_op}:{owner.lease_epoch}"
+                or type(approval_receipt.github_effect_id) is not int
+                or approval_receipt.github_effect_id <= 0
+            ):
+                return None
+            approval_intent_cid = _comment_id(ledger, request, approval_intent)
+            approval_receipt_cid = _comment_id(ledger, request, approval_receipt)
+            if (
+                approval_intent_cid is None
+                or approval_receipt_cid is None
+                or not 0 < owner_cid < approval_intent_cid < approval_receipt_cid
+                or (
+                    upper_bound_cid is not None
+                    and not approval_receipt_cid < upper_bound_cid
+                )
+            ):
+                return None
         if chk_effect_id is not None and owner.generation < target_generation:
             prior_interaction_check_keys.add(
                 (owner.generation, owner.lease_epoch, check_op)
@@ -1325,6 +1552,8 @@ def _published_history(
             target_generation=target_generation,
             target_hold=target_hold,
             owner=owner,
+            target_ownerless=target_ownerless,
+            prior_ownerless_hold_cids=prior_ownerless_hold_cids,
         )
         if not bound_ok:
             return None
@@ -1383,11 +1612,55 @@ def _published_history(
                 prior_interaction_check_receipt_effects[
                     (owner.lease_epoch, check_op)
                 ] = chk_effect_id
+    for prior_hold in prior_ownerless_preplan_holds:
+        prior_op = prior_hold.operation_id
+        auto_prior_op = f"{prefix}{prior_hold.pr_head_sha[:12]}:pr_review_publish"
+        if (
+            prior_hold.pr_head_sha == request.ownership_proof.pr_head_sha
+            or prior_hold.pr_head_sha == target_head
+            or prior_hold.slot_key != request.slot_key
+            or prior_hold.resolved_by_record_id is not None
+            or (
+                prior_op != auto_prior_op
+                and not _is_clean_rescan_op(prior_op, prefix=prefix)
+            )
+            or prior_hold.record_id
+            != f"hold:{prior_op}:{prior_hold.generation}:{prior_hold.lease_epoch}"
+            or not _is_valid_preplan_hold_payload(prior_hold)
+            or not ledger._has_no_operation_analysis_writes(
+                prior_op, prior_hold.generation, allow_check_run_intents=False
+            )
+            or _summarize_operation_provider_calls(ledger, operation_id=prior_op)
+            != (0, False, 0)
+            or any(
+                i.generation == prior_hold.generation
+                or i.writer_epoch == prior_hold.lease_epoch
+                or i.operation_id == prior_op
+                for i in ledger.intents
+            )
+            or any(
+                r.writer_epoch == prior_hold.lease_epoch or r.operation_id == prior_op
+                for r in ledger.receipts
+            )
+        ):
+            return None
+        try:
+            prior_row = replace(check, head=prior_hold.pr_head_sha).scan()
+        except (ReviewSenseiError, OSError, ValueError, TypeError):
+            return None
+        if prior_row is not None and not any(
+            op_id == f"{prefix}{prior_hold.pr_head_sha}:check"
+            and effect_id == prior_row.get("id")
+            for (_epoch, op_id), effect_id in (
+                prior_interaction_check_receipt_effects.items()
+            )
+        ):
+            return None
     if (
         any(x.operation_id not in batch_owners for x in ledger.batch_dispatches)
         or any(x.operation_id not in batch_owners for x in ledger.batch_attempts)
         or any(x.operation_id not in batch_owners for x in ledger.batch_outputs)
-        or any(x.operation_id not in review_owners for x in ledger.assessment_parts)
+        or any(x.operation_id not in batch_owners for x in ledger.assessment_parts)
     ):
         return None
     dispatches = [
@@ -1445,6 +1718,41 @@ def refresh_drained_slot(
     ):
         return None
     return current
+
+
+def _ownerless_slot_matches(
+    slot: V6SlotStatus,
+    hold: DurableHoldRecord,
+    ledger: _CollectedLedger,
+    earlier_owners: Sequence[OwnerMarkerRecord],
+) -> bool:
+    if slot.owner_comment_id is not None:
+        anchors = [
+            o
+            for o in earlier_owners
+            if ledger.owner_comment_ids_by_generation.get(o.generation)
+            == slot.owner_comment_id
+        ]
+        if (
+            len(anchors) != 1
+            or anchors[0].generation != hold.generation - 1
+            or (
+                slot.owner_record_sha256 is not None
+                and slot.owner_record_sha256
+                != canonical_sha256(record_to_dict(anchors[0]))
+            )
+        ):
+            return False
+    elif slot.owner_record_sha256 is not None:
+        return False
+    return (
+        slot.state == "RECONCILING"
+        and slot.token_cleared is True
+        and slot.slot_key == hold.slot_key
+        and slot.generation == hold.generation
+        and slot.lease_epoch == hold.lease_epoch
+        and slot.owner_head_sha == hold.pr_head_sha
+    )
 
 
 def _slot_matches(
@@ -1649,9 +1957,16 @@ def prove_inventory_hold(
     prefix = f"v6:{request.repository_id}:{request.pull_request}:"
     auto_op = f"{prefix}{head[:12]}:pr_review_publish"
     op = hold.operation_id
-    historical = len(owners) > hold.generation
+    matching_owners = [o for o in owners if o.generation == hold.generation]
+    earlier_owners = [o for o in owners if o.generation < hold.generation]
+    later_owners = [o for o in owners if o.generation > hold.generation]
+    historical = bool(later_owners)
+    owner = matching_owners[0] if len(matching_owners) == 1 else None
+    ownerless = owner is None
     if (
-        not _is_valid_preplan_hold_payload(hold)
+        len(matching_owners) > 1
+        or len({o.generation for o in owners}) != len(owners)
+        or not _is_valid_preplan_hold_payload(hold)
         or hold.resolved_by_record_id is not None
         or (op != auto_op and not _is_clean_rescan_op(op, prefix=prefix))
         or hold.slot_key != request.slot_key
@@ -1669,23 +1984,12 @@ def prove_inventory_hold(
         )
         or ledger.malformed_app_markers
         or not ledger._has_no_operation_analysis_writes(
-            op, hold.generation, allow_check_run_intents=True
+            op, hold.generation, allow_check_run_intents=not ownerless
         )
         or [h for h in ledger.holds if h.generation == hold.generation] != [hold]
         or any(h.generation > hold.generation for h in ledger.holds if h != hold)
         or tuple(owners) != ledger.owners
-        or len(owners) < hold.generation
         or _summarize_operation_provider_calls(ledger, operation_id=op) != (0, False, 0)
-    ):
-        return None
-    owner = owners[hold.generation - 1]
-    if (
-        owner.slot_key != hold.slot_key
-        or owner.generation != hold.generation
-        or owner.lease_epoch != hold.lease_epoch
-        or owner.pr_head_sha != head
-        or owner.operation_id != op
-        or owner.record_id != f"owner:{op}:{hold.generation}:{hold.lease_epoch}"
         or any(
             o.pr_head_sha == proof.pr_head_sha
             or o.operation_id in (op, request.operation_id)
@@ -1693,17 +1997,26 @@ def prove_inventory_hold(
                 o.pr_head_sha == head
                 and not _is_interaction_op(o.operation_id, prefix=prefix)
             )
-            for o in owners[: hold.generation - 1]
+            for o in earlier_owners
         )
     ):
         return None
+    if owner is not None and (
+        owner.slot_key != hold.slot_key
+        or owner.generation != hold.generation
+        or owner.lease_epoch != hold.lease_epoch
+        or owner.pr_head_sha != head
+        or owner.operation_id != op
+        or owner.record_id != f"owner:{op}:{hold.generation}:{hold.lease_epoch}"
+    ):
+        return None
     if historical:
-        successor = owners[hold.generation]
+        successor = later_owners[0]
         # A subsequent owner alone cannot settle this hold. Its new-head result
         # and publication receipt must be present in the verified prefix, too.
         last_generation = slot.generation if slot else (request.generation or 0) - 1
         if (
-            successor.generation != owner.generation + 1
+            successor.generation != hold.generation + 1
             or successor.generation > last_generation
             or successor.pr_head_sha == head
             or successor.operation_id == op
@@ -1715,7 +2028,11 @@ def prove_inventory_hold(
         ):
             return None
     elif slot is not None:
-        if request.has_active_write_lease or not _slot_matches(slot, owner, ledger):
+        if request.has_active_write_lease or (
+            not _ownerless_slot_matches(slot, hold, ledger, earlier_owners)
+            if ownerless
+            else not _slot_matches(slot, owner, ledger)
+        ):
             return None
     else:
         current = request.owner_marker
@@ -1730,8 +2047,8 @@ def prove_inventory_hold(
             or current.pr_head_sha != proof.pr_head_sha
             or not request.has_active_write_lease
             or not proof.verified_by_broker
-            or request.generation != owner.generation + 1
-            or proof.writer_epoch <= owner.lease_epoch
+            or request.generation != hold.generation + 1
+            or proof.writer_epoch <= hold.lease_epoch
             or proof.operation_id != request.operation_id
             or request.recovered_inventory_hold is None
         ):
@@ -1761,14 +2078,15 @@ def prove_inventory_hold(
         target_head=head,
         target_hold=hold,
         check=check,
+        target_ownerless=ownerless,
     )
     if history is None:
         return None
     intents = [
         i
         for i in ledger.intents
-        if i.generation == owner.generation
-        or i.writer_epoch == owner.lease_epoch
+        if i.generation == hold.generation
+        or i.writer_epoch == hold.lease_epoch
         or i.operation_id == op
         or (
             i.operation_id == check.op
@@ -1779,7 +2097,7 @@ def prove_inventory_hold(
             i.pr_head_sha == head
             and not (
                 i.generation is not None
-                and i.generation < owner.generation
+                and i.generation < hold.generation
                 and i.operation_id in history.prior_reply_ops
                 and i.effect_kind in {"inline_reply", "issue_reply"}
             )
@@ -1790,7 +2108,7 @@ def prove_inventory_hold(
     receipts = [
         r
         for r in ledger.receipts
-        if r.writer_epoch == owner.lease_epoch
+        if r.writer_epoch == hold.lease_epoch
         or r.operation_id == op
         or (
             r.operation_id == check.op
@@ -1798,6 +2116,67 @@ def prove_inventory_hold(
             not in history.prior_interaction_check_receipt_effects
         )
     ]
+    if ownerless:
+        if intents or receipts:
+            return None
+        hold_cid = _comment_id(ledger, request, hold)
+        marker_ids = tuple(
+            item.payload.get("id") for item in ledger.app_marker_comments
+        )
+        if hold_cid is None or hold_cid not in marker_ids:
+            return None
+        start = marker_ids.index(hold_cid)
+        if (not historical and start + 1 != len(marker_ids)) or (
+            historical
+            and marker_ids[start + 1 : start + 2]
+            != (ledger.owner_comment_ids_by_generation.get(hold.generation + 1),)
+        ):
+            return None
+        actor = ledger.app_marker_comments[start].payload.get("user")
+        verified_actor = _verify_actor_and_native_effects(
+            ledger,
+            request=request,
+            head=head,
+            actor=actor,
+            comments=comments,
+            reviews=reviews,
+            review_comments=review_comments,
+            history=history,
+        )
+        if verified_actor is None:
+            return None
+        login, bot_user_id = verified_actor
+        try:
+            row = check.scan()
+        except (ReviewSenseiError, OSError, ValueError, TypeError):
+            return None
+        if row is not None and not any(
+            op_id == check.op and effect_id == row.get("id")
+            for (
+                _epoch,
+                op_id,
+            ), effect_id in history.prior_interaction_check_receipt_effects.items()
+        ):
+            return None
+        return canonical_sha256(
+            {
+                "kind": "ownerless_preplan_hold",
+                "actor": [bot_user_id, login, request.expected_app_id],
+                "ids": (hold_cid,),
+                "records": [record_to_dict(hold)],
+                "prefix": [
+                    (r.payload.get("id"), r.payload.get("body"))
+                    for r in ledger.app_marker_comments[:start]
+                ],
+                "suffix": [
+                    (r.payload.get("id"), r.payload.get("body"))
+                    for r in ledger.app_marker_comments[start + 1 :]
+                ],
+                "historical_check_runs": history.historical_check_runs,
+                "operation": request.operation_id,
+                "head": proof.pr_head_sha,
+            }
+        )
     if len(intents) != 1 or len(receipts) != 1:
         return None
     intent, receipt = intents[0], receipts[0]

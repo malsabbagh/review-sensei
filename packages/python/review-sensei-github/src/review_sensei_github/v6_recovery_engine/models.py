@@ -442,7 +442,7 @@ _RESCAN_OWNER_OPERATION_RE = re.compile(
 )
 _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE = frozenset({"v6_missing_provider_credential"})
 _INTERRUPTED_FETCH = re.compile(
-    r"failed to fetch git blob [a-f0-9]{40}: GitHub HTTP request failed \(RemoteDisconnected\)"
+    r"failed to fetch git blob [a-f0-9]{40}: GitHub HTTP request failed \((?:RemoteDisconnected|URLError|TimeoutError)\)"
 )
 _EFFECT_VERIFICATION_EVIDENCE_RE = re.compile(
     r"^effect_verification:(.+):([0-9a-f]{64})$"

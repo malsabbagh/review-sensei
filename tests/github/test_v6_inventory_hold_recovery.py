@@ -431,13 +431,23 @@ def test_ownerless_reconciliation_cannot_bypass_coordinator_refusal(hosted):
     assert before == (h.pr.comments, h.pr.check_runs, h.pr.reviews)
 
 
-def test_split_result_before_interrupted_inventory_remains_unsupported(hosted):
+@pytest.mark.parametrize("tamper", [False, True])
+def test_split_result_before_interrupted_inventory(hosted, tamper):
     h = hosted
     with patch(SPLIT_AGGREGATE, 1):
         assert _run(h, "a" * 40, blocking=True)[0] == 0
     assert len(_records(h, ResultManifestRecord)) == 1
     _held(h)
-    _assert_blocked(h)
+    if tamper:
+        parts = _records(h, ResultPartRecord)
+        assert parts
+        part_id = parts[0][0]["id"]
+        h.pr.comments = [c for c in h.pr.comments if c["id"] != part_id]
+        _assert_blocked(h)
+    else:
+        rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+        assert h.store.state == "IDLE" and result["lease_released"]
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -3542,6 +3552,41 @@ def test_generic_preplan_failure_preserves_known_inventory_diagnostic(hosted):
     )
 
 
+@pytest.mark.parametrize("exc_name", ["URLError", "TimeoutError"])
+def test_new_head_recovers_interrupted_blob_fetch_transient_errors(hosted, exc_name):
+    from review_sensei.errors import ReviewInputError
+
+    missing = (
+        f"failed to fetch git blob {'f' * 40}: GitHub HTTP request failed ({exc_name})"
+    )
+    h = hosted
+    h.pull["head"]["sha"] = h.pr.head_sha = h.store.live_head_sha = HELD
+    h.pr.run_id += 1
+    event = h._event("pull_request")
+    event["action"] = "synchronize"
+    with (
+        patch.dict(os.environ, {"GITHUB_RUN_ID": str(h.pr.run_id)}),
+        patch(
+            PREPARE,
+            side_effect=ReviewInputError(missing, diagnostic=FAILURE),
+        ),
+    ):
+        rc, result = h._invoke_cli(
+            "pull_request", event, require_published_verdict=True
+        )
+    assert (rc, result["status"], result["diagnostic"]) == (1, "hold", FAILURE), result
+    holds = [rec for _, rec in _records(h, DurableHoldRecord)]
+    assert len(holds) == 1
+    assert holds[0].reason_code == FAILURE
+    assert holds[0].missing_evidence == (missing,)
+    h.store.calls.clear()
+
+    rc2, result2, prepared2, calls2 = _run(h, NEW)
+    assert (rc2, result2["status"], prepared2, calls2) == (0, "completed", 1, 1), (
+        result2
+    )
+
+
 def test_generic_preplan_failure_does_not_forge_service_setup_hold(hosted):
     from review_sensei.errors import ReviewInputError
 
@@ -4456,3 +4501,345 @@ def test_check_only_preplan_hold_negative_cases(hosted, case):
         assert not h.pr.reviews
         return
     _assert_blocked(h, head=NEW)
+
+
+def _make_ownerless_preplan_hold(h, head=HELD, failure=INTERRUPTED):
+    """Simulate a pre-plan hold where check_temporarily_unavailable left only hold:v1."""
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    prev_owner_row, prev_owner = _records(h, OwnerMarkerRecord)[-1]
+    gen = prev_owner.generation + 1
+    epoch = prev_owner.lease_epoch + 1
+    op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{head[:12]}:pr_review_publish"
+    hold_rec = DurableHoldRecord(
+        record_id=f"hold:{op}:{gen}:{epoch}",
+        slot_key=h.store.slot_key,
+        generation=gen,
+        lease_epoch=epoch,
+        operation_id=op,
+        pr_head_sha=head,
+        reason_code=failure[0],
+        missing_evidence=(failure[1],),
+        held_at="2025-11-29T01:33:20Z",
+        resolved_by_record_id=None,
+    )
+    h.pr.add_comment(format_v6_record_comment(hold_rec))
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.generation = gen
+    h.store.lease_epoch = epoch
+    h.store.owner_head_sha = head
+    h.store.owner_comment_id = prev_owner_row["id"]
+    h.store.owner_record_sha256 = canonical_sha256(record_to_dict(prev_owner))
+    h.store.calls.clear()
+    return hold_rec
+
+
+@pytest.mark.parametrize("case", ["valid", "unreceipted_check"])
+def test_ownerless_preplan_hold_recovery(hosted, case):
+    h = hosted
+    _make_ownerless_preplan_hold(h)
+    if case == "unreceipted_check":
+        app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]
+        h.pr.check_runs.append(
+            {
+                "id": 999888,
+                "name": "ReviewSensei",
+                "external_id": "reviewsensei-review-v1",
+                "head_sha": HELD,
+                "status": "completed",
+                "conclusion": "action_required",
+                "app": {"id": app_id},
+                "output": {"title": "Review held — action required", "summary": "x"},
+            }
+        )
+        _assert_blocked(h, head=NEW)
+        return
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == 3
+    assert h.store.state == "IDLE" and result["lease_released"]
+
+    rc2, result2, prepared2, calls2 = _run(h, LATER)
+    assert (rc2, result2["status"], prepared2, calls2) == (0, "completed", 1, 1), (
+        result2
+    )
+    assert result2["generation"] == 4
+
+
+def _seed_deferred_parts_for_review(
+    h,
+    *,
+    op,
+    head,
+    batch_id,
+    include_outcome=True,
+    corrupt_outcome=False,
+    before_comment_id=None,
+):
+    prefix = f"deferred-decision:{op}:"
+    scope = {
+        "originating_batch_id": batch_id,
+        "originating_output_record_id": f"batch-output:{op}:{batch_id}:1",
+        "originating_output_sha256": "1" * 64,
+    }
+    origin = ReassessmentPartRecord(
+        record_id=f"{prefix}origin:{batch_id}",
+        operation_id=op,
+        pr_head_sha=head,
+        part_payload={"kind": "origin", **scope},
+        binding=canonical_sha256({"kind": "origin", **scope}),
+    )
+    window = ReassessmentPartRecord(
+        record_id=f"{prefix}window:{batch_id}",
+        operation_id=op,
+        pr_head_sha=head,
+        part_payload={"kind": "window", **scope},
+        binding=canonical_sha256({"kind": "window", **scope}),
+    )
+    req_digest = "2" * 64
+    intent_binding = canonical_sha256({"kind": "intent", **scope, "seq": 0})
+    intent_id = f"{prefix}intent:{batch_id}:000:{req_digest[:12]}"
+    intent = ReassessmentPartRecord(
+        record_id=intent_id,
+        operation_id=op,
+        pr_head_sha=head,
+        part_payload={
+            "kind": "intent",
+            **scope,
+            "request_kind": "decision",
+            "request_seq": 0,
+            "request_digest": req_digest,
+        },
+        binding=intent_binding,
+    )
+    outcome_id = f"{prefix}outcome:{batch_id}:000:{req_digest[:12]}"
+    outcome = ReassessmentPartRecord(
+        record_id=outcome_id,
+        operation_id=op,
+        pr_head_sha=head,
+        part_payload={
+            "kind": "outcome",
+            "intent_record_id": "wrong-intent" if corrupt_outcome else intent_id,
+            "originating_batch_id": batch_id,
+            "request_kind": "decision",
+            "request_seq": 0,
+            "request_digest": req_digest,
+            "status": "complete",
+            "actual_charge": {"calls": 1},
+        },
+        binding="3" * 64 if corrupt_outcome else intent_binding,
+    )
+    recs = [origin, window, intent] + ([outcome] if include_outcome else [])
+    if before_comment_id is None:
+        for rec in recs:
+            h.pr.add_comment(format_v6_record_comment(rec))
+    else:
+        idx = next(
+            i for i, c in enumerate(h.pr.comments) if c["id"] == before_comment_id
+        )
+        for offset, rec in enumerate(recs):
+            row = deepcopy(h.pr.comments[idx])
+            row["id"] = h.pr.comments[idx]["id"] - len(recs) + offset
+            row["body"] = format_v6_record_comment(rec)
+            h.pr.comments.insert(idx + offset, row)
+    return recs
+
+
+@pytest.mark.parametrize("case", ["valid", "unconfirmed_intent", "orphan_outcome"])
+def test_preplan_hold_after_review_with_deferred_decision_parts(hosted, case):
+    h = hosted
+    assert _run(h, "a" * 40, blocking=True)[0] == 0
+    plan_row, plan = _records(h, BatchPlanRecord)[-1]
+    batch_id = plan.batches[0]["batch_id"]
+    _seed_deferred_parts_for_review(
+        h,
+        op=plan.operation_id,
+        head=plan.pr_head_sha,
+        batch_id=batch_id,
+        include_outcome=case != "unconfirmed_intent",
+        corrupt_outcome=case == "orphan_outcome",
+    )
+    _held(h)
+    if case == "valid":
+        rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+        assert h.store.state == "IDLE" and result["lease_released"]
+    else:
+        _assert_blocked(h, head=NEW)
+
+
+@pytest.mark.parametrize("case", ["valid", "tampered_check"])
+def test_preplan_hold_after_superseded_deferred_decision_hold(hosted, case):
+    h = hosted
+    head_a = "a" * 40
+    slot_key = h.store.slot_key
+    prefix = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:"
+    op1 = f"{prefix}{head_a[:12]}:pr_review_publish"
+    check1_op = f"{prefix}{head_a}:check"
+
+    assert _run(h, head_a, blocking=True)[0] == 0
+    # Convert gen 1's completed review into a deferred-decision hold by removing
+    # its review/result records and appending deferred parts + hold + check.
+    plan_row, plan = _records(h, BatchPlanRecord)[-1]
+    batch_id = plan.batches[0]["batch_id"]
+    h.pr.comments = [
+        c
+        for c in h.pr.comments
+        if not any(
+            isinstance(
+                rec,
+                (
+                    UnresolvedResultRecord,
+                    ResultPartRecord,
+                    ResultManifestRecord,
+                    WriteIntentRecord,
+                    CompletionReceiptRecord,
+                ),
+            )
+            for rec in extract_v6_record_markers(c["body"])
+        )
+    ]
+    h.pr.reviews.clear()
+    h.pr.review_comments.clear()
+    h.pr.check_runs.clear()
+    parts = _seed_deferred_parts_for_review(h, op=op1, head=head_a, batch_id=batch_id)
+    outcome_id = parts[-1].record_id
+    hold1 = DurableHoldRecord(
+        record_id=f"hold:{op1}:1:1",
+        slot_key=slot_key,
+        generation=1,
+        lease_epoch=1,
+        operation_id=op1,
+        pr_head_sha=head_a,
+        reason_code="v6_deferred_decision_deadline_exceeded",
+        missing_evidence=(outcome_id,),
+        held_at="2025-11-29T01:33:20Z",
+        resolved_by_record_id=None,
+    )
+    h.pr.add_comment(format_v6_record_comment(hold1))
+    check1_digest = canonical_sha256(
+        {
+            "resource": {
+                "head_sha": head_a,
+                "name": "ReviewSensei",
+                "external_id": "reviewsensei-review-v1",
+            },
+            "operation_id": check1_op,
+        }
+    )
+    check1_tag = (
+        f"<!-- reviewsensei:v6:effect op={check1_op} sha256={check1_digest} -->"
+    )
+    check1_summary = (
+        "Fail-closed review hold: `v6_deferred_decision_deadline_exceeded`. "
+        f"Missing evidence: {outcome_id}."
+    )
+    check1_proj = {
+        "name": "ReviewSensei",
+        "external_id": "reviewsensei-review-v1",
+        "head_sha": head_a,
+        "status": "completed",
+        "conclusion": "action_required",
+        "output": {
+            "title": "Review held — action required",
+            "summary": check1_summary,
+            "text": check1_tag,
+        },
+    }
+    intent1 = WriteIntentRecord(
+        record_id=f"intent:{check1_op}:1",
+        operation_id=check1_op,
+        pr_head_sha=head_a,
+        effect_kind="check_run",
+        target_location=f"/repos/{h.slug}/check-runs",
+        target_digest=canonical_sha256(check1_proj),
+        payload_sha256=check1_digest,
+        writer_epoch=1,
+        generation=1,
+    )
+    receipt1 = CompletionReceiptRecord(
+        record_id=f"receipt:{check1_op}:1",
+        operation_id=check1_op,
+        writer_epoch=1,
+        payload_sha256=check1_digest,
+        github_effect_id=777001,
+        completed_at="2025-11-29T01:33:20Z",
+    )
+    h.pr.add_comment(format_v6_record_comment(intent1))
+    h.pr.add_comment(format_v6_record_comment(receipt1))
+    app_id = _records(h, OwnerMarkerRecord)[0][0]["performed_via_github_app"]["id"]
+    h.pr.check_runs.append(
+        {
+            "id": 777001,
+            "app": {"id": app_id},
+            **deepcopy(check1_proj),
+        }
+    )
+    if case == "tampered_check":
+        h.pr.check_runs[-1]["conclusion"] = "success"
+
+    _held(h)
+    if case == "valid":
+        rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+        assert h.store.state == "IDLE" and result["lease_released"]
+    else:
+        _assert_blocked(h, head=NEW)
+
+
+@pytest.mark.parametrize("case", ["valid", "missing_receipt", "wrong_effect_id"])
+def test_preplan_hold_after_command_owner_with_approval(hosted, case):
+    h = hosted
+    head_a = "a" * 40
+    assert _run(h, head_a, blocking=True)[0] == 0
+    _seed_command_reply(
+        h, head_a, command_id=801, effect_kind="issue_reply", effect_id=8801
+    )
+    cmd_owner_row, cmd_owner = _records(h, OwnerMarkerRecord)[-1]
+    bot_user = dict(cmd_owner_row["user"])
+    app_id = cmd_owner_row["performed_via_github_app"]["id"]
+    approval_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{head_a}:approval"
+    approval_body = f"Approved `{head_a[:12]}`."
+    approval_digest = canonical_sha256(
+        {"head_sha": head_a, "state": "APPROVED", "body": approval_body}
+    )
+    approval_intent = WriteIntentRecord(
+        record_id=f"intent:{approval_op}:{cmd_owner.lease_epoch}",
+        operation_id=approval_op,
+        pr_head_sha=head_a,
+        effect_kind="pr_approval_publish",
+        target_location=f"/repos/{h.slug}/pulls/{workflow.PR_NUMBER}/reviews",
+        target_digest=canonical_sha256({"body": approval_body}),
+        payload_sha256=approval_digest,
+        writer_epoch=cmd_owner.lease_epoch,
+        generation=cmd_owner.generation,
+    )
+    h.pr.add_comment(format_v6_record_comment(approval_intent))
+    review_id = 995501
+    if case != "missing_receipt":
+        approval_receipt = CompletionReceiptRecord(
+            record_id=f"receipt:{approval_op}:{cmd_owner.lease_epoch}",
+            operation_id=approval_op,
+            writer_epoch=cmd_owner.lease_epoch,
+            payload_sha256=approval_digest,
+            github_effect_id=review_id + 1 if case == "wrong_effect_id" else review_id,
+            completed_at="2025-11-29T01:33:20Z",
+        )
+        h.pr.add_comment(format_v6_record_comment(approval_receipt))
+    h.pr.reviews.append(
+        {
+            "id": review_id,
+            "user": bot_user,
+            "performed_via_github_app": {"id": app_id},
+            "commit_id": head_a,
+            "state": "DISMISSED",
+            "body": approval_body,
+        }
+    )
+    _held(h)
+    if case == "valid":
+        rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+        assert h.store.state == "IDLE" and result["lease_released"]
+    else:
+        _assert_blocked(h, head=NEW)

@@ -833,6 +833,7 @@ class _CollectedLedger:
         *,
         allow_check_run_intents: bool = False,
         allow_command_reply_intents: bool = False,
+        allow_approval_intents: bool = False,
     ) -> bool:
         """Return True when ``op_id`` / ``generation`` left zero analysis writes or intents."""
 
@@ -841,6 +842,7 @@ class _CollectedLedger:
         if any(
             (i.operation_id == op_id or i.operation_id.startswith(op_prefix))
             and not (allow_check_run_intents and i.effect_kind == "check_run")
+            and not (allow_approval_intents and i.effect_kind == "pr_approval_publish")
             and not (
                 allow_command_reply_intents
                 and i.operation_id == op_id
@@ -851,6 +853,7 @@ class _CollectedLedger:
             i.generation is not None
             and i.generation == generation
             and not (allow_check_run_intents and i.effect_kind == "check_run")
+            and not (allow_approval_intents and i.effect_kind == "pr_approval_publish")
             and not (
                 allow_command_reply_intents
                 and i.operation_id == op_id
