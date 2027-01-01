@@ -218,6 +218,10 @@ def test_complete_emitted_row_and_proof_satisfy_closed_core_contract():
         lambda r: r["replay"].pop("writes"),
         lambda r: r.__setitem__("extra_key", 1),
         lambda r: r["standalone"].__setitem__("decision", "invented_decision"),
+        lambda r: r["standalone"].__setitem__("decision", "clear"),
+        lambda r: r["integrated"].__setitem__("decision", "clear"),
+        lambda r: r["replay"].__setitem__("dispatches", 1),
+        lambda r: r["restart"].__setitem__("writes", 1),
     ],
 )
 def test_validate_emitted_row_rejects_malformed_rows(mutator):
@@ -394,6 +398,177 @@ def test_environment_and_projection_bindings_reject_mismatched_pins():
     )
     assert mismatch_proj["projection_snapshot_bound"] is False
 
+    mismatch_extractions = q5._validate_projection_doc(
+        {**proj, "extractions": 2},
+        verified_snapshot_digests={"3" * 64},
+        observed_extractions=1,
+    )
+    assert mismatch_extractions["projection_extractions_bound"] is False
+
+
+def test_verify_scenario_input_correspondence_rejects_mismatched_inputs(
+    tmp_path: Path,
+):
+    case_dir = tmp_path / "amplified"
+    base_dir = case_dir / "baseline"
+    cand_dir = case_dir / "candidate"
+    paths = {
+        "client": ["retry_client.py"],
+        "gateway": ["retry_gateway.py"],
+        "service": ["retry_service.py"],
+    }
+    base_pins = []
+    cand_pins = []
+    cand_blobs: dict[str, dict[str, str]] = {}
+    for repo in ("client", "gateway", "service"):
+        for root_parent, pin_list, suffix in (
+            (base_dir, base_pins, b"x = 1\n"),
+            (cand_dir, cand_pins, b"x = 2\n"),
+        ):
+            rdir = root_parent / repo
+            rdir.mkdir(parents=True)
+            q5._git_output(rdir, "init", "-q", "-b", "main", "--object-format=sha1")
+            q5._git_output(rdir, "config", "user.name", "Fixture")
+            q5._git_output(rdir, "config", "user.email", "fixture@example.invalid")
+            rel = paths[repo][0]
+            (rdir / rel).write_bytes(suffix)
+            q5._git_output(rdir, "add", "--", ".")
+            q5._git_output(rdir, "commit", "-qm", "init")
+            pin = {
+                "id": repo,
+                "commit": q5._git_output(rdir, "rev-parse", "HEAD")
+                .decode("ascii")
+                .strip(),
+                "tree": q5._git_output(rdir, "rev-parse", "HEAD^{tree}")
+                .decode("ascii")
+                .strip(),
+            }
+            pin_list.append(pin)
+            if root_parent is cand_dir:
+                import hashlib
+
+                cand_blobs[repo] = {rel: hashlib.sha256(suffix).hexdigest()}
+
+    rule = {"rule_id": "CLIENT-ONLY", "kind": "retry_amplification"}
+    inputs = {
+        "repositories": base_pins,
+        "candidate": q5.canonical_digest({"pins": cand_pins, "blobs": cand_blobs}),
+        "policy": q5.canonical_digest(rule),
+        "scope": q5.canonical_digest({"write": ["service"], "read": paths}),
+        "task": q5.canonical_digest(
+            {
+                "scenario": "amplified",
+                "repair_repo": "service",
+                "repair_path": "retry_service.py",
+            }
+        ),
+        "budget": "1" * 64,
+        "oracle": "2" * 64,
+        "toolchain": "3" * 64,
+    }
+    entry = {
+        "baseline_pins": base_pins,
+        "candidate_pins": cand_pins,
+        "baseline_rel_dirs": {r: f"baseline/{r}" for r in paths},
+        "candidate_rel_dirs": {r: f"candidate/{r}" for r in paths},
+        "paths": paths,
+        "rule": rule,
+        "inputs": inputs,
+        "input_digest": q5.canonical_digest(inputs),
+    }
+    q5._verify_scenario_input_correspondence("amplified", case_dir, entry)
+
+    for bad_field in ("policy", "scope", "candidate", "repositories"):
+        tampered = copy.deepcopy(entry)
+        if bad_field == "repositories":
+            tampered["inputs"]["repositories"] = list(reversed(base_pins))
+        else:
+            tampered["inputs"][bad_field] = "0" * 64
+        tampered["input_digest"] = q5.canonical_digest(tampered["inputs"])
+        with pytest.raises(q5.WorkerCodeError) as exc_info:
+            q5._verify_scenario_input_correspondence("amplified", case_dir, tampered)
+        assert exc_info.value.code == "scenario_input_mismatch"
+
+
+def test_inspect_distribution_binding_rejects_same_prefix_shadow_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import base64
+    import hashlib
+    import importlib.machinery
+    import importlib.metadata
+    import importlib.util
+
+    prefix = (tmp_path / "venv").resolve()
+    site = prefix / "lib" / "site-packages"
+    real_pkg = site / "fake_pkg"
+    real_pkg.mkdir(parents=True)
+    real_init = real_pkg / "__init__.py"
+    real_bytes = b"VERSION = '1.0'\n"
+    real_init.write_bytes(real_bytes)
+    real_b64 = (
+        base64.urlsafe_b64encode(hashlib.sha256(real_bytes).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+
+    # A shadowed module inside the SAME sys.prefix, NOT owned by RECORD.
+    shadow_dir = prefix / "shadow_dir" / "fake_pkg"
+    shadow_dir.mkdir(parents=True)
+    shadow_init = shadow_dir / "__init__.py"
+    shadow_init.write_bytes(b"VERSION = 'shadow'\n")
+
+    class _FakeDist:
+        version = "1.0.0"
+
+        def read_text(self, name: str) -> str | None:
+            if name == "RECORD":
+                return f"fake_pkg/__init__.py,sha256={real_b64},{len(real_bytes)}\n"
+            if name == "direct_url.json":
+                return '{"archive_info":{"hashes":{"sha256":"' + "a" * 64 + '"}}}'
+            return None
+
+        def locate_file(self, path: str) -> Path:
+            return site / path
+
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda _name: _FakeDist())
+
+    # 1. Real RECORD-owned origin passes
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda _name: importlib.machinery.ModuleSpec(
+            "fake_pkg", None, origin=str(real_init)
+        ),
+    )
+    ok = q5._inspect_distribution_binding(
+        "fake-pkg",
+        "fake_pkg",
+        prefix=prefix,
+        repo_root=tmp_path / "checkout",
+        expected_pin={"revision": "b" * 40, "version": "1.0.0", "sha256": "a" * 64},
+    )
+    assert ok["record_verified"] is True
+    assert ok["wheel_bound"] is True
+
+    # 2. Same-prefix shadowed origin MUST fail closed!
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda _name: importlib.machinery.ModuleSpec(
+            "fake_pkg", None, origin=str(shadow_init)
+        ),
+    )
+    with pytest.raises(q5.WorkerCodeError) as exc_info:
+        q5._inspect_distribution_binding(
+            "fake-pkg",
+            "fake_pkg",
+            prefix=prefix,
+            repo_root=tmp_path / "checkout",
+            expected_pin={"revision": "b" * 40, "version": "1.0.0", "sha256": "a" * 64},
+        )
+    assert exc_info.value.code == "installed_env_check_failed"
+
 
 def test_worker_error_redaction_strips_raw_stdout_and_stderr(tmp_path: Path):
     assert (
@@ -507,7 +682,7 @@ def test_cli_requires_mandatory_arguments():
     assert exc_info.value.code == 2
 
 
-def test_run_qualification_refuses_to_write_proof_when_control_fails(
+def test_run_qualification_unlinks_stale_proof_and_redacts_invalid_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     import json
@@ -528,14 +703,16 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
         encoding="utf-8",
         newline="\n",
     )
+    sentinel = "UNTRUSTED_SENTINEL_LEAK_999"
     builds_path = tmp_path / "builds.json"
     builds_path.write_text(
         json.dumps(
             {
                 "review-sensei": {
-                    "revision": "a" * 40,
+                    "revision": sentinel,
                     "version": "0.9.12",
                     "sha256": "1" * 64,
+                    "extra_secret": sentinel,
                 },
                 "sensei-core": {
                     "revision": "b" * 40,
@@ -551,10 +728,11 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
     projection_path.write_text(
         json.dumps(
             {
-                "snapshot_digest": "3" * 64,
+                "snapshot_digest": sentinel,
                 "extractions": 1,
                 "readers": {"review-sensei": "verified"},
                 "evidence": "installed_offline",
+                "extra_untrusted": sentinel,
             }
         ),
         encoding="utf-8",
@@ -591,9 +769,16 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
         "approvals": 0,
         "writes": 0,
     }
+    invoked_order: list[str] = []
 
     def fake_worker(python_exe, worker_kind, extra_args, *, cwd):
-        if worker_kind == "standalone":
+        run_kind = (
+            extra_args[extra_args.index("--run-kind") + 1]
+            if "--run-kind" in extra_args
+            else worker_kind
+        )
+        invoked_order.append(run_kind)
+        if run_kind == "standalone":
             return {
                 "env": good_st_env,
                 "callback_control": {"passed": False},
@@ -604,12 +789,21 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
                         "diagnostics": {"state_ino": 101},
                     }
                 },
-                "rollback": {
+            }
+        if run_kind == "rollback":
+            return {
+                "env": good_st_env,
+                "cells": {
                     "offline:amplified": {
                         "observation": row["standalone"],
                         "diagnostics": {"state_ino": 102},
                     }
                 },
+            }
+        if run_kind == "opt_out_with_core":
+            return {
+                "env": good_in_env,
+                "opt_out_with_core": {"passed": True, "core_imported": False},
             }
         if worker_kind == "integrated":
             return {
@@ -630,10 +824,14 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
                         "snapshot_bytes": 1000,
                     }
                 },
+                "observed_extractions": 1,
+                "shared_snapshot_consumed_cells": 0,
                 "verified_snapshot_digests": ["3" * 64],
                 "cells": {
                     "offline:amplified": {
                         "observation": row["integrated"],
+                        "replay": dict(zero_eff),
+                        "replay_verified": True,
                         "diagnostics": {
                             "state_ino": 103,
                             "independent_source_verified": True,
@@ -655,8 +853,7 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
                     "receipt_attributed": True,
                     "cache_eviction": True,
                     "missing_receipt_hold": True,
-                    "replay": zero_eff,
-                    "restart": zero_eff,
+                    "restart": dict(zero_eff),
                 }
             },
         }
@@ -664,9 +861,14 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
     monkeypatch.setattr(q5, "_python_minor", lambda _p: "3.14")
     monkeypatch.setattr(q5, "_invoke_isolated_worker", fake_worker)
 
-    out_rows = tmp_path / "out" / "rows.json"
-    out_proof = tmp_path / "out" / "proof.json"
-    out_report = tmp_path / "out" / "report.json"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out_rows = out_dir / "rows.json"
+    out_proof = out_dir / "proof.json"
+    out_report = out_dir / "report.json"
+    # Pre-existing stale proof file MUST be removed on a failed rerun (RS-91354E).
+    out_proof.write_bytes(b'{"stale":true}\n')
+
     exit_code = q5.main(
         [
             "--scenario-manifest",
@@ -693,8 +895,21 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
     )
     assert exit_code == 1
     assert not out_proof.exists()
-    rep = json.loads(out_report.read_text(encoding="utf-8"))
+    # RS-B1056C: rollback & opt-out run AFTER integration and restart.
+    assert invoked_order == [
+        "standalone",
+        "integrated",
+        "restart",
+        "rollback",
+        "opt_out_with_core",
+    ]
+    report_raw = out_report.read_text(encoding="utf-8")
+    # RS-F74586: untrusted sentinel in rejected metadata MUST NOT leak into report.
+    assert sentinel not in report_raw
+    rep = json.loads(report_raw)
     assert rep["status"] == "failed"
     assert rep["proof_written"] is False
+    assert rep["builds"]["review-sensei"] is None
+    assert rep["projection_binding"]["snapshot_digest"] is None
     assert "control_failed:unprovable_callback" in rep["failure_reasons"]
     assert rep["proof_digest"] is None

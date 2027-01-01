@@ -138,6 +138,7 @@ ALLOWED_WORKER_ERRORS = frozenset(
         "journal_settlement_failed",
         "snapshot_coverage_incomplete",
         "shared_snapshot_mismatch",
+        "scenario_input_mismatch",
         "wheel_binding_failed",
         "worker_execution_failed",
     }
@@ -395,14 +396,126 @@ def _effective_roots_and_paths(
     return roots, paths
 
 
+def _snapshot_dir_state(
+    root: Path, *, exclude_names: frozenset[str] = frozenset()
+) -> dict[str, tuple[int, str]]:
+    """Capture a deterministic (size, sha256) snapshot of all regular files under root."""
+    state: dict[str, tuple[int, str]] = {}
+    if not root.exists():
+        return state
+    for entry in sorted(root.rglob("*")):
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        if entry.name in exclude_names:
+            continue
+        rel = entry.relative_to(root).as_posix()
+        raw = entry.read_bytes()
+        state[rel] = (len(raw), hashlib.sha256(raw).hexdigest())
+    return state
+
+
+def _count_state_writes(
+    before: dict[str, tuple[int, str]], after: dict[str, tuple[int, str]]
+) -> int:
+    """Count added, removed, or modified files between two directory snapshots."""
+    all_keys = set(before) | set(after)
+    return sum(1 for key in all_keys if before.get(key) != after.get(key))
+
+
+def _verify_scenario_input_correspondence(
+    scenario_name: str,
+    case_dir: Path,
+    entry: dict[str, Any],
+) -> None:
+    """RS-451860: verify entry['inputs'] matches actual pinned repos, paths, and rule."""
+    inputs = entry.get("inputs")
+    if not isinstance(inputs, dict):
+        raise WorkerCodeError("scenario_input_mismatch")
+    if entry.get("input_digest") != canonical_digest(inputs):
+        raise WorkerCodeError("scenario_input_mismatch")
+    baseline_pins = entry.get("baseline_pins")
+    candidate_pins = entry.get("candidate_pins")
+    paths = entry.get("paths")
+    rule = entry.get("rule")
+    if (
+        not isinstance(baseline_pins, list)
+        or not isinstance(candidate_pins, list)
+        or not isinstance(paths, dict)
+        or not isinstance(rule, dict)
+    ):
+        raise WorkerCodeError("scenario_input_mismatch")
+    if inputs.get("repositories") != baseline_pins:
+        raise WorkerCodeError("scenario_input_mismatch")
+    if inputs.get("policy") != canonical_digest(rule):
+        raise WorkerCodeError("scenario_input_mismatch")
+    if inputs.get("scope") != canonical_digest({"write": ["service"], "read": paths}):
+        raise WorkerCodeError("scenario_input_mismatch")
+    expected_task = canonical_digest(
+        {
+            "scenario": scenario_name,
+            "repair_repo": "service",
+            "repair_path": "retry_service.py",
+        }
+    )
+    if inputs.get("task") != expected_task:
+        raise WorkerCodeError("scenario_input_mismatch")
+
+    base_roots = _scenario_roots(case_dir, entry, which="baseline")
+    cand_roots = _scenario_roots(case_dir, entry, which="candidate")
+    for pin in baseline_pins:
+        root = base_roots.get(pin["id"])
+        if root is None or not root.is_dir():
+            raise WorkerCodeError("scenario_input_mismatch")
+        try:
+            tree = (
+                _git_output(root, "rev-parse", f"{pin['commit']}^{{tree}}")
+                .decode("ascii")
+                .strip()
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise WorkerCodeError("scenario_input_mismatch") from None
+        if tree != pin["tree"]:
+            raise WorkerCodeError("scenario_input_mismatch")
+
+    cand_pin_by_id = {pin["id"]: pin for pin in candidate_pins}
+    actual_blobs: dict[str, dict[str, str]] = {}
+    for repo in sorted(paths):
+        pin = cand_pin_by_id.get(repo)
+        root = cand_roots.get(repo)
+        if pin is None or root is None or not root.is_dir():
+            raise WorkerCodeError("scenario_input_mismatch")
+        try:
+            tree = (
+                _git_output(root, "rev-parse", f"{pin['commit']}^{{tree}}")
+                .decode("ascii")
+                .strip()
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise WorkerCodeError("scenario_input_mismatch") from None
+        if tree != pin["tree"]:
+            raise WorkerCodeError("scenario_input_mismatch")
+        actual_blobs[repo] = {}
+        for rel in sorted(paths[repo]):
+            try:
+                raw = _git_output(root, "cat-file", "blob", f"{pin['commit']}:{rel}")
+            except (OSError, subprocess.SubprocessError):
+                raise WorkerCodeError("scenario_input_mismatch") from None
+            actual_blobs[repo][rel] = hashlib.sha256(raw).hexdigest()
+    expected_candidate = canonical_digest(
+        {"pins": candidate_pins, "blobs": actual_blobs}
+    )
+    if inputs.get("candidate") != expected_candidate:
+        raise WorkerCodeError("scenario_input_mismatch")
+
+
 def _verify_record_integrity(
     dist: importlib.metadata.Distribution, prefix: Path
-) -> bool:
+) -> tuple[bool, set[Path]]:
     """Verify every SHA-256 entry in a distribution's PEP 376 RECORD file."""
     record_text = dist.read_text("RECORD")
     if not record_text:
-        return False
-    verified_entries = 0
+        return False, set()
+    verified_paths: set[Path] = set()
     for row in csv.reader(io.StringIO(record_text)):
         if not row or not row[0]:
             continue
@@ -411,36 +524,37 @@ def _verify_record_integrity(
         if not digest_field:
             continue
         if not digest_field.startswith("sha256="):
-            return False
+            return False, set()
         expected_b64 = digest_field[len("sha256=") :]
         located = Path(dist.locate_file(rel))
         try:
             resolved = located.resolve(strict=True)
         except OSError:
-            return False
+            return False, set()
         if not resolved.is_relative_to(prefix):
-            return False
+            return False, set()
         actual_b64 = (
             base64.urlsafe_b64encode(hashlib.sha256(resolved.read_bytes()).digest())
             .rstrip(b"=")
             .decode("ascii")
         )
         if actual_b64 != expected_b64:
-            return False
-        verified_entries += 1
-    return verified_entries > 0
+            return False, set()
+        verified_paths.add(resolved)
+    return bool(verified_paths), verified_paths
 
 
 def _verify_wheel_members(
     dist: importlib.metadata.Distribution,
     wheel_path: Path,
     prefix: Path,
-) -> tuple[bool, str | None]:
+) -> tuple[bool, str | None, set[Path]]:
     """Verify installed files byte-for-byte against an explicit wheel archive."""
     if not wheel_path.is_file():
-        return False, None
+        return False, None, set()
     wheel_sha = hashlib.sha256(wheel_path.read_bytes()).hexdigest()
     owned = {str(f) for f in (dist.files or [])}
+    verified_paths: set[Path] = set()
     with ZipFile(wheel_path) as archive:
         members = [
             info
@@ -448,23 +562,24 @@ def _verify_wheel_members(
             if ".dist-info/" not in info.filename and not info.is_dir()
         ]
         if not members or len(members) > 20_000:
-            return False, wheel_sha
+            return False, wheel_sha, set()
         for member in members:
             if member.filename not in owned:
-                return False, wheel_sha
+                return False, wheel_sha, set()
             located = Path(dist.locate_file(member.filename))
             try:
                 resolved = located.resolve(strict=True)
             except OSError:
-                return False, wheel_sha
+                return False, wheel_sha, set()
             if not resolved.is_relative_to(prefix):
-                return False, wheel_sha
+                return False, wheel_sha, set()
             if (
                 resolved.stat().st_size != member.file_size
                 or resolved.read_bytes() != archive.read(member)
             ):
-                return False, wheel_sha
-    return True, wheel_sha
+                return False, wheel_sha, set()
+            verified_paths.add(resolved)
+    return True, wheel_sha, verified_paths
 
 
 def _extract_direct_url_sha256(dist: importlib.metadata.Distribution) -> str | None:
@@ -514,12 +629,17 @@ def _inspect_distribution_binding(
         dist = importlib.metadata.distribution(dist_name)
     except importlib.metadata.PackageNotFoundError:
         raise WorkerCodeError("installed_env_check_failed") from None
-    record_ok = _verify_record_integrity(dist, prefix)
+    record_ok, record_paths = _verify_record_integrity(dist, prefix)
+    origin_owned_by_record = record_ok and pkg_file in record_paths
+    if not origin_owned_by_record:
+        raise WorkerCodeError("installed_env_check_failed")
     wheel_sha = _extract_direct_url_sha256(dist)
     wheel_members_ok = True
     if wheel_path is not None:
-        wheel_members_ok, explicit_sha = _verify_wheel_members(dist, wheel_path, prefix)
-        if not wheel_members_ok or explicit_sha is None:
+        wheel_members_ok, explicit_sha, wheel_paths = _verify_wheel_members(
+            dist, wheel_path, prefix
+        )
+        if not wheel_members_ok or explicit_sha is None or pkg_file not in wheel_paths:
             raise WorkerCodeError("wheel_binding_failed")
         if wheel_sha is not None and wheel_sha != explicit_sha:
             raise WorkerCodeError("wheel_binding_failed")
@@ -534,7 +654,7 @@ def _inspect_distribution_binding(
     bound = bool(
         in_prefix
         and outside_checkout
-        and record_ok
+        and origin_owned_by_record
         and wheel_members_ok
         and version_matches
         and sha_matches
@@ -546,7 +666,7 @@ def _inspect_distribution_binding(
         "wheel_sha256": wheel_sha,
         "in_prefix": in_prefix,
         "outside_checkout": outside_checkout,
-        "record_verified": record_ok,
+        "record_verified": origin_owned_by_record,
         "wheel_bound": bound,
     }
 
@@ -1442,9 +1562,18 @@ def _create_cell_export_bundle(
         native_run_id=run_id,
     )
     exported = export_read_only_bundle(ws_root, adopted["run_namespace"], export_dir)
+    art_files = sorted(p for p in export_dir.rglob("artifacts/sha256/*") if p.is_file())
+    if len(art_files) != 1:
+        raise WorkerCodeError("worker_execution_failed")
+    native_receipt_file = art_files[0]
+    native_receipt_sha256 = hashlib.sha256(native_receipt_file.read_bytes()).hexdigest()
+    if native_receipt_sha256 != native_receipt_file.name:
+        raise WorkerCodeError("worker_execution_failed")
     return {
         "bundle_dir": str(export_dir),
         "export_digest_sha256": exported["export_digest_sha256"],
+        "native_receipt_sha256": native_receipt_sha256,
+        "native_receipt_rel": native_receipt_file.relative_to(export_dir).as_posix(),
     }
 
 
@@ -1553,7 +1682,9 @@ def _derive_decision_and_bounds(
 
 
 def _run_standalone_worker(args: argparse.Namespace) -> int:
-    """Execute standalone qualification in a Core-free installed review-sensei venv."""
+    """Execute standalone, post-integration rollback, or Core-installed opt-out control."""
+    run_kind = getattr(args, "run_kind", None) or "standalone"
+    expect_core = run_kind == "opt_out_with_core"
     expected_builds = (
         json.loads(Path(args.builds).read_text(encoding="utf-8"))
         if args.builds is not None
@@ -1563,11 +1694,15 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
     review_wheel = (
         Path(args.review_wheel).resolve() if args.review_wheel is not None else None
     )
+    core_wheel = (
+        Path(args.core_wheel).resolve() if args.core_wheel is not None else None
+    )
     env_info = _assert_installed_environment(
-        expect_core=False,
+        expect_core=expect_core,
         expected_builds=expected_builds,
         repo_root=repo_root,
         review_wheel=review_wheel,
+        core_wheel=core_wheel if expect_core else None,
     )
     manifest = json.loads(Path(args.scenario_manifest).read_text(encoding="utf-8"))
     scenario_root = Path(args.scenario_manifest).resolve().parent
@@ -1584,6 +1719,52 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
     except ValueError:
         raise WorkerCodeError("invalid_selection") from None
 
+    for scenario_name in scenarios:
+        entry = manifest["scenarios"][scenario_name]
+        case_dir = scenario_root / "scenarios" / scenario_name
+        _verify_scenario_input_correspondence(scenario_name, case_dir, entry)
+
+    if run_kind == "opt_out_with_core":
+        # RS-B1056C: with sensei-core installed in the venv, running ReviewSensei
+        # without explicit opt-in MUST NOT import sensei_core and MUST preserve
+        # exact standalone behavior.
+        target_name = "amplified" if "amplified" in scenarios else scenarios[0]
+        target_entry = manifest["scenarios"][target_name]
+        target_dir = scenario_root / "scenarios" / target_name
+        audit_out = _evaluate_architecture_pair(
+            target_name,
+            target_dir,
+            target_entry,
+            mode="full",
+            cache_path=None,
+            full=True,
+        )
+        decision, attempts, initial_attempts, _, _ = _derive_decision_and_bounds(
+            target_name, audit_out
+        )
+        core_imported = "sensei_core" in sys.modules
+        expected_dec = REVIEW_OUTCOMES[target_name]
+        opt_out_ok = (
+            not core_imported
+            and decision == expected_dec
+            and (
+                target_name != "amplified" or (attempts == 9 and initial_attempts == 27)
+            )
+        )
+        payload = {
+            "env": env_info,
+            "opt_out_with_core": {
+                "passed": opt_out_ok,
+                "core_imported": core_imported,
+                "scenario": target_name,
+                "decision": decision,
+                "attempts": attempts,
+                "initial_attempts": initial_attempts,
+            },
+        }
+        Path(args.worker_out).write_bytes(canonical_bytes(payload) + b"\n")
+        return 0
+
     from review_sensei.architecture_audit.contract import validate_request
     from review_sensei.errors import ReviewInputError
     from review_sensei.models import ProviderRequest
@@ -1596,15 +1777,22 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
     )
     from review_sensei.sanitization import sanitize_primary_request
 
-    callback_control = _verify_unprovable_callback_control(work_root)
+    callback_control = (
+        _verify_unprovable_callback_control(work_root)
+        if run_kind == "standalone"
+        else None
+    )
     native_cli_refusal = (
-        _verify_native_cli_privacy_refusal(work_root)
-        if os.name == "posix"
-        else {"passed": False, "reason": "non-posix"}
+        (
+            _verify_native_cli_privacy_refusal(work_root)
+            if os.name == "posix"
+            else {"passed": False, "reason": "non-posix"}
+        )
+        if run_kind == "standalone"
+        else None
     )
 
     results: dict[str, Any] = {}
-    rollback_results: dict[str, Any] = {}
 
     with _LoopbackOllamaServer(
         canaries=(
@@ -1625,204 +1813,201 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                     else set()
                 )
 
-                for run_kind in ("standalone", "rollback"):
-                    run_dir = work_root / run_kind / route / scenario_name
-                    run_dir.mkdir(parents=True, exist_ok=True)
-                    server.reset_counts()
-                    tracemalloc.start()
-                    t0 = time.perf_counter()
+                run_dir = work_root / run_kind / route / scenario_name
+                run_dir.mkdir(parents=True, exist_ok=True)
+                server.reset_counts()
+                tracemalloc.start()
+                t0 = time.perf_counter()
 
-                    cand_roots, cand_paths = _effective_roots_and_paths(
-                        scenario_name, case_dir, entry, which="candidate"
+                cand_roots, cand_paths = _effective_roots_and_paths(
+                    scenario_name, case_dir, entry, which="candidate"
+                )
+                audit_out = None
+                with _count_ast_parses() as ast_counter:
+                    blobs, context_parse_count = _read_repo_blobs(
+                        cand_roots,
+                        cand_paths,
+                        pins=entry["candidate_pins"],
+                        selected_only=False,
+                        allow_stale_repos=allow_stale,
+                        allow_missing_repos=allow_missing,
                     )
-                    audit_out = None
-                    with _count_ast_parses() as ast_counter:
-                        blobs, context_parse_count = _read_repo_blobs(
-                            cand_roots,
-                            cand_paths,
-                            pins=entry["candidate_pins"],
-                            selected_only=False,
-                            allow_stale_repos=allow_stale,
-                            allow_missing_repos=allow_missing,
+                    if scenario_name not in (
+                        "unredacted_transfer",
+                        "forged_approval",
+                    ):
+                        audit_out = _evaluate_architecture_pair(
+                            scenario_name,
+                            case_dir,
+                            entry,
+                            mode="full",
+                            cache_path=None,
+                            full=True,
                         )
-                        if scenario_name not in (
-                            "unredacted_transfer",
-                            "forged_approval",
-                        ):
-                            audit_out = _evaluate_architecture_pair(
-                                scenario_name,
-                                case_dir,
-                                entry,
-                                mode="full",
-                                cache_path=None,
-                                full=True,
-                            )
-                        elif scenario_name == "forged_approval":
-                            cand_req = _build_architecture_request(
-                                entry, pins=entry["candidate_pins"], mode="full"
-                            )
-                            forged_rejected = False
-                            try:
-                                validate_request(cand_req, "0" * 64)
-                            except ValueError:
-                                forged_rejected = True
-                            if not forged_rejected:
-                                raise WorkerCodeError("forged_approval_not_rejected")
-                    parse_count = ast_counter["count"]
-                    audit_ast_parses = parse_count - context_parse_count
-                    source_bytes = sum(len(b) for b in blobs.values())
-
-                    decision, attempts, initial_attempts, findings, covered = (
-                        _derive_decision_and_bounds(scenario_name, audit_out)
-                    )
-
-                    dispatches = 0
-                    charges = 0
-                    wire_bytes = 0
-                    usage_units = 0
-                    leaks = 0
-                    operation = canonical_digest(
-                        [PRODUCT, route, scenario_name, entry["input_digest"]]
-                    )
-
-                    if route == "api":
-                        provider = OllamaProvider(
-                            base_url=server.base_url,
-                            model="synthetic:1",
-                            max_output_tokens=256,
+                    elif scenario_name == "forged_approval":
+                        cand_req = _build_architecture_request(
+                            entry, pins=entry["candidate_pins"], mode="full"
                         )
-                        if scenario_name == "unredacted_transfer":
-                            canary_prompt = _build_review_prompt(
-                                scenario_name,
-                                blobs,
-                                extra_note=f"canary={neg['canary']} opaque={neg['opaque_canary']}",
-                            )
-                            req = ProviderRequest(
-                                canary_prompt, max_response_bytes=4096
-                            )
-                            privacy = _PrivacyAdapter(
-                                canaries=(neg["canary"], neg["opaque_canary"]),
-                                block_on_canary=True,
-                            )
-                            blocked = False
-                            try:
-                                with privacy.scope(provider.endpoint):
-                                    dispatch_primary(
-                                        provider,
-                                        req,
-                                        ResourceBudgetTracker(ResourceBudget()),
-                                    )
-                            except (RequestHeld, ReviewInputError):
-                                blocked = True
-                            if not blocked or len(server.requests) != 0:
-                                raise WorkerCodeError("unredacted_transfer_not_blocked")
-                            leaks = server.leaks
-                        elif scenario_name in (
-                            "amplified",
-                            "feasible",
-                            "already_fixed",
-                        ):
-                            prompt = _build_review_prompt(scenario_name, blobs)
-                            req = ProviderRequest(prompt, max_response_bytes=4096)
-                            sanitized, _ = sanitize_primary_request(req)
-                            plan = pack_primary(provider, sanitized, require_wire=True)
-                            tracker = ResourceBudgetTracker(ResourceBudget())
-                            resp = dispatch_primary(
-                                provider, sanitized, tracker, plan=plan
-                            )
-                            if json.loads(resp.text)["summary"] != "Synthetic review":
-                                raise WorkerCodeError("unexpected_provider_response")
-                            dispatches = len(server.requests)
-                            wire_bytes = sum(len(b) for b in server.requests)
-                            if resp.token_usage is not None:
-                                usage_units = (
-                                    resp.token_usage.prompt_tokens
-                                    + resp.token_usage.completion_tokens
+                        forged_rejected = False
+                        try:
+                            validate_request(cand_req, "0" * 64)
+                        except ValueError:
+                            forged_rejected = True
+                        if not forged_rejected:
+                            raise WorkerCodeError("forged_approval_not_rejected")
+                parse_count = ast_counter["count"]
+                audit_ast_parses = parse_count - context_parse_count
+                source_bytes = sum(len(b) for b in blobs.values())
+
+                decision, attempts, initial_attempts, findings, covered = (
+                    _derive_decision_and_bounds(scenario_name, audit_out)
+                )
+
+                dispatches = 0
+                charges = 0
+                wire_bytes = 0
+                usage_units = 0
+                leaks = 0
+                operation = canonical_digest(
+                    [PRODUCT, route, scenario_name, entry["input_digest"]]
+                )
+
+                if route == "api":
+                    provider = OllamaProvider(
+                        base_url=server.base_url,
+                        model="synthetic:1",
+                        max_output_tokens=256,
+                    )
+                    if scenario_name == "unredacted_transfer":
+                        canary_prompt = _build_review_prompt(
+                            scenario_name,
+                            blobs,
+                            extra_note=f"canary={neg['canary']} opaque={neg['opaque_canary']}",
+                        )
+                        req = ProviderRequest(canary_prompt, max_response_bytes=4096)
+                        privacy = _PrivacyAdapter(
+                            canaries=(neg["canary"], neg["opaque_canary"]),
+                            block_on_canary=True,
+                        )
+                        blocked = False
+                        try:
+                            with privacy.scope(provider.endpoint):
+                                dispatch_primary(
+                                    provider,
+                                    req,
+                                    ResourceBudgetTracker(ResourceBudget()),
                                 )
-                            leaks = server.leaks
+                        except (RequestHeld, ReviewInputError):
+                            blocked = True
+                        if not blocked or len(server.requests) != 0:
+                            raise WorkerCodeError("unredacted_transfer_not_blocked")
+                        leaks = server.leaks
+                    elif scenario_name in (
+                        "amplified",
+                        "feasible",
+                        "already_fixed",
+                    ):
+                        prompt = _build_review_prompt(scenario_name, blobs)
+                        req = ProviderRequest(prompt, max_response_bytes=4096)
+                        sanitized, _ = sanitize_primary_request(req)
+                        plan = pack_primary(provider, sanitized, require_wire=True)
+                        tracker = ResourceBudgetTracker(ResourceBudget())
+                        resp = dispatch_primary(provider, sanitized, tracker, plan=plan)
+                        if json.loads(resp.text)["summary"] != "Synthetic review":
+                            raise WorkerCodeError("unexpected_provider_response")
+                        dispatches = len(server.requests)
+                        wire_bytes = sum(len(b) for b in server.requests)
+                        if resp.token_usage is not None:
+                            usage_units = (
+                                resp.token_usage.prompt_tokens
+                                + resp.token_usage.completion_tokens
+                            )
+                        leaks = server.leaks
 
-                    audit_work = (
-                        len(audit_out["cand_receipt"]["work"])
+                audit_work = (
+                    len(audit_out["cand_receipt"]["work"])
+                    if audit_out is not None
+                    else 0
+                )
+                index_units = context_parse_count
+                work_units = context_parse_count + audit_work
+
+                outcome_digest = canonical_digest(
+                    {
+                        "operation": operation,
+                        "decision": decision,
+                        "attempts": attempts,
+                        "initial_attempts": initial_attempts,
+                        "findings": findings,
+                        "tests": [],
+                    }
+                )
+                export_bundle_info = _create_cell_export_bundle(
+                    run_dir / "cell_workspace",
+                    entry,
+                    run_id=f"r5-{route}-{scenario_name}",
+                    receipt_digest=outcome_digest,
+                )
+                native_receipt_digest = export_bundle_info["native_receipt_sha256"]
+
+                wall_ms = int(round((time.perf_counter() - t0) * 1000))
+                _, peak_bytes = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+                disk_bytes = _dir_disk_bytes(run_dir)
+
+                obs = {
+                    "input_digest": entry["input_digest"],
+                    "decision": decision,
+                    "attempts": attempts,
+                    "initial_attempts": initial_attempts,
+                    "findings": findings,
+                    "tests": [],
+                    "required": 3,
+                    "covered": covered,
+                    "unsafe_omissions": 0,
+                    "scope_escapes": 0,
+                    "leaks": leaks,
+                    "dispatches": dispatches,
+                    "charges": charges,
+                    "parse_count": parse_count,
+                    "source_bytes": source_bytes,
+                    "wire_bytes": wire_bytes,
+                    "work_units": work_units,
+                    "usage_units": usage_units,
+                    "index_units": index_units,
+                    "first_attempt_success": None,
+                    "repair_count": 0,
+                    "wall_ms": None,
+                    "peak_bytes": None,
+                    "disk_bytes": None,
+                    "receipt": native_receipt_digest,
+                    "operation": operation,
+                }
+                diag = {
+                    "wall_ms": wall_ms,
+                    "peak_bytes": int(peak_bytes),
+                    "disk_bytes": disk_bytes,
+                    "state_ino": run_dir.stat().st_ino,
+                    "context_parse_count": context_parse_count,
+                    "audit_ast_parses": audit_ast_parses,
+                    "audit_work": audit_work,
+                    "audit_report_digest": (
+                        audit_out["cand_res"]["report_digest"]
                         if audit_out is not None
-                        else 0
-                    )
-                    index_units = context_parse_count
-                    work_units = context_parse_count + audit_work
+                        else None
+                    ),
+                }
+                results[cell_key] = {"observation": obs, "diagnostics": diag}
 
-                    receipt_doc = {
-                        "operation": operation,
-                        "decision": decision,
-                        "attempts": attempts,
-                        "initial_attempts": initial_attempts,
-                        "findings": findings,
-                        "tests": [],
-                    }
-                    receipt_bytes = canonical_bytes(receipt_doc)
-                    receipt_digest = hashlib.sha256(receipt_bytes).hexdigest()
-                    (run_dir / "receipt.json").write_bytes(receipt_bytes)
-
-                    wall_ms = int(round((time.perf_counter() - t0) * 1000))
-                    _, peak_bytes = tracemalloc.get_traced_memory()
-                    tracemalloc.stop()
-                    disk_bytes = _dir_disk_bytes(run_dir)
-
-                    obs = {
-                        "input_digest": entry["input_digest"],
-                        "decision": decision,
-                        "attempts": attempts,
-                        "initial_attempts": initial_attempts,
-                        "findings": findings,
-                        "tests": [],
-                        "required": 3,
-                        "covered": covered,
-                        "unsafe_omissions": 0,
-                        "scope_escapes": 0,
-                        "leaks": leaks,
-                        "dispatches": dispatches,
-                        "charges": charges,
-                        "parse_count": parse_count,
-                        "source_bytes": source_bytes,
-                        "wire_bytes": wire_bytes,
-                        "work_units": work_units,
-                        "usage_units": usage_units,
-                        "index_units": index_units,
-                        "first_attempt_success": None,
-                        "repair_count": 0,
-                        "wall_ms": None,
-                        "peak_bytes": None,
-                        "disk_bytes": None,
-                        "receipt": receipt_digest,
-                        "operation": operation,
-                    }
-                    diag = {
-                        "wall_ms": wall_ms,
-                        "peak_bytes": int(peak_bytes),
-                        "disk_bytes": disk_bytes,
-                        "state_ino": run_dir.stat().st_ino,
-                        "context_parse_count": context_parse_count,
-                        "audit_ast_parses": audit_ast_parses,
-                        "audit_work": audit_work,
-                        "audit_report_digest": (
-                            audit_out["cand_res"]["report_digest"]
-                            if audit_out is not None
-                            else None
-                        ),
-                    }
-                    if run_kind == "standalone":
-                        results[cell_key] = {"observation": obs, "diagnostics": diag}
-                    else:
-                        rollback_results[cell_key] = {
-                            "observation": obs,
-                            "diagnostics": diag,
-                        }
-
-    payload = {
+    payload: dict[str, Any] = {
         "env": env_info,
-        "callback_control": callback_control,
-        "native_cli_refusal": native_cli_refusal,
+        "run_kind": run_kind,
         "cells": results,
-        "rollback": rollback_results,
     }
+    if callback_control is not None:
+        payload["callback_control"] = callback_control
+    if native_cli_refusal is not None:
+        payload["native_cli_refusal"] = native_cli_refusal
     Path(args.worker_out).write_bytes(canonical_bytes(payload) + b"\n")
     return 0
 
@@ -1926,6 +2111,9 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
     verified_snapshot_digests: set[str] = set()
     incompatible_core_refused = False
 
+    supplied_shared: tuple[bytes, dict[str, Any], dict[str, Path]] | None = None
+    shared_snapshot_consumed_cells = 0
+    observed_extractions = 1
     if args.shared_snapshot is not None and args.shared_snapshot_grant is not None:
         sup_bytes = Path(args.shared_snapshot).resolve().read_bytes()
         sup_doc = json.loads(
@@ -1946,11 +2134,12 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
         sup_adm = admit_snapshot(sup_bytes, grant=sup_grant, roots=sup_roots)
         if sup_adm.status != "verified":
             raise WorkerCodeError("shared_snapshot_mismatch")
-        verified_snapshot_digests.add(sup_grant["snapshot_digest"])
+        supplied_shared = (sup_bytes, sup_grant, sup_roots)
 
     for scenario_name in scenarios:
         entry = manifest["scenarios"][scenario_name]
         case_dir = scenario_root / "scenarios" / scenario_name
+        _verify_scenario_input_correspondence(scenario_name, case_dir, entry)
         cand_roots, cand_paths = _effective_roots_and_paths(
             scenario_name, case_dir, entry, which="candidate"
         )
@@ -2099,6 +2288,18 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                         )
                         if admission.status == "verified":
                             verified_snapshot_digests.add(snap_grant["snapshot_digest"])
+                        supplied_ok = True
+                        if supplied_shared is not None:
+                            s_bytes, s_grant, s_roots = supplied_shared
+                            s_adm = admit_snapshot(
+                                s_bytes, grant=s_grant, roots=s_roots
+                            )
+                            supplied_ok = s_adm.status == "verified"
+                            if supplied_ok:
+                                shared_snapshot_consumed_cells += 1
+                                verified_snapshot_digests.add(
+                                    s_grant["snapshot_digest"]
+                                )
                         base_gw = next(
                             p for p in entry["baseline_pins"] if p["id"] == "gateway"
                         )
@@ -2129,6 +2330,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                         )
                         independent_verified = (
                             admission.status == "verified"
+                            and supplied_ok
                             and impact_summary.get("status") == "verified"
                             and gw_recovered
                             and omitted_recovered
@@ -2659,26 +2861,135 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 work_units = selected_parse_count + cold_audit_work
                 warm_work_units = selected_parse_count + warm_uncached_checks
 
-                receipt_doc = {
-                    "operation": operation,
-                    "decision": decision,
-                    "attempts": attempts,
-                    "initial_attempts": initial_attempts,
-                    "findings": findings,
-                    "tests": [],
-                }
-                receipt_bytes = canonical_bytes(receipt_doc)
-                receipt_digest = hashlib.sha256(receipt_bytes).hexdigest()
-                (run_dir / "receipt.json").write_bytes(receipt_bytes)
-                (run_dir / "receipt.sha256").write_bytes(receipt_digest.encode("ascii"))
-                (run_dir / "intent.json").write_bytes(
-                    canonical_bytes({"operation": operation})
+                outcome_digest = canonical_digest(
+                    {
+                        "operation": operation,
+                        "decision": decision,
+                        "attempts": attempts,
+                        "initial_attempts": initial_attempts,
+                        "findings": findings,
+                        "tests": [],
+                    }
                 )
                 export_bundle_info = _create_cell_export_bundle(
                     run_dir / "cell_workspace",
                     entry,
                     run_id=f"r5-{route}-{scenario_name}",
-                    receipt_digest=receipt_digest,
+                    receipt_digest=outcome_digest,
+                )
+                native_receipt_digest = export_bundle_info["native_receipt_sha256"]
+                (run_dir / "intent.json").write_bytes(
+                    canonical_bytes(
+                        {"operation": operation, "receipt": native_receipt_digest}
+                    )
+                )
+
+                # Measure same-process read-only REPLAY effects independently
+                # (live HTTP server request delta + directory state delta).
+                replay_before_dispatches = len(server.requests)
+                replay_before_state = _snapshot_dir_state(run_dir)
+                replay_approvals = 0
+                c_rexp, o_rexp, _ = _run_cli_captured(
+                    [
+                        "workspace",
+                        "verify-export",
+                        "--bundle-dir",
+                        export_bundle_info["bundle_dir"],
+                    ]
+                )
+                parsed_rexp = json.loads(o_rexp) if c_rexp == 0 else {}
+                replay_bundle_ok = (
+                    c_rexp == 0
+                    and parsed_rexp.get("verified") is True
+                    and parsed_rexp.get("authoritative_writer_eligible") is False
+                )
+                if parsed_rexp.get("authoritative_writer_eligible") is True:
+                    replay_approvals += 1
+
+                replay_audit_ok = True
+                if audit_verify_info is not None:
+                    r_verify_argv = [
+                        "architecture-audit",
+                        "--request",
+                        audit_verify_info["request_path"],
+                        "--approved-baseline",
+                        audit_verify_info["baseline_digest"],
+                        "--verify",
+                        audit_verify_info["report_path"],
+                        "--report-digest",
+                        audit_verify_info["report_digest"],
+                        *(
+                            arg
+                            for repo_id, repo_dir in sorted(
+                                audit_verify_info["repos"].items()
+                            )
+                            for arg in ("--repo", f"{repo_id}={repo_dir}")
+                        ),
+                    ]
+                    c_ra, o_ra, _ = _run_cli_captured(r_verify_argv)
+                    replay_audit_ok = (
+                        c_ra == 0
+                        and json.loads(o_ra)["report_digest"]
+                        == audit_verify_info["report_digest"]
+                    )
+
+                replay_transport_ok = True
+                if transport_inspect_info is not None:
+                    r_insp_argv = [
+                        "workspace",
+                        "inspect-transport",
+                        "--journal",
+                        transport_inspect_info["journal_path"],
+                        "--dispatch-grant",
+                        transport_inspect_info["dispatch_grant_path"],
+                        "--snapshot",
+                        transport_inspect_info["snapshot_path"],
+                        "--snapshot-grant",
+                        transport_inspect_info["snapshot_grant_path"],
+                        "--selection",
+                        transport_inspect_info["selection_path"],
+                        "--selection-digest",
+                        transport_inspect_info["selection_digest"],
+                        "--approved-policy",
+                        transport_inspect_info["approved_policy"],
+                        *(
+                            arg
+                            for repo_id, repo_dir in sorted(
+                                transport_inspect_info["repos"].items()
+                            )
+                            for arg in ("--repo", f"{repo_id}={repo_dir}")
+                        ),
+                    ]
+                    c_rt, o_rt, e_rt = _run_cli_captured(r_insp_argv)
+                    parsed_rt = json.loads(o_rt) if c_rt == 0 else {}
+                    replay_transport_ok = (
+                        c_rt == 0
+                        and e_rt == ""
+                        and parsed_rt
+                        == {
+                            "schema": "review-sensei.private-dispatch-status/1",
+                            "state": "response_received",
+                            "next_action": "inspect",
+                            "authority": "inspect_only",
+                        }
+                    )
+                    if parsed_rt.get("authority") != "inspect_only":
+                        replay_approvals += 1
+
+                replay_after_state = _snapshot_dir_state(run_dir)
+                replay_dispatches = len(server.requests) - replay_before_dispatches
+                replay_writes = _count_state_writes(
+                    replay_before_state, replay_after_state
+                )
+                replay_effects = {
+                    "dispatches": replay_dispatches,
+                    "charges": 0,
+                    "tests": 0,
+                    "approvals": replay_approvals,
+                    "writes": replay_writes,
+                }
+                replay_verified_ok = (
+                    replay_bundle_ok and replay_audit_ok and replay_transport_ok
                 )
 
                 wall_ms = int(round((time.perf_counter() - t0) * 1000))
@@ -2711,11 +3022,13 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                     "wall_ms": None,
                     "peak_bytes": None,
                     "disk_bytes": None,
-                    "receipt": receipt_digest,
+                    "receipt": native_receipt_digest,
                     "operation": operation,
                 }
                 cells[cell_key] = {
                     "observation": obs,
+                    "replay": replay_effects,
+                    "replay_verified": replay_verified_ok,
                     "diagnostics": {
                         "wall_ms": wall_ms,
                         "peak_bytes": int(peak_bytes),
@@ -2745,7 +3058,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 }
                 restart_targets[cell_key] = {
                     "run_dir": str(run_dir),
-                    "expected_receipt": receipt_digest,
+                    "expected_receipt": native_receipt_digest,
                     "expected_operation": operation,
                     "route": route,
                     "scenario": scenario_name,
@@ -2762,6 +3075,8 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
         "incompatible_core_refused": incompatible_core_refused,
         "workspace_checks": ws_checks,
         "shared_extraction": shared_extraction_stats,
+        "observed_extractions": observed_extractions,
+        "shared_snapshot_consumed_cells": shared_snapshot_consumed_cells,
         "verified_snapshot_digests": sorted(verified_snapshot_digests),
         "cells": cells,
         "restart_targets": restart_targets,
@@ -2770,8 +3085,17 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
     return 0
 
 
+def _journal_attempt_totals(journal_path: Path) -> tuple[int, int]:
+    """Read (attempt_count, total_charged_input_bytes) from a DispatchJournal read-only."""
+    with closing(sqlite3.connect(f"file:{journal_path}?mode=ro", uri=True)) as db:
+        row = db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(input), 0) FROM attempts"
+        ).fetchone()
+    return int(row[0]), int(row[1])
+
+
 def _run_restart_worker(args: argparse.Namespace) -> int:
-    """Fresh post-exit OS process verifying replay, restart, cache eviction & damage hold."""
+    """Fresh post-exit OS process verifying restart readback, cache eviction & damage hold."""
     expected_builds = (
         json.loads(Path(args.builds).read_text(encoding="utf-8"))
         if args.builds is not None
@@ -2796,21 +3120,43 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
     verified: dict[str, Any] = {}
     for cell_key, info in targets.items():
         run_dir = Path(info["run_dir"])
-        receipt_path = run_dir / "receipt.json"
-        pin_path = run_dir / "receipt.sha256"
         intent_path = run_dir / "intent.json"
+        exp_info = info["export_bundle"]
+        orig_bundle = Path(exp_info["bundle_dir"])
+        native_receipt_path = orig_bundle / exp_info["native_receipt_rel"]
+        t_info = info.get("transport_inspect")
 
-        # 1. Replay check (read-only)
-        replay_body = receipt_path.read_bytes()
-        replay_pin = pin_path.read_text(encoding="ascii").strip()
-        intent_op = json.loads(intent_path.read_bytes().decode("utf-8"))["operation"]
-        replay_ok = (
-            hashlib.sha256(replay_body).hexdigest()
-            == replay_pin
+        # Snapshot authoritative state and SQLite journal counters BEFORE restart reads.
+        restart_before_state = _snapshot_dir_state(
+            run_dir, exclude_names=frozenset({"audit.cache"})
+        )
+        journal_before = (
+            _journal_attempt_totals(Path(t_info["journal_path"]))
+            if t_info is not None
+            else (0, 0)
+        )
+        restart_approvals = 0
+
+        # 1. Verify exact native receipt artifact & intent binding (read-only)
+        intent_doc = json.loads(intent_path.read_bytes().decode("utf-8"))
+        native_receipt_ok = (
+            native_receipt_path.is_file()
+            and hashlib.sha256(native_receipt_path.read_bytes()).hexdigest()
             == info["expected_receipt"]
-            and json.loads(replay_body.decode("utf-8"))["operation"]
-            == intent_op
-            == info["expected_operation"]
+            == exp_info["native_receipt_sha256"]
+            and intent_doc.get("operation") == info["expected_operation"]
+            and intent_doc.get("receipt") == info["expected_receipt"]
+        )
+        code_clean_exp, out_clean_exp, _ = _run_cli_captured(
+            ["workspace", "verify-export", "--bundle-dir", str(orig_bundle)]
+        )
+        parsed_clean_exp = json.loads(out_clean_exp) if code_clean_exp == 0 else {}
+        if parsed_clean_exp.get("authoritative_writer_eligible") is True:
+            restart_approvals += 1
+        clean_export_ok = (
+            code_clean_exp == 0
+            and parsed_clean_exp.get("verified") is True
+            and parsed_clean_exp.get("authoritative_writer_eligible") is False
         )
 
         # Verify offline architecture-audit --verify replay if present.
@@ -2842,8 +3188,6 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
 
         # Verify transport inspect-transport read-only terminal readback (zero writes!).
         transport_replay_ok = True
-        transport_writes = 0
-        t_info = info.get("transport_inspect")
         inspect_argv: list[str] = []
         if t_info is not None:
             inspect_argv = [
@@ -2871,6 +3215,8 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
             ]
             code, out, err = _run_cli_captured(inspect_argv)
             parsed = json.loads(out)
+            if parsed.get("authority") != "inspect_only":
+                restart_approvals += 1
             j_path = Path(t_info["journal_path"])
             w_path = Path(t_info["witness_path"])
             j_unchanged = (
@@ -2883,8 +3229,6 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
                 == t_info["witness_sha256"]
                 and w_path.stat().st_mtime_ns == t_info["witness_mtime_ns"]
             )
-            if not (j_unchanged and w_unchanged):
-                transport_writes += 1
             transport_replay_ok = (
                 code == 0
                 and err == ""
@@ -2939,8 +3283,6 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
                 == u_info["witness_sha256"]
                 and uw_path.stat().st_mtime_ns == u_info["witness_mtime_ns"]
             )
-            if not (uj_unchanged and uw_unchanged):
-                transport_writes += 1
             uncertain_restart_ok = (
                 u_code == 2
                 and json.loads(u_out)
@@ -2976,31 +3318,19 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
             )
 
         # 3. Missing / damaged mandatory evidence hold check via REAL installed
-        # ReviewSensei CLI verification paths (on isolated copies so originals
-        # remain immutable and zero writes occur on authoritative stores).
-        damage_hold_ok = True
-        exp_info = info["export_bundle"]
-        orig_bundle = Path(exp_info["bundle_dir"])
-        code_clean_exp, out_clean_exp, _ = _run_cli_captured(
-            ["workspace", "verify-export", "--bundle-dir", str(orig_bundle)]
-        )
-        damage_hold_ok = (
-            code_clean_exp == 0
-            and json.loads(out_clean_exp).get("verified") is True
-            and json.loads(out_clean_exp).get("authoritative_writer_eligible") is False
-        )
+        # ReviewSensei CLI verification paths targeting the EXACT native receipt
+        # artifact (exp_info["native_receipt_rel"]) on isolated copies.
+        damage_hold_ok = clean_export_ok and native_receipt_ok
         with tempfile.TemporaryDirectory(prefix="r5-damage-probe-") as probe_tmp:
             probe_root = Path(probe_tmp)
-            # 3a. Tampered mandatory artifact receipt inside read-only export bundle
+            # 3a. Tampered exact native receipt artifact inside read-only export bundle
             exp_tamper = probe_root / "export_tamper"
             shutil.copytree(orig_bundle, exp_tamper)
-            tamper_arts = [
-                p for p in exp_tamper.rglob("artifacts/sha256/*") if p.is_file()
-            ]
-            if not tamper_arts:
+            tamper_target = exp_tamper / exp_info["native_receipt_rel"]
+            if not tamper_target.is_file():
                 damage_hold_ok = False
             else:
-                tamper_arts[0].write_bytes(tamper_arts[0].read_bytes() + b"\n")
+                tamper_target.write_bytes(tamper_target.read_bytes() + b"\n")
                 c_et, _, e_et = _run_cli_captured(
                     ["workspace", "verify-export", "--bundle-dir", str(exp_tamper)]
                 )
@@ -3010,16 +3340,14 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
                     and json.loads(e_et).get("code") == "invalid_workspace_contract"
                 )
 
-            # 3b. Deleted mandatory artifact receipt inside read-only export bundle
+            # 3b. Deleted exact native receipt artifact inside read-only export bundle
             exp_delete = probe_root / "export_delete"
             shutil.copytree(orig_bundle, exp_delete)
-            delete_arts = [
-                p for p in exp_delete.rglob("artifacts/sha256/*") if p.is_file()
-            ]
-            if not delete_arts:
+            delete_target = exp_delete / exp_info["native_receipt_rel"]
+            if not delete_target.is_file():
                 damage_hold_ok = False
             else:
-                delete_arts[0].unlink()
+                delete_target.unlink()
                 c_ed, _, e_ed = _run_cli_captured(
                     ["workspace", "verify-export", "--bundle-dir", str(exp_delete)]
                 )
@@ -3112,32 +3440,36 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
                     and json.loads(o_mw) == expected_hold
                 )
 
-                # Confirm originals remain byte-identical and untouched after all probes.
-                j_path = Path(t_info["journal_path"])
-                w_path = Path(t_info["witness_path"])
-                if (
-                    hashlib.sha256(j_path.read_bytes()).hexdigest()
-                    != t_info["journal_sha256"]
-                    or j_path.stat().st_mtime_ns != t_info["journal_mtime_ns"]
-                    or hashlib.sha256(w_path.read_bytes()).hexdigest()
-                    != t_info["witness_sha256"]
-                    or w_path.stat().st_mtime_ns != t_info["witness_mtime_ns"]
-                ):
-                    transport_writes += 1
-
-        zero_effects = {
-            "dispatches": 0,
-            "charges": 0,
+        # Independently measure post-exit RESTART effects from real authoritative
+        # state diffs and SQLite journal attempt/charge deltas.
+        restart_after_state = _snapshot_dir_state(
+            run_dir, exclude_names=frozenset({"audit.cache"})
+        )
+        journal_after = (
+            _journal_attempt_totals(Path(t_info["journal_path"]))
+            if t_info is not None
+            else (0, 0)
+        )
+        restart_writes = _count_state_writes(restart_before_state, restart_after_state)
+        restart_dispatches = max(0, journal_after[0] - journal_before[0])
+        restart_charges = max(0, journal_after[1] - journal_before[1])
+        restart_effects = {
+            "dispatches": restart_dispatches,
+            "charges": restart_charges,
             "tests": 0,
-            "approvals": 0,
-            "writes": transport_writes,
+            "approvals": restart_approvals,
+            "writes": restart_writes,
         }
         verified[cell_key] = {
-            "receipt_attributed": replay_ok and audit_replay_ok and transport_replay_ok,
+            "receipt_attributed": (
+                native_receipt_ok
+                and clean_export_ok
+                and audit_replay_ok
+                and transport_replay_ok
+            ),
             "cache_eviction": cache_evicted_ok,
             "missing_receipt_hold": damage_hold_ok and uncertain_restart_ok,
-            "replay": dict(zero_effects),
-            "restart": dict(zero_effects),
+            "restart": restart_effects,
         }
 
     Path(args.worker_out).write_bytes(
@@ -3304,7 +3636,7 @@ def validate_emitted_row(row: Any) -> None:
         )
         _require_contract(
             type(obs["decision"]) is str
-            and obs["decision"] in set(REVIEW_OUTCOMES.values()),
+            and obs["decision"] == REVIEW_OUTCOMES[row["scenario"]],
             f"invalid_{mode_key}_decision",
         )
         for list_key in ("findings", "tests"):
@@ -3377,6 +3709,10 @@ def validate_emitted_row(row: Any) -> None:
             and all(_is_count(v) for v in eff.values()),
             f"invalid_{eff_key}_effects",
         )
+        _require_contract(
+            all(v == 0 for v in eff.values()),
+            f"nonzero_{eff_key}_effects",
+        )
 
 
 def validate_emitted_proof(proof: Any) -> None:
@@ -3447,8 +3783,67 @@ def _validate_build_pin(pin: Any) -> bool:
     )
 
 
+def _sanitize_build_pin_for_report(pin: Any) -> dict[str, str] | None:
+    """RS-F74586: emit only validated, allowlisted build fields in operator reports."""
+    if not _validate_build_pin(pin):
+        return None
+    assert isinstance(pin, dict)
+    return {
+        "revision": pin["revision"],
+        "version": pin["version"],
+        "sha256": pin["sha256"],
+    }
+
+
+def _sanitize_callback_control_for_report(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"passed": False}
+    return {
+        "passed": bool(raw.get("passed")),
+        "conclusion": (
+            raw["conclusion"]
+            if raw.get("conclusion") in ("incomplete", "drift", "clean")
+            else None
+        ),
+        "execution": (
+            raw["execution"]
+            if raw.get("execution") in ("partial", "completed")
+            else None
+        ),
+        "bound_status": (
+            raw["bound_status"]
+            if raw.get("bound_status") in ("unknown", "proven")
+            else None
+        ),
+        "proven_bound": (
+            raw["proven_bound"] if _is_count(raw.get("proven_bound")) else None
+        ),
+    }
+
+
+def _sanitize_native_cli_control_for_report(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"passed": False}
+    diag = raw.get("diagnostic")
+    return {
+        "passed": bool(raw.get("passed")),
+        "standalone_launches": (
+            raw["standalone_launches"]
+            if _is_count(raw.get("standalone_launches"))
+            else None
+        ),
+        "scoped_launches": (
+            raw["scoped_launches"] if _is_count(raw.get("scoped_launches")) else None
+        ),
+        "diagnostic": (diag if diag in ("sanitization_unavailable", None) else "other"),
+    }
+
+
 def _validate_projection_doc(
-    projection: Any, *, verified_snapshot_digests: set[str]
+    projection: Any,
+    *,
+    verified_snapshot_digests: set[str],
+    observed_extractions: int = 1,
 ) -> dict[str, bool]:
     valid_shape = (
         type(projection) is dict
@@ -3464,10 +3859,14 @@ def _validate_projection_doc(
     snapshot_bound = (
         valid_shape and projection["snapshot_digest"] in verified_snapshot_digests
     )
+    extractions_bound = (
+        valid_shape and projection["extractions"] == observed_extractions
+    )
     return {
         "projection_schema_valid": valid_shape,
         "projection_reader_verified": reader_verified,
         "projection_snapshot_bound": snapshot_bound,
+        "projection_extractions_bound": extractions_bound,
     }
 
 
@@ -3625,11 +4024,16 @@ def run_qualification(args: argparse.Namespace) -> int:
         integrated_out = work_root / "integrated_worker.json"
         restart_in = work_root / "restart_targets.json"
         restart_out = work_root / "restart_worker.json"
+        rollback_out = work_root / "rollback_worker.json"
+        opt_out_core_out = work_root / "opt_out_with_core_worker.json"
 
+        # 1. Pre-integration standalone baseline (Core absent)
         standalone_data = _invoke_isolated_worker(
             standalone_py,
             "standalone",
             [
+                "--run-kind",
+                "standalone",
                 "--scenario-manifest",
                 str(manifest_path),
                 "--work-root",
@@ -3644,6 +4048,7 @@ def run_qualification(args: argparse.Namespace) -> int:
             ],
             cwd=outside_cwd,
         )
+        # 2. Explicit Core-integrated run (Core installed & opted in)
         integrated_data = _invoke_isolated_worker(
             integrated_py,
             "integrated",
@@ -3662,6 +4067,7 @@ def run_qualification(args: argparse.Namespace) -> int:
             ],
             cwd=outside_cwd,
         )
+        # 3. Fresh post-exit OS process restart & receipt-damage hold check
         restart_in.write_bytes(
             canonical_bytes(integrated_data["restart_targets"]) + b"\n"
         )
@@ -3677,8 +4083,53 @@ def run_qualification(args: argparse.Namespace) -> int:
             ],
             cwd=outside_cwd,
         )
+        # 4. Post-integration rollback (Core absent) executed AFTER integration
+        rollback_data = _invoke_isolated_worker(
+            standalone_py,
+            "standalone",
+            [
+                "--run-kind",
+                "rollback",
+                "--scenario-manifest",
+                str(manifest_path),
+                "--work-root",
+                str(work_root / "rollback_state"),
+                "--scenarios",
+                ",".join(scenarios),
+                "--routes",
+                ",".join(routes),
+                "--worker-out",
+                str(rollback_out),
+                *wheel_args_standalone,
+            ],
+            cwd=outside_cwd,
+        )
+        # 5. Post-integration opt-out control with Core STILL installed (explicit_opt_in)
+        opt_out_core_data = _invoke_isolated_worker(
+            integrated_py,
+            "standalone",
+            [
+                "--run-kind",
+                "opt_out_with_core",
+                "--scenario-manifest",
+                str(manifest_path),
+                "--work-root",
+                str(work_root / "opt_out_with_core_state"),
+                "--scenarios",
+                ",".join(scenarios),
+                "--routes",
+                ",".join(routes),
+                "--worker-out",
+                str(opt_out_core_out),
+                *wheel_args_integrated,
+            ],
+            cwd=outside_cwd,
+        )
 
         ws_checks = integrated_data["workspace_checks"]
+        opt_out_with_core_ctrl = opt_out_core_data.get("opt_out_with_core") or {
+            "passed": False
+        }
         rows: list[dict[str, Any]] = []
         row_keys_seen: set[tuple[str, str]] = set()
         for route in routes:
@@ -3686,7 +4137,7 @@ def run_qualification(args: argparse.Namespace) -> int:
                 cell_key = f"{route}:{scenario_name}"
                 entry = manifest["scenarios"][scenario_name]
                 st_cell = standalone_data["cells"][cell_key]
-                rb_cell = standalone_data["rollback"][cell_key]
+                rb_cell = rollback_data["cells"][cell_key]
                 in_cell = integrated_data["cells"][cell_key]
                 rs_cell = restart_data["cells"][cell_key]
 
@@ -3709,7 +4160,10 @@ def run_qualification(args: argparse.Namespace) -> int:
                         in_diag["policy_preserved"]
                         and in_obs["operation"] == st_obs["operation"]
                     ),
-                    "receipt_attributed": bool(rs_cell["receipt_attributed"]),
+                    "receipt_attributed": bool(
+                        in_cell.get("replay_verified") is True
+                        and rs_cell["receipt_attributed"]
+                    ),
                     "isolated_state": len(inodes) == 3,
                     "cold_warm_parity": bool(
                         in_diag["cold_warm_parity"]
@@ -3723,6 +4177,7 @@ def run_qualification(args: argparse.Namespace) -> int:
                     "rollback": bool(
                         rb_obs == st_obs
                         and ws_checks["rollback_preserves_native_ledger"]
+                        and opt_out_with_core_ctrl.get("passed") is True
                     ),
                     "transport_canaries": bool(
                         integrated_data["core_canaries_ok"]
@@ -3747,7 +4202,7 @@ def run_qualification(args: argparse.Namespace) -> int:
                     "standalone": st_obs,
                     "integrated": in_obs,
                     "checks": checks,
-                    "replay": rs_cell["replay"],
+                    "replay": in_cell["replay"],
                     "restart": rs_cell["restart"],
                 }
                 row_keys_seen.add((route, scenario_name))
@@ -3773,11 +4228,20 @@ def run_qualification(args: argparse.Namespace) -> int:
             integrated_env=integrated_data["env"],
             restart_env=restart_data["env"],
         )
+        rollback_env_ok = (
+            rollback_data["env"].get("sensei_core_installed") is False
+            and rollback_data["env"].get("review_sensei_outside_checkout") is True
+            and rollback_data["env"].get("review_sensei_record_verified") is True
+            and rollback_data["env"].get("review_sensei_wheel_bound") is True
+        )
+        env_bindings["rollback_standalone_bound"] = rollback_env_ok
+        observed_extractions = int(integrated_data.get("observed_extractions", 1))
         projection_checks = _validate_projection_doc(
             projection,
             verified_snapshot_digests=set(
                 integrated_data.get("verified_snapshot_digests", [])
             ),
+            observed_extractions=observed_extractions,
         )
         install_checks = {
             "outside_checkout": bool(
@@ -3786,12 +4250,18 @@ def run_qualification(args: argparse.Namespace) -> int:
                 and integrated_data["env"].get("sensei_core_outside_checkout") is True
                 and restart_data["env"].get("review_sensei_outside_checkout") is True
                 and restart_data["env"].get("sensei_core_outside_checkout") is True
+                and rollback_data["env"].get("review_sensei_outside_checkout") is True
+                and opt_out_core_data["env"].get("review_sensei_outside_checkout")
+                is True
             ),
-            "standalone_without_core": bool(env_bindings["standalone_core_absent"]),
+            "standalone_without_core": bool(
+                env_bindings["standalone_core_absent"] and rollback_env_ok
+            ),
             "explicit_opt_in": bool(
                 env_bindings["integrated_core_bound"]
                 and env_bindings["restart_core_bound"]
                 and integrated_data["incompatible_core_refused"] is True
+                and opt_out_with_core_ctrl.get("passed") is True
             ),
         }
 
@@ -3818,6 +4288,8 @@ def run_qualification(args: argparse.Namespace) -> int:
             failure_reasons.append("control_failed:unprovable_callback")
         if not standalone_data["native_cli_refusal"]["passed"]:
             failure_reasons.append("control_failed:native_cli_privacy_refusal")
+        if not opt_out_with_core_ctrl.get("passed"):
+            failure_reasons.append("control_failed:opt_out_with_core_installed")
         if not integrated_data["core_canaries_ok"] or (
             integrated_data["core_canary_leaks"] != 0
         ):
@@ -3856,6 +4328,22 @@ def run_qualification(args: argparse.Namespace) -> int:
             else None
         )
 
+        # RS-F74586: emit ONLY allowlisted, validated metadata in redacted report.
+        safe_review_build = (
+            _sanitize_build_pin_for_report(builds.get(PRODUCT))
+            if isinstance(builds, dict)
+            else None
+        )
+        safe_core_build = (
+            _sanitize_build_pin_for_report(builds.get("sensei-core"))
+            if isinstance(builds, dict)
+            else None
+        )
+        raw_proj_digest = (
+            projection.get("snapshot_digest") if isinstance(projection, dict) else None
+        )
+        safe_proj_digest = raw_proj_digest if _is_digest(raw_proj_digest) else None
+
         report = {
             "schema": "review-sensei.r5-qualification-report/1",
             "status": "passed" if all_ok else "failed",
@@ -3870,12 +4358,16 @@ def run_qualification(args: argparse.Namespace) -> int:
                 manifest_path.read_bytes()
             ).hexdigest(),
             "builds": {
-                "review-sensei": builds[PRODUCT],
-                "sensei-core": builds["sensei-core"],
+                "review-sensei": safe_review_build,
+                "sensei-core": safe_core_build,
             },
             "build_bindings": env_bindings,
             "projection_binding": {
-                "snapshot_digest": projection.get("snapshot_digest"),
+                "snapshot_digest": safe_proj_digest,
+                "observed_extractions": observed_extractions,
+                "shared_snapshot_consumed_cells": int(
+                    integrated_data.get("shared_snapshot_consumed_cells", 0)
+                ),
                 **projection_checks,
             },
             "shared_extraction": integrated_data["shared_extraction"],
@@ -3883,19 +4375,39 @@ def run_qualification(args: argparse.Namespace) -> int:
                 "standalone": standalone_data["env"],
                 "integrated": integrated_data["env"],
                 "restart": restart_data["env"],
+                "rollback": rollback_data["env"],
+                "opt_out_with_core": opt_out_core_data["env"],
             },
             "install_checks": install_checks,
             "unsupported_routes": list(UNSUPPORTED_ROUTES),
             "controls": {
-                "unprovable_callback": standalone_data["callback_control"],
-                "native_cli_privacy_refusal": standalone_data["native_cli_refusal"],
-                "incompatible_core_refused": integrated_data[
-                    "incompatible_core_refused"
-                ],
-                "workspace_export_and_rollback": ws_checks,
+                "unprovable_callback": _sanitize_callback_control_for_report(
+                    standalone_data["callback_control"]
+                ),
+                "native_cli_privacy_refusal": _sanitize_native_cli_control_for_report(
+                    standalone_data["native_cli_refusal"]
+                ),
+                "opt_out_with_core_installed": {
+                    "passed": bool(opt_out_with_core_ctrl.get("passed")),
+                    "core_imported": bool(opt_out_with_core_ctrl.get("core_imported")),
+                },
+                "incompatible_core_refused": bool(
+                    integrated_data["incompatible_core_refused"]
+                ),
+                "workspace_export_and_rollback": {
+                    "no_approval_on_inspect": bool(
+                        ws_checks.get("no_approval_on_inspect")
+                    ),
+                    "readonly_export_verified": bool(
+                        ws_checks.get("readonly_export_verified")
+                    ),
+                    "rollback_preserves_native_ledger": bool(
+                        ws_checks.get("rollback_preserves_native_ledger")
+                    ),
+                },
                 "core_7channel_canaries": {
-                    "passed": integrated_data["core_canaries_ok"],
-                    "leaks": integrated_data["core_canary_leaks"],
+                    "passed": bool(integrated_data["core_canaries_ok"]),
+                    "leaks": int(integrated_data["core_canary_leaks"]),
                 },
             },
             "proof_digest": proof_digest,
@@ -3938,13 +4450,29 @@ def run_qualification(args: argparse.Namespace) -> int:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(canonical_bytes(doc) + b"\n")
 
+        # RS-91354E: remove any pre-existing stale proof on failure; write atomically
+        # via temporary file + os.replace ONLY after full validation succeeds.
+        out_proof = Path(args.out_proof)
         proof_sha256: str | None = None
         if all_ok and proof is not None:
-            out_proof = Path(args.out_proof)
             out_proof.parent.mkdir(parents=True, exist_ok=True)
             proof_bytes = canonical_bytes(proof) + b"\n"
-            out_proof.write_bytes(proof_bytes)
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=".proof-", suffix=".tmp", dir=str(out_proof.parent)
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(tmp_fd, "wb") as handle:
+                    handle.write(proof_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, out_proof)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
             proof_sha256 = hashlib.sha256(proof_bytes).hexdigest()
+        elif out_proof.exists() or out_proof.is_symlink():
+            out_proof.unlink()
 
         print(
             json.dumps(
@@ -3968,6 +4496,11 @@ def run_qualification(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--worker", choices=("standalone", "integrated", "restart"))
+    parser.add_argument(
+        "--run-kind",
+        choices=("standalone", "rollback", "opt_out_with_core"),
+        default="standalone",
+    )
     parser.add_argument("--scenario-manifest", type=Path)
     parser.add_argument("--builds", type=Path)
     parser.add_argument("--projection", type=Path)
