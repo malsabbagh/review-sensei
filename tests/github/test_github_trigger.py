@@ -417,14 +417,18 @@ class GitHubTriggerTests(unittest.TestCase):
 
     def test_override_accepts_100_ids_and_rejects_101(self):
         ids_100 = [f"RS-{i:06x}" for i in range(100)]
-        body_100 = "@reviewsensei override " + " ".join(ids_100) + ' --reason "batch verified"'
+        body_100 = (
+            "@reviewsensei override " + " ".join(ids_100) + ' --reason "batch verified"'
+        )
         self.assertEqual(resolve_issue_comment(body_100, _pull()).operation, "command")
         cmd = parse_maintainer_command(body_100, actor="alice")
         self.assertIsNotNone(cmd)
         self.assertEqual(len(cmd.finding_references), 100)
 
         ids_101 = [f"RS-{i:06x}" for i in range(101)]
-        body_101 = "@reviewsensei override " + " ".join(ids_101) + ' --reason "too many"'
+        body_101 = (
+            "@reviewsensei override " + " ".join(ids_101) + ' --reason "too many"'
+        )
         self.assertEqual(resolve_issue_comment(body_101, _pull()).operation, "reply")
         self.assertIsNone(parse_maintainer_command(body_101, actor="alice"))
 

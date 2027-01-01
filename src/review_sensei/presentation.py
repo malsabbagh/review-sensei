@@ -50,7 +50,7 @@ Optional findings do not block approval and only need changes if you choose to a
 
 - Discuss a finding: reply in its thread with `@reviewsensei` and your question or the exact fix commit. For a body-only finding, use a PR comment naming its `RS-id`. Discussion may generate an AI reply; it does not request a fresh review.
 - Recheck approval using existing evidence: post `@reviewsensei verify`. This does not run a new AI review or complete partial analysis.
-- Request fresh AI analysis of an incomplete review: post `@reviewsensei rescan` as a standalone PR comment. To bind the current head explicitly, use `@reviewsensei rescan commit <sha>` with its full SHA or a prefix of 7-40 hexadecimal characters. Fresh analysis uses the existing review budgets and does not resolve required human decisions.
+- Request fresh AI analysis of an incomplete review: post `@reviewsensei rescan` as a standalone PR comment of at most 4,096 UTF-8 bytes. To bind the current head explicitly, use `@reviewsensei rescan commit <sha>` with its full SHA or a prefix of 7-40 hexadecimal characters. Fresh analysis uses the existing review budgets and does not resolve required human decisions.
 
 ### Maintainer commands
 

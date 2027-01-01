@@ -3602,8 +3602,10 @@ def inspect_local_trigger_override(content: str) -> TriggerOverrideDriftReport:
         missing.append("standalone_anchored_command_prefilter")
     if "accept-coverage-uncertainty" not in content:
         missing.append("accept_coverage_uncertainty_routing")
-    if "override" not in content or ("{0,99}" not in content and "{0,9}" not in content):
+    if "override" not in content or "{0,99}" not in content:
         missing.append("batch_override_routing")
+    if "16384" not in content:
+        missing.append("maintainer_command_body_limit_16384")
     return TriggerOverrideDriftReport(
         is_current=not missing,
         missing_capabilities=tuple(missing),

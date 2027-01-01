@@ -144,7 +144,10 @@ def _is_maintainer_command(body: object) -> bool:
     authorization remain in ``disposition.py`` for the command workflow.
     """
 
-    if not isinstance(body, str) or len(body.encode("utf-8")) > _MAINTAINER_COMMAND_BODY_LIMIT:
+    if (
+        not isinstance(body, str)
+        or len(body.encode("utf-8")) > _MAINTAINER_COMMAND_BODY_LIMIT
+    ):
         return False
     mention = _SENSEI_COMMAND.match(body)
     if mention is None:
