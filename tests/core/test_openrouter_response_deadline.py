@@ -361,3 +361,25 @@ def test_http_send_uses_tracker_clock_without_patching_request_packing(
     else:
         assert dispatch_primary(provider, request, tracker).text == "ok"
         assert sent == [expected_timeout]
+
+
+def test_authorize_http_send_clamps_float_rounding_to_initial_timeout(monkeypatch):
+    from urllib.request import Request
+
+    from review_sensei import request_packing
+
+    t0 = 255.99999999999997
+    assert (t0 + 2.0) - t0 > 2.0
+
+    def clock():
+        return t0
+
+    monkeypatch.setattr(request_packing, "monotonic", clock)
+    monkeypatch.setattr(
+        request_packing, "require_provider_send_authorized", lambda: True
+    )
+    req = Request("https://example.invalid/v1/chat", data=b"{}", method="POST")
+    outbound = request_packing.verify_http_outbound(req, 2.0)
+    remaining = request_packing.authorize_http_send(outbound)
+    assert 0 < remaining <= 2.0
+    assert remaining == 2.0
