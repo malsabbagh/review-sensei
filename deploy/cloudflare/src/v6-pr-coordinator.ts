@@ -5,6 +5,7 @@ import type { BrokerDispatchControl } from "./broker-dispatch-control";
 import type { WorkerEnv } from "./env";
 import {
   GitHubApi,
+  MAX_NATIVE_GITHUB_BODY_BYTES,
   type IssueCommentsScanOptions,
   type LiveCheckRun,
   type LiveIssueComment,
@@ -1538,7 +1539,7 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
       pullRequest,
       commentId,
       token,
-      V6_PR_LEDGER_MAX_BYTES,
+      MAX_NATIVE_GITHUB_BODY_BYTES,
     );
   }
 
@@ -1551,7 +1552,7 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
   ): Promise<LiveIssueCommentPage> {
     return this.github.issueCommentsSince(repository, pullRequest, sinceIso, token, {
       ...options,
-      maxBodyBytes: V6_PR_LEDGER_MAX_BYTES,
+      maxBodyBytes: MAX_NATIVE_GITHUB_BODY_BYTES,
     });
   }
 
