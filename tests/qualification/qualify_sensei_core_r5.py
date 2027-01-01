@@ -1827,6 +1827,23 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_shared_snapshot_grant_and_roots(
+    grant_doc: dict[str, Any],
+    fallback_roots: dict[str, Path],
+) -> tuple[dict[str, Any], dict[str, Path]]:
+    """Unwrap {'grant': ..., 'roots': ...} fixture format or fall back to flat grant."""
+    if (
+        isinstance(grant_doc.get("grant"), dict)
+        and isinstance(grant_doc.get("roots"), dict)
+        and set(grant_doc.keys()) == {"grant", "roots"}
+    ):
+        return (
+            grant_doc["grant"],
+            {str(k): Path(str(v)).resolve() for k, v in grant_doc["roots"].items()},
+        )
+    return grant_doc, fallback_roots
+
+
 def _run_integrated_worker(args: argparse.Namespace) -> int:
     """Execute opt-in Core-integrated qualification in a fresh Core-enabled venv."""
     expected_builds = (
@@ -1909,20 +1926,24 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
     verified_snapshot_digests: set[str] = set()
     incompatible_core_refused = False
 
-    if (
-        args.shared_snapshot is not None
-        and args.shared_snapshot_grant is not None
-        and "amplified" in manifest["scenarios"]
-    ):
+    if args.shared_snapshot is not None and args.shared_snapshot_grant is not None:
         sup_bytes = Path(args.shared_snapshot).resolve().read_bytes()
-        sup_grant = json.loads(
+        sup_doc = json.loads(
             Path(args.shared_snapshot_grant).resolve().read_text(encoding="utf-8")
         )
-        amp_entry = manifest["scenarios"]["amplified"]
-        amp_roots = _scenario_roots(
-            scenario_root / "scenarios" / "amplified", amp_entry, which="candidate"
+        fallback_roots = (
+            _scenario_roots(
+                scenario_root / "scenarios" / "amplified",
+                manifest["scenarios"]["amplified"],
+                which="candidate",
+            )
+            if "amplified" in manifest["scenarios"]
+            else {}
         )
-        sup_adm = admit_snapshot(sup_bytes, grant=sup_grant, roots=amp_roots)
+        sup_grant, sup_roots = _resolve_shared_snapshot_grant_and_roots(
+            sup_doc, fallback_roots
+        )
+        sup_adm = admit_snapshot(sup_bytes, grant=sup_grant, roots=sup_roots)
         if sup_adm.status != "verified":
             raise WorkerCodeError("shared_snapshot_mismatch")
         verified_snapshot_digests.add(sup_grant["snapshot_digest"])

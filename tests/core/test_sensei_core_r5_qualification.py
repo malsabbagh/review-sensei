@@ -485,6 +485,22 @@ def test_workspace_export_cannot_approve_and_rollback_preserves_ledger(tmp_path:
     }
 
 
+def test_resolve_shared_snapshot_grant_and_roots_handles_wrapped_and_flat(
+    tmp_path: Path,
+):
+    fallback = {"gateway": tmp_path / "gw"}
+    flat_grant = {"snapshot_digest": "a" * 64, "producer": "sensei-core"}
+    g_flat, r_flat = q5._resolve_shared_snapshot_grant_and_roots(flat_grant, fallback)
+    assert g_flat == flat_grant
+    assert r_flat == fallback
+
+    app_dir = tmp_path / "app"
+    wrapped = {"grant": flat_grant, "roots": {"app": str(app_dir)}}
+    g_wrap, r_wrap = q5._resolve_shared_snapshot_grant_and_roots(wrapped, fallback)
+    assert g_wrap == flat_grant
+    assert r_wrap == {"app": app_dir.resolve()}
+
+
 def test_cli_requires_mandatory_arguments():
     with pytest.raises(SystemExit) as exc_info:
         q5.main([])
