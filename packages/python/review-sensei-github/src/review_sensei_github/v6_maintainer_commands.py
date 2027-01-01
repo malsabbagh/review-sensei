@@ -1706,6 +1706,76 @@ def _approval_evidence_lines(
     ]
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int, suffix: str = "...") -> str:
+    """Truncate text cleanly on UTF-8 byte boundaries without exceeding max_bytes."""
+
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix_raw = suffix.encode("utf-8")
+    if len(suffix_raw) >= max_bytes:
+        return suffix_raw[:max_bytes].decode("utf-8", errors="ignore")
+    budget = max_bytes - len(suffix_raw)
+    return raw[:budget].decode("utf-8", errors="ignore") + suffix
+
+
+def _format_bounded_remaining_files_line(
+    remaining_files: Sequence[str], max_bytes: int
+) -> str:
+    """Format Remaining files line within max_bytes while keeping backticks balanced."""
+
+    prefix = "- **Remaining files**: "
+    if not remaining_files:
+        line = f"{prefix}none"
+        return line if len(line.encode("utf-8")) <= max_bytes else ""
+    full_text = ", ".join(
+        f"`{escape_markdown_text(p)}`" for p in remaining_files[:10]
+    ) + (f" (+{len(remaining_files) - 10} more)" if len(remaining_files) > 10 else "")
+    full_line = f"{prefix}{full_text}"
+    if len(full_line.encode("utf-8")) <= max_bytes:
+        return full_line
+    prefix_bytes = len(prefix.encode("utf-8"))
+    if max_bytes <= prefix_bytes:
+        return ""
+    parts: list[str] = []
+    used = prefix_bytes
+    omitted_after = 0
+    limit = min(len(remaining_files), 10)
+    for idx in range(limit):
+        escaped = escape_markdown_text(remaining_files[idx])
+        remaining_after = len(remaining_files) - (idx + 1)
+        more_suffix = f" (+{remaining_after} more)" if remaining_after > 0 else ""
+        more_bytes = len(more_suffix.encode("utf-8"))
+        sep = ", " if idx > 0 else ""
+        candidate = f"{sep}`{escaped}`"
+        cand_bytes = len(candidate.encode("utf-8"))
+        if used + cand_bytes + more_bytes <= max_bytes:
+            parts.append(candidate)
+            used += cand_bytes
+            omitted_after = remaining_after
+            continue
+        if idx == 0:
+            path_budget = max_bytes - prefix_bytes - more_bytes - 2
+            if path_budget > 0:
+                bounded_path = _truncate_utf8_bytes(escaped, path_budget)
+                parts.append(f"`{bounded_path}`")
+                used += len(f"`{bounded_path}`".encode("utf-8"))
+                omitted_after = remaining_after
+            else:
+                omitted_after = len(remaining_files)
+        else:
+            omitted_after = len(remaining_files) - idx
+        break
+    line = prefix + "".join(parts)
+    if omitted_after > 0:
+        more_suffix = f" (+{omitted_after} more)"
+        if len((line + more_suffix).encode("utf-8")) <= max_bytes:
+            line += more_suffix
+    return line
+
+
 def _format_status_reply(
     *,
     snapshot: _LedgerHeadSnapshot,
@@ -1784,23 +1854,25 @@ def _format_status_reply(
             )
     else:
         disp_summary = "none"
+    disp_summary_escaped = _truncate_utf8_bytes(
+        escape_markdown_text(disp_summary), 2_000
+    )
 
     latest_hint = snapshot.progress_hints[-1] if snapshot.progress_hints else None
     phase_text = latest_hint.recovery_phase if latest_hint is not None else "none"
 
-    header_lines = [
+    core_header_lines = [
         f"### ReviewSensei v6 Status (`{head_short}`)",
         f"- **Head SHA**: `{snapshot.head_sha}`",
         f"- **Paused**: `{'yes' if state.paused else 'no'}`",
         f"- **Open blocking findings**: {len(open_blocking)}",
         f"- **Open human-decision findings**: {len(open_human)}",
-        f"- **Recorded dispositions**: {len(active_disps)} ({escape_markdown_text(disp_summary)})",
+        f"- **Recorded dispositions**: {len(active_disps)} ({disp_summary_escaped})",
         f"- **Coverage accepted**: `{'yes' if coverage_acc else 'no'}` | **Media accepted**: `{'yes' if media_acc else 'no'}`",
     ]
-    if snapshot.manifest_warning:
-        header_lines.append(f"- {snapshot.manifest_warning}")
+    fixed_warning_lines: list[str] = []
     if snapshot.rename_lookup_failed:
-        header_lines.append(
+        fixed_warning_lines.append(
             "- **Rename scope warning**: PR rename comparison could not be verified (`rename_lookup_failed`); out-of-scope batch paths remain excluded."
         )
     ambiguous = [
@@ -1810,7 +1882,7 @@ def _format_status_reply(
         and len(targets.by_digest.get(d.fingerprint, ())) > 1
     ]
     if ambiguous:
-        header_lines.append(
+        fixed_warning_lines.append(
             f"- **Ambiguous historical dispositions**: {len(ambiguous)} (no findings cleared by these decisions)"
         )
     identifiers = targets.identifiers()
@@ -1830,27 +1902,18 @@ def _format_status_reply(
             preview = preview_bytes[:157].decode("utf-8", errors="ignore") + "..."
         finding_lines.append(f"- `{identifiers[finding.target.instance]}` {preview}")
 
-    footer_lines: list[str] = []
+    batches_lines: list[str] = []
     if total_batches > 0:
         rem_batches = total_batches - completed_batches
-        footer_lines.append(
+        batches_lines.append(
             f"- **Batches**: {completed_batches}/{total_batches} complete, {rem_batches} remaining"
         )
     else:
-        footer_lines.append("- **Batches**: 0 planned (remaining: 0)")
+        batches_lines.append("- **Batches**: 0 planned (remaining: 0)")
+
+    approval_lines: list[str] = []
     if total_batches or snapshot.non_text_changes:
-        rem_files_text = (
-            ", ".join(f"`{escape_markdown_text(p)}`" for p in remaining_files[:10])
-            + (
-                f" (+{len(remaining_files) - 10} more)"
-                if len(remaining_files) > 10
-                else ""
-            )
-            if remaining_files
-            else "none"
-        )
-        footer_lines.append(f"- **Remaining files**: {rem_files_text}")
-        footer_lines.extend(
+        approval_lines.extend(
             _approval_evidence_lines(
                 snapshot,
                 batches_finished=total_batches > 0
@@ -1859,17 +1922,8 @@ def _format_status_reply(
                 media_accepted=media_acc,
             )
         )
-    elif (
-        snapshot.non_text_changes is None
-        and snapshot.review_statuses
-        and snapshot.review_statuses[-1] == "partial"
-    ):
-        footer_lines.append(
-            "- **Remaining files**: unknown (no verified file inventory for this partial review)"
-        )
-    if not coverage_acc:
-        if guidance := unsupported_hunk_guidance(snapshot.non_text_changes):
-            footer_lines.extend(["", guidance])
+
+    instruction_footer_lines: list[str] = []
     dp = snapshot.latest_decision_pass
     result_decision_incomplete = (
         bool(snapshot.review_statuses)
@@ -1884,39 +1938,103 @@ def _format_status_reply(
             else total_batches > 0 and completed_batches == total_batches
         )
         if primary_complete:
-            footer_lines.append(
+            instruction_footer_lines.append(
                 "- **Decision triage**: incomplete (`primary_complete=true`; primary code review finished)"
             )
         else:
-            footer_lines.append("- **Decision triage**: incomplete")
+            instruction_footer_lines.append("- **Decision triage**: incomplete")
         if not coverage_acc:
             if not result_decision_incomplete or (
                 isinstance(dp, Mapping) and decision_pass_has_resumable_rows(dp)
             ):
-                footer_lines.append(
+                instruction_footer_lines.append(
                     f"- **Next steps**: Comment `@reviewsensei review remaining commit {snapshot.head_sha}` "
                     "to resume remaining decision checks, or resolve/override open findings "
                     '(`@reviewsensei override <id> --reason "..."`) and '
                     '`@reviewsensei accept-coverage-uncertainty --reason "..."`.'
                 )
             else:
-                footer_lines.append(
+                instruction_footer_lines.append(
                     "- **Next steps**: Resolve/override open findings "
                     '(`@reviewsensei override <id> --reason "..."`) and '
                     '`@reviewsensei accept-coverage-uncertainty --reason "..."`.'
                 )
     if latest_hint is not None:
-        footer_lines.append(
+        instruction_footer_lines.append(
             f"- **Recovery phase**: `{escape_markdown_text(phase_text)}` "
             f"(stalls={latest_hint.stall_count})"
         )
+
+    # Reserve UTF-8 budget for core status header and recovery instructions first.
+    reserved_bytes = len(
+        "\n".join(
+            [
+                *core_header_lines,
+                *fixed_warning_lines,
+                *batches_lines,
+                *approval_lines,
+                *instruction_footer_lines,
+            ]
+        ).encode("utf-8")
+    )
+    remaining_budget = max(0, MAX_STATUS_REPLY_BYTES - reserved_bytes)
+
+    manifest_warning_lines: list[str] = []
+    if snapshot.manifest_warning and remaining_budget > 1:
+        max_warn_bytes = min(remaining_budget - 1, 4_000)
+        bounded_warn = _truncate_utf8_bytes(
+            f"- {snapshot.manifest_warning}",
+            max_warn_bytes,
+            suffix="...(truncated)",
+        )
+        if bounded_warn:
+            manifest_warning_lines.append(bounded_warn)
+            remaining_budget = max(
+                0, remaining_budget - (len(bounded_warn.encode("utf-8")) + 1)
+            )
+
+    remaining_files_lines: list[str] = []
+    if (total_batches or snapshot.non_text_changes) and remaining_budget > 1:
+        max_rem_bytes = min(remaining_budget - 1, 4_000)
+        rem_line = _format_bounded_remaining_files_line(remaining_files, max_rem_bytes)
+        if rem_line:
+            remaining_files_lines.append(rem_line)
+            remaining_budget = max(
+                0, remaining_budget - (len(rem_line.encode("utf-8")) + 1)
+            )
+    elif (
+        snapshot.non_text_changes is None
+        and snapshot.review_statuses
+        and snapshot.review_statuses[-1] == "partial"
+        and remaining_budget > 1
+    ):
+        unknown_line = "- **Remaining files**: unknown (no verified file inventory for this partial review)"
+        if len(unknown_line.encode("utf-8")) + 1 <= remaining_budget:
+            remaining_files_lines.append(unknown_line)
+            remaining_budget = max(
+                0, remaining_budget - (len(unknown_line.encode("utf-8")) + 1)
+            )
+
+    guidance_lines: list[str] = []
+    if not coverage_acc and remaining_budget > 2:
+        if guidance := unsupported_hunk_guidance(snapshot.non_text_changes):
+            max_guidance_bytes = min(remaining_budget - 2, 8_000)
+            bounded_guidance = _truncate_utf8_bytes(
+                guidance,
+                max_guidance_bytes,
+                suffix="...(truncated)",
+            )
+            if bounded_guidance:
+                guidance_lines.extend(["", bounded_guidance])
+                remaining_budget = max(
+                    0, remaining_budget - (len(bounded_guidance.encode("utf-8")) + 2)
+                )
 
     def _omission_notice(omitted: int) -> str:
         return (
             f"- ... (+{omitted} more open findings omitted to fit comment size limit)"
         )
 
-    base_bytes = len("\n".join([*header_lines, *footer_lines]).encode("utf-8"))
     included_findings: list[str] = []
     used_finding_bytes = 0
     for idx, line in enumerate(finding_lines):
@@ -1927,18 +2045,29 @@ def _format_status_reply(
             if remaining_after > 0
             else 0
         )
-        if (
-            base_bytes + used_finding_bytes + line_cost + reserve
-            > MAX_STATUS_REPLY_BYTES
-        ):
+        if used_finding_bytes + line_cost + reserve > remaining_budget:
             break
         included_findings.append(line)
         used_finding_bytes += line_cost
     omitted_count = len(finding_lines) - len(included_findings)
     if omitted_count > 0:
-        included_findings.append(_omission_notice(omitted_count))
+        notice = _omission_notice(omitted_count)
+        if used_finding_bytes + len(notice.encode("utf-8")) + 1 <= remaining_budget:
+            included_findings.append(notice)
 
-    reply = "\n".join([*header_lines, *included_findings, *footer_lines])
+    reply = "\n".join(
+        [
+            *core_header_lines,
+            *manifest_warning_lines,
+            *fixed_warning_lines,
+            *included_findings,
+            *batches_lines,
+            *remaining_files_lines,
+            *approval_lines,
+            *guidance_lines,
+            *instruction_footer_lines,
+        ]
+    )
     reply_bytes = reply.encode("utf-8")
     if len(reply_bytes) > MAX_STATUS_REPLY_BYTES:
         suffix = "\n\n...(truncated)"

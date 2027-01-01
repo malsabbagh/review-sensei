@@ -3716,6 +3716,77 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertIn("- **Remaining files**:", reply)
         self.assertIn("- **Next steps**:", reply)
 
+    def test_status_reply_preserves_recovery_instructions_when_non_finding_details_exceed_budget(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_maintainer_commands import (
+            MAX_STATUS_REPLY_BYTES,
+            V6MaintainerState,
+            _format_status_reply,
+            _LedgerHeadSnapshot,
+        )
+
+        # Construct non-finding details (remaining files + unsupported hunk guidance)
+        # that individually exceed MAX_STATUS_REPLY_BYTES with zero findings.
+        non_text_changes = tuple(
+            {
+                "path": f"src/deep_{idx}/" + ("segment_" * 750) + f"file_{idx}.py",
+                "status": "partial",
+                "disposition": "unsupported_hunk",
+                "unsupported_hunks": [
+                    {
+                        "old_start": 10 + idx,
+                        "old_count": 5,
+                        "new_start": 20 + idx,
+                        "new_count": 8,
+                    }
+                ],
+            }
+            for idx in range(10)
+        )
+        snap = _LedgerHeadSnapshot(
+            head_sha=HEAD_A,
+            findings_on_head=(),
+            target_history=(),
+            targets_other_heads=(),
+            has_complete_review=False,
+            inventory_sha256="b" * 64,
+            batch_plans=(),
+            completed_batch_ids=frozenset(),
+            non_text_changes=non_text_changes,
+            batch_outputs=(),
+            progress_hints=(),
+            unresolved_records=(),
+            review_statuses=("partial",),
+            excluded_manifests=2,
+            excluded_plan_manifests=1,
+            latest_decision_pass={
+                "schema_version": "2.0",
+                "status": "incomplete",
+                "primary_complete": True,
+                "partial_reasons": ["budget_exhausted"],
+                "candidates": [{"status": "unprocessed"}],
+            },
+        )
+        reply = _format_status_reply(snapshot=snap, state=V6MaintainerState())
+        self.assertLessEqual(len(reply.encode("utf-8")), MAX_STATUS_REPLY_BYTES)
+        self.assertIn(
+            "- **Decision triage**: incomplete (`primary_complete=true`; primary code review finished)",
+            reply,
+        )
+        self.assertIn(
+            f"- **Next steps**: Comment `@reviewsensei review remaining commit {HEAD_A}`",
+            reply,
+        )
+        rem_lines = [
+            line
+            for line in reply.splitlines()
+            if line.startswith("- **Remaining files**:")
+        ]
+        self.assertEqual(len(rem_lines), 1)
+        self.assertEqual(rem_lines[0].count("`") % 2, 0)
+        self.assertIn("...(truncated)", reply)
+
 
 if __name__ == "__main__":
     unittest.main()

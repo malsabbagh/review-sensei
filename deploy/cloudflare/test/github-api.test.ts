@@ -2278,4 +2278,153 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
       client.pullRequestReviewComment("acme/widgets", 42, 21, "read-tok"),
     ).rejects.toThrow("github_pull_request_comment_response_invalid");
   });
+
+  it("recovers oversized issueCommentsSince pages via fetch-level step-down and stays truncated on budget exhaustion", async () => {
+    const client = api();
+    const issueUrl = "https://api.example.test/repos/acme/widgets/issues/42";
+    const largeBody = "—".repeat(22_700); // 68,100 UTF-8 bytes each; 8 items exceed 512 KiB
+    const comments = Array.from({ length: 8 }, (_, idx) => ({
+      id: idx + 1,
+      body: largeBody,
+      author_association: "NONE",
+      issue_url: issueUrl,
+      user: { login: "reviewsensei[bot]", type: "Bot" },
+    }));
+
+    const servePages = (items: typeof comments, observedPerPage: number[]) =>
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        const perPage = Number(url.searchParams.get("per_page") ?? "100");
+        const pageNum = Number(url.searchParams.get("page") ?? "1");
+        observedPerPage.push(perPage);
+        const start = (pageNum - 1) * perPage;
+        const slice = items.slice(start, start + perPage);
+        const headers = new Headers({ "content-type": "application/json" });
+        if (start + perPage < items.length) {
+          const nextUrl = new URL(url.toString());
+          nextUrl.searchParams.set("page", String(pageNum + 1));
+          headers.set("link", `<${nextUrl.toString()}>; rel="next"`);
+        }
+        return new Response(JSON.stringify(slice), { status: 200, headers });
+      });
+
+    const observedPerPage: number[] = [];
+    const fetchMock = servePages(comments, observedPerPage);
+    try {
+      const recovered = await client.issueCommentsSince(
+        "acme/widgets",
+        42,
+        "2026-12-31T00:00:00Z",
+        "read-tok",
+        { maxRequests: 34 },
+      );
+      expect(recovered.truncated).toBe(false);
+      expect(recovered.incomplete).toBe(false);
+      expect(recovered.nextPage).toBeNull();
+      expect(recovered.pageSize).toBe(5);
+      expect(recovered.comments).toHaveLength(8);
+      expect(recovered.comments.every((c) => c.body === largeBody)).toBe(true);
+      expect(observedPerPage).toContain(100);
+      expect(observedPerPage).toContain(12);
+      expect(observedPerPage).toContain(5);
+    } finally {
+      fetchMock.mockRestore();
+    }
+
+    const boundedObserved: number[] = [];
+    const boundedFetch = servePages(comments, boundedObserved);
+    try {
+      const exhausted = await client.issueCommentsSince(
+        "acme/widgets",
+        42,
+        "2026-12-31T00:00:00Z",
+        "read-tok",
+        { maxRequests: 3 },
+      );
+      expect(exhausted.truncated).toBe(true);
+      expect(exhausted.incomplete).toBe(true);
+      expect(boundedFetch).toHaveBeenCalledTimes(3);
+    } finally {
+      boundedFetch.mockRestore();
+    }
+  });
+
+  it("recovers oversized pullRequestReviews and pullRequestReviewComments pages via fetch-level step-down and fails closed on exhaustion", async () => {
+    const client = api();
+    const prUrl = "https://api.example.test/repos/acme/widgets/pulls/42";
+    const largeBody = "—".repeat(22_700); // 68,100 UTF-8 bytes each; 8 items exceed 512 KiB
+    const makeReviews = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: idx + 1,
+        commit_id: SHA,
+        body: largeBody,
+        state: "COMMENTED",
+        pull_request_url: prUrl,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        performed_via_github_app: { id: 12345 },
+      }));
+    const makeInlineComments = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: idx + 1,
+        commit_id: SHA,
+        original_commit_id: SHA,
+        body: largeBody,
+        pull_request_url: prUrl,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        performed_via_github_app: { id: 12345 },
+      }));
+
+    const servePages = <T,>(items: T[], observedPerPage: number[]) =>
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        const perPage = Number(url.searchParams.get("per_page") ?? "100");
+        const pageNum = Number(url.searchParams.get("page") ?? "1");
+        observedPerPage.push(perPage);
+        const start = (pageNum - 1) * perPage;
+        const slice = items.slice(start, start + perPage);
+        const headers = new Headers({ "content-type": "application/json" });
+        if (start + perPage < items.length) {
+          const nextUrl = new URL(url.toString());
+          nextUrl.searchParams.set("page", String(pageNum + 1));
+          headers.set("link", `<${nextUrl.toString()}>; rel="next"`);
+        }
+        return new Response(JSON.stringify(slice), { status: 200, headers });
+      });
+
+    const reviewPerPage: number[] = [];
+    const reviewFetch = servePages(makeReviews(8), reviewPerPage);
+    try {
+      const res = await client.pullRequestReviews("acme/widgets", 42, "read-tok");
+      expect(res.complete).toBe(true);
+      expect(res.reviews).toHaveLength(8);
+      expect(res.reviews.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(res.reviews.every((r) => r.body === largeBody)).toBe(true);
+      expect(reviewPerPage).toEqual([100, 12, 5, 5]);
+    } finally {
+      reviewFetch.mockRestore();
+    }
+
+    const inlinePerPage: number[] = [];
+    const inlineFetch = servePages(makeInlineComments(8), inlinePerPage);
+    try {
+      const res = await client.pullRequestReviewComments("acme/widgets", 42, "read-tok");
+      expect(res.complete).toBe(true);
+      expect(res.comments).toHaveLength(8);
+      expect(res.comments.map((c) => c.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(res.comments.every((c) => c.body === largeBody)).toBe(true);
+      expect(inlinePerPage).toEqual([100, 12, 5, 5]);
+    } finally {
+      inlineFetch.mockRestore();
+    }
+
+    const exhaustedPerPage: number[] = [];
+    const exhaustedFetch = servePages(makeReviews(45), exhaustedPerPage);
+    try {
+      const res = await client.pullRequestReviews("acme/widgets", 42, "read-tok");
+      expect(res).toEqual({ reviews: [], complete: false });
+      expect(exhaustedFetch).toHaveBeenCalledTimes(10);
+    } finally {
+      exhaustedFetch.mockRestore();
+    }
+  });
 });

@@ -1779,47 +1779,64 @@ export class GitHubApi {
     extractRawItems: (data: unknown) => unknown[] | null,
     parseItem: (raw: unknown) => T,
   ): Promise<{ items: T[]; complete: boolean }> {
-    const items: T[] = [];
-    const seenIds = new Set<number>();
-    const size = 100;
-    for (let page = 1; page <= 10; page += 1) {
-      let response: GitHubApiResponse;
-      try {
-        response = await readPage(size, page);
-      } catch {
-        return { items: [], complete: false };
-      }
-      if (response.status < 200 || response.status >= 300) {
-        return { items: [], complete: false };
-      }
-      const rawItems = extractRawItems(response.data);
-      if (rawItems === null || rawItems.length > size) {
-        return { items: [], complete: false };
-      }
-      for (const raw of rawItems) {
-        let parsed: T;
+    const maxRequests = 10;
+    let requests = 0;
+    for (const size of [100, 12, 5, 1]) {
+      const items: T[] = [];
+      const seenIds = new Set<number>();
+      let hitTooLarge = false;
+      for (let page = 1; requests < maxRequests; page += 1) {
+        requests += 1;
+        let response: GitHubApiResponse;
         try {
-          parsed = parseItem(raw);
-        } catch {
+          response = await readPage(size, page);
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message === "github_response_too_large" &&
+            size > 1 &&
+            requests < maxRequests
+          ) {
+            hitTooLarge = true;
+            break;
+          }
           return { items: [], complete: false };
         }
-        if (!isObject(raw) || !Number.isSafeInteger(raw.id) || Number(raw.id) <= 0) {
+        if (response.status < 200 || response.status >= 300) {
           return { items: [], complete: false };
         }
-        const rawId = Number(raw.id);
-        if (seenIds.has(rawId)) {
-          continue;
-        }
-        seenIds.add(rawId);
-        items.push(parsed);
-        if (items.length > 1000) {
+        const rawItems = extractRawItems(response.data);
+        if (rawItems === null || rawItems.length > size) {
           return { items: [], complete: false };
+        }
+        for (const raw of rawItems) {
+          let parsed: T;
+          try {
+            parsed = parseItem(raw);
+          } catch {
+            return { items: [], complete: false };
+          }
+          if (!isObject(raw) || !Number.isSafeInteger(raw.id) || Number(raw.id) <= 0) {
+            return { items: [], complete: false };
+          }
+          const rawId = Number(raw.id);
+          if (seenIds.has(rawId)) {
+            continue;
+          }
+          seenIds.add(rawId);
+          items.push(parsed);
+          if (items.length > 1000) {
+            return { items: [], complete: false };
+          }
+        }
+        const hasMore =
+          response.hasNextPage !== undefined ? response.hasNextPage === true : rawItems.length >= size;
+        if (!hasMore) {
+          return { items, complete: true };
         }
       }
-      const hasMore =
-        response.hasNextPage !== undefined ? response.hasNextPage === true : rawItems.length >= size;
-      if (!hasMore) {
-        return { items, complete: true };
+      if (!hitTooLarge) {
+        return { items: [], complete: false };
       }
     }
     return { items: [], complete: false };
