@@ -571,7 +571,7 @@ class ReviewReadTests(unittest.TestCase):
             workflow_token_transport=scan_transport,
             broker_app_transport=_ReadOnlyAppTransport(),
         )
-        with patch.object(v6_finding_history.time, "sleep"):
+        with patch.object(v6_finding_history.time, "sleep") as sleep_mock:
             records = v6_finding_history._scan_history_collection(
                 StabilityVerifiedPaginator(scan_client),
                 endpoint_id="pr_issue_comments",
@@ -584,6 +584,7 @@ class ReviewReadTests(unittest.TestCase):
             )
         self.assertEqual(len(records), 1)
         self.assertEqual(scan_transport.calls, 3)
+        self.assertEqual([c.args[0] for c in sleep_mock.call_args_list], [0.25, 0.5])
 
         # Rate limits must never be retried inside _execute_history_read_with_retry.
         rl_transport = FlakyTransport(

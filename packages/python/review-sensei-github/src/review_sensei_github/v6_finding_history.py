@@ -788,11 +788,12 @@ def _execute_history_read_with_retry(
     execute_fn: Callable[..., Any],
     *args: Any,
     max_attempts: int = _HISTORY_TRANSIENT_MAX_ATTEMPTS,
-    sleep_fn: Callable[[float], None] = time.sleep,
+    sleep_fn: Callable[[float], None] | None = None,
     **kwargs: Any,
 ) -> Any:
     """Retry read-only history GETs on transient failures, never rate limits."""
 
+    effective_sleep = time.sleep if sleep_fn is None else sleep_fn
     for attempt in range(max_attempts):
         try:
             return execute_fn(*args, **kwargs)
@@ -801,7 +802,7 @@ def _execute_history_read_with_retry(
         except GitHubHTTPTransientError:
             if attempt + 1 >= max_attempts:
                 raise
-            sleep_fn(_HISTORY_TRANSIENT_BASE_BACKOFF_SECONDS * (2**attempt))
+            effective_sleep(_HISTORY_TRANSIENT_BASE_BACKOFF_SECONDS * (2**attempt))
     raise AssertionError("unreachable")
 
 

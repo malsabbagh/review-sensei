@@ -104,7 +104,6 @@ from ..v6_recovery_ledger import (
     format_v6_record_comment,
     reconcile_immutable_records,
     record_to_dict,
-    redact_secrets,
 )
 from ..v6_remaining_review import (
     V6RetainedCoverageSummary,
@@ -904,17 +903,41 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         except ReviewSenseiError as exc:
             raw_diag = getattr(exc, "diagnostic", None)
             raw_message = str(exc)
-            redacted_msg = redact_secrets(raw_message)[:240]
+            safe_diag = (
+                raw_diag
+                if isinstance(raw_diag, str)
+                and (
+                    raw_diag in _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE
+                    or raw_diag
+                    in {
+                        INVENTORY_FAILURE,
+                        SERVICE_SETUP_FAILURE,
+                        PREPLAN_FAILURE,
+                        "v6_github_response_status",
+                        "v6_github_response_incomplete",
+                        "v6_github_response_media_type",
+                        "v6_github_response_encoding",
+                        "v6_github_response_too_large",
+                        "v6_transient_retries_exhausted",
+                        "v6_pr_metadata_invalid",
+                        "v6_pr_not_open",
+                        "v6_pr_head_mismatch",
+                        "v6_merge_base_ancestry_incomplete",
+                        "v6_empty_pr_diff",
+                        "v6_batch_partition_invalid",
+                        "v6_primary_wire_plan_unfit",
+                    }
+                )
+                else "unclassified_preplan_error"
+            )
             _LOGGER.warning(
-                "pre-plan fresh analysis failed for %s: %s (diagnostic=%r): %s",
+                "pre-plan fresh analysis failed for %s: %s (classification=%s)",
                 request.operation_id,
                 type(exc).__name__,
-                raw_diag,
-                redacted_msg,
+                safe_diag,
             )
             step_detail = (
-                f"Pre-plan error: {type(exc).__name__} "
-                f"(diagnostic={raw_diag!r}): {redacted_msg}"
+                f"Pre-plan failure classification: {safe_diag} ({type(exc).__name__})."
             )
             if (
                 calls_started_this_run == 0

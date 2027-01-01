@@ -93,7 +93,6 @@ from ..v6_recovery_ledger import (
     iter_v6_ledger_lines,
     reconcile_immutable_records,
     record_to_dict,
-    redact_secrets,
     validate_owner_lineage,
     verify_app_authored_record,
 )
@@ -1664,13 +1663,29 @@ class _V6TakeoverBase:
                 ConnectionError,
                 ReviewInputError,
             ) as hold_exc:
+                if isinstance(hold_exc, StaleWriterOwnershipError):
+                    hold_failure_kind = "stale_writer"
+                elif isinstance(hold_exc, MutationSanityBoundError):
+                    hold_failure_kind = "mutation_bound"
+                elif isinstance(hold_exc, _AmbiguousWriteOutcomeError):
+                    hold_failure_kind = "ambiguous_write"
+                elif isinstance(hold_exc, GitHubHTTPPermissionError):
+                    hold_failure_kind = "permission_denied"
+                elif isinstance(hold_exc, GitHubHTTPRateLimitError):
+                    hold_failure_kind = "rate_limit"
+                elif isinstance(hold_exc, GitHubHTTPTransientError):
+                    hold_failure_kind = "transient_http"
+                elif isinstance(hold_exc, TimeoutError):
+                    hold_failure_kind = "timeout"
+                elif isinstance(hold_exc, ConnectionError):
+                    hold_failure_kind = "connection_error"
+                else:
+                    hold_failure_kind = "invalid_input"
                 _LOGGER.warning(
-                    "failed to persist durable hold %s for %s: %s (diagnostic=%r): %s",
+                    "failed to persist durable hold %s for %s: %s",
                     blocker,
                     request.operation_id,
-                    type(hold_exc).__name__,
-                    getattr(hold_exc, "diagnostic", None),
-                    redact_secrets(str(hold_exc))[:240],
+                    hold_failure_kind,
                 )
 
         if blocker in (PART_DISPATCH_UNCONFIRMED, JOINT_DISPATCH_UNCONFIRMED):
