@@ -287,9 +287,9 @@ def test_read_repo_blobs_reads_pinned_commit_not_moved_head_and_counts_ast_parse
     q5._git_output(repo, "init", "-q", "-b", "main", "--object-format=sha1")
     q5._git_output(repo, "config", "user.name", "Fixture")
     q5._git_output(repo, "config", "user.email", "fixture@example.invalid")
-    (repo / "retry_gateway.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (repo / "retry_gateway.py").write_bytes(b"VALUE = 1\n")
     (repo / "docs").mkdir()
-    (repo / "docs" / "retry_policy.md").write_text("Policy v1\n", encoding="utf-8")
+    (repo / "docs" / "retry_policy.md").write_bytes(b"Policy v1\n")
     q5._git_output(repo, "add", "--", ".")
     q5._git_output(repo, "commit", "-qm", "pinned")
     pinned_commit = q5._git_output(repo, "rev-parse", "HEAD").decode("ascii").strip()
@@ -298,7 +298,7 @@ def test_read_repo_blobs_reads_pinned_commit_not_moved_head_and_counts_ast_parse
     )
 
     # Advance HEAD to a different commit so reading HEAD would yield VALUE = 999.
-    (repo / "retry_gateway.py").write_text("VALUE = 999\n", encoding="utf-8")
+    (repo / "retry_gateway.py").write_bytes(b"VALUE = 999\n")
     q5._git_output(repo, "add", "--", ".")
     q5._git_output(repo, "commit", "-qm", "moved head")
 
@@ -510,6 +510,7 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
             }
         ),
         encoding="utf-8",
+        newline="\n",
     )
     builds_path = tmp_path / "builds.json"
     builds_path.write_text(
@@ -528,6 +529,7 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
             }
         ),
         encoding="utf-8",
+        newline="\n",
     )
     projection_path = tmp_path / "projection.json"
     projection_path.write_text(
@@ -540,6 +542,7 @@ def test_run_qualification_refuses_to_write_proof_when_control_fails(
             }
         ),
         encoding="utf-8",
+        newline="\n",
     )
     good_st_env = {
         "review_sensei_version": "0.9.12",

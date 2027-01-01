@@ -207,8 +207,20 @@ def _git_output(repo: Path, *args: str) -> bytes:
         "GIT_NO_REPLACE_OBJECTS": "1",
         "GIT_TERMINAL_PROMPT": "0",
     }
+    for win_key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP"):
+        if win_key in os.environ:
+            env[win_key] = os.environ[win_key]
     return subprocess.run(
-        ["git", "-C", str(repo), *args],
+        [
+            "git",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "-C",
+            str(repo),
+            *args,
+        ],
         check=True,
         capture_output=True,
         env=env,
@@ -923,7 +935,7 @@ def _verify_unprovable_callback_control(work_dir: Path) -> dict[str, Any]:
         for rel, text in files.items():
             target = rdir / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text, encoding="utf-8")
+            target.write_bytes(text.encode("utf-8"))
         _git_output(rdir, "add", "--", ".")
         _git_output(rdir, "commit", "-qm", "callback control")
         repos[name] = rdir
@@ -1100,7 +1112,7 @@ def _verify_native_cli_privacy_refusal(work_dir: Path) -> dict[str, Any]:
         "for ev in events:\n"
         "    print(json.dumps(ev))\n"
     )
-    stub.write_text(stub_source, encoding="utf-8")
+    stub.write_bytes(stub_source.encode("utf-8"))
     stub.chmod(0o755)
     stub_sha = hashlib.sha256(stub.read_bytes()).hexdigest()
 
@@ -2637,9 +2649,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 receipt_bytes = canonical_bytes(receipt_doc)
                 receipt_digest = hashlib.sha256(receipt_bytes).hexdigest()
                 (run_dir / "receipt.json").write_bytes(receipt_bytes)
-                (run_dir / "receipt.sha256").write_text(
-                    receipt_digest, encoding="ascii"
-                )
+                (run_dir / "receipt.sha256").write_bytes(receipt_digest.encode("ascii"))
                 (run_dir / "intent.json").write_bytes(
                     canonical_bytes({"operation": operation})
                 )
