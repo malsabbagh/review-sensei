@@ -5313,3 +5313,208 @@ def test_historical_check_only_owner_rejects_ownerless_hold_successor(hosted):
     h.store.owner_record_sha256 = canonical_sha256(record_to_dict(owner2))
     h.store.calls.clear()
     _assert_blocked(h, head=NEW)
+
+
+@pytest.mark.parametrize(
+    "summary,allowed",
+    [
+        (
+            "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+            "Missing evidence: pre_plan_execution_failed.",
+            True,
+        ),
+        (
+            "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+            "Missing evidence: pre_plan_execution_failed, v6_missing_provider_credential.",
+            True,
+        ),
+        (
+            "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+            "Missing evidence: other.",
+            False,
+        ),
+    ],
+)
+def test_check_only_preplan_failed_closed_accepts_only_exact_evidence(
+    hosted, summary, allowed
+):
+    h = hosted
+    _seed_qa_sensei_110_topology(h, check_only_summary=summary)
+    if allowed:
+        rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+        assert h.store.state == "IDLE" and result["lease_released"]
+    else:
+        _assert_blocked(h, head=NEW)
+
+
+def test_ownerless_then_check_only_interrupted_then_check_only_preplan_chain(hosted):
+    """Exact veraid#563 chain: review -> ownerless -> check-only interrupted -> check-only preplan -> review -> next head."""
+    h = hosted
+    blob = "e" * 40
+    head_a = "a" * 40
+    head_b = "b" * 40
+    head_c = "c" * 40
+    head_d = "d" * 40
+    head_f = "f" * 40
+    prefix = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:"
+
+    # Gen 1: completed review on head_a
+    assert _run(h, head_a, blocking=True)[0] == 0
+    gen1_owner_row, gen1_owner = _records(h, OwnerMarkerRecord)[-1]
+    app_id = gen1_owner_row["performed_via_github_app"]["id"]
+
+    # Gen 2: ownerless pre-plan hold on head_b
+    hold2_op = f"{prefix}{head_b[:12]}:pr_review_publish"
+    hold2 = DurableHoldRecord(
+        record_id=f"hold:{hold2_op}:2:2",
+        slot_key=h.store.slot_key,
+        generation=2,
+        lease_epoch=2,
+        operation_id=hold2_op,
+        pr_head_sha=head_b,
+        reason_code=INTERRUPTED[0],
+        missing_evidence=(INTERRUPTED[1],),
+        held_at="2025-11-29T01:33:20Z",
+        resolved_by_record_id=None,
+    )
+    h.pr.add_comment(format_v6_record_comment(hold2))
+
+    def _add_check_only(gen, head, summary, effect_id):
+        op = f"{prefix}{head[:12]}:pr_review_publish"
+        check_op = f"{prefix}{head}:check"
+        owner = OwnerMarkerRecord(
+            record_id=f"owner:{op}:{gen}:{gen}",
+            slot_key=h.store.slot_key,
+            generation=gen,
+            lease_epoch=gen,
+            reservation_id=f"res-{gen}",
+            operation_id=op,
+            pr_head_sha=head,
+            run_id=str(3000 + gen),
+            run_attempt=1,
+            workflow_sha=gen1_owner.workflow_sha,
+            acquired_at="2025-11-29T01:33:10Z",
+            expires_at="2025-11-29T02:33:10Z",
+            coordinator_attestation_mac=hex(gen)[2:].zfill(64)[-64:],
+        )
+        owner_row = h.pr.add_comment(format_v6_record_comment(owner))
+        digest = canonical_sha256(
+            {
+                "resource": {
+                    "head_sha": head,
+                    "name": "ReviewSensei",
+                    "external_id": "reviewsensei-review-v1",
+                },
+                "operation_id": check_op,
+            }
+        )
+        tag = f"<!-- reviewsensei:v6:effect op={check_op} sha256={digest} -->"
+        proj = {
+            "name": "ReviewSensei",
+            "external_id": "reviewsensei-review-v1",
+            "head_sha": head,
+            "status": "completed",
+            "conclusion": "action_required",
+            "output": {
+                "title": "Review held — action required",
+                "summary": summary,
+                "text": tag,
+            },
+        }
+        intent = WriteIntentRecord(
+            record_id=f"intent:{check_op}:{gen}",
+            operation_id=check_op,
+            pr_head_sha=head,
+            effect_kind="check_run",
+            target_location=f"/repos/{h.slug}/check-runs",
+            target_digest=canonical_sha256(proj),
+            payload_sha256=digest,
+            writer_epoch=gen,
+            generation=gen,
+        )
+        receipt = CompletionReceiptRecord(
+            record_id=f"receipt:{check_op}:{gen}",
+            operation_id=check_op,
+            writer_epoch=gen,
+            payload_sha256=digest,
+            github_effect_id=effect_id,
+            completed_at="2025-11-29T01:33:25Z",
+        )
+        h.pr.add_comment(format_v6_record_comment(intent))
+        h.pr.add_comment(format_v6_record_comment(receipt))
+        h.pr.check_runs.append({"id": effect_id, "app": {"id": app_id}, **proj})
+        return owner_row, owner
+
+    # Gen 3: check-only interrupted-fetch hold on head_c
+    gen3_owner_row, gen3_owner = _add_check_only(
+        3,
+        head_c,
+        (
+            "Fail-closed review hold: `v6_diff_inventory_incomplete`. "
+            f"Missing evidence: failed to fetch git blob {blob}: "
+            "GitHub HTTP request failed (URLError)."
+        ),
+        888003,
+    )
+    # Gen 4: check-only pre-plan failed closed hold on head_d
+    _gen4_owner_row, gen4_owner = _add_check_only(
+        4,
+        head_d,
+        (
+            "Fail-closed review hold: `v6_pre_plan_failed_closed`. "
+            "Missing evidence: pre_plan_execution_failed."
+        ),
+        888004,
+    )
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.generation = 4
+    h.store.lease_epoch = 4
+    h.store.reservation_id = None
+    h.store.owner_head_sha = head_d
+    h.store.owner_run_id = gen4_owner.run_id
+    h.store.owner_run_attempt = gen4_owner.run_attempt
+    h.store.owner_workflow_sha = gen4_owner.workflow_sha
+    h.store.owner_comment_id = gen3_owner_row["id"]
+    h.store.owner_record_sha256 = canonical_sha256(record_to_dict(gen3_owner))
+    h.store.calls.clear()
+
+    # Gen 5 recovers gen 4 and publishes review
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == 5
+    assert h.store.state == "IDLE" and result["lease_released"]
+
+    # Gen 6 verifies full historical chain (gen 2 -> gen 3 -> gen 4 -> gen 5)
+    gen5_owner_row, gen5_owner = _records(h, OwnerMarkerRecord)[-1]
+    hold6_head = "9" * 40
+    hold6_op = f"{prefix}{hold6_head[:12]}:pr_review_publish"
+    hold6 = DurableHoldRecord(
+        record_id=f"hold:{hold6_op}:6:6",
+        slot_key=h.store.slot_key,
+        generation=6,
+        lease_epoch=6,
+        operation_id=hold6_op,
+        pr_head_sha=hold6_head,
+        reason_code=INTERRUPTED[0],
+        missing_evidence=(INTERRUPTED[1],),
+        held_at="2025-11-29T01:36:00Z",
+        resolved_by_record_id=None,
+    )
+    h.pr.add_comment(format_v6_record_comment(hold6))
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.generation = 6
+    h.store.lease_epoch = 6
+    h.store.reservation_id = None
+    h.store.owner_head_sha = hold6_head
+    h.store.owner_comment_id = gen5_owner_row["id"]
+    h.store.owner_record_sha256 = canonical_sha256(record_to_dict(gen5_owner))
+    h.store.calls.clear()
+    rc7, result7, prepared7, calls7 = _run(h, head_f)
+    assert (rc7, result7["status"], prepared7, calls7) == (0, "completed", 1, 1), (
+        result7
+    )
+    assert result7["generation"] == 7
+    assert h.store.state == "IDLE" and result7["lease_released"]

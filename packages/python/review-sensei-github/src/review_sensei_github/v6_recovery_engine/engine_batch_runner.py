@@ -104,6 +104,7 @@ from ..v6_recovery_ledger import (
     format_v6_record_comment,
     reconcile_immutable_records,
     record_to_dict,
+    redact_secrets,
 )
 from ..v6_remaining_review import (
     V6RetainedCoverageSummary,
@@ -903,6 +904,18 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         except ReviewSenseiError as exc:
             raw_diag = getattr(exc, "diagnostic", None)
             raw_message = str(exc)
+            redacted_msg = redact_secrets(raw_message)[:240]
+            _LOGGER.warning(
+                "pre-plan fresh analysis failed for %s: %s (diagnostic=%r): %s",
+                request.operation_id,
+                type(exc).__name__,
+                raw_diag,
+                redacted_msg,
+            )
+            step_detail = (
+                f"Pre-plan error: {type(exc).__name__} "
+                f"(diagnostic={raw_diag!r}): {redacted_msg}"
+            )
             if (
                 calls_started_this_run == 0
                 and known_op_calls == 0
@@ -949,6 +962,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         None if op_calls_unknown else known_op_calls
                     ),
                     operation_model_calls_unknown=op_calls_unknown,
+                    step_summary_detail=step_detail,
                 ),
             )
 

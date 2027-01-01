@@ -93,6 +93,7 @@ from ..v6_recovery_ledger import (
     iter_v6_ledger_lines,
     reconcile_immutable_records,
     record_to_dict,
+    redact_secrets,
     validate_owner_lineage,
     verify_app_authored_record,
 )
@@ -147,6 +148,7 @@ from .ledger_window import (
 )
 from .models import (
     _COMMAND_OWNER_OPERATION_RE,
+    _LOGGER,
     _MENTION_EFFECT,
     _SHA1_40_RE,
     ZERO_CALL_MENTION_HOLD_REASON_CODES,
@@ -1661,8 +1663,15 @@ class _V6TakeoverBase:
                 TimeoutError,
                 ConnectionError,
                 ReviewInputError,
-            ):
-                pass
+            ) as hold_exc:
+                _LOGGER.warning(
+                    "failed to persist durable hold %s for %s: %s (diagnostic=%r): %s",
+                    blocker,
+                    request.operation_id,
+                    type(hold_exc).__name__,
+                    getattr(hold_exc, "diagnostic", None),
+                    redact_secrets(str(hold_exc))[:240],
+                )
 
         if blocker in (PART_DISPATCH_UNCONFIRMED, JOINT_DISPATCH_UNCONFIRMED):
             step_summary_detail = (

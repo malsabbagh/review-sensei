@@ -119,11 +119,11 @@ def _is_app_record(
 
 _CHECK_ONLY_HOLD_TITLE = "Review held — action required"
 # Legacy v6_runner_failed_closed lacked a hold:v1 producer. Exact
-# _INTERRUPTED_FETCH check-only holds are also accepted because _finalize_hold
-# can swallow a transient write failure while v6_post_delivery still records the
-# pre-plan (owner, intent, receipt) triplet and App-authored hold check.
-# Deleting hold:v1 for any other PREPLAN_HOLD_REASONS code or non-matching
-# missing_evidence must remain fail-closed.
+# _INTERRUPTED_FETCH and PREPLAN_FAILURE (pre_plan_execution_failed) check-only
+# holds are also accepted because _finalize_hold can fail to persist hold:v1
+# while v6_post_delivery still records the pre-plan (owner, intent, receipt)
+# triplet and App-authored hold check. Deleting hold:v1 for any other
+# PREPLAN_HOLD_REASONS code or non-matching missing_evidence stays fail-closed.
 _CHECK_ONLY_HOLD_REASON_CODES = frozenset({"v6_runner_failed_closed"})
 _CHECK_ONLY_HOLD_SUMMARY_PREFIXES = tuple(
     f"Fail-closed review hold: `{code}`."
@@ -133,12 +133,18 @@ _CHECK_ONLY_INTERRUPTED_FETCH_SUMMARY_RE = re.compile(
     rf"^Fail-closed review hold: `{re.escape(INVENTORY_FAILURE)}`\. "
     rf"Missing evidence: {_INTERRUPTED_FETCH.pattern}\.\Z"
 )
+_CHECK_ONLY_PREPLAN_FAILED_SUMMARY_RE = re.compile(
+    rf"^Fail-closed review hold: `{re.escape(PREPLAN_FAILURE)}`\. "
+    rf"Missing evidence: {re.escape(PREPLAN_FAILURE_EVIDENCE)}"
+    rf"(?:, (?:{'|'.join(re.escape(c) for c in sorted(_ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE))}))?\.\Z"
+)
 
 
 def _is_valid_check_only_hold_summary(summary: str) -> bool:
     return (
         summary.startswith(_CHECK_ONLY_HOLD_SUMMARY_PREFIXES)
         or _CHECK_ONLY_INTERRUPTED_FETCH_SUMMARY_RE.fullmatch(summary) is not None
+        or _CHECK_ONLY_PREPLAN_FAILED_SUMMARY_RE.fullmatch(summary) is not None
     )
 
 
