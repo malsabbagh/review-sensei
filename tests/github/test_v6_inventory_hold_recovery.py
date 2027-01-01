@@ -4934,7 +4934,8 @@ def test_preplan_hold_after_superseded_deferred_decision_hold(hosted, case):
 
 
 @pytest.mark.parametrize(
-    "case", ["valid", "missing_receipt", "wrong_effect_id", "tampered_body"]
+    "case",
+    ["valid", "missing_receipt", "missing_review", "wrong_effect_id", "tampered_body"],
 )
 def test_preplan_hold_after_command_owner_with_approval(hosted, case):
     h = hosted
@@ -4979,18 +4980,19 @@ def test_preplan_hold_after_command_owner_with_approval(hosted, case):
             completed_at="2025-11-29T01:33:20Z",
         )
         h.pr.add_comment(format_v6_record_comment(approval_receipt))
-    h.pr.reviews.append(
-        {
-            "id": review_id,
-            "user": bot_user,
-            "performed_via_github_app": {"id": app_id},
-            "commit_id": head_a,
-            "state": "DISMISSED",
-            "body": f"Tampered.\n\n{approval_body}"
-            if case == "tampered_body"
-            else approval_body,
-        }
-    )
+    if case != "missing_review":
+        h.pr.reviews.append(
+            {
+                "id": review_id,
+                "user": bot_user,
+                "performed_via_github_app": {"id": app_id},
+                "commit_id": head_a,
+                "state": "DISMISSED",
+                "body": f"Tampered.\n\n{approval_body}"
+                if case == "tampered_body"
+                else approval_body,
+            }
+        )
     _held(h)
     if case == "valid":
         rc, result, prepared, calls = _run(h, NEW)

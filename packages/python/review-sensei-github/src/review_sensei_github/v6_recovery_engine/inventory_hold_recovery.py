@@ -1737,6 +1737,7 @@ def _published_history(
                 for r in ledger.receipts
             )
             or successor is None
+            or successor.lease_epoch <= prior_hold.lease_epoch
             or successor.pr_head_sha == prior_hold.pr_head_sha
             or successor.operation_id == prior_op
             or successor.operation_id
@@ -1944,6 +1945,7 @@ def _verify_actor_and_native_effects(
         return None
     bot_user_id = actor["id"]
     verified_published_review_ids: set[int] = set()
+    verified_approval_review_ids: set[int] = set()
     for item in reviews:
         payload = item.payload
         if not _is_app_record(
@@ -1992,8 +1994,11 @@ def _verify_actor_and_native_effects(
                     )
                 ):
                     continue
+                verified_approval_review_ids.add(rid)
             verified_published_review_ids.add(rid)
-    if verified_published_review_ids != set(history.published_review_heads):
+    if verified_published_review_ids != set(
+        history.published_review_heads
+    ) or verified_approval_review_ids != set(history.approval_intents_by_effect_id):
         return None
     verified_reply_review_ids: set[int] = set()
     unaccounted_review_ids: set[int] = set()
@@ -2157,6 +2162,7 @@ def prove_inventory_hold(
         last_generation = slot.generation if slot else (request.generation or 0) - 1
         if (
             successor.generation != hold.generation + 1
+            or successor.lease_epoch <= hold.lease_epoch
             or successor.generation > last_generation
             or successor.pr_head_sha == head
             or successor.operation_id == op
