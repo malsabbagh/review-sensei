@@ -47,7 +47,7 @@ const REPOSITORY_METADATA_PERMISSIONS = { metadata: "read" } as const;
 const SESSION_GRANT_AUDIENCE = RUN_AUTHORITY_AUDIENCE;
 const SHA_PATTERN = /^[a-f0-9]{40}$/;
 const MAX_COMMAND_REASON_BYTES = 512;
-const MAX_COMMAND_BODY_BYTES = 4096;
+const MAX_COMMAND_BODY_BYTES = 16384;
 // Keep this command grammar in lockstep with Python's parser. The explicit
 // ASCII set rejects control and Unicode separators instead of letting the two
 // runtimes disagree about whether a mention is command-shaped.
@@ -88,7 +88,7 @@ const RECOGNIZED_MEDIA_APPROVAL = new RegExp(
   `^i${COMMAND_HORIZONTAL_RUN}reviewed${COMMAND_HORIZONTAL_RUN}the${COMMAND_HORIZONTAL_RUN}media${COMMAND_HORIZONTAL_RUN}files${COMMAND_HORIZONTAL_RUN}and${COMMAND_HORIZONTAL_RUN}i${COMMAND_HORIZONTAL_RUN}approve${COMMAND_WHITESPACE}*$`,
   "i",
 );
-const MAX_OVERRIDE_IDS = 10;
+const MAX_OVERRIDE_IDS = 100;
 const OVERRIDE_ID = "(?:rs-)?[a-f0-9]{6,64}";
 const OVERRIDE_SEP = `(?:${COMMAND_HORIZONTAL_WHITESPACE}*,${COMMAND_HORIZONTAL_WHITESPACE}*|${COMMAND_HORIZONTAL_WHITESPACE}+)`;
 const OVERRIDE_LIST = `${OVERRIDE_ID}(?:${OVERRIDE_SEP}${OVERRIDE_ID}){0,${MAX_OVERRIDE_IDS - 1}}`;

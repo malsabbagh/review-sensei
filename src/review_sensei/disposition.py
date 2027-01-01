@@ -48,6 +48,7 @@ DISPOSITION_ACTIONS = frozenset(
 )
 AUTHORIZED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 MAX_REASON_BYTES = 512
+MAX_COMMAND_BODY_BYTES = 16384
 MAX_ACTOR_BYTES = 256
 # The Cloudflare broker mirrors this parser before it attests a maintainer
 # command. Keep command separators deliberately ASCII so Python and JavaScript
@@ -86,7 +87,7 @@ _COVERAGE_UNCERTAINTY = re.compile(
 )
 _FINGERPRINT = re.compile(r"^[a-f0-9]{16,64}$")
 _FINDING_REFERENCE = re.compile(r"^(?:RS-)?[A-Fa-f0-9]{6,64}$")
-MAX_OVERRIDE_IDS = 10
+MAX_OVERRIDE_IDS = 100
 _ID = r"(?:RS-)?[A-Fa-f0-9]{6,64}"
 _ID_SEP = rf"(?:{_COMMAND_HWS}*,{_COMMAND_HWS}*|{_COMMAND_HWS}+)"
 _ID_LIST = rf"({_ID}(?:{_ID_SEP}{_ID}){{0,{MAX_OVERRIDE_IDS - 1}}})"
@@ -254,7 +255,7 @@ class MaintainerCommand:
                 or len(fingerprints) > MAX_OVERRIDE_IDS
             ):
                 raise ReviewInputError(
-                    "maintainer override accepts at most 10 finding ids"
+                    f"maintainer override accepts at most {MAX_OVERRIDE_IDS} finding ids"
                 )
             if references:
                 if any(
@@ -303,7 +304,7 @@ def parse_maintainer_command(
 ) -> MaintainerCommand | None:
     """Parse a bounded standalone ``@reviewsensei`` or legacy ``@sensei`` command. Unknown text is not a command."""
 
-    if not isinstance(body, str) or len(body.encode("utf-8")) > 4096:
+    if not isinstance(body, str) or len(body.encode("utf-8")) > MAX_COMMAND_BODY_BYTES:
         return None
     match = _SENSEI.match(body)
     if match is None:
@@ -382,7 +383,9 @@ def _split_override_ids(text: str) -> tuple[str, ...]:
 
     parts = [part for part in _ID_SPLIT.split(text) if part]
     if not parts or len(parts) > MAX_OVERRIDE_IDS:
-        raise ReviewInputError("maintainer override accepts at most 10 finding ids")
+        raise ReviewInputError(
+            f"maintainer override accepts at most {MAX_OVERRIDE_IDS} finding ids"
+        )
     if any(
         re.fullmatch(r"(?:rs-)?[A-Fa-f0-9]{6,64}", part, re.IGNORECASE) is None
         for part in parts

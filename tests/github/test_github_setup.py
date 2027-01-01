@@ -2504,6 +2504,57 @@ class GitHubSetupClientTests(unittest.TestCase):
         self.assertFalse(res_stale.is_current)
         self.assertTrue(len(res_stale.missing_capabilities) >= 3)
 
+        # Partially updated override (only one branch raised to {0,99}) must stay stale.
+        partial_override = compliant.replace(
+            "{0,99}[ \\t]+(?:is|are)", "{0,9}[ \\t]+(?:is|are)", 1
+        )
+        self.assertNotEqual(partial_override, compliant)
+        res_partial_batch = inspect_local_trigger_override(partial_override)
+        self.assertFalse(res_partial_batch.is_current)
+        self.assertIn("batch_override_routing", res_partial_batch.missing_capabilities)
+
+        # Comment mentioning 16384 while keeping the 4096 guard must stay stale.
+        stale_limit = compliant.replace(
+            "_MAINTAINER_COMMAND_BODY_LIMIT = 16384",
+            "_MAINTAINER_COMMAND_BODY_LIMIT = 4096  # target 16384",
+            1,
+        )
+        self.assertNotEqual(stale_limit, compliant)
+        res_stale_limit = inspect_local_trigger_override(stale_limit)
+        self.assertFalse(res_stale_limit.is_current)
+        self.assertIn(
+            "maintainer_command_body_limit_16384",
+            res_stale_limit.missing_capabilities,
+        )
+
+        # Active guard still checking _COMMAND_BODY_LIMIT (4096) must stay stale.
+        stale_guard = compliant.replace(
+            'len(body.encode("utf-8")) > _MAINTAINER_COMMAND_BODY_LIMIT',
+            'len(body.encode("utf-8")) > _COMMAND_BODY_LIMIT',
+            1,
+        )
+        self.assertNotEqual(stale_guard, compliant)
+        res_stale_guard = inspect_local_trigger_override(stale_guard)
+        self.assertFalse(res_stale_guard.is_current)
+        self.assertIn(
+            "maintainer_command_body_limit_16384",
+            res_stale_guard.missing_capabilities,
+        )
+
+        # Outer guard in resolve_issue_comment still checking _COMMAND_BODY_LIMIT must stay stale.
+        stale_outer_guard = compliant.replace(
+            'len(body.encode("utf-8")) <= _MAINTAINER_COMMAND_BODY_LIMIT',
+            'len(body.encode("utf-8")) <= _COMMAND_BODY_LIMIT',
+            1,
+        )
+        self.assertNotEqual(stale_outer_guard, compliant)
+        res_stale_outer = inspect_local_trigger_override(stale_outer_guard)
+        self.assertFalse(res_stale_outer.is_current)
+        self.assertIn(
+            "maintainer_command_body_limit_16384",
+            res_stale_outer.missing_capabilities,
+        )
+
         policy = json.loads(
             (repository_root / ".github/protection-policy.json").read_text(
                 encoding="utf-8"

@@ -15,6 +15,7 @@ _GIT_SHA_FULL = re.compile(r"^[a-f0-9]{40}$")
 _GIT_SHA_PREFIX = re.compile(r"^[a-f0-9]{7,39}$")
 _GIT_REF = re.compile(r"^[A-Za-z0-9._/-]+$")
 _COMMAND_BODY_LIMIT = 4096
+_MAINTAINER_COMMAND_BODY_LIMIT = 16384
 _GITHUB_COMMENT_BODY_LIMIT = 65_536
 # Setup recognizes the explicit start anchor when inspecting local overrides.
 _ANALYSIS_COMMAND = re.compile(
@@ -38,8 +39,8 @@ _MAINTAINER_COMMAND = re.compile(
     r"[ \t]+--reason[ \t]+(?P<reason>\S[^\r\n]*)"
     r"|(?:review[ \t]+)?accept-coverage-uncertainty[ \t]+--reason[ \t]+(?P<coverage_reason>\S[^\r\n]*)"
     r"|i[ \t]+reviewed[ \t]+the[ \t]+media[ \t]+files[ \t]+and[ \t]+i[ \t]+approve"
-    r"|override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}(?:[ \t]+acceptable[ \t]+risk)?(?:[ \t]+--reason[ \t]+(?P<override_reason>[^ \t\r\n][^\r\n]*))?"
-    r"|(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}[ \t]+(?:is|are)[ \t]+acceptable[ \t]+risk"
+    r"|override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,99}(?:[ \t]+acceptable[ \t]+risk)?(?:[ \t]+--reason[ \t]+(?P<override_reason>[^ \t\r\n][^\r\n]*))?"
+    r"|(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,99}[ \t]+(?:is|are)[ \t]+acceptable[ \t]+risk"
     r")\Z",
     re.IGNORECASE,
 )
@@ -143,7 +144,10 @@ def _is_maintainer_command(body: object) -> bool:
     authorization remain in ``disposition.py`` for the command workflow.
     """
 
-    if not isinstance(body, str) or not _fits_command_body_limit(body):
+    if (
+        not isinstance(body, str)
+        or len(body.encode("utf-8")) > _MAINTAINER_COMMAND_BODY_LIMIT
+    ):
         return False
     mention = _SENSEI_COMMAND.match(body)
     if mention is None:
@@ -259,19 +263,22 @@ def resolve_issue_comment(
 ) -> TriggerResolution:
     """Resolve a PR issue comment into review or mention-reply operation inputs."""
 
-    if not _fits_command_body_limit(body):
+    if _fits_command_body_limit(body):
+        match = _match_analysis_comment(body)
+        if match is not None:
+            requested = match["commit"]
+            return _resolution_from_pull(
+                pull,
+                operation="review",
+                head_sha=choose_head_sha(pull, requested),
+            )
+    else:
         _reject_oversized_analysis_comment(body)
-        return _resolution_from_pull(pull, operation="reply")
-
-    match = _match_analysis_comment(body)
-    if match is not None:
-        requested = match["commit"]
-        return _resolution_from_pull(
-            pull,
-            operation="review",
-            head_sha=choose_head_sha(pull, requested),
-        )
-    if _is_maintainer_command(body):
+    if (
+        isinstance(body, str)
+        and len(body.encode("utf-8")) <= _MAINTAINER_COMMAND_BODY_LIMIT
+        and _is_maintainer_command(body)
+    ):
         return _resolution_from_pull(pull, operation="command")
     return _resolution_from_pull(pull, operation="reply")
 

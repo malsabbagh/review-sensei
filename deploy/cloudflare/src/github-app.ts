@@ -38,6 +38,7 @@ import {
   senseiOnlyV5WorkflowTemplate,
   keywordRescanV5WorkflowTemplate,
   preOverrideReasonV5WorkflowTemplate,
+  preBatch100V5WorkflowTemplate,
   preRecoveryV5WorkflowTemplate,
   historicalPreparedRecoveryV5WorkflowTemplate,
   preparedRecoveryWorkflowTemplate,
@@ -359,6 +360,7 @@ function looksLikeManagedV5Setup(path: string, content: string): boolean {
         content === senseiOnlyV5WorkflowTemplate(publicWorkflowTag) ||
         content === keywordRescanV5WorkflowTemplate(publicWorkflowTag) ||
         content === preOverrideReasonV5WorkflowTemplate(publicWorkflowTag) ||
+        content === preBatch100V5WorkflowTemplate(publicWorkflowTag) ||
         content === preRecoveryV5WorkflowTemplate(publicWorkflowTag) ||
         content === historicalPreparedRecoveryV5WorkflowTemplate(publicWorkflowTag) ||
         content === preparedRecoveryWorkflowTemplate(publicWorkflowTag)

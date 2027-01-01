@@ -34,7 +34,7 @@ import {
 } from "../src/setup-content";
 
 const INLINE_COMMAND_PREFILTER_START =
-  'len(comment_body.encode("utf-8")) <= 4096 and re.search(r"';
+  'len(comment_body.encode("utf-8")) <= 16384 and re.search(r"';
 
 /**
  * Return the inline command prefilter as the generated caller's heredoc
