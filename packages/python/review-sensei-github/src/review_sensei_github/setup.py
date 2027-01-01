@@ -334,6 +334,7 @@ def _looks_like_managed_v5_setup(path: str, content: str) -> bool:
                 _retag_frozen_caller(
                     _pre_override_reason_v5_caller_bytes(), tag_matches[0]
                 ),
+                _retag_frozen_caller(_pre_batch_100_v5_caller_bytes(), tag_matches[0]),
                 _pre_recovery_v5_workflow(tag_matches[0]),
                 _historical_prepared_recovery_v5_workflow(tag_matches[0]),
                 _prepared_recovery_workflow(tag_matches[0]),
@@ -915,6 +916,22 @@ def _pre_override_reason_v5_caller_bytes() -> str:
         != "1e2384242e4e43ee78d4eab5261808648ee476a5666e0c28a5bef2c20e24bac3"
     ):
         raise GitHubSetupError("pre-override-reason v5 caller fixture digest mismatch")
+    return raw.decode("utf-8")
+
+
+@functools.lru_cache(maxsize=1)
+def _pre_batch_100_v5_caller_bytes() -> str:
+    """Keep the managed v5 caller installed before batch override raised to 100."""
+    raw = (
+        package_files("review_sensei_github")
+        .joinpath("fixtures", "released-v5-pre-batch-100-caller.yml")
+        .read_bytes()
+    )
+    if (
+        hashlib.sha256(raw).hexdigest()
+        != "8e8207cc69f65fa65436c2d5e9a413488c1f0d4deb5194cc6373a63050e33321"
+    ):
+        raise GitHubSetupError("pre-batch-100 v5 caller fixture digest mismatch")
     return raw.decode("utf-8")
 
 
@@ -3602,9 +3619,39 @@ def inspect_local_trigger_override(content: str) -> TriggerOverrideDriftReport:
         missing.append("standalone_anchored_command_prefilter")
     if "accept-coverage-uncertainty" not in content:
         missing.append("accept_coverage_uncertainty_routing")
-    if "override" not in content or "{0,99}" not in content:
+    override_branch_ok = (
+        re.search(
+            r"override\[ \\t\]\+\(\?:\(\?:rs-\)\?\[a-f0-9\]\{6,64\}\)"
+            r"\(\?:\(\?:\[ \\t\]\*,\[ \\t\]\*\|\[\s\\t\]\+\|\[ \\t\]\+\)\(\?:rs-\)\?\[a-f0-9\]\{6,64\}\)\{0,99\}",
+            content,
+        )
+        is not None
+        or r"override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,99}"
+        in content
+    )
+    acceptable_risk_branch_ok = (
+        r"(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,99}[ \t]+(?:is|are)[ \t]+acceptable[ \t]+risk"
+        in content
+    )
+    if not (override_branch_ok and acceptable_risk_branch_ok) or "{0,9}" in content:
         missing.append("batch_override_routing")
-    if "16384" not in content:
+    limit_defined = (
+        re.search(
+            r"^_MAINTAINER_COMMAND_BODY_LIMIT\s*=\s*16384\b",
+            content,
+            re.MULTILINE,
+        )
+        is not None
+    )
+    guard_uses_limit = (
+        re.search(
+            r"def _is_maintainer_command\b.*?len\(body\.encode\(\"utf-8\"\)\)\s*>\s*_MAINTAINER_COMMAND_BODY_LIMIT\b",
+            content,
+            re.DOTALL,
+        )
+        is not None
+    )
+    if not (limit_defined and guard_uses_limit):
         missing.append("maintainer_command_body_limit_16384")
     return TriggerOverrideDriftReport(
         is_current=not missing,

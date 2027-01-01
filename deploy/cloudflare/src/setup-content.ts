@@ -7,6 +7,7 @@ import v6NewInstallCaller from "../fixtures/v6-new-install-caller.yml";
 import senseiOnlyV5CallerFixture from "../fixtures/sensei-only-v5-caller.yml";
 import keywordRescanV5CallerFixture from "../fixtures/released-v5-keyword-rescan-caller.yml";
 import preOverrideReasonV5CallerFixture from "../fixtures/released-v5-pre-override-reason-caller.yml";
+import preBatch100V5CallerFixture from "../fixtures/released-v5-pre-batch-100-caller.yml";
 import preRecoveryV5CallerFixture from "../fixtures/released-v5-pre-recovery-caller.yml";
 import {
   historicalV4UninstallBytes,
@@ -805,6 +806,10 @@ export function keywordRescanV5WorkflowTemplate(publicWorkflowTag: string): stri
 
 export function preOverrideReasonV5WorkflowTemplate(publicWorkflowTag: string): string {
   return retagFrozenCaller(preOverrideReasonV5CallerFixture, publicWorkflowTag);
+}
+
+export function preBatch100V5WorkflowTemplate(publicWorkflowTag: string): string {
+  return retagFrozenCaller(preBatch100V5CallerFixture, publicWorkflowTag);
 }
 
 export function preRecoveryV5WorkflowTemplate(publicWorkflowTag: string): string {
