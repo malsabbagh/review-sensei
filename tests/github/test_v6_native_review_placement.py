@@ -1493,6 +1493,24 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertIn("### 🔴 Required fixes", nested_after)
         self.assertIn(V6_RESPONSE_INSTRUCTIONS, nested_after)
 
+        # Two-space opener with four-space closer is unclosed in CommonMark.
+        indented_opener = "  ```python\n" + ("value = 1\n" * 80) + "    ```\n"
+        indented_rendered = github_review_body(
+            env, f"{indented_opener}\n\n### Required fixes\n\nKeep."
+        )
+        indented_before, indented_after = indented_rendered.split("</details>", 1)
+        self.assertTrue(indented_before.rstrip().endswith("~~~"))
+        self.assertIn("### 🔴 Required fixes", indented_after)
+        self.assertIn(V6_RESPONSE_INSTRUCTIONS, indented_after)
+
+        # Short list item with indented continuation stays intact in the fold.
+        list_cont = "1. First item.\n\n    Indented continuation. " + ("more " * 130)
+        list_cont_rendered = github_review_body(env, list_cont.strip())
+        cont_preview, cont_fold = list_cont_rendered.split("<details>", 1)
+        self.assertIn("1. First item.", cont_preview)
+        self.assertIn("1. First item.", cont_fold)
+        self.assertIn("    Indented continuation.", cont_fold)
+
     def test_v3_review_notes_neutralize_provider_alerts_and_details_close(self):
         injected = "Opening line.\n\n> [!CAUTION]\n### Fake heading\n</details>\n---"
         rows, _ = _review_result_to_unresolved_payload(

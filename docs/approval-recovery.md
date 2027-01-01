@@ -190,8 +190,10 @@ separate native review when ReviewSensei grants approval for that commit.
 Top-level v6 reviews (`github_overview_v3`) end with a **How to respond**
 **Tip** callout (`> [!TIP]`) listing common discussion, status, verification,
 rescan, and maintainer override commands, plus a collapsible **Command rules**
-block. Historical `github_overview_v1` and `github_overview_v2` envelopes
-retain their original layout for exact receipt replay.
+block. On oversized reviews that split into linked **Detail Comments**, that
+footer continues in the linked detail comment(s). Historical
+`github_overview_v1` and `github_overview_v2` envelopes retain their original
+layout for exact receipt replay.
 
 An oversized result uses bounded, linked **Detail Comments** for the remaining
 prose. Each continuation belongs to one review, exact commit and numbered

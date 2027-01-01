@@ -172,9 +172,7 @@ _REVIEW_NOTES_PREVIEW_CHARS = 600
 _REVIEW_NOTES_WORD_PREVIEW_CHARS = 500
 _CLOSING_DETAILS_RE = re.compile(r"</details", re.IGNORECASE)
 _ANY_FENCE_DELIMITER_RE = re.compile(r"`{3,}|~{3,}")
-_CONTAINER_FENCE_OPEN_RE = re.compile(
-    r"^(?P<prefix> *(?:(?:>|[-+*]|\d{1,9}[.)]) +)*)(?P<fence>`{3,}|~{3,})(?P<info>.*)$"
-)
+_CONTAINER_LINE_RE = re.compile(r"^ {0,3}(?:>|[-+*]|\d{1,9}[.)])(?: |$)")
 _GUIDANCE_HEADING_PREFIX = "### Text requiring human assessment\n\n"
 _SECTION_HEADING_ICONS = {
     "### Required fixes": "### 🔴 Required fixes",
@@ -241,29 +239,6 @@ def _preview_single_paragraph(
     return f"{preview}…"
 
 
-def _has_unclosed_fence(text: str) -> bool:
-    """Detect any unclosed CommonMark fence, including list/quote-nested openers."""
-    open_fence: tuple[str, int, int] | None = None
-    for line in text.split("\n"):
-        if open_fence is None:
-            match = _CONTAINER_FENCE_OPEN_RE.match(line)
-            if match is not None:
-                fence = match.group("fence")
-                info = match.group("info")
-                # CommonMark: backtick fence info strings cannot contain backticks.
-                if fence[0] != "`" or "`" not in info:
-                    open_fence = (fence[0], len(fence), len(match.group("prefix")))
-        else:
-            fence_char, fence_len, opener_col = open_fence
-            stripped = line.lstrip(" ")
-            indent = len(line) - len(stripped)
-            if indent <= opener_col + 3:
-                run_len = len(stripped) - len(stripped.lstrip(fence_char))
-                if run_len >= fence_len and stripped[run_len:].strip() == "":
-                    open_fence = None
-    return open_fence is not None
-
-
 def _wrap_literal_fence(text: str) -> str:
     """Wrap text in a closed outer fence strictly longer than inner runs."""
     candidates: list[str] = []
@@ -278,7 +253,19 @@ def _wrap_literal_fence(text: str) -> str:
 
 
 def _safe_folded_markdown(text: str) -> str:
-    return _wrap_literal_fence(text) if _has_unclosed_fence(text) else text
+    # Wrap unconditionally whenever any fence delimiter appears so no
+    # indented, nested, or malformed fence can remain open past </details>.
+    if _ANY_FENCE_DELIMITER_RE.search(text):
+        return _wrap_literal_fence(text)
+    return text
+
+
+def _is_plain_leading_paragraph(first: str, rest: str) -> bool:
+    if len(first) > _REVIEW_NOTES_PREVIEW_CHARS:
+        return False
+    if rest.startswith((" ", "\t")):
+        return False
+    return not any(_CONTAINER_LINE_RE.match(line) for line in first.split("\n"))
 
 
 def _preview_before_fence(text: str) -> str:
@@ -308,10 +295,10 @@ def _format_review_notes(notes: str) -> str:
     if (
         sep
         and first
-        and len(first) <= _REVIEW_NOTES_PREVIEW_CHARS
-        and not _ANY_FENCE_DELIMITER_RE.search(first)
+        and not _ANY_FENCE_DELIMITER_RE.search(cleaned)
+        and _is_plain_leading_paragraph(first, rest)
     ):
-        preview, folded = first, _safe_folded_markdown(rest)
+        preview, folded = first, rest
     else:
         preview, folded = _preview_before_fence(cleaned), _safe_folded_markdown(cleaned)
     return (
