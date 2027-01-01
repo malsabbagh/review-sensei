@@ -409,7 +409,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 None,
             ),
         ):
-            with self.subTest(display=expected, style=ReviewStyle.from_envelope(envelope)):
+            with self.subTest(
+                display=expected, style=ReviewStyle.from_envelope(envelope)
+            ):
                 summary, (inline,), pr = self.publish_saved(envelope)
                 labels = (
                     "[🔧 required fix] [🟠 severity: high]"
@@ -1420,28 +1422,48 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         multi_notes = f"{first_para}\n\n{second_para}".strip()
         env = {ReviewStyle.STRUCTURED.value: "## ℹ️ Analysis complete · ReviewSensei"}
         multi_rendered = github_review_body(env, multi_notes)
-        self.assertIn(f"> [!NOTE]\n> **Review notes**\n>\n> {first_para}", multi_rendered)
-        self.assertIn("<details>\n<summary>Read full review notes</summary>", multi_rendered)
+        self.assertIn(
+            f"> [!NOTE]\n> **Review notes**\n>\n> {first_para}", multi_rendered
+        )
+        self.assertIn(
+            "<details>\n<summary>Read full review notes</summary>", multi_rendered
+        )
         self.assertIn(second_para.strip(), multi_rendered)
         self.assertNotIn(f"> {second_para[:30]}", multi_rendered)
 
         # Single long paragraph previews at a word boundary without splitting a trailing backslash escape.
         single_para = ("a" * 490) + " \\#heading " + ("b" * 200)
         single_rendered = github_review_body(env, single_para)
-        self.assertIn("<details>\n<summary>Read full review notes</summary>", single_rendered)
+        self.assertIn(
+            "<details>\n<summary>Read full review notes</summary>", single_rendered
+        )
         preview_block = single_rendered.split("<details>")[0]
         self.assertIn("…", preview_block)
         self.assertNotIn("\\…", preview_block)
         self.assertIn(single_para, single_rendered.split("<details>")[1])
 
+        # A fenced code block containing a blank line is never split between preview and fold.
+        fenced_short = "```python\nline_one()\n\nline_two()\n```"
+        follow_up = "Follow-up note. " * 40
+        fenced_notes = f"{fenced_short}\n\n{follow_up}".strip()
+        fenced_rendered = github_review_body(env, fenced_notes)
+        fenced_preview, fenced_fold = fenced_rendered.split("<details>", 1)
+        self.assertIn("> ```python", fenced_preview)
+        self.assertIn("> line_two()", fenced_preview)
+        self.assertIn("> ```", fenced_preview)
+        self.assertNotIn("```", fenced_fold)
+        self.assertIn(follow_up.strip(), fenced_fold)
+
+        # An oversized fenced block stays completely intact inside the fold.
+        fenced_long = "~~~python\n" + ("value = 1\n\n" * 60) + "~~~"
+        long_fenced_rendered = github_review_body(env, fenced_long)
+        long_preview, long_fold = long_fenced_rendered.split("<details>", 1)
+        self.assertNotIn("~~~", long_preview)
+        self.assertIn("Long review notes are folded below.", long_preview)
+        self.assertIn(fenced_long, long_fold)
+
     def test_v3_review_notes_neutralize_provider_alerts_and_details_close(self):
-        injected = (
-            "Opening line.\n\n"
-            "> [!CAUTION]\n"
-            "### Fake heading\n"
-            "</details>\n"
-            "---"
-        )
+        injected = "Opening line.\n\n> [!CAUTION]\n### Fake heading\n</details>\n---"
         rows, _ = _review_result_to_unresolved_payload(
             ReviewResult(injected, (), "fixture", review_status="complete"),
             diff_sha256="e" * 64,
@@ -1473,7 +1495,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
     def test_historical_v2_envelope_replays_exact_legacy_layout(self):
         finding = ReviewComment("rows.py", 1, "Keep the row.", blocking=True)
         rows, _ = _review_result_to_unresolved_payload(
-            ReviewResult("Legacy notes.", (finding,), "fixture", review_status="complete"),
+            ReviewResult(
+                "Legacy notes.", (finding,), "fixture", review_status="complete"
+            ),
             diff_sha256="e" * 64,
             publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
         )
@@ -1490,127 +1514,53 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self,
     ):
         from review_sensei_github.v6_published_findings import published_prior_findings
-        from review_sensei_github.v6_recovery_engine import (
-            _build_detail_comment_bodies,
-            confirmed_continued_review_body,
-        )
-        from review_sensei_github.v6_recovery_ledger import (
-            CompletionReceiptRecord,
-            UnresolvedResultRecord,
-            canonical_sha256,
-            format_v6_record_comment,
-        )
 
         body_finding = ReviewComment(
             "src/body_only.py",
             None,
-            "Ensure the body-only invariant holds across callers.",
+            "Ensure the body-only invariant holds across callers. " + ("detail " * 80),
             side="FILE",
             blocking=True,
             severity="high",
             category="correctness",
         )
+        long_summary = (
+            "Summary for body-only finding.\n\n"
+            + ("Additional review context. " * 30).strip()
+        )
         result = ReviewResult(
-            "Summary for body-only finding.",
+            long_summary,
             (body_finding,),
             "fixture",
             review_status="complete",
         )
-        rows, digests = _review_result_to_unresolved_payload(
+        rows, _ = _review_result_to_unresolved_payload(
             result,
             diff_sha256="e" * 64,
             publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
         )
-        record = UnresolvedResultRecord(
-            record_id="res-v3",
-            operation_id="op-v3",
-            pr_head_sha=HEAD_A,
-            payload_sha256=canonical_sha256(rows),
-            findings_payload=tuple(rows),
-            required_evidence_digests=tuple(digests),
-        )
-        rendered_full = github_review_body(rows[0], rows[0]["review_body"])
-        self.assertIn("### 🔴 Required fixes", rendered_full)
-        self.assertIn(f"\n\n---\n\n{V6_RESPONSE_INSTRUCTIONS}", rendered_full)
-        self.assertEqual(
-            confirmed_continued_review_body(
-                record,
-                (
-                    rendered_full[:200].rstrip()
-                    + "\n\n_(Review output exceeded native review limits; full details continue in linked PR detail comment(s) below.)_\n\n### Detail Comments\n- [Detail comment 1/1](https://example.invalid/1)"
-                ),
-                [
-                    "## ReviewSensei Detail (1/1)\n\n"
-                    + _build_detail_comment_bodies(
-                        [
-                            "### Review Body (Continued)\n\n"
-                            + rendered_full[200:].lstrip()
-                            + "\n"
-                        ],
-                        max_content_bytes=60_000,
-                    )[0]
-                ],
-            ),
-            rendered_full,
-        )
-
-        # Round-trip through published_prior_findings with no inline threads.
         pr = _SimulatedPRSurface(head_sha=HEAD_A)
-        pr.comments.append(
-            {
-                "id": 1,
-                "user": {"login": "reviewsensei[bot]", "id": 999, "type": "Bot"},
-                "performed_via_github_app": {"id": APP_ID},
-                "body": format_v6_record_comment(record),
-            }
-        )
-        target_location = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
-        intent = WriteIntentRecord(
-            record_id="intent-v3",
-            operation_id=record.operation_id,
-            writer_epoch=1,
-            pr_head_sha=HEAD_A,
-            effect_kind="pr_review_publish",
-            payload_sha256=record.payload_sha256,
-            target_digest=canonical_sha256({"target": target_location}),
-            target_location=target_location,
-        )
-        receipt = CompletionReceiptRecord(
-            record_id="receipt-v3",
-            operation_id=record.operation_id,
-            writer_epoch=1,
-            github_effect_id=55,
-            payload_sha256=record.payload_sha256,
-            completed_at="2027-01-01T12:00:00Z",
-        )
-        pr.comments.extend(
-            [
-                {
-                    "id": 2,
-                    "user": {"login": "reviewsensei[bot]", "id": 999, "type": "Bot"},
-                    "performed_via_github_app": {"id": APP_ID},
-                    "body": format_v6_record_comment(intent),
-                },
-                {
-                    "id": 3,
-                    "user": {"login": "reviewsensei[bot]", "id": 999, "type": "Bot"},
-                    "performed_via_github_app": {"id": APP_ID},
-                    "body": format_v6_record_comment(receipt),
-                },
-            ]
-        )
-        pr.reviews.append(
-            {
-                "id": 55,
-                "user": {"login": "reviewsensei[bot]", "id": 999, "type": "Bot"},
-                "performed_via_github_app": {"id": APP_ID},
-                "commit_id": HEAD_A,
-                "state": "COMMENTED",
-                "body": f"{rendered_full}\n\n<!-- reviewsensei:v6:effect op={record.operation_id} sha256={record.payload_sha256} -->",
-            }
+        record = _make_unresolved(findings=tuple(rows))
+        pr.add_comment(format_v6_record_marker(record), is_app=True)
+        engine, request, reads, _ = self.fixture(pr)
+        request = replace(request, max_native_review_body_bytes=900)
+        outcome = engine.recover_and_publish(request)
+        self.assertIsInstance(outcome, RecoveryCompleted)
+        self.assertEqual(outcome.model_calls_started, 0)
+        self.assertEqual(len(pr.reviews), 1)
+        native_body = pr.reviews[0]["body"]
+        self.assertIn("### Detail Comments", native_body)
+        # Prove the body-only finding lives only in the published detail comment.
+        self.assertNotIn("Ensure the body-only invariant", native_body)
+        self.assertTrue(
+            any(
+                "Ensure the body-only invariant" in c.get("body", "")
+                for c in pr.comments
+                if c.get("body", "").startswith("## ReviewSensei Detail (")
+            )
         )
         client = DualCredentialGitHubClient(
-            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            workflow_token_transport=reads,
             broker_app_transport=_ScriptedTransport(pr.handle_app),
         )
         latest, priors = published_prior_findings(
@@ -1629,7 +1579,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             now=1000.0,
             app_id=APP_ID,
             bot_login="reviewsensei[bot]",
-            bot_user_id=999,
+            bot_user_id=None,
         )
         self.assertEqual(latest, HEAD_A)
         self.assertEqual([p.path for p in priors], ["src/body_only.py"])
