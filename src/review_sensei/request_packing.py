@@ -602,7 +602,7 @@ def verify_http_outbound(request: Request, timeout: float) -> _VerifiedHTTP:
     if privacy_run() is not run or not run.active:
         raise RequestHeld("sanitization_unavailable")
     _require_http_integrity(outbound)
-    bound_send_timeout(deadline - clock())
+    bound_send_timeout(min(timeout, deadline - clock()))
     return outbound
 
 
@@ -615,12 +615,16 @@ def bound_send_timeout(timeout: float) -> float:
     return timeout
 
 
+def _remaining_outbound_timeout(outbound: _VerifiedHTTP) -> float:
+    return min(outbound.timeout, outbound.deadline - outbound.clock())
+
+
 def authorize_http_send(outbound: _VerifiedHTTP) -> float:
     """Check live grants, revalidate the POST, and return its remaining timeout."""
     run, attempt = outbound.privacy, outbound.attempt
     fence = attempt.dispatch_fence if attempt is not None else None
     if fence is not None:
-        bound_send_timeout(outbound.deadline - outbound.clock())
+        bound_send_timeout(_remaining_outbound_timeout(outbound))
         fence._require_current()
     if run is None:
         if not require_provider_send_authorized():
@@ -628,9 +632,9 @@ def authorize_http_send(outbound: _VerifiedHTTP) -> float:
                 raise RequestHeld("request_admission_mismatch")
             if attempt is None:
                 return outbound.timeout
-            return bound_send_timeout(outbound.deadline - outbound.clock())
+            return bound_send_timeout(_remaining_outbound_timeout(outbound))
         _require_http_integrity(outbound)
-        remaining = bound_send_timeout(outbound.deadline - outbound.clock())
+        remaining = bound_send_timeout(_remaining_outbound_timeout(outbound))
         if fence is not None:
             fence._require_current()
         return remaining
@@ -651,7 +655,7 @@ def authorize_http_send(outbound: _VerifiedHTTP) -> float:
     with attempt.lock:
         if attempt.http_verified:
             raise RequestHeld("request_admission_mismatch")
-        remaining = bound_send_timeout(outbound.deadline - outbound.clock())
+        remaining = bound_send_timeout(_remaining_outbound_timeout(outbound))
         if fence is not None:
             fence._require_current()
         if privacy_run() is not run or not run.active:

@@ -161,6 +161,7 @@ function makeCoordinatorHarness(
   items: ReturnType<typeof makeRawComment>[],
   options: {
     firstScanIncomplete?: boolean;
+    scanMaxBodyBytes?: number;
     claims?: OidcClaims;
   } = {},
 ) {
@@ -207,13 +208,13 @@ function makeCoordinatorHarness(
     isRateLimit: false,
   });
 
-  if (options.firstScanIncomplete) {
+  if (options.firstScanIncomplete || options.scanMaxBodyBytes !== undefined) {
     let callCount = 0;
     const realScan = adapter.issueCommentsSince.bind(adapter);
     vi.spyOn(adapter, "issueCommentsSince").mockImplementation(
       async (repository, pullRequest, sinceIso, token, scanOpts) => {
         callCount += 1;
-        if (callCount === 1) {
+        if (options.firstScanIncomplete && callCount === 1) {
           return {
             comments: [],
             truncated: true,
@@ -221,6 +222,12 @@ function makeCoordinatorHarness(
             nextPage: 2,
             pageSize: 100,
           };
+        }
+        if (options.scanMaxBodyBytes !== undefined) {
+          return api.issueCommentsSince(repository, pullRequest, sinceIso, token, {
+            ...scanOpts,
+            maxBodyBytes: options.scanMaxBodyBytes,
+          });
         }
         return realScan(repository, pullRequest, sinceIso, token, scanOpts);
       },
@@ -445,6 +452,80 @@ describe("v6 oversized non-ledger comment handling during reconciliation", () =>
     expect((await store.getSlot(slotKey))?.state).toBe("IDLE");
   });
 
+  it("reconciles cleanly when an App-bot non-ledger reply exceeds a strict 64 KiB cap", async () => {
+    const op = `v6:${REPO_ID}:${PR_NUMBER}:command:8267281953`;
+    const payloadSha = "b".repeat(64);
+    const intent = await makeSignedLedgerComment(5101, {
+      schema: "reviewsensei:v6:intent:v1",
+      record_id: `intent:${op}:1`,
+      operation_id: op,
+      writer_epoch: 1,
+      generation: 1,
+      pr_head_sha: HEAD_SHA_1,
+      effect_kind: "issue_reply",
+      payload_sha256: payloadSha,
+      target_digest: "c".repeat(64),
+      target_location: `/repos/${PILOT_REPO}/issues/${PR_NUMBER}/comments`,
+    });
+    const receipt = await makeSignedLedgerComment(5103, {
+      schema: "reviewsensei:v6:receipt:v1",
+      record_id: `receipt:${op}:1`,
+      operation_id: op,
+      writer_epoch: 1,
+      payload_sha256: payloadSha,
+      github_effect_id: 5102,
+      completed_at: "2026-12-31T22:47:35Z",
+    });
+    const effectFooter = `\n\n<!-- reviewsensei:v6:effect op=${op} sha256=${payloadSha} -->\n`;
+    const oversizedReplyBody =
+      "a".repeat(67_930 - Buffer.byteLength(effectFooter)) + effectFooter;
+    expect(Buffer.byteLength(oversizedReplyBody, "utf8")).toBe(67_930);
+    const oversizedReply = makeRawComment(5102, oversizedReplyBody, {
+      login: "reviewsensei[bot]",
+      type: "Bot",
+    });
+
+    const { env, engine, store } = makeCoordinatorHarness([intent, oversizedReply, receipt], {
+      scanMaxBodyBytes: V6_PR_LEDGER_MAX_BYTES,
+    });
+    const acq = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1",
+      pull_request: PR_NUMBER,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["issue_reply"],
+      operation_id: op,
+    });
+    expect(acq.status).toBe(200);
+    const slotKey = acq.body.slot_key as string;
+    await engine.handleRelease(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: acq.body.reservation_id,
+    });
+
+    const reconciled = await engine.handleCompleteReconcile(env, {
+      oidc_token: "oidc-run-1",
+      slot_key: slotKey,
+      generation: 1,
+      reconciliation_outcome: "clean_receipts",
+      reconciliation_evidence: {
+        old_generation: 1,
+        intent_resolutions: [
+          {
+            operation_id: op,
+            intent_comment_id: 5101,
+            resolution: "receipt_present",
+            receipt_comment_id: 5103,
+          },
+        ],
+      },
+    });
+    expect(reconciled.status).toBe(200);
+    expect((await store.getSlot(slotKey))?.state).toBe("IDLE");
+  });
+
   it("reconciles cleanly when a human posts an oversized comment quoting a v6 ledger marker", async () => {
     const op = `v6:${REPO_ID}:${PR_NUMBER}:command:99`;
     const humanQuote = makeRawComment(
@@ -453,7 +534,9 @@ describe("v6 oversized non-ledger comment handling during reconciliation", () =>
       { login: "contributor", type: "User" },
     );
 
-    const { env, engine, store } = makeCoordinatorHarness([humanQuote]);
+    const { env, engine, store } = makeCoordinatorHarness([humanQuote], {
+      scanMaxBodyBytes: V6_PR_LEDGER_MAX_BYTES,
+    });
     const acq = await engine.handleAcquire(env, {
       oidc_token: "oidc-run-1",
       pull_request: PR_NUMBER,
@@ -492,7 +575,9 @@ describe("v6 oversized non-ledger comment handling during reconciliation", () =>
       { login: "reviewsensei[bot]", type: "Bot" },
     );
 
-    const { env, engine, store } = makeCoordinatorHarness([oversizedBotLedger]);
+    const { env, engine, store } = makeCoordinatorHarness([oversizedBotLedger], {
+      scanMaxBodyBytes: V6_PR_LEDGER_MAX_BYTES,
+    });
     const acq = await engine.handleAcquire(env, {
       oidc_token: "oidc-run-1",
       pull_request: PR_NUMBER,
@@ -548,10 +633,10 @@ describe("v6 oversized non-ledger comment handling during reconciliation", () =>
         login: "contributor",
         type: "User",
       });
-      const { env, engine, store, advancePrHeadTo } = makeCoordinatorHarness([
-        intent,
-        oversizedHuman,
-      ]);
+      const { env, engine, store, advancePrHeadTo } = makeCoordinatorHarness(
+        [intent, oversizedHuman],
+        { scanMaxBodyBytes: V6_PR_LEDGER_MAX_BYTES },
+      );
 
       const acq = await engine.handleAcquire(env, {
         oidc_token: "oidc-run-1",
@@ -592,6 +677,72 @@ describe("v6 oversized non-ledger comment handling during reconciliation", () =>
       expect((await store.getSlot(slotKey))?.state).toBe("IDLE");
     });
 
+    it("allows an oversized human comment on the cursor-resumed fullScan path during stale_head_zero_effect verification", async () => {
+      const op = `v6:${REPO_ID}:${PR_NUMBER}:command:204`;
+      const intent = await makeStaleZeroIntent(op);
+      const oversizedHuman = makeRawComment(8002, "h".repeat(V6_PR_LEDGER_MAX_BYTES + 200), {
+        login: "contributor",
+        type: "User",
+      });
+      const { env, engine, store, advancePrHeadTo, fetchMock } = makeCoordinatorHarness(
+        [intent, oversizedHuman],
+        {
+          firstScanIncomplete: true,
+          scanMaxBodyBytes: V6_PR_LEDGER_MAX_BYTES,
+        },
+      );
+
+      const acq = await engine.handleAcquire(env, {
+        oidc_token: "oidc-run-1",
+        pull_request: PR_NUMBER,
+        head_sha: HEAD_SHA_1,
+        capabilities: ["issue_reply"],
+        operation_id: op,
+      });
+      expect(acq.status).toBe(200);
+      const slotKey = acq.body.slot_key as string;
+      await engine.handleRelease(env, {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey,
+        generation: 1,
+        lease_epoch: 1,
+        reservation_id: acq.body.reservation_id,
+      });
+      advancePrHeadTo(HEAD_SHA_2);
+
+      const body = {
+        oidc_token: "oidc-run-1",
+        slot_key: slotKey,
+        generation: 1,
+        reconciliation_outcome: "proved_not_submitted",
+        reconciliation_evidence: {
+          old_generation: 1,
+          intent_resolutions: [
+            {
+              operation_id: op,
+              intent_comment_id: 8001,
+              resolution: "proved_not_submitted",
+              stale_head_zero_effect: true,
+            },
+          ],
+        },
+      };
+
+      const first = await engine.handleCompleteReconcile(env, body);
+      expect(first.status).toBe(409);
+      expect(first.body.diagnostic).toMatchObject({ code: "v6_lease_reconciling" });
+
+      const callsBeforeResume = fetchMock.mock.calls.length;
+      const second = await engine.handleCompleteReconcile(env, body);
+      expect(second.status).toBe(200);
+      expect((await store.getSlot(slotKey))?.state).toBe("IDLE");
+      const resumedCommentUrls = fetchMock.mock.calls
+        .slice(callsBeforeResume)
+        .map((call) => String(call[0]))
+        .filter((u) => u.includes(`/issues/${PR_NUMBER}/comments?`));
+      expect(resumedCommentUrls.some((u) => u.includes("page=1"))).toBe(true);
+    });
+
     it("fails closed on an oversized App-bot comment on the direct page.comments path", async () => {
       const op = `v6:${REPO_ID}:${PR_NUMBER}:command:202`;
       const intent = await makeStaleZeroIntent(op);
@@ -599,10 +750,10 @@ describe("v6 oversized non-ledger comment handling during reconciliation", () =>
         login: "reviewsensei[bot]",
         type: "Bot",
       });
-      const { env, engine, store, advancePrHeadTo } = makeCoordinatorHarness([
-        intent,
-        oversizedBot,
-      ]);
+      const { env, engine, store, advancePrHeadTo } = makeCoordinatorHarness(
+        [intent, oversizedBot],
+        { scanMaxBodyBytes: V6_PR_LEDGER_MAX_BYTES },
+      );
 
       const acq = await engine.handleAcquire(env, {
         oidc_token: "oidc-run-1",
@@ -657,6 +808,7 @@ describe("v6 oversized non-ledger comment handling during reconciliation", () =>
         [intent, oversizedBot],
         {
           firstScanIncomplete: true,
+          scanMaxBodyBytes: V6_PR_LEDGER_MAX_BYTES,
         },
       );
 
