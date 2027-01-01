@@ -7006,6 +7006,62 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     expect(await parseAndVerifyPrLedgerMarker(captioned + "\n" + validMarker)).toBeNull();
     expect(await parseAndVerifyPrLedgerMarker(captioned + "x".repeat(65536))).toBeNull();
 
+    // Coordinator native comment readbacks allow > 64 KiB bodies (e.g. a 68 KB
+    // status reply with trailing effect marker) while ledger marker parsing
+    // keeps its 65,536-byte limit above.
+    const largeStatusBody =
+      "### ReviewSensei v6 Status\n" +
+      "—".repeat(22_700) +
+      "\n\n<!-- reviewsensei:v6:effect op=v6:987654321:42:command:1 sha256=" +
+      "c".repeat(64) +
+      " -->";
+    expect(new TextEncoder().encode(largeStatusBody).byteLength).toBeGreaterThan(65_536);
+    const fakeGitHub = {
+      issueComment: vi.fn(async () => ({
+        id: 8267304701,
+        body: largeStatusBody,
+        login: "reviewsensei[bot]",
+        userType: "Bot",
+        association: "NONE",
+      })),
+      issueCommentsSince: vi.fn(async () => ({
+        comments: [
+          {
+            id: 8267304701,
+            body: largeStatusBody,
+            login: "reviewsensei[bot]",
+            userType: "Bot",
+            association: "NONE",
+          },
+        ],
+        truncated: false,
+      })),
+    } as unknown as GitHubApi;
+    const adapter = new GitHubV6ProviderAdapter(fakeGitHub);
+    const singleComment = await adapter.issueComment(PILOT_REPO, 42, 8267304701, "tok");
+    expect(singleComment?.body).toBe(largeStatusBody);
+    expect(fakeGitHub.issueComment).toHaveBeenCalledWith(
+      PILOT_REPO,
+      42,
+      8267304701,
+      "tok",
+      512 * 1024,
+    );
+    const scannedPage = await adapter.issueCommentsSince(
+      PILOT_REPO,
+      42,
+      "2026-12-31T00:00:00Z",
+      "tok",
+    );
+    expect(scannedPage.comments).toHaveLength(1);
+    expect(fakeGitHub.issueCommentsSince).toHaveBeenCalledWith(
+      PILOT_REPO,
+      42,
+      "2026-12-31T00:00:00Z",
+      "tok",
+      { maxBodyBytes: 512 * 1024 },
+    );
+
     const invalidUnescapedOpen = `<!-- reviewsensei:v6:record sha256=${ledgerSha} payload={"summary":"<!-- x"} -->`;
     const invalidUnescapedClose = `<!-- reviewsensei:v6:record sha256=${ledgerSha} payload={"summary":"x -->"} -->`;
     expect(await parseAndVerifyPrLedgerMarker(invalidUnescapedOpen)).toBeNull();

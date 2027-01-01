@@ -3629,6 +3629,93 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertNotIn("@reviewsensei review remaining", reply)
         self.assertIn("@reviewsensei accept-coverage-uncertainty --reason", reply)
 
+    def test_status_reply_bounds_findings_and_dispositions_within_utf8_budget(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import FindingTarget
+        from review_sensei_github.v6_maintainer_commands import (
+            MAX_STATUS_REPLY_BYTES,
+            V6MaintainerDisposition,
+            V6MaintainerState,
+            _format_status_reply,
+            _LedgerHeadSnapshot,
+            _VerifiedFinding,
+        )
+
+        findings = []
+        targets = []
+        for idx in range(400):
+            inst = f"{idx:064x}"
+            target = FindingTarget(inst, frozenset({inst}))
+            targets.append(target)
+            findings.append(
+                _VerifiedFinding(
+                    target=target,
+                    path=f"src/module_{idx}.py",
+                    line=idx + 1,
+                    side="RIGHT",
+                    blocking=True,
+                    needs_human=False,
+                    head_sha=HEAD_A,
+                    body=(
+                        f"Finding {idx} — verify multi-byte boundary ⚠️ "
+                        + "detail " * 20
+                    ),
+                )
+            )
+        dispositions = tuple(
+            V6MaintainerDisposition(
+                fingerprint=f"{1000 + idx:064x}",
+                action="dismiss",
+                reason="Checked",
+                actor="octocat",
+                head_sha=HEAD_A,
+                recorded_at="2026-12-31T00:00:00Z",
+                finding_reference=f"RS-{idx:06X}",
+            )
+            for idx in range(25)
+        )
+        state = V6MaintainerState(head_sha=HEAD_A, dispositions=dispositions)
+        snap = _LedgerHeadSnapshot(
+            head_sha=HEAD_A,
+            findings_on_head=tuple(findings),
+            target_history=tuple(targets),
+            targets_other_heads=(),
+            has_complete_review=False,
+            inventory_sha256="a" * 64,
+            batch_plans=(),
+            completed_batch_ids=frozenset(),
+            non_text_changes=(
+                {
+                    "path": "assets/logo.png",
+                    "status": "binary",
+                    "disposition": "binary",
+                },
+            ),
+            batch_outputs=(),
+            progress_hints=(),
+            unresolved_records=(),
+            review_statuses=("partial",),
+            excluded_manifests=0,
+            excluded_plan_manifests=0,
+            latest_decision_pass={
+                "schema_version": "2.0",
+                "status": "incomplete",
+                "primary_complete": True,
+                "partial_reasons": ["budget_exhausted"],
+                "candidates": [{"status": "unprocessed"}],
+            },
+        )
+        reply = _format_status_reply(snapshot=snap, state=state)
+        self.assertLessEqual(len(reply.encode("utf-8")), MAX_STATUS_REPLY_BYTES)
+        self.assertIn("- **Open blocking findings**: 400", reply)
+        self.assertIn("- **Recorded dispositions**: 25", reply)
+        self.assertIn("(+5 more)", reply)
+        self.assertIn("more open findings omitted", reply)
+        self.assertIn("- **Batches**:", reply)
+        self.assertIn("- **Remaining files**:", reply)
+        self.assertIn("- **Next steps**:", reply)
+
 
 if __name__ == "__main__":
     unittest.main()

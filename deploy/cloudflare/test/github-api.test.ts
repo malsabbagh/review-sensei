@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkerEnv } from "../src/env";
 import {
   GitHubApi,
+  MAX_NATIVE_GITHUB_BODY_BYTES,
   publicWorkflowTokenCacheSnapshotForTesting,
   resetPublicWorkflowTokenCacheForTesting,
 } from "../src/github-api";
@@ -2145,5 +2146,136 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
     await expect(client.appBotLogin()).resolves.toBe("reviewsensei[bot]");
     await expect(client.appBotLogin()).resolves.toBe("reviewsensei[bot]");
     expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows native GitHub bodies over 64 KiB up to MAX_NATIVE_GITHUB_BODY_BYTES while keeping 4 KiB command default", async () => {
+    const client = api();
+    const request = vi.spyOn(client, "request");
+    const issueUrl = "https://api.example.test/repos/acme/widgets/issues/42";
+    const prUrl = "https://api.example.test/repos/acme/widgets/pulls/42";
+    const largeBody = "—".repeat(22_700); // 68,100 UTF-8 bytes (> 65,536, < 512 KiB)
+    const oversizedBody = "a".repeat(MAX_NATIVE_GITHUB_BODY_BYTES + 1);
+
+    // Default inbound command lookup keeps its 4 KiB limit.
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 1,
+        body: "x".repeat(4 * 1024 + 1),
+        author_association: "OWNER",
+        issue_url: issueUrl,
+        user: { login: "octocat", type: "User" },
+      },
+    });
+    await expect(client.issueComment("acme/widgets", 42, 1, "read-tok")).rejects.toThrow(
+      "github_issue_comment_response_invalid",
+    );
+
+    // Native issue comment read with MAX_NATIVE_GITHUB_BODY_BYTES accepts > 64 KiB.
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 2,
+        body: largeBody,
+        author_association: "NONE",
+        issue_url: issueUrl,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+      },
+    });
+    const comment = await client.issueComment(
+      "acme/widgets",
+      42,
+      2,
+      "read-tok",
+      MAX_NATIVE_GITHUB_BODY_BYTES,
+    );
+    expect(comment?.body).toBe(largeBody);
+
+    // issueCommentsSince default accepts > 64 KiB.
+    request.mockResolvedValueOnce({
+      status: 200,
+      hasNextPage: false,
+      data: [
+        {
+          id: 2,
+          body: largeBody,
+          author_association: "NONE",
+          issue_url: issueUrl,
+          user: { login: "reviewsensei[bot]", type: "Bot" },
+        },
+      ],
+    });
+    const page = await client.issueCommentsSince(
+      "acme/widgets",
+      42,
+      "2026-12-31T00:00:00Z",
+      "read-tok",
+    );
+    expect(page.comments).toHaveLength(1);
+    expect(page.comments[0]?.body).toBe(largeBody);
+
+    // pullRequestReview and pullRequestReviewComment accept > 64 KiB and reject > MAX_NATIVE_GITHUB_BODY_BYTES.
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 10,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        commit_id: SHA,
+        body: largeBody,
+        state: "COMMENTED",
+        pull_request_url: prUrl,
+      },
+    });
+    const review = await client.pullRequestReview("acme/widgets", 42, 10, "read-tok");
+    expect(review?.body).toBe(largeBody);
+
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 11,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        commit_id: SHA,
+        body: oversizedBody,
+        state: "COMMENTED",
+        pull_request_url: prUrl,
+      },
+    });
+    await expect(
+      client.pullRequestReview("acme/widgets", 42, 11, "read-tok"),
+    ).rejects.toThrow("github_pull_request_review_response_invalid");
+
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 20,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        commit_id: SHA,
+        original_commit_id: SHA,
+        body: largeBody,
+        pull_request_url: prUrl,
+      },
+    });
+    const inline = await client.pullRequestReviewComment(
+      "acme/widgets",
+      42,
+      20,
+      "read-tok",
+    );
+    expect(inline?.body).toBe(largeBody);
+
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 21,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        commit_id: SHA,
+        original_commit_id: SHA,
+        body: oversizedBody,
+        pull_request_url: prUrl,
+      },
+    });
+    await expect(
+      client.pullRequestReviewComment("acme/widgets", 42, 21, "read-tok"),
+    ).rejects.toThrow("github_pull_request_comment_response_invalid");
   });
 });

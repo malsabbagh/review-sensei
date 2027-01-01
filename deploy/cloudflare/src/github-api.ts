@@ -6,6 +6,7 @@ import type { BrokerDispatchControl } from "./broker-dispatch-control";
 import type { WorkerEnv } from "./env";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
+export const MAX_NATIVE_GITHUB_BODY_BYTES = MAX_RESPONSE_BYTES;
 const MAX_PRIVATE_KEY_BYTES = 64 * 1024;
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const PUBLIC_WORKFLOW_REPOSITORY = "malsabbagh/review-sensei";
@@ -1171,7 +1172,7 @@ export class GitHubApi {
     pullRequest: number,
     sinceIso: string,
     token: string,
-    maxBodyBytesOrOptions: number | IssueCommentsScanOptions = 65536,
+    maxBodyBytesOrOptions: number | IssueCommentsScanOptions = MAX_NATIVE_GITHUB_BODY_BYTES,
     maxRequestsArg = 40,
     maxCommentsArg = 1000,
   ): Promise<LiveIssueCommentPage> {
@@ -1183,7 +1184,7 @@ export class GitHubApi {
             maxComments: maxCommentsArg,
           }
         : maxBodyBytesOrOptions;
-    const maxBodyBytes = options.maxBodyBytes ?? 65536;
+    const maxBodyBytes = options.maxBodyBytes ?? MAX_NATIVE_GITHUB_BODY_BYTES;
     const maxRequests = Math.max(1, options.maxRequests ?? 40);
     const maxComments = Math.max(1, options.maxComments ?? 1000);
     const startPage = options.startPage ?? 1;
@@ -1657,7 +1658,7 @@ export class GitHubApi {
       typeof state !== "string" ||
       state.length === 0 ||
       typeof body !== "string" ||
-      new TextEncoder().encode(body).byteLength > 65536 ||
+      new TextEncoder().encode(body).byteLength > MAX_NATIVE_GITHUB_BODY_BYTES ||
       (commitId !== null &&
         commitId !== undefined &&
         (typeof commitId !== "string" || !PUBLIC_WORKFLOW_SHA_PATTERN.test(commitId))) ||
@@ -1702,7 +1703,7 @@ export class GitHubApi {
       user.login.length > 256 ||
       typeof user.type !== "string" ||
       typeof body !== "string" ||
-      new TextEncoder().encode(body).byteLength > 65536 ||
+      new TextEncoder().encode(body).byteLength > MAX_NATIVE_GITHUB_BODY_BYTES ||
       prUrl !== `${this.apiUrl}${repoBase}/pulls/${pullRequest}` ||
       (commitId !== null &&
         commitId !== undefined &&
@@ -1755,7 +1756,8 @@ export class GitHubApi {
       throw new Error("github_check_run_response_invalid");
     }
     const readOutputField = (field: unknown): string | null =>
-      typeof field === "string" && new TextEncoder().encode(field).byteLength <= 65536
+      typeof field === "string" &&
+      new TextEncoder().encode(field).byteLength <= MAX_NATIVE_GITHUB_BODY_BYTES
         ? field
         : null;
     return {
