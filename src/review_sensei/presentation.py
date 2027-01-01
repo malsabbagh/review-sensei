@@ -33,8 +33,9 @@ WITHHELD_STATE = "withheld"
 INCOMPLETE_STATE = "incomplete"
 ADVISORY_STATE = "advisory"
 
-# Fixed text on every published review and mention reply. Later agents copy
-# these commands; they do not invent a per-file media checklist.
+# Core reference copy for response instructions. V6 GitHub PR reviews render
+# `V6_RESPONSE_INSTRUCTIONS` from `review_sensei_github.v6_review_presentation`.
+# Later agents copy these commands; they do not invent a per-file media checklist.
 MAINTAINER_RESPONSE_INSTRUCTIONS = """\
 ### Discussion and review actions
 

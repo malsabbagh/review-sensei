@@ -2649,10 +2649,11 @@ class V6FindingHistoryTests(unittest.TestCase):
             payload_sha256=rec_with_rendered.payload_sha256,
         )
         self.assertEqual(
-            published_payload["body"].count("### Carried-forward required fixes"), 1
+            published_payload["body"].count("### ↪️ Carried-forward required fixes"), 1
         )
         self.assertEqual(
-            published_payload["body"].count("### Carried-forward required decisions"), 1
+            published_payload["body"].count("### ↪️ Carried-forward required decisions"),
+            1,
         )
 
         # Legacy/pre-fix envelope where envelope["review_body"] lacked carried-forward sections:
@@ -2672,10 +2673,10 @@ class V6FindingHistoryTests(unittest.TestCase):
             pr_result=rec_legacy,
             payload_sha256=rec_legacy.payload_sha256,
         )
-        self.assertIn("### Carried-forward required fixes", legacy_published["body"])
+        self.assertIn("### ↪️ Carried-forward required fixes", legacy_published["body"])
         self.assertIn(blk_id, legacy_published["body"])
         self.assertIn(
-            "### Carried-forward required decisions", legacy_published["body"]
+            "### ↪️ Carried-forward required decisions", legacy_published["body"]
         )
         self.assertIn(hum_id, legacy_published["body"])
 

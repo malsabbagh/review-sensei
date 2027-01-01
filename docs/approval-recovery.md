@@ -132,12 +132,20 @@ The analysis review opens with its status (such as **Action needed**,
 findings in this review, grouped into required fixes, required decisions and
 optional findings. **Carried forward** lists outstanding fixes and decisions
 from earlier reviews, and **Coverage** reports how many files have unreviewed
-changes when any remain. Review notes follow the findings. A **Partial review**
-status or **Coverage** line indicates unreviewed changes even when
-**Reported here** reports zero findings.
+changes when any remain. **Review notes** follow the overview in a GitHub
+**Note** callout (`> [!NOTE]`); longer notes keep the opening preview visible
+and fold the remainder into a collapsible **Read full review notes** block so
+findings remain scannable. Unsupported text ranges appear in a **Warning**
+callout (`> [!WARNING]`) before the findings. A **Partial review** status or
+**Coverage** line indicates unreviewed changes even when **Reported here**
+reports zero findings.
 
-Each finding shows its disposition and any reported severity, lens and fix
-effort. An optional test finding has the following labels in the review body.
+Finding section headings pair color or direction indicators with explicit text
+labels for accessibility: **🔴 Required fixes**, **🟣 Required decisions**,
+**↪️ Carried-forward required fixes**, **↪️ Carried-forward required
+decisions**, and **🔵 Optional findings**. Each finding also shows its
+disposition and any reported severity, lens and fix effort. An optional test
+finding has the following labels in the review body.
 
 ```text
 [ℹ️ optional] [🟡 severity: medium] [🧪 lens: Tests] [🔹 effort: small]
@@ -151,6 +159,12 @@ On a changed line, the same finding has this heading.
 action. A required fix can also need a human decision. Inline findings can include
 an evidence reference or a suggested next step. GitHub shows **Approved** in a
 separate native review when ReviewSensei grants approval for that commit.
+
+Top-level v6 reviews (`github_overview_v3`) end with a **How to respond**
+**Tip** callout (`> [!TIP]`) listing common discussion, status, verification,
+rescan, and maintainer override commands, plus a collapsible **Command rules**
+block. Historical `github_overview_v1` and `github_overview_v2` envelopes
+retain their original layout for exact receipt replay.
 
 An oversized result uses bounded, linked **Detail Comments** for the remaining
 prose. Each continuation belongs to one review, exact commit and numbered

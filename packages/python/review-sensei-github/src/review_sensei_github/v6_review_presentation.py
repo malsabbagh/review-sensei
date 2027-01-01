@@ -33,10 +33,15 @@ class ReviewStyle(Enum):
     PLAIN = ""
     OVERVIEW = "github_overview_v1"
     METADATA = "github_overview_v2"
+    STRUCTURED = "github_overview_v3"
+
+    @property
+    def uses_metadata_icons(self) -> bool:
+        return self in (ReviewStyle.METADATA, ReviewStyle.STRUCTURED)
 
     @classmethod
     def from_envelope(cls, envelope: Mapping[str, Any]) -> ReviewStyle:
-        for style in (cls.METADATA, cls.OVERVIEW):
+        for style in (cls.STRUCTURED, cls.METADATA, cls.OVERVIEW):
             if isinstance(envelope.get(style.value), str):
                 return style
         return cls.PLAIN
@@ -163,6 +168,105 @@ def _decorate_saved_rows(review_body: str, envelope: Mapping[str, Any]) -> str:
     return "\n\n".join(sections)
 
 
+_REVIEW_NOTES_PREVIEW_CHARS = 600
+_REVIEW_NOTES_WORD_PREVIEW_CHARS = 500
+_CLOSING_DETAILS_RE = re.compile(r"</details", re.IGNORECASE)
+_GUIDANCE_HEADING_PREFIX = "### Text requiring human assessment\n\n"
+_SECTION_HEADING_ICONS = {
+    "### Required fixes": "### 🔴 Required fixes",
+    "### Required decisions": "### 🟣 Required decisions",
+    "### Carried-forward required fixes": "### ↪️ Carried-forward required fixes",
+    "### Carried-forward required decisions": "### ↪️ Carried-forward required decisions",
+    "### Optional findings": "### 🔵 Optional findings",
+}
+_SECTION_HEADING_RE = re.compile(
+    r"(?m)(?:\A|(?<=\n\n))"
+    r"(### (?:Required fixes|Required decisions|Carried-forward required fixes|"
+    r"Carried-forward required decisions|Optional findings))"
+    r"(?=\n\n|\Z)"
+)
+
+# Repeated on every top-level v3 PR review body (never inline comments).
+# Do not advertise `@reviewsensei review remaining` here; it is only emitted
+# when verified remaining primary batches exist.
+V6_RESPONSE_INSTRUCTIONS = """\
+> [!TIP]
+> **How to respond**
+>
+> - **Discuss or point to a fix:** reply in a finding's thread with `@reviewsensei` (for body-only findings, post a PR comment naming its `RS-` ID).
+> - **Check status or recheck approval (no new AI run):** `@reviewsensei review status` · `@reviewsensei verify`
+> - **Request fresh AI analysis (incomplete reviews):** `@reviewsensei rescan` *(optional `commit <sha>`; uses existing budgets)*
+> - **Maintainer actions (maintainer/admin, current commit only):**
+>   - Override finding(s) (up to 10 IDs): `@reviewsensei override RS-ABCDEF --reason "<why>"` or `@reviewsensei override RS-ABCDEF acceptable risk`
+>   - Approve media/binary files: `@reviewsensei I reviewed the media files and I approve`
+>   - Accept coverage gap: `@reviewsensei accept-coverage-uncertainty --reason "<why>"`
+
+<details>
+<summary>Command rules</summary>
+
+Post each command as a new standalone PR comment (at most 4,096 UTF-8 bytes). Editing an existing comment does not re-trigger ReviewSensei. An engineering reply alone is not approval, and overrides or media approvals apply to the current commit only.
+
+</details>\
+"""
+
+
+def _neutralize_details_close(text: str) -> str:
+    return _CLOSING_DETAILS_RE.sub("&lt;/details", text)
+
+
+def _quote_alert(alert: str, title: str, body: str) -> str:
+    lines = [f"> [!{alert}]", f"> **{title}**", ">"]
+    for line in body.split("\n"):
+        lines.append(f"> {line}" if line else ">")
+    return "\n".join(lines)
+
+
+def _preview_single_paragraph(
+    text: str, limit: int = _REVIEW_NOTES_WORD_PREVIEW_CHARS
+) -> str:
+    preview = text[:limit]
+    last_space = preview.rfind(" ")
+    if last_space >= limit // 2:
+        preview = preview[:last_space]
+    preview = preview.rstrip()
+    trailing_backslashes = len(preview) - len(preview.rstrip("\\"))
+    if trailing_backslashes % 2 == 1:
+        preview = preview[:-1]
+    return f"{preview}…"
+
+
+def _format_review_notes(notes: str) -> str:
+    cleaned = _neutralize_details_close(notes.strip())
+    if not cleaned:
+        return ""
+    if len(cleaned) <= _REVIEW_NOTES_PREVIEW_CHARS:
+        return _quote_alert("NOTE", "Review notes", cleaned)
+    first, sep, rest = cleaned.partition("\n\n")
+    if sep and first and len(first) <= _REVIEW_NOTES_PREVIEW_CHARS:
+        preview, folded = first, rest
+    else:
+        preview, folded = _preview_single_paragraph(cleaned), cleaned
+    return (
+        f"{_quote_alert('NOTE', 'Review notes', preview)}\n\n"
+        f"<details>\n<summary>Read full review notes</summary>\n\n{folded}\n\n</details>"
+    )
+
+
+def _format_warning_guidance(guidance: str) -> str:
+    stripped = guidance.strip()
+    if stripped.startswith(_GUIDANCE_HEADING_PREFIX):
+        body = stripped[len(_GUIDANCE_HEADING_PREFIX) :]
+    else:
+        body = stripped
+    return _quote_alert("WARNING", "Text requiring human assessment", body)
+
+
+def _decorate_section_headings(text: str) -> str:
+    return _SECTION_HEADING_RE.sub(
+        lambda match: _SECTION_HEADING_ICONS[match.group(1)], text
+    )
+
+
 def github_review_body(
     envelope: Mapping[str, Any], review_body: str, guidance: str = ""
 ) -> str:
@@ -170,15 +274,25 @@ def github_review_body(
     if style is ReviewStyle.PLAIN:
         return review_body
     overview = envelope[style.value]
-    if style is ReviewStyle.METADATA:
+    if style.uses_metadata_icons:
         review_body = _decorate_saved_rows(review_body, envelope)
-    sections = [overview]
-    if guidance:
-        sections.append(guidance)
     # The shared Markdown writer escapes headings in provider prose. Its first
     # level-three heading starts the classified rows, including carried findings.
     # Reorder the visible sections only after exact saved-row placement is done.
     notes, heading, findings = review_body.partition("\n\n### ")
+    if style is ReviewStyle.STRUCTURED:
+        sections = [overview]
+        if notes_block := _format_review_notes(notes):
+            sections.append(notes_block)
+        if guidance:
+            sections.append(_format_warning_guidance(guidance))
+        if heading:
+            sections.append(_decorate_section_headings("### " + findings))
+        sections.extend(["---", V6_RESPONSE_INSTRUCTIONS])
+        return "\n\n".join(sections)
+    sections = [overview]
+    if guidance:
+        sections.append(guidance)
     if heading:
         sections.extend(["### " + findings, "### Review notes"])
     sections.append(notes)
@@ -299,7 +413,7 @@ def render_inline_finding(
         or len(original.encode("utf-8")) > DEFAULT_REVIEW_LIMITS.max_comment_body_bytes
     ):
         return original
-    if style is ReviewStyle.METADATA:
+    if style.uses_metadata_icons:
         label = _metadata(comment, inline=True)
     else:
         # Reproduce the original overview renderer byte-for-byte for old receipts.

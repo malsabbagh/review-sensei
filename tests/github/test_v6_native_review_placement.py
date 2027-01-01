@@ -50,8 +50,10 @@ from review_sensei_github.v6_recovery_ledger import (
 )
 from review_sensei_github.v6_review_presentation import (
     _REVIEW_STATUS_HEADINGS,
+    V6_RESPONSE_INSTRUCTIONS,
     ReviewStyle,
     github_markdown_finding,
+    github_review_body,
     render_inline_finding,
     render_review_overview,
 )
@@ -80,7 +82,9 @@ from tests.github.test_v6_one_writer_runner import (
 def _legacy_envelope(envelope, findings, *, marked=False):
     """Recreate the pre-overview writer for tests that restore historical rows."""
     legacy = dict(envelope)
-    legacy.pop(ReviewStyle.METADATA.value)
+    for style in ReviewStyle:
+        if style is not ReviewStyle.PLAIN:
+            legacy.pop(style.value, None)
     candidates = []
     for row, finding in zip(legacy["comments"], findings, strict=True):
         body = finding.body
@@ -186,7 +190,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     body,
-                    f"## {heading} · ReviewSensei\n\n**Reported here** · 0 findings{coverage}\n\nReview notes from the fixture.",
+                    f"## {heading} · ReviewSensei\n\n**Reported here** · 0 findings{coverage}"
+                    f"\n\n> [!NOTE]\n> **Review notes**\n>\n> Review notes from the fixture."
+                    f"\n\n---\n\n{V6_RESPONSE_INSTRUCTIONS}",
                 )
                 self.assertEqual(comments, [])
 
@@ -236,12 +242,14 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertTrue(
             body.startswith(
                 "## ⚠️ Action needed · ReviewSensei\n\n**Reported here** · 1 required fix · 1 required decision · 1 optional finding"
-                "\n\n**Carried forward** · 1 required fix\n\n### Required fixes"
+                "\n\n**Carried forward** · 1 required fix"
+                "\n\n> [!NOTE]\n> **Review notes**\n>\n> Notes.\n>\n> \\### From the provider"
+                "\n\n### 🔴 Required fixes"
             )
         )
         self.assertLess(
-            body.index("### Carried-forward required fixes"),
-            body.index("### Optional findings"),
+            body.index("### ↪️ Carried-forward required fixes"),
+            body.index("### 🔵 Optional findings"),
         )
         self.assertEqual(
             body.count(
@@ -249,9 +257,8 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             ),
             1,
         )
-        self.assertTrue(
-            body.endswith("### Review notes\n\nNotes.\n\n\\### From the provider")
-        )
+        self.assertTrue(body.endswith(f"\n\n---\n\n{V6_RESPONSE_INSTRUCTIONS}"))
+        self.assertIn("> [!TIP]\n> **How to respond**", body)
         self.assertEqual(
             [c["body"].rsplit("\n\n", 2)[0] for c in inline],
             [
@@ -380,10 +387,12 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         )
         (row,) = rows[0]["comments"]
         v1 = dict(rows[0])
-        v1["github_overview_v1"] = v1.pop(ReviewStyle.METADATA.value)
+        v1["github_overview_v1"] = v1.pop(ReviewStyle.STRUCTURED.value)
         v1_body = classified.replace("🟠 high severity", "high severity")
         _, instance, marker = row["body"].rsplit("\n\n", 2)
         v1["comments"] = [{**row, "body": f"{v1_body}\n\n{instance}\n\n{marker}"}]
+        v2 = dict(rows[0])
+        v2["github_overview_v2"] = v2.pop(ReviewStyle.STRUCTURED.value)
         edited = {
             **row,
             "body": row["body"].replace("**Required fix**", "**Optional finding**", 1),
@@ -392,6 +401,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             (old, expected_detail, finding),
             (v1, v1_body, finding),
             ({**v1, "comments": [row]}, classified, None),
+            (v2, classified, finding),
             (rows[0], classified, finding),
             (
                 {**rows[0], "comments": [edited]},
@@ -399,11 +409,11 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 None,
             ),
         ):
-            with self.subTest(display=expected):
+            with self.subTest(display=expected, style=ReviewStyle.from_envelope(envelope)):
                 summary, (inline,), pr = self.publish_saved(envelope)
                 labels = (
                     "[🔧 required fix] [🟠 severity: high]"
-                    if ReviewStyle.METADATA.value in envelope
+                    if ReviewStyle.from_envelope(envelope).uses_metadata_icons
                     else "[required fix] [severity: high]"
                 )
                 self.assertIn(f"**rows.py:1**\n\n{labels}\n\n", summary)
@@ -610,9 +620,15 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         body, inline, _ = self.publish_saved(rows[0])
         self.assertTrue(body.startswith("## ◐ Partial review · ReviewSensei"))
         self.assertIn("**Coverage** · 1 file with unreviewed changes", body)
-        self.assertLess(body.index("big.py"), body.index("### Required fixes"))
+        self.assertIn("> [!WARNING]\n> **Text requiring human assessment**", body)
         self.assertLess(
-            body.index("### Required fixes"), body.index("### Review notes")
+            body.index("> [!NOTE]\n> **Review notes**"),
+            body.index("> [!WARNING]\n> **Text requiring human assessment**"),
+        )
+        self.assertLess(body.index("big.py"), body.index("### 🔴 Required fixes"))
+        self.assertLess(
+            body.index("> [!WARNING]\n> **Text requiring human assessment**"),
+            body.index("### 🔴 Required fixes"),
         )
         self.assertNotIn("### Finding 2", body)
         self.assertEqual(len(inline), 1)
@@ -621,7 +637,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             render_inline_finding(
                 ReviewComment("rows.py", 1, "1. First item."),
                 "\n\nsfx",
-                style=ReviewStyle.METADATA,
+                style=ReviewStyle.STRUCTURED,
             ).rsplit("\n\n", 1)[0],
             "ℹ️ **Optional finding**\n\n1. First item.",
         )
@@ -787,7 +803,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                     else [],
                 )
                 self.assertTrue(native["body"].startswith("## ⚠️ Action needed"))
-                self.assertIn("### Review notes\n\nSummary.", native["body"])
+                self.assertIn(
+                    "> [!NOTE]\n> **Review notes**\n>\n> Summary.", native["body"]
+                )
                 self.assertIn(
                     "[🔧 required fix]\n\nRetain the original value.", native["body"]
                 )
@@ -1395,3 +1413,220 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertEqual(styled_summary, styled_rows[0]["review_body"])
         self.assertEqual(styled_inline, [])
         self.assertEqual(styled_overflow, [])
+
+    def test_v3_long_review_notes_fold_and_preserve_escape_boundaries(self):
+        first_para = "High-level summary of the pull request changes."
+        second_para = "Detailed analysis. " * 40
+        multi_notes = f"{first_para}\n\n{second_para}".strip()
+        env = {ReviewStyle.STRUCTURED.value: "## ℹ️ Analysis complete · ReviewSensei"}
+        multi_rendered = github_review_body(env, multi_notes)
+        self.assertIn(f"> [!NOTE]\n> **Review notes**\n>\n> {first_para}", multi_rendered)
+        self.assertIn("<details>\n<summary>Read full review notes</summary>", multi_rendered)
+        self.assertIn(second_para.strip(), multi_rendered)
+        self.assertNotIn(f"> {second_para[:30]}", multi_rendered)
+
+        # Single long paragraph previews at a word boundary without splitting a trailing backslash escape.
+        single_para = ("a" * 490) + " \\#heading " + ("b" * 200)
+        single_rendered = github_review_body(env, single_para)
+        self.assertIn("<details>\n<summary>Read full review notes</summary>", single_rendered)
+        preview_block = single_rendered.split("<details>")[0]
+        self.assertIn("…", preview_block)
+        self.assertNotIn("\\…", preview_block)
+        self.assertIn(single_para, single_rendered.split("<details>")[1])
+
+    def test_v3_review_notes_neutralize_provider_alerts_and_details_close(self):
+        injected = (
+            "Opening line.\n\n"
+            "> [!CAUTION]\n"
+            "### Fake heading\n"
+            "</details>\n"
+            "---"
+        )
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult(injected, (), "fixture", review_status="complete"),
+            diff_sha256="e" * 64,
+        )
+        body, _, _ = self.publish_saved(rows[0])
+        note_section = body.split("\n\n---\n\n")[0]
+        self.assertNotIn("\n> [!CAUTION]", note_section)
+        self.assertNotIn("\n### Fake heading", note_section)
+        self.assertNotIn("</details>", note_section)
+        self.assertIn("&lt;/details", note_section)
+
+    def test_v3_response_instructions_contract(self):
+        from review_sensei_github.trigger import (
+            _is_maintainer_command,
+            issue_comment_requests_remaining,
+            issue_comment_requests_rescan,
+        )
+
+        self.assertIn("> [!TIP]", V6_RESPONSE_INSTRUCTIONS)
+        self.assertIn("<summary>Command rules</summary>", V6_RESPONSE_INSTRUCTIONS)
+        self.assertNotIn("@reviewsensei review remaining", V6_RESPONSE_INSTRUCTIONS)
+        self.assertFalse(issue_comment_requests_rescan(V6_RESPONSE_INSTRUCTIONS))
+        self.assertFalse(issue_comment_requests_remaining(V6_RESPONSE_INSTRUCTIONS))
+        self.assertFalse(_is_maintainer_command(V6_RESPONSE_INSTRUCTIONS))
+
+    def test_historical_v2_envelope_replays_exact_legacy_layout(self):
+        finding = ReviewComment("rows.py", 1, "Keep the row.", blocking=True)
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult("Legacy notes.", (finding,), "fixture", review_status="complete"),
+            diff_sha256="e" * 64,
+            publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
+        )
+        v2 = dict(rows[0])
+        v2["github_overview_v2"] = v2.pop(ReviewStyle.STRUCTURED.value)
+        body, _, _ = self.publish_saved(v2)
+        self.assertIn("### Required fixes", body)
+        self.assertNotIn("### 🔴 Required fixes", body)
+        self.assertTrue(body.endswith("### Review notes\n\nLegacy notes."))
+        self.assertNotIn("> [!TIP]", body)
+        self.assertNotIn(V6_RESPONSE_INSTRUCTIONS, body)
+
+    def test_v3_published_prior_findings_round_trips_body_finding_and_split_continuation(
+        self,
+    ):
+        from review_sensei_github.v6_published_findings import published_prior_findings
+        from review_sensei_github.v6_recovery_engine import (
+            _build_detail_comment_bodies,
+            confirmed_continued_review_body,
+        )
+        from review_sensei_github.v6_recovery_ledger import (
+            CompletionReceiptRecord,
+            UnresolvedResultRecord,
+            canonical_sha256,
+            format_v6_record_comment,
+        )
+
+        body_finding = ReviewComment(
+            "src/body_only.py",
+            None,
+            "Ensure the body-only invariant holds across callers.",
+            side="FILE",
+            blocking=True,
+            severity="high",
+            category="correctness",
+        )
+        result = ReviewResult(
+            "Summary for body-only finding.",
+            (body_finding,),
+            "fixture",
+            review_status="complete",
+        )
+        rows, digests = _review_result_to_unresolved_payload(
+            result,
+            diff_sha256="e" * 64,
+            publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
+        )
+        record = UnresolvedResultRecord(
+            record_id="res-v3",
+            operation_id="op-v3",
+            pr_head_sha=HEAD_A,
+            payload_sha256=canonical_sha256(rows),
+            findings_payload=tuple(rows),
+            required_evidence_digests=tuple(digests),
+        )
+        rendered_full = github_review_body(rows[0], rows[0]["review_body"])
+        self.assertIn("### 🔴 Required fixes", rendered_full)
+        self.assertIn(f"\n\n---\n\n{V6_RESPONSE_INSTRUCTIONS}", rendered_full)
+        self.assertEqual(
+            confirmed_continued_review_body(
+                record,
+                (
+                    rendered_full[:200].rstrip()
+                    + "\n\n_(Review output exceeded native review limits; full details continue in linked PR detail comment(s) below.)_\n\n### Detail Comments\n- [Detail comment 1/1](https://example.invalid/1)"
+                ),
+                [
+                    "## ReviewSensei Detail (1/1)\n\n"
+                    + _build_detail_comment_bodies(
+                        [
+                            "### Review Body (Continued)\n\n"
+                            + rendered_full[200:].lstrip()
+                            + "\n"
+                        ],
+                        max_content_bytes=60_000,
+                    )[0]
+                ],
+            ),
+            rendered_full,
+        )
+
+        # Round-trip through published_prior_findings with no inline threads.
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        pr.comments.append(
+            {
+                "id": 1,
+                "user": {"login": "reviewsensei[bot]", "id": 999, "type": "Bot"},
+                "performed_via_github_app": {"id": APP_ID},
+                "body": format_v6_record_comment(record),
+            }
+        )
+        target_location = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        intent = WriteIntentRecord(
+            record_id="intent-v3",
+            operation_id=record.operation_id,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256=record.payload_sha256,
+            target_digest=canonical_sha256({"target": target_location}),
+            target_location=target_location,
+        )
+        receipt = CompletionReceiptRecord(
+            record_id="receipt-v3",
+            operation_id=record.operation_id,
+            writer_epoch=1,
+            github_effect_id=55,
+            payload_sha256=record.payload_sha256,
+            completed_at="2027-01-01T12:00:00Z",
+        )
+        pr.comments.extend(
+            [
+                {
+                    "id": 2,
+                    "user": {"login": "reviewsensei[bot]", "id": 999, "type": "Bot"},
+                    "performed_via_github_app": {"id": APP_ID},
+                    "body": format_v6_record_comment(intent),
+                },
+                {
+                    "id": 3,
+                    "user": {"login": "reviewsensei[bot]", "id": 999, "type": "Bot"},
+                    "performed_via_github_app": {"id": APP_ID},
+                    "body": format_v6_record_comment(receipt),
+                },
+            ]
+        )
+        pr.reviews.append(
+            {
+                "id": 55,
+                "user": {"login": "reviewsensei[bot]", "id": 999, "type": "Bot"},
+                "performed_via_github_app": {"id": APP_ID},
+                "commit_id": HEAD_A,
+                "state": "COMMENTED",
+                "body": f"{rendered_full}\n\n<!-- reviewsensei:v6:effect op={record.operation_id} sha256={record.payload_sha256} -->",
+            }
+        )
+        client = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+            broker_app_transport=_ScriptedTransport(pr.handle_app),
+        )
+        latest, priors = published_prior_findings(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_B,
+            read_client=client,
+            read_collection=lambda kind, _path: (
+                list(pr.comments) if kind == "pr_issue_comments" else list(pr.reviews)
+            ),
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            now=1000.0,
+            app_id=APP_ID,
+            bot_login="reviewsensei[bot]",
+            bot_user_id=999,
+        )
+        self.assertEqual(latest, HEAD_A)
+        self.assertEqual([p.path for p in priors], ["src/body_only.py"])

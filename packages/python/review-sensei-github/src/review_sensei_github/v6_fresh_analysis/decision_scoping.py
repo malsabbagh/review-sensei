@@ -1379,7 +1379,7 @@ def v6_inline_comment_body(
     result: ReviewResult,
     publication_scope: tuple[int, int, str, str] | None,
     *,
-    style: ReviewStyle = ReviewStyle.METADATA,
+    style: ReviewStyle = ReviewStyle.STRUCTURED,
 ) -> str:
     """Render the exact native body used for publication and receipt verification."""
     if publication_scope is None:
@@ -1460,7 +1460,7 @@ def _review_result_to_unresolved_payload(
             )
     envelope: dict[str, Any] = {
         "_v6_review_envelope": V6_REVIEW_ENVELOPE_VERSION,
-        ReviewStyle.METADATA.value: render_review_overview(
+        ReviewStyle.STRUCTURED.value: render_review_overview(
             result,
             [pf for pf, _ in carried],
             file_inventory,
