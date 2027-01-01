@@ -485,3 +485,55 @@ class ReviewReadTests(unittest.TestCase):
             )
         self.assertEqual(ex_transport.calls, 4)
         self.assertEqual(ex_sleeps, [0.25, 0.5, 1.0])
+
+    def test_merge_base_fetch_cap_charges_transient_retry_attempts(self) -> None:
+        from unittest.mock import patch
+
+        from review_sensei_github.errors import GitHubHTTPTransientError
+        from review_sensei_github.v6_fresh_analysis import git_inventory
+        from review_sensei_github.v6_fresh_analysis.models import (
+            V6FreshAnalysisError,
+            _ReadOnlyAppTransport,
+        )
+
+        class FlakyTransport:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def request(self, method, path, **kwargs):
+                self.calls += 1
+                if self.calls <= 2:
+                    raise GitHubHTTPTransientError(
+                        "GitHub HTTP request failed (URLError)"
+                    )
+                return (
+                    200,
+                    {},
+                    {"parents": [], "committer": {"date": "2027-01-01T00:00:00Z"}},
+                )
+
+        transport = FlakyTransport()
+        client = DualCredentialGitHubClient(
+            workflow_token_transport=transport,
+            broker_app_transport=_ReadOnlyAppTransport(),
+        )
+        with (
+            patch.object(git_inventory, "_MAX_LCA_COMMIT_FETCHES", 2),
+            patch.object(git_inventory.time, "sleep"),
+            self.assertRaises(V6FreshAnalysisError) as raised,
+        ):
+            git_inventory._resolve_merge_base_via_git_commits(
+                read_client=client,
+                owner="o",
+                repo="r",
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                clock=lambda: 100.0,
+            )
+        self.assertEqual(
+            raised.exception.diagnostic, "v6_merge_base_ancestry_incomplete"
+        )
+        self.assertEqual(transport.calls, 2)

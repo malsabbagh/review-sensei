@@ -128,10 +128,13 @@ def _execute_read_with_transient_retry(
     headers: Mapping[str, str] | None = None,
     max_attempts: int = _TRANSIENT_READ_MAX_ATTEMPTS,
     sleep_fn: Callable[[float], None] = time.sleep,
+    before_attempt: Callable[[], None] | None = None,
 ) -> DualCredentialResponse:
     """Execute a read-only WORKFLOW_GITHUB_TOKEN GET with bounded transient retries."""
 
     for attempt in range(max_attempts):
+        if before_attempt is not None:
+            before_attempt()
         try:
             return read_client.execute(
                 endpoint_id,
@@ -577,12 +580,16 @@ def _resolve_merge_base_via_git_commits(
         nonlocal fetches
         if commit_sha in parents_cache:
             return parents_cache[commit_sha], commit_ts[commit_sha]
-        if fetches >= _MAX_LCA_COMMIT_FETCHES:
-            raise V6FreshAnalysisError(
-                "v6_merge_base_ancestry_incomplete",
-                f"commit ancestry fetch cap ({_MAX_LCA_COMMIT_FETCHES}) exceeded at {commit_sha}",
-            )
-        fetches += 1
+
+        def _charge_commit_fetch() -> None:
+            nonlocal fetches
+            if fetches >= _MAX_LCA_COMMIT_FETCHES:
+                raise V6FreshAnalysisError(
+                    "v6_merge_base_ancestry_incomplete",
+                    f"commit ancestry fetch cap ({_MAX_LCA_COMMIT_FETCHES}) exceeded at {commit_sha}",
+                )
+            fetches += 1
+
         try:
             resp = _execute_read_with_transient_retry(
                 read_client,
@@ -592,6 +599,7 @@ def _resolve_merge_base_via_git_commits(
                 visibility=visibility,
                 granted_scopes=granted_scopes,
                 clock=clock,
+                before_attempt=_charge_commit_fetch,
             )
         except (GitHubResponseTooLargeError, GitHubHTTPError) as exc:
             raise V6FreshAnalysisError(

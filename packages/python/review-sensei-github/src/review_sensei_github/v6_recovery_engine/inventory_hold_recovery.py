@@ -1231,11 +1231,7 @@ def _published_history(
         if (
             owner.pr_head_sha == request.ownership_proof.pr_head_sha
             or owner.pr_head_sha == target_head
-            or (
-                owner.generation + 1 not in ledger.owner_comment_ids_by_generation
-                and owner.generation + 1 not in prior_ownerless_hold_cids
-                and not (target_ownerless and owner.generation + 1 == target_generation)
-            )
+            or owner.generation + 1 not in ledger.owner_comment_ids_by_generation
             or not ledger._has_no_operation_analysis_writes(
                 op, owner.generation, allow_check_run_intents=True
             )

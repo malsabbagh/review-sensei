@@ -5199,3 +5199,117 @@ def test_ownerless_preplan_hold_then_check_only_interrupted_fetch_then_next_head
     )
     assert result5["generation"] == 6
     assert h.store.state == "IDLE" and result5["lease_released"]
+
+
+def test_historical_check_only_owner_rejects_ownerless_hold_successor(hosted):
+    """RS-B4C49A: a historical check-only hold followed only by an ownerless hold stays blocked."""
+    h = hosted
+    blob = "e" * 40
+    head_a = "a" * 40
+    head_b = "b" * 40
+    head_c = "c" * 40
+    prefix = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:"
+
+    # Gen 1: completed review on head_a
+    assert _run(h, head_a, blocking=True)[0] == 0
+    gen1_owner_row, gen1_owner = _records(h, OwnerMarkerRecord)[-1]
+
+    # Gen 2: check-only interrupted-fetch hold on head_b
+    op2 = f"{prefix}{head_b[:12]}:pr_review_publish"
+    check2_op = f"{prefix}{head_b}:check"
+    owner2 = OwnerMarkerRecord(
+        record_id=f"owner:{op2}:2:2",
+        slot_key=h.store.slot_key,
+        generation=2,
+        lease_epoch=2,
+        reservation_id="res-2",
+        operation_id=op2,
+        pr_head_sha=head_b,
+        run_id="2002",
+        run_attempt=1,
+        workflow_sha=gen1_owner.workflow_sha,
+        acquired_at="2025-11-29T01:33:10Z",
+        expires_at="2025-11-29T02:33:10Z",
+        coordinator_attestation_mac="b" * 64,
+    )
+    owner2_row = h.pr.add_comment(format_v6_record_comment(owner2))
+    check2_digest = canonical_sha256(
+        {
+            "resource": {
+                "head_sha": head_b,
+                "name": "ReviewSensei",
+                "external_id": "reviewsensei-review-v1",
+            },
+            "operation_id": check2_op,
+        }
+    )
+    check2_tag = (
+        f"<!-- reviewsensei:v6:effect op={check2_op} sha256={check2_digest} -->"
+    )
+    check2_proj = {
+        "name": "ReviewSensei",
+        "external_id": "reviewsensei-review-v1",
+        "head_sha": head_b,
+        "status": "completed",
+        "conclusion": "action_required",
+        "output": {
+            "title": "Review held — action required",
+            "summary": (
+                "Fail-closed review hold: `v6_diff_inventory_incomplete`. "
+                f"Missing evidence: failed to fetch git blob {blob}: "
+                "GitHub HTTP request failed (URLError)."
+            ),
+            "text": check2_tag,
+        },
+    }
+    intent2 = WriteIntentRecord(
+        record_id=f"intent:{check2_op}:2",
+        operation_id=check2_op,
+        pr_head_sha=head_b,
+        effect_kind="check_run",
+        target_location=f"/repos/{h.slug}/check-runs",
+        target_digest=canonical_sha256(check2_proj),
+        payload_sha256=check2_digest,
+        writer_epoch=2,
+        generation=2,
+    )
+    receipt2 = CompletionReceiptRecord(
+        record_id=f"receipt:{check2_op}:2",
+        operation_id=check2_op,
+        writer_epoch=2,
+        payload_sha256=check2_digest,
+        github_effect_id=888002,
+        completed_at="2025-11-29T01:33:25Z",
+    )
+    h.pr.add_comment(format_v6_record_comment(intent2))
+    h.pr.add_comment(format_v6_record_comment(receipt2))
+    app_id = gen1_owner_row["performed_via_github_app"]["id"]
+    h.pr.check_runs.append(
+        {"id": 888002, "app": {"id": app_id}, **deepcopy(check2_proj)}
+    )
+
+    # Gen 3: ownerless pre-plan hold on head_c (no owner marker)
+    hold3_op = f"{prefix}{head_c[:12]}:pr_review_publish"
+    hold3 = DurableHoldRecord(
+        record_id=f"hold:{hold3_op}:3:3",
+        slot_key=h.store.slot_key,
+        generation=3,
+        lease_epoch=3,
+        operation_id=hold3_op,
+        pr_head_sha=head_c,
+        reason_code=INTERRUPTED[0],
+        missing_evidence=(INTERRUPTED[1],),
+        held_at="2025-11-29T01:34:00Z",
+        resolved_by_record_id=None,
+    )
+    h.pr.add_comment(format_v6_record_comment(hold3))
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.generation = 3
+    h.store.lease_epoch = 3
+    h.store.reservation_id = None
+    h.store.owner_head_sha = head_c
+    h.store.owner_comment_id = owner2_row["id"]
+    h.store.owner_record_sha256 = canonical_sha256(record_to_dict(owner2))
+    h.store.calls.clear()
+    _assert_blocked(h, head=NEW)
