@@ -795,6 +795,14 @@ def test_incomplete_or_inconsistent_inventory_proof_cannot_write_or_infer(
                 )
             )
         )
+    if change == "hold" and failure == INTERRUPTED:
+        # _finalize_hold may drop hold:v1 on a transient write failure while the
+        # App-authored check summary still proves an exact _INTERRUPTED_FETCH.
+        # Setup holds and non-_INTERRUPTED_FETCH inventory summaries stay blocked.
+        rc, result, prepared, calls = _run(h, NEW)
+        assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+        assert h.store.state == "IDLE" and result["lease_released"]
+        return
     _assert_blocked(h)
 
 
@@ -5000,3 +5008,194 @@ def test_preplan_hold_after_command_owner_with_approval(hosted, case):
         assert h.store.state == "IDLE" and result["lease_released"]
     else:
         _assert_blocked(h, head=NEW)
+
+
+@pytest.mark.parametrize("exc_name", ["URLError", "TimeoutError", "RemoteDisconnected"])
+def test_check_only_preplan_hold_accepts_exact_interrupted_fetch_summary(
+    hosted, exc_name
+):
+    h = hosted
+    blob = "e" * 40
+    _seed_qa_sensei_110_topology(
+        h,
+        check_only_summary=(
+            "Fail-closed review hold: `v6_diff_inventory_incomplete`. "
+            f"Missing evidence: failed to fetch git blob {blob}: "
+            f"GitHub HTTP request failed ({exc_name})."
+        ),
+    )
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert h.store.state == "IDLE" and result["lease_released"]
+
+
+@pytest.mark.parametrize(
+    "anchor_mode", ["retained_gen1", "current_gen3", "bad_missing_hold_gap"]
+)
+def test_ownerless_preplan_hold_then_check_only_interrupted_fetch_then_next_heads(
+    hosted, anchor_mode
+):
+    h = hosted
+    blob = "e" * 40
+    head_a = "a" * 40
+    head_b = "b" * 40
+    head_c = "c" * 40
+    head_d = "d" * 40
+    prefix = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:"
+
+    # Gen 1: completed review on head_a
+    assert _run(h, head_a, blocking=True)[0] == 0
+    gen1_owner_row, gen1_owner = _records(h, OwnerMarkerRecord)[-1]
+
+    # Gen 2: ownerless pre-plan hold on head_b
+    hold2_op = f"{prefix}{head_b[:12]}:pr_review_publish"
+    hold2 = DurableHoldRecord(
+        record_id=f"hold:{hold2_op}:2:2",
+        slot_key=h.store.slot_key,
+        generation=2,
+        lease_epoch=2,
+        operation_id=hold2_op,
+        pr_head_sha=head_b,
+        reason_code=INTERRUPTED[0],
+        missing_evidence=(INTERRUPTED[1],),
+        held_at="2025-11-29T01:33:20Z",
+        resolved_by_record_id=None,
+    )
+    if anchor_mode != "bad_missing_hold_gap":
+        h.pr.add_comment(format_v6_record_comment(hold2))
+
+    # Gen 3: check-only interrupted-fetch hold on head_c (no hold:v1)
+    op3 = f"{prefix}{head_c[:12]}:pr_review_publish"
+    check3_op = f"{prefix}{head_c}:check"
+    owner3 = OwnerMarkerRecord(
+        record_id=f"owner:{op3}:3:3",
+        slot_key=h.store.slot_key,
+        generation=3,
+        lease_epoch=3,
+        reservation_id="res-3",
+        operation_id=op3,
+        pr_head_sha=head_c,
+        run_id="3003",
+        run_attempt=1,
+        workflow_sha=gen1_owner.workflow_sha,
+        acquired_at="2025-11-29T01:33:10Z",
+        expires_at="2025-11-29T02:33:10Z",
+        coordinator_attestation_mac="c" * 64,
+    )
+    owner3_row = h.pr.add_comment(format_v6_record_comment(owner3))
+    check3_digest = canonical_sha256(
+        {
+            "resource": {
+                "head_sha": head_c,
+                "name": "ReviewSensei",
+                "external_id": "reviewsensei-review-v1",
+            },
+            "operation_id": check3_op,
+        }
+    )
+    check3_tag = (
+        f"<!-- reviewsensei:v6:effect op={check3_op} sha256={check3_digest} -->"
+    )
+    check3_summary = (
+        "Fail-closed review hold: `v6_diff_inventory_incomplete`. "
+        f"Missing evidence: failed to fetch git blob {blob}: "
+        "GitHub HTTP request failed (URLError)."
+    )
+    check3_proj = {
+        "name": "ReviewSensei",
+        "external_id": "reviewsensei-review-v1",
+        "head_sha": head_c,
+        "status": "completed",
+        "conclusion": "action_required",
+        "output": {
+            "title": "Review held — action required",
+            "summary": check3_summary,
+            "text": check3_tag,
+        },
+    }
+    intent3 = WriteIntentRecord(
+        record_id=f"intent:{check3_op}:3",
+        operation_id=check3_op,
+        pr_head_sha=head_c,
+        effect_kind="check_run",
+        target_location=f"/repos/{h.slug}/check-runs",
+        target_digest=canonical_sha256(check3_proj),
+        payload_sha256=check3_digest,
+        writer_epoch=3,
+        generation=3,
+    )
+    receipt3 = CompletionReceiptRecord(
+        record_id=f"receipt:{check3_op}:3",
+        operation_id=check3_op,
+        writer_epoch=3,
+        payload_sha256=check3_digest,
+        github_effect_id=888003,
+        completed_at="2025-11-29T01:33:25Z",
+    )
+    h.pr.add_comment(format_v6_record_comment(intent3))
+    h.pr.add_comment(format_v6_record_comment(receipt3))
+    app_id = gen1_owner_row["performed_via_github_app"]["id"]
+    h.pr.check_runs.append(
+        {"id": 888003, "app": {"id": app_id}, **deepcopy(check3_proj)}
+    )
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.generation = 3
+    h.store.lease_epoch = 3
+    h.store.owner_head_sha = head_c
+    h.store.owner_run_id = owner3.run_id
+    h.store.owner_run_attempt = owner3.run_attempt
+    h.store.owner_workflow_sha = owner3.workflow_sha
+    h.store.reservation_id = (
+        None if anchor_mode in {"retained_gen1", "bad_missing_hold_gap"} else "res-3"
+    )
+    if anchor_mode in {"retained_gen1", "bad_missing_hold_gap"}:
+        h.store.owner_comment_id = gen1_owner_row["id"]
+        h.store.owner_record_sha256 = canonical_sha256(record_to_dict(gen1_owner))
+    else:
+        h.store.owner_comment_id = owner3_row["id"]
+        h.store.owner_record_sha256 = canonical_sha256(record_to_dict(owner3))
+    h.store.calls.clear()
+
+    if anchor_mode == "bad_missing_hold_gap":
+        _assert_blocked(h, head=NEW)
+        return
+
+    # Gen 4 recovers gen 3 (with gen 2 ownerless hold in prefix) and publishes review
+    rc, result, prepared, calls = _run(h, NEW)
+    assert (rc, result["status"], prepared, calls) == (0, "completed", 1, 1), result
+    assert result["generation"] == 4
+    assert h.store.state == "IDLE" and result["lease_released"]
+
+    # Gen 5 verifies historical chain: gen 2 ownerless -> gen 3 check-only -> gen 4 review
+    gen4_owner_row, gen4_owner = _records(h, OwnerMarkerRecord)[-1]
+    hold5_op = f"{prefix}{head_d[:12]}:pr_review_publish"
+    hold5 = DurableHoldRecord(
+        record_id=f"hold:{hold5_op}:5:5",
+        slot_key=h.store.slot_key,
+        generation=5,
+        lease_epoch=5,
+        operation_id=hold5_op,
+        pr_head_sha=head_d,
+        reason_code=INTERRUPTED[0],
+        missing_evidence=(INTERRUPTED[1],),
+        held_at="2025-11-29T01:35:00Z",
+        resolved_by_record_id=None,
+    )
+    h.pr.add_comment(format_v6_record_comment(hold5))
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.generation = 5
+    h.store.lease_epoch = 5
+    h.store.reservation_id = None
+    h.store.owner_head_sha = head_d
+    h.store.owner_comment_id = gen4_owner_row["id"]
+    h.store.owner_record_sha256 = canonical_sha256(record_to_dict(gen4_owner))
+    h.store.calls.clear()
+    head_f = "f" * 40
+    rc5, result5, prepared5, calls5 = _run(h, head_f)
+    assert (rc5, result5["status"], prepared5, calls5) == (0, "completed", 1, 1), (
+        result5
+    )
+    assert result5["generation"] == 6
+    assert h.store.state == "IDLE" and result5["lease_released"]

@@ -118,13 +118,28 @@ def _is_app_record(
 
 
 _CHECK_ONLY_HOLD_TITLE = "Review held — action required"
-# Only legacy v6_runner_failed_closed lacked a hold:v1 producer. Deleting a
-# hold:v1 written for any PREPLAN_HOLD_REASONS code must remain fail-closed.
+# Legacy v6_runner_failed_closed lacked a hold:v1 producer. Exact
+# _INTERRUPTED_FETCH check-only holds are also accepted because _finalize_hold
+# can swallow a transient write failure while v6_post_delivery still records the
+# pre-plan (owner, intent, receipt) triplet and App-authored hold check.
+# Deleting hold:v1 for any other PREPLAN_HOLD_REASONS code or non-matching
+# missing_evidence must remain fail-closed.
 _CHECK_ONLY_HOLD_REASON_CODES = frozenset({"v6_runner_failed_closed"})
 _CHECK_ONLY_HOLD_SUMMARY_PREFIXES = tuple(
     f"Fail-closed review hold: `{code}`."
     for code in sorted(_CHECK_ONLY_HOLD_REASON_CODES)
 )
+_CHECK_ONLY_INTERRUPTED_FETCH_SUMMARY_RE = re.compile(
+    rf"^Fail-closed review hold: `{re.escape(INVENTORY_FAILURE)}`\. "
+    rf"Missing evidence: {_INTERRUPTED_FETCH.pattern}\.\Z"
+)
+
+
+def _is_valid_check_only_hold_summary(summary: str) -> bool:
+    return (
+        summary.startswith(_CHECK_ONLY_HOLD_SUMMARY_PREFIXES)
+        or _CHECK_ONLY_INTERRUPTED_FETCH_SUMMARY_RE.fullmatch(summary) is not None
+    )
 
 
 def _matches_historical_check_run_intent(
@@ -1216,7 +1231,11 @@ def _published_history(
         if (
             owner.pr_head_sha == request.ownership_proof.pr_head_sha
             or owner.pr_head_sha == target_head
-            or owner.generation + 1 not in ledger.owner_comment_ids_by_generation
+            or (
+                owner.generation + 1 not in ledger.owner_comment_ids_by_generation
+                and owner.generation + 1 not in prior_ownerless_hold_cids
+                and not (target_ownerless and owner.generation + 1 == target_generation)
+            )
             or not ledger._has_no_operation_analysis_writes(
                 op, owner.generation, allow_check_run_intents=True
             )
@@ -1350,7 +1369,11 @@ def _published_history(
             or not isinstance(output, Mapping)
             or output.get("title") != _CHECK_ONLY_HOLD_TITLE
             or not isinstance(summary_text, str)
-            or not summary_text.startswith(allowed_check_only_prefixes)
+            or (
+                not summary_text.startswith(allowed_check_only_prefixes)
+                if has_later_same_head_rescan
+                else not _is_valid_check_only_hold_summary(summary_text)
+            )
         ):
             return None
         historical_check_runs.append(
@@ -1702,13 +1725,74 @@ def _published_history(
     for prior_hold in prior_ownerless_preplan_holds:
         prior_op = prior_hold.operation_id
         auto_prior_op = f"{prefix}{prior_hold.pr_head_sha[:12]}:pr_review_publish"
-        successor = next(
-            (o for o in owners if o.generation == prior_hold.generation + 1), None
-        )
+        next_gen = prior_hold.generation + 1
         prior_hold_cid = prior_ownerless_hold_cids.get(prior_hold.generation)
-        successor_cid = (
-            _comment_id(ledger, request, successor) if successor is not None else None
-        )
+        next_start_cid: int | None = None
+        next_lease_epoch: int | None = None
+        next_head: str | None = None
+        next_op: str | None = None
+        if next_gen == target_generation:
+            if target_hold is not None:
+                next_start_cid = _comment_id(ledger, request, target_hold)
+                next_lease_epoch = target_hold.lease_epoch
+                next_head = target_hold.pr_head_sha
+                next_op = target_hold.operation_id
+            else:
+                target_owner = next(
+                    (o for o in ledger.owners if o.generation == target_generation),
+                    None,
+                )
+                if target_owner is not None:
+                    next_start_cid = _comment_id(ledger, request, target_owner)
+                    next_lease_epoch = target_owner.lease_epoch
+                    next_head = target_owner.pr_head_sha
+                    next_op = target_owner.operation_id
+        else:
+            next_owner = next(
+                (o for o in review_owners.values() if o.generation == next_gen), None
+            )
+            if next_owner is None:
+                next_owner = next(
+                    (
+                        o
+                        for o in historical_check_only_owners.values()
+                        if o.generation == next_gen
+                    ),
+                    None,
+                )
+            if next_owner is not None:
+                next_start_cid = _comment_id(ledger, request, next_owner)
+                next_lease_epoch = next_owner.lease_epoch
+                next_head = next_owner.pr_head_sha
+                next_op = next_owner.operation_id
+            else:
+                next_dur = next(
+                    (
+                        h
+                        for _o, h in prior_preplan_hold_owners.values()
+                        if h.generation == next_gen
+                    ),
+                    None,
+                )
+                if next_dur is not None:
+                    next_start_cid = _comment_id(ledger, request, next_dur)
+                    next_lease_epoch = next_dur.lease_epoch
+                    next_head = next_dur.pr_head_sha
+                    next_op = next_dur.operation_id
+                else:
+                    next_ownerless = next(
+                        (
+                            h
+                            for h in prior_ownerless_preplan_holds
+                            if h.generation == next_gen
+                        ),
+                        None,
+                    )
+                    if next_ownerless is not None:
+                        next_start_cid = prior_ownerless_hold_cids.get(next_gen)
+                        next_lease_epoch = next_ownerless.lease_epoch
+                        next_head = next_ownerless.pr_head_sha
+                        next_op = next_ownerless.operation_id
         if (
             prior_hold.pr_head_sha == request.ownership_proof.pr_head_sha
             or prior_hold.pr_head_sha == target_head
@@ -1736,22 +1820,25 @@ def _published_history(
                 r.writer_epoch == prior_hold.lease_epoch or r.operation_id == prior_op
                 for r in ledger.receipts
             )
-            or successor is None
-            or successor.lease_epoch <= prior_hold.lease_epoch
-            or successor.pr_head_sha == prior_hold.pr_head_sha
-            or successor.operation_id == prior_op
-            or successor.operation_id
-            != f"{prefix}{successor.pr_head_sha[:12]}:pr_review_publish"
-            or successor.operation_id not in review_owners
+            or next_start_cid is None
+            or next_lease_epoch is None
+            or next_head is None
+            or next_op is None
+            or next_lease_epoch <= prior_hold.lease_epoch
+            or next_head == prior_hold.pr_head_sha
+            or next_op == prior_op
+            or (
+                next_op != f"{prefix}{next_head[:12]}:pr_review_publish"
+                and not _is_clean_rescan_op(next_op, prefix=prefix)
+            )
             or prior_hold_cid is None
-            or successor_cid is None
-            or not prior_hold_cid < successor_cid
+            or not prior_hold_cid < next_start_cid
             or prior_hold_cid not in marker_ids
             or marker_ids[
                 marker_ids.index(prior_hold_cid) + 1 : marker_ids.index(prior_hold_cid)
                 + 2
             ]
-            != (successor_cid,)
+            != (next_start_cid,)
         ):
             return None
         try:
@@ -1831,6 +1918,33 @@ def refresh_drained_slot(
     return current
 
 
+def _is_valid_retained_anchor_generation(
+    anchor_gen: int,
+    target_gen: int,
+    ledger: _CollectedLedger,
+    *,
+    allow_self: bool,
+) -> bool:
+    if (allow_self and anchor_gen == target_gen) or anchor_gen == target_gen - 1:
+        return True
+    if not 0 < anchor_gen < target_gen - 1:
+        return False
+    owner_gens = {o.generation for o in ledger.owners}
+    holds_by_gen: dict[int, list[DurableHoldRecord]] = {}
+    for h in ledger.holds:
+        holds_by_gen.setdefault(h.generation, []).append(h)
+    for gen in range(anchor_gen + 1, target_gen):
+        gen_holds = holds_by_gen.get(gen, ())
+        if (
+            gen in owner_gens
+            or len(gen_holds) != 1
+            or gen_holds[0].reason_code not in PREPLAN_HOLD_REASONS
+            or not _is_valid_preplan_hold_payload(gen_holds[0])
+        ):
+            return False
+    return True
+
+
 def _ownerless_slot_matches(
     slot: V6SlotStatus,
     hold: DurableHoldRecord,
@@ -1846,7 +1960,12 @@ def _ownerless_slot_matches(
         ]
         if (
             len(anchors) != 1
-            or anchors[0].generation != hold.generation - 1
+            or not _is_valid_retained_anchor_generation(
+                anchors[0].generation,
+                hold.generation,
+                ledger,
+                allow_self=False,
+            )
             or (
                 slot.owner_record_sha256 is not None
                 and slot.owner_record_sha256
@@ -1880,7 +1999,12 @@ def _slot_matches(
         ]
         if (
             len(anchors) != 1
-            or anchors[0].generation not in (owner.generation - 1, owner.generation)
+            or not _is_valid_retained_anchor_generation(
+                anchors[0].generation,
+                owner.generation,
+                ledger,
+                allow_self=True,
+            )
             or (
                 slot.owner_record_sha256 is not None
                 and slot.owner_record_sha256
@@ -2471,7 +2595,8 @@ def prove_check_only_preplan_hold(
         or ledger.malformed_app_markers
         or any(h.generation >= old_owner.generation for h in ledger.holds)
         or tuple(owners) != ledger.owners
-        or len(owners) != old_owner.generation
+        or len({o.generation for o in owners}) != len(owners)
+        or any(o.generation >= old_owner.generation for o in owners[:-1])
         or owners[-1] != old_owner
         or not ledger._has_no_operation_analysis_writes(
             op, old_owner.generation, allow_check_run_intents=True
@@ -2497,7 +2622,7 @@ def prove_check_only_preplan_hold(
                 o.pr_head_sha == head
                 and not _is_interaction_op(o.operation_id, prefix=prefix)
             )
-            for o in owners[: old_owner.generation - 1]
+            for o in owners[:-1]
         )
     ):
         return None
@@ -2666,7 +2791,7 @@ def prove_check_only_preplan_hold(
         or not isinstance(output, Mapping)
         or output.get("title") != _CHECK_ONLY_HOLD_TITLE
         or not isinstance(summary, str)
-        or not summary.startswith(_CHECK_ONLY_HOLD_SUMMARY_PREFIXES)
+        or not _is_valid_check_only_hold_summary(summary)
     ):
         return None
     return canonical_sha256(
