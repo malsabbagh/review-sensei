@@ -426,7 +426,7 @@ def published_prior_findings(
                 published_text.append(logical)
         style = ReviewStyle.from_envelope(env)
         section_break = (
-            ICON_SECTION_BREAK if style is ReviewStyle.METADATA else PLAIN_SECTION_BREAK
+            ICON_SECTION_BREAK if style.uses_metadata_icons else PLAIN_SECTION_BREAK
         )
         sections = {
             section.rstrip()
@@ -480,7 +480,7 @@ def published_prior_findings(
                 associations[row["new_finding_id"]].append(row)
         render_row = (
             github_markdown_finding
-            if style is ReviewStyle.METADATA
+            if style.uses_metadata_icons
             else render_markdown_finding
         )
         for comment in review.comments:

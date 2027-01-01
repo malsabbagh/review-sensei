@@ -4053,8 +4053,10 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             for c in (required, decision)
         ]
         body = self.pr.reviews[-1]["body"]
-        fixes, decisions = body.split("### Carried-forward required decisions")
-        self.assertIn(required_id, fixes.split("### Carried-forward required fixes")[1])
+        fixes, decisions = body.split("### ↪️ Carried-forward required decisions")
+        self.assertIn(
+            required_id, fixes.split("### ↪️ Carried-forward required fixes")[1]
+        )
         self.assertIn(decision_id, decisions)
         self.source_comment.update(
             id=820, body=f"@reviewsensei override RS-{lifecycle[:6]}"

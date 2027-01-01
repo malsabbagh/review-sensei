@@ -46,6 +46,7 @@ from review_sensei_github.v6_recovery_ledger import (
     format_v6_record_comment,
 )
 from review_sensei_github.v6_review_presentation import (
+    ReviewStyle,
     github_markdown_finding,
     github_review_body,
 )
@@ -655,7 +656,7 @@ class PriorDispositionDeliveryTests(_PriorDispositionHarness):
         if previous_overview:
             # Preserve the exact text emitted before the metadata icons shipped.
             envelope = dict(payload[0])
-            envelope["github_overview_v1"] = envelope.pop("github_overview_v2")
+            envelope["github_overview_v1"] = envelope.pop(ReviewStyle.STRUCTURED.value)
             for row, finding in zip(envelope["comments"], candidates, strict=True):
                 _, instance, marker = row["body"].rsplit("\n\n", 2)
                 row["body"] = (

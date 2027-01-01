@@ -182,6 +182,7 @@ def _verified_projection(
         # regenerates presentation and lifecycle data with today's priors.
         "github_overview_v1",
         "github_overview_v2",
+        "github_overview_v3",
         "review_body",
         "event",
         "comments",

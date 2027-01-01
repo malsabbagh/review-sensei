@@ -50,8 +50,10 @@ from review_sensei_github.v6_recovery_ledger import (
 )
 from review_sensei_github.v6_review_presentation import (
     _REVIEW_STATUS_HEADINGS,
+    V6_RESPONSE_INSTRUCTIONS,
     ReviewStyle,
     github_markdown_finding,
+    github_review_body,
     render_inline_finding,
     render_review_overview,
 )
@@ -80,7 +82,9 @@ from tests.github.test_v6_one_writer_runner import (
 def _legacy_envelope(envelope, findings, *, marked=False):
     """Recreate the pre-overview writer for tests that restore historical rows."""
     legacy = dict(envelope)
-    legacy.pop(ReviewStyle.METADATA.value)
+    for style in ReviewStyle:
+        if style is not ReviewStyle.PLAIN:
+            legacy.pop(style.value, None)
     candidates = []
     for row, finding in zip(legacy["comments"], findings, strict=True):
         body = finding.body
@@ -186,7 +190,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     body,
-                    f"## {heading} · ReviewSensei\n\n**Reported here** · 0 findings{coverage}\n\nReview notes from the fixture.",
+                    f"## {heading} · ReviewSensei\n\n**Reported here** · 0 findings{coverage}"
+                    f"\n\n> [!NOTE]\n> **Review notes**\n>\n> Review notes from the fixture."
+                    f"\n\n---\n\n{V6_RESPONSE_INSTRUCTIONS}",
                 )
                 self.assertEqual(comments, [])
 
@@ -236,12 +242,14 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertTrue(
             body.startswith(
                 "## ⚠️ Action needed · ReviewSensei\n\n**Reported here** · 1 required fix · 1 required decision · 1 optional finding"
-                "\n\n**Carried forward** · 1 required fix\n\n### Required fixes"
+                "\n\n**Carried forward** · 1 required fix"
+                "\n\n> [!NOTE]\n> **Review notes**\n>\n> Notes.\n>\n> \\### From the provider"
+                "\n\n### 🔴 Required fixes"
             )
         )
         self.assertLess(
-            body.index("### Carried-forward required fixes"),
-            body.index("### Optional findings"),
+            body.index("### ↪️ Carried-forward required fixes"),
+            body.index("### 🔵 Optional findings"),
         )
         self.assertEqual(
             body.count(
@@ -249,9 +257,8 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             ),
             1,
         )
-        self.assertTrue(
-            body.endswith("### Review notes\n\nNotes.\n\n\\### From the provider")
-        )
+        self.assertTrue(body.endswith(f"\n\n---\n\n{V6_RESPONSE_INSTRUCTIONS}"))
+        self.assertIn("> [!TIP]\n> **How to respond**", body)
         self.assertEqual(
             [c["body"].rsplit("\n\n", 2)[0] for c in inline],
             [
@@ -380,10 +387,12 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         )
         (row,) = rows[0]["comments"]
         v1 = dict(rows[0])
-        v1["github_overview_v1"] = v1.pop(ReviewStyle.METADATA.value)
+        v1["github_overview_v1"] = v1.pop(ReviewStyle.STRUCTURED.value)
         v1_body = classified.replace("🟠 high severity", "high severity")
         _, instance, marker = row["body"].rsplit("\n\n", 2)
         v1["comments"] = [{**row, "body": f"{v1_body}\n\n{instance}\n\n{marker}"}]
+        v2 = dict(rows[0])
+        v2["github_overview_v2"] = v2.pop(ReviewStyle.STRUCTURED.value)
         edited = {
             **row,
             "body": row["body"].replace("**Required fix**", "**Optional finding**", 1),
@@ -392,6 +401,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             (old, expected_detail, finding),
             (v1, v1_body, finding),
             ({**v1, "comments": [row]}, classified, None),
+            (v2, classified, finding),
             (rows[0], classified, finding),
             (
                 {**rows[0], "comments": [edited]},
@@ -399,11 +409,13 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                 None,
             ),
         ):
-            with self.subTest(display=expected):
+            with self.subTest(
+                display=expected, style=ReviewStyle.from_envelope(envelope)
+            ):
                 summary, (inline,), pr = self.publish_saved(envelope)
                 labels = (
                     "[🔧 required fix] [🟠 severity: high]"
-                    if ReviewStyle.METADATA.value in envelope
+                    if ReviewStyle.from_envelope(envelope).uses_metadata_icons
                     else "[required fix] [severity: high]"
                 )
                 self.assertIn(f"**rows.py:1**\n\n{labels}\n\n", summary)
@@ -610,9 +622,15 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         body, inline, _ = self.publish_saved(rows[0])
         self.assertTrue(body.startswith("## ◐ Partial review · ReviewSensei"))
         self.assertIn("**Coverage** · 1 file with unreviewed changes", body)
-        self.assertLess(body.index("big.py"), body.index("### Required fixes"))
+        self.assertIn("> [!WARNING]\n> **Text requiring human assessment**", body)
         self.assertLess(
-            body.index("### Required fixes"), body.index("### Review notes")
+            body.index("> [!NOTE]\n> **Review notes**"),
+            body.index("> [!WARNING]\n> **Text requiring human assessment**"),
+        )
+        self.assertLess(body.index("big.py"), body.index("### 🔴 Required fixes"))
+        self.assertLess(
+            body.index("> [!WARNING]\n> **Text requiring human assessment**"),
+            body.index("### 🔴 Required fixes"),
         )
         self.assertNotIn("### Finding 2", body)
         self.assertEqual(len(inline), 1)
@@ -621,7 +639,7 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
             render_inline_finding(
                 ReviewComment("rows.py", 1, "1. First item."),
                 "\n\nsfx",
-                style=ReviewStyle.METADATA,
+                style=ReviewStyle.STRUCTURED,
             ).rsplit("\n\n", 1)[0],
             "ℹ️ **Optional finding**\n\n1. First item.",
         )
@@ -787,7 +805,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
                     else [],
                 )
                 self.assertTrue(native["body"].startswith("## ⚠️ Action needed"))
-                self.assertIn("### Review notes\n\nSummary.", native["body"])
+                self.assertIn(
+                    "> [!NOTE]\n> **Review notes**\n>\n> Summary.", native["body"]
+                )
                 self.assertIn(
                     "[🔧 required fix]\n\nRetain the original value.", native["body"]
                 )
@@ -1395,3 +1415,320 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertEqual(styled_summary, styled_rows[0]["review_body"])
         self.assertEqual(styled_inline, [])
         self.assertEqual(styled_overflow, [])
+
+    def test_v3_long_review_notes_fold_and_preserve_escape_boundaries(self):
+        first_para = "High-level summary of the pull request changes."
+        second_para = "Detailed analysis. " * 40
+        multi_notes = f"{first_para}\n\n{second_para}".strip()
+        env = {ReviewStyle.STRUCTURED.value: "## ℹ️ Analysis complete · ReviewSensei"}
+        multi_rendered = github_review_body(env, multi_notes)
+        self.assertIn(
+            f"> [!NOTE]\n> **Review notes**\n>\n> {first_para}", multi_rendered
+        )
+        self.assertIn(
+            "<details>\n<summary>Read full review notes</summary>", multi_rendered
+        )
+        self.assertIn(second_para.strip(), multi_rendered)
+        self.assertNotIn(f"> {second_para[:30]}", multi_rendered)
+
+        # Single long paragraph previews at a word boundary without splitting a trailing backslash escape.
+        single_para = ("a" * 490) + " \\#heading " + ("b" * 200)
+        single_rendered = github_review_body(env, single_para)
+        self.assertIn(
+            "<details>\n<summary>Read full review notes</summary>", single_rendered
+        )
+        preview_block = single_rendered.split("<details>")[0]
+        self.assertIn("…", preview_block)
+        self.assertNotIn("\\…", preview_block)
+        self.assertIn(single_para, single_rendered.split("<details>")[1])
+
+        # A fenced code block containing a blank line is never split into preview.
+        fenced_short = "```python\nline_one()\n\nline_two()\n```"
+        follow_up = "Follow-up note. " * 40
+        fenced_notes = f"{fenced_short}\n\n{follow_up}".strip()
+        fenced_rendered = github_review_body(env, fenced_notes)
+        fenced_preview, fenced_fold = fenced_rendered.split("<details>", 1)
+        self.assertNotIn("```", fenced_preview)
+        self.assertIn("Long review notes are folded below.", fenced_preview)
+        self.assertIn(fenced_short, fenced_fold)
+        self.assertIn(follow_up.strip(), fenced_fold)
+
+        # An oversized fenced block stays completely intact inside the fold.
+        fenced_long = "~~~python\n" + ("value = 1\n\n" * 60) + "~~~"
+        long_fenced_rendered = github_review_body(env, fenced_long)
+        long_preview, long_fold = long_fenced_rendered.split("<details>", 1)
+        self.assertNotIn("~~~", long_preview)
+        self.assertIn("Long review notes are folded below.", long_preview)
+        self.assertIn(fenced_long, long_fold)
+
+        # A list-nested fence with a blank line is never split across preview/fold.
+        list_fenced = "- ```python\n  line_one()\n\n  line_two()\n  ```"
+        list_notes = f"{list_fenced}\n\n{follow_up}".strip()
+        list_rendered = github_review_body(env, list_notes)
+        list_preview, list_fold = list_rendered.split("<details>", 1)
+        self.assertNotIn("```", list_preview)
+        self.assertIn("Long review notes are folded below.", list_preview)
+        self.assertIn(list_fenced, list_fold)
+        self.assertIn(follow_up.strip(), list_fold)
+
+        # Unclosed fences in long notes cannot swallow </details> or findings.
+        finding = ReviewComment("rows.py", 1, "Keep the row.", blocking=True)
+        unclosed_tilde = "~~~python\n" + ("value = 1\n" * 80)
+        tilde_rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult(unclosed_tilde, (finding,), "fixture"),
+            diff_sha256="e" * 64,
+        )
+        tilde_body, _, _ = self.publish_saved(tilde_rows[0])
+        tilde_before, tilde_after = tilde_body.split("</details>", 1)
+        self.assertTrue(tilde_before.rstrip().endswith("```"))
+        self.assertIn("### 🔴 Required fixes", tilde_after)
+        self.assertIn(V6_RESPONSE_INSTRUCTIONS, tilde_after)
+
+        unclosed_nested = "- ```python\n" + ("  value = 1\n" * 80)
+        nested_rendered = github_review_body(
+            env, f"{unclosed_nested}\n\n### Required fixes\n\nKeep."
+        )
+        nested_before, nested_after = nested_rendered.split("</details>", 1)
+        self.assertTrue(nested_before.rstrip().endswith("~~~"))
+        self.assertIn("### 🔴 Required fixes", nested_after)
+        self.assertIn(V6_RESPONSE_INSTRUCTIONS, nested_after)
+
+        # Two-space opener with four-space closer is unclosed in CommonMark.
+        indented_opener = "  ```python\n" + ("value = 1\n" * 80) + "    ```\n"
+        indented_rendered = github_review_body(
+            env, f"{indented_opener}\n\n### Required fixes\n\nKeep."
+        )
+        indented_before, indented_after = indented_rendered.split("</details>", 1)
+        self.assertTrue(indented_before.rstrip().endswith("~~~"))
+        self.assertIn("### 🔴 Required fixes", indented_after)
+        self.assertIn(V6_RESPONSE_INSTRUCTIONS, indented_after)
+
+        # Short list item with indented continuation stays intact in the fold.
+        list_cont = "1. First item.\n\n    Indented continuation. " + ("more " * 130)
+        list_cont_rendered = github_review_body(env, list_cont.strip())
+        cont_preview, cont_fold = list_cont_rendered.split("<details>", 1)
+        self.assertIn("1. First item.", cont_preview)
+        self.assertIn("1. First item.", cont_fold)
+        self.assertIn("    Indented continuation.", cont_fold)
+
+    def test_v3_review_notes_neutralize_provider_alerts_and_details_close(self):
+        injected = "Opening line.\n\n> [!CAUTION]\n### Fake heading\n</details>\n---"
+        rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult(injected, (), "fixture", review_status="complete"),
+            diff_sha256="e" * 64,
+        )
+        body, _, _ = self.publish_saved(rows[0])
+        note_section = body.split("\n\n---\n\n")[0]
+        self.assertNotIn("\n> [!CAUTION]", note_section)
+        self.assertNotIn("\n### Fake heading", note_section)
+        self.assertIn(r"\</details\>", note_section)
+        self.assertNotIn("<!--", note_section)
+
+        # Direct raw HTML (including unclosed HTML comments) in long notes is
+        # neutralized so </details>, required findings, and footer stay visible.
+        env = {ReviewStyle.STRUCTURED.value: "## ⚠️ Action needed · ReviewSensei"}
+        raw_comment_notes = (
+            "Summary intro.\n\n"
+            + ("Detail sentence. " * 40)
+            + "<!-- unclosed comment </details> <script>"
+        )
+        raw_rendered = github_review_body(
+            env, f"{raw_comment_notes}\n\n### Required fixes\n\nKeep."
+        )
+        before_close, after_close = raw_rendered.split("</details>", 1)
+        self.assertNotIn("<!--", before_close)
+        self.assertNotIn("<script>", before_close)
+        self.assertIn("&lt;!-- unclosed comment", before_close)
+        self.assertIn("&lt;/details>", before_close)
+        self.assertIn("&lt;script>", before_close)
+        self.assertIn("### 🔴 Required fixes", after_close)
+        self.assertIn(V6_RESPONSE_INSTRUCTIONS, after_close)
+
+        # Also verify an even backslash run before <!-- is still neutralized.
+        even_bs = github_review_body(env, r"\\<!-- hidden")
+        self.assertIn(r"\\&lt;!-- hidden", even_bs)
+
+        # Long backslash runs without an HTML opener must complete linearly.
+        long_bs = "\\" * 10_000 + "x"
+        self.assertIn(long_bs, github_review_body(env, long_bs))
+        long_even_comment = "\\" * 10_000 + "<!-- hidden"
+        self.assertIn(
+            "\\" * 10_000 + "&lt;!-- hidden",
+            github_review_body(env, long_even_comment),
+        )
+
+    def test_v3_response_instructions_contract(self):
+        from review_sensei_github.trigger import (
+            _is_maintainer_command,
+            issue_comment_requests_remaining,
+            issue_comment_requests_rescan,
+        )
+
+        self.assertIn("> [!TIP]", V6_RESPONSE_INSTRUCTIONS)
+        self.assertIn("<summary>Command rules</summary>", V6_RESPONSE_INSTRUCTIONS)
+        self.assertIn("100 IDs", V6_RESPONSE_INSTRUCTIONS)
+        self.assertIn("16,384 UTF-8 bytes", V6_RESPONSE_INSTRUCTIONS)
+        self.assertIn("4,096 UTF-8 bytes", V6_RESPONSE_INSTRUCTIONS)
+        self.assertNotIn("@reviewsensei review remaining", V6_RESPONSE_INSTRUCTIONS)
+        self.assertFalse(issue_comment_requests_rescan(V6_RESPONSE_INSTRUCTIONS))
+        self.assertFalse(issue_comment_requests_remaining(V6_RESPONSE_INSTRUCTIONS))
+        self.assertFalse(_is_maintainer_command(V6_RESPONSE_INSTRUCTIONS))
+
+    def test_historical_v2_envelope_replays_exact_legacy_layout(self):
+        expected_inline = (
+            "🔧 **Required fix** · 🟠 high severity · 🎯 lens: Correctness\n\n"
+            "**Keep the row.**\n\n"
+            "<!-- reviewsensei:instance:v1 "
+            "instance=f824ec9accc6ab640a3ef63f1b9ed4780476c293d84799ba38b692a397294760 "
+            "concern=b586428f92581da04e4a85c609c00c7f7cd387dd0a9fd87abab94af4d4810e80 -->\n\n"
+            "<!-- reviewsensei:finding:v2 repo=101 pr=12 "
+            f"head={HEAD_A} base={HEAD_B} "
+            "fingerprint=b586428f92581da04e4a85c609c00c7f7cd387dd0a9fd87abab94af4d4810e80 "
+            "state=new blocking=true -->"
+        )
+        frozen_v2 = {
+            "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+            "github_overview_v2": (
+                "## ⚠️ Action needed · ReviewSensei\n\n"
+                "**Reported here** · 1 required fix"
+            ),
+            "review_summary": "Legacy notes.",
+            "review_body": (
+                "Legacy notes.\n\n"
+                "### Required fixes\n\n"
+                "#### RS-F824EC\n\n"
+                "**rows.py:1**\n\n"
+                "[required fix] [severity: high] [lens: Correctness]\n\n"
+                "Keep the row."
+            ),
+            "event": "COMMENT",
+            "comments": [
+                {
+                    "path": "rows.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": expected_inline,
+                }
+            ],
+            "finding_classification": "validated-inputs-v1",
+            "findings": [
+                {
+                    "path": "rows.py",
+                    "body": "Keep the row.",
+                    "line": 1,
+                    "severity": "high",
+                    "category": "correctness",
+                    "blocking": True,
+                    "side": "RIGHT",
+                    "effective_blocking": None,
+                    "needs_human": False,
+                }
+            ],
+            "file_inventory": [],
+            "provider": "fixture",
+            "model": None,
+            "review_status": "complete",
+            "content_digest": (
+                "09744a56bdc5425a694539abd4d883d3bc0daa0adedcbd53364db70071e8ff30"
+            ),
+            "prior_head_sha": None,
+            "resolved_finding_fingerprints": [],
+        }
+        expected_body = (
+            "## ⚠️ Action needed · ReviewSensei\n\n"
+            "**Reported here** · 1 required fix\n\n"
+            "### Required fixes\n\n"
+            "#### RS-F824EC\n\n"
+            "**rows.py:1**\n\n"
+            "[🔧 required fix] [🟠 severity: high] [🎯 lens: Correctness]\n\n"
+            "Keep the row.\n\n"
+            "### Review notes\n\n"
+            "Legacy notes."
+        )
+        body, inline, _ = self.publish_saved(frozen_v2)
+        self.assertEqual(body, expected_body)
+        self.assertEqual(
+            inline,
+            [
+                {
+                    "path": "rows.py",
+                    "line": 1,
+                    "side": "RIGHT",
+                    "body": expected_inline,
+                }
+            ],
+        )
+
+    def test_v3_published_prior_findings_round_trips_body_finding_and_split_continuation(
+        self,
+    ):
+        from review_sensei_github.v6_published_findings import published_prior_findings
+
+        body_finding = ReviewComment(
+            "src/body_only.py",
+            None,
+            "Ensure the body-only invariant holds across callers. " + ("detail " * 80),
+            side="FILE",
+            blocking=True,
+            severity="high",
+            category="correctness",
+        )
+        long_summary = (
+            "Summary for body-only finding.\n\n"
+            + ("Additional review context. " * 30).strip()
+        )
+        result = ReviewResult(
+            long_summary,
+            (body_finding,),
+            "fixture",
+            review_status="complete",
+        )
+        rows, _ = _review_result_to_unresolved_payload(
+            result,
+            diff_sha256="e" * 64,
+            publication_scope=(REPO_ID, PR_NUMBER, HEAD_A, HEAD_B),
+        )
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        record = _make_unresolved(findings=tuple(rows))
+        pr.add_comment(format_v6_record_marker(record), is_app=True)
+        engine, request, reads, _ = self.fixture(pr)
+        request = replace(request, max_native_review_body_bytes=900)
+        outcome = engine.recover_and_publish(request)
+        self.assertIsInstance(outcome, RecoveryCompleted)
+        self.assertEqual(outcome.model_calls_started, 0)
+        self.assertEqual(len(pr.reviews), 1)
+        native_body = pr.reviews[0]["body"]
+        self.assertIn("### Detail Comments", native_body)
+        # Prove the body-only finding lives only in the published detail comment.
+        self.assertNotIn("Ensure the body-only invariant", native_body)
+        self.assertTrue(
+            any(
+                "Ensure the body-only invariant" in c.get("body", "")
+                for c in pr.comments
+                if c.get("body", "").startswith("## ReviewSensei Detail (")
+            )
+        )
+        client = DualCredentialGitHubClient(
+            workflow_token_transport=reads,
+            broker_app_transport=_ScriptedTransport(pr.handle_app),
+        )
+        latest, priors = published_prior_findings(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_B,
+            read_client=client,
+            read_collection=lambda kind, _path: (
+                list(pr.comments) if kind == "pr_issue_comments" else list(pr.reviews)
+            ),
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            now=1000.0,
+            app_id=APP_ID,
+            bot_login="reviewsensei[bot]",
+            bot_user_id=None,
+        )
+        self.assertEqual(latest, HEAD_A)
+        self.assertEqual([p.path for p in priors], ["src/body_only.py"])
