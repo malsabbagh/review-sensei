@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { WorkerEnv } from "../src/env";
 import type { OidcClaims } from "../src/oidc";
 import {
-  stableV6CandidateTag, stableV6Enabled, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
+  ordinaryStableAdmitted, stableV6CandidateTag, stableV6Enabled,
+  STABLE_WORKFLOW_REF, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
 } from "../src/v6-onboarding";
 
 const prefix = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/";
@@ -16,10 +17,36 @@ const candidate = {
 } as OidcClaims;
 
 describe("stable channel rollout controls", () => {
-  it("isolates release-candidate admission from the install default", () => {
+  it("enables stable alongside the GA v6 tag and isolates release candidates", () => {
     expect(stableV6CandidateTag(mode, candidate)).toBe("v1.2.3");
-    expect(stableV6Enabled(mode)).toBe(false);
-    expect(stableV6Enabled({ ...mode, V6_STABLE_ENABLED: "true" })).toBe(true);
+    expect(stableV6CandidateTag(mode, { ...candidate, job_workflow_ref: prefix + "v6-stable" })).toBeNull();
+    expect(stableV6Enabled(mode)).toBe(true);
+    for (const override of [
+      { V6_WORKFLOW_TAG: "v6-pilot" },
+      { V6_WORKFLOW_REF: prefix + "v6" },
+      { V6_PILOT_WORKFLOW_REF: prefix + "v6" },
+      { V6_PILOT_REPOSITORIES: "acme/widgets" },
+      { V6_NEW_INSTALL_ONBOARDING: "{}" },
+    ]) expect(stableV6Enabled({ ...mode, ...override })).toBe(false);
+  });
+
+  it("matches coordinator ordinary stable admission for setup draft checks", () => {
+    expect(ordinaryStableAdmitted(mode, "acme/widgets")).toBe(true);
+    expect(ordinaryStableAdmitted({ ...mode, V6_WORKFLOW_TAG: undefined }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_WORKFLOW_TAG: "v6-pilot" }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_PILOT_REPOSITORIES: "other/repo" }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_PILOT_REPOSITORIES: "acme/widgets" }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_WORKFLOW_REF: prefix + "v6" }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_WORKFLOW_REF: STABLE_WORKFLOW_REF }, "acme/widgets")).toBe(true);
+    expect(ordinaryStableAdmitted({
+      ...mode, V6_PILOT_REPOSITORIES: "acme/widgets", V6_WORKFLOW_REF: STABLE_WORKFLOW_REF,
+    }, "acme/widgets")).toBe(true);
+    expect(ordinaryStableAdmitted({
+      ...mode, V6_PILOT_REPOSITORIES: "other/repo", V6_WORKFLOW_REF: STABLE_WORKFLOW_REF,
+    }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_ROLLBACK_REPOSITORIES: "acme/widgets" }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_PILOT_ROLLBACK_REPOSITORIES: "acme/widgets" }, "acme/widgets")).toBe(false);
+    expect(ordinaryStableAdmitted({ ...mode, V6_ROLLBACK_REPOSITORIES: "other/repo" }, "acme/widgets")).toBe(true);
   });
 
   it("rejects reused slugs, moved paths, non-release refs, and policy overrides", () => {

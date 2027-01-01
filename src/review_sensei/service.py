@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -66,12 +66,15 @@ from .planning import (
 from .providers.base import ReviewProvider
 from .request_packing import (
     RequestHeld,
+    bind_primary_model,
     dispatch_primary,
     has_primary_wire_encoder,
     probe_primary_wire,
     route_input_ceiling,
 )
 from .review_decision_contract import ReviewDecisionProvider
+from .sanitization import sanitization_scope
+from .stage_limits import provider_stage_limits
 from .stages import (
     ReviewCategory,
     Stage,
@@ -491,9 +494,49 @@ class ReviewRun:
     pending_reasons: tuple[str, ...] = ()
     analysis_accounted: bool = False
     analysis_complete: bool | None = None
+    # Non-sensitive local sanitization provenance recorded during this run.
+    sanitization_provenance: tuple[dict[str, object], ...] = ()
     # Ephemeral primary snapshot only for an explicit post-finalization shadow
     # replay. It is not serialized into real output, checkpoints or publication.
     shadow_primary: ReviewResult | None = None
+    _reconciliation_coverage: _CoverageDecision | None = field(
+        default=None, repr=False, compare=False
+    )
+
+
+def _reconcile_lifecycles(
+    comments: tuple[ReviewComment, ...],
+    coverage: _CoverageDecision,
+    *,
+    review_complete: bool,
+) -> tuple[FindingLifecycleRecord, ...]:
+    current = tuple(
+        finding_lifecycle_for_comment(comment, generation=coverage.generation)
+        for comment in comments
+    )
+    lifecycles = reconcile_finding_set(
+        coverage.previous_findings,
+        current,
+        review_complete=review_complete,
+        reviewed_paths=coverage.reviewed_paths_bound,
+        evidence_confirmed_concerns=coverage.evidence_confirmed,
+        generation=coverage.generation,
+    )
+    return tuple(
+        FindingLifecycleRecord(item.fingerprint, item.state) for item in lifecycles
+    )
+
+
+def _withhold_provider_completion(result: ReviewResult) -> ReviewResult:
+    return replace(
+        result,
+        review_status=(
+            "partial" if result.review_status == "complete" else result.review_status
+        ),
+        provider_completion="unqualified",
+        coverage_only_partial=False,
+        publication_selection=None,
+    )
 
 
 def same_admitted_primary(primary: ReviewResult, admitted: ReviewResult) -> bool:
@@ -563,12 +606,15 @@ def review_work_policy_digest(
         "hunk_subdivision_policy": HUNK_SUBDIVISION_POLICY,
         "shared_document_prompt_format": SHARED_DOCUMENT_PROMPT_FORMAT,
         "prompt_context_policy": PROMPT_CONTEXT_POLICY,
-        "budgets": asdict(work_budgets),
+        "budgets": work_budgets.policy_document(),
         "resource_budget": asdict(budget),
         "capabilities": asdict(capabilities) if capabilities else None,
     }
     if generated_mirrors:
+        from .mirror_sandbox import MIRROR_SANDBOX_IMAGE
+
         payload["generated_mirrors"] = [asdict(rule) for rule in generated_mirrors]
+        payload["generated_mirror_isolation"] = MIRROR_SANDBOX_IMAGE
     return evidence_digest(payload)
 
 
@@ -580,13 +626,49 @@ class ReviewService:
     """
 
     @property
+    def _uses_stage_limits(self) -> bool:
+        return any(
+            provider_stage_limits(self._provider_for_stage(stage)).overridden
+            for stage in self.stages
+        )
+
+    @property
     def work_policy_digest(self) -> str | None:
-        return review_work_policy_digest(
+        policy = review_work_policy_digest(
             self.work_budgets,
             self.budget,
             self.capabilities,
             decision=self.decision_configuration,
             generated_mirrors=self.generated_mirrors,
+        )
+        decision_transport = getattr(self.decision_provider, "transport_identity", None)
+        if (
+            not self._uses_stage_limits
+            and getattr(self.provider, "transport_identity", None) is None
+            and decision_transport is None
+        ):
+            return policy
+        providers = {
+            stage.name: self._provider_for_stage(stage) for stage in self.stages
+        }
+        from .evidence import evidence_digest
+        from .execution import provider_work_identity
+
+        return evidence_digest(
+            {
+                "domain": "reviewsensei:review-stage-limits:v1",
+                "work": policy,
+                "stages": {
+                    stage: provider_work_identity(adapter)
+                    for stage, adapter in providers.items()
+                },
+                "resource_budget": asdict(self.budget),
+                **(
+                    {"decision_transport": decision_transport}
+                    if decision_transport
+                    else {}
+                ),
+            }
         )
 
     def __init__(
@@ -601,11 +683,13 @@ class ReviewService:
         work_budgets: ReviewWorkBudgets | None = None,
         capabilities: ProviderCapabilities | None = None,
         decision_provider: ReviewDecisionProvider | None = None,
+        verification_provider: ReviewProvider | None = None,
         decision_configuration: DecisionConfiguration | None = None,
         generated_mirrors: Sequence[GeneratedMirrorRule] = (),
     ) -> None:
         self.decision_configuration = decision_configuration or DecisionConfiguration()
         self.decision_provider = decision_provider
+        self.verification_provider = verification_provider
         if self.decision_configuration.enabled and (
             decision_provider is None
             or decision_provider.name != self.decision_configuration.provider
@@ -614,7 +698,9 @@ class ReviewService:
             raise ReviewInputError(
                 "enabled decision adapter does not match configuration"
             )
-        if not self.decision_configuration.enabled and decision_provider is not None:
+        if not self.decision_configuration.enabled and (
+            decision_provider is not None or verification_provider is not None
+        ):
             raise ReviewInputError(
                 "decision adapter requires explicit opt-in configuration"
             )
@@ -695,6 +781,9 @@ class ReviewService:
                 mode="discovery",
                 capabilities=self.capabilities,
                 output_tokens=provider_output_tokens(provider),
+                context_output_reserve_tokens=provider_stage_limits(
+                    provider
+                ).context_output_reserve_tokens,
             )
             ceiling = effective.effective_prompt_ceiling_bytes()
             caps.append(route_input_ceiling(provider, ceiling))
@@ -702,15 +791,18 @@ class ReviewService:
         if live_decision.verdict_mode == "shadow":
             live_decision = live_decision.legacy_configuration()
         if live_decision.enabled:
-            # Verification uses the default reviewer, even when every discovery
-            # stage has an explicit override. Include that route as well.
+            # Verification has its own admitted input window even when every
+            # discovery stage has a separate route.
             caps.extend(
                 (
                     route_input_ceiling(
                         self.decision_provider, resource.max_prompt_bytes
                     ),
                     route_input_ceiling(
-                        provider_override or self.provider, resource.max_prompt_bytes
+                        self.verification_provider
+                        or provider_override
+                        or self.provider,
+                        resource.max_prompt_bytes,
                     ),
                 )
             )
@@ -741,7 +833,7 @@ class ReviewService:
             if not isinstance(stage_model, str) or not stage_model.strip():
                 return None
             bindings[stage.name] = (selected.name, stage_model)
-        if self.work_budgets.mode == "unified" or self.decision_configuration.enabled:
+        if self.work_policy_digest is not None:
             if request.work_policy_digest not in {None, self.work_policy_digest}:
                 raise ReviewInputError("review request work policy identity is invalid")
             request = replace(request, work_policy_digest=self.work_policy_digest)
@@ -792,13 +884,24 @@ class ReviewService:
                         "stage": stage.name,
                         "provider": selected.name,
                         "model": selected.model,
+                        **(
+                            {"operational_limits": limits.identity()}
+                            if (limits := provider_stage_limits(selected)).overridden
+                            else {}
+                        ),
+                        **(
+                            {"reasoning_effort": effort}
+                            if (effort := getattr(selected, "reasoning_effort", None))
+                            is not None
+                            else {}
+                        ),
                     }
                     for stage in self.stages
                     for selected in (self._provider_for_stage(stage, default=provider),)
                 ],
                 "profile": profile,
                 "enforce_locations": self.enforce_locations,
-                "work_budgets": asdict(self.work_budgets),
+                "work_budgets": self.work_budgets.policy_document(),
                 "resource_budget": asdict(budget),
                 "capabilities": asdict(self.capabilities)
                 if self.capabilities
@@ -875,7 +978,9 @@ class ReviewService:
         )
         return _remember_result_work_policy(
             updated,
-            self.work_policy_digest if self.work_budgets.mode == "unified" else None,
+            self.work_policy_digest
+            if self.work_budgets.mode == "unified" or self._uses_stage_limits
+            else None,
         )
 
     @staticmethod
@@ -903,6 +1008,7 @@ class ReviewService:
         request: ReviewRequest,
         plan: LargeChangePlan,
         *,
+        provider: ReviewProvider,
         tracker: ResourceBudgetTracker,
         stage_summary: dict[str, str],
         incremental: IncrementalReviewPlan | None,
@@ -1027,6 +1133,7 @@ class ReviewService:
                     trusted_head_sha=trusted_head_sha,
                     profile=profile,
                     tracker=tracker,
+                    provider_override=provider,
                     attach_change_coverage=False,
                 )
             except (ReviewInputError, ContextLoadError, ReviewFormatError) as exc:
@@ -1227,7 +1334,7 @@ class ReviewService:
                 summary=accumulated_summary
                 or "Review incomplete: no chunk produced a validated result.",
                 comments=tuple(accumulated_comments),
-                provider=self.provider.name,
+                provider=provider.name,
                 model=last_model,
                 learning_proposals=tuple(accumulated_proposals),
                 limits=request.limits,
@@ -1352,10 +1459,9 @@ class ReviewService:
         )
         collect_shadow = kwargs.pop("collect_shadow_snapshot", False)
         admit_primary = kwargs.pop("decision_admit_primary", None)
-        if not self.decision_configuration.enabled:
-            return self._run_analysis(request, **kwargs)
-        from .review_decision import run_decisions
-
+        task_id = (
+            f"{request.repository}#{request.pull_request_number}:{request.head_sha}"
+        )
         tracker = kwargs.get("tracker")
         if tracker is None:
             tracker = ResourceBudgetTracker(
@@ -1364,76 +1470,140 @@ class ReviewService:
                 sleeper=kwargs.get("sleeper") or time.sleep,
             )
             kwargs["tracker"] = tracker
-        run = self._run_analysis(request, **kwargs)
-        if run.result is None:
-            return run
-        assert self.decision_provider is not None
-        snapshot_request = replace(
-            request,
-            base_sha=kwargs.get("trusted_base_sha") or request.base_sha,
-            head_sha=kwargs.get("trusted_head_sha") or request.head_sha,
-        )
-        analysis_complete = (
-            run.outcome.status == "reviewed" and run.result.review_status == "complete"
-        )
-        # A trusted host may run its existing deterministic admission over this
-        # exact primary inventory. Do not turn reordered/selected/carried
-        # comments into original candidates, or infer class from model labels.
-        primary = run.result
-        if self.decision_configuration.verdict_mode == "enforce":
-            snapshot_request = replace(snapshot_request, head_sha=verified_snapshot_sha)
-            if admit_primary is not None:
-                classified = admit_primary(primary)
-                if same_admitted_primary(primary, classified):
-                    primary = classified
-                    decision_kwargs["finding_classification"] = "validated-inputs-v1"
-                else:
-                    decision_kwargs.pop("finding_classification", None)
-        result = run_decisions(
-            snapshot_request,
-            primary,
-            provider=self.decision_provider,
-            review_provider=kwargs.get("provider_override") or self.provider,
-            settings=self.decision_configuration,
-            tracker=tracker,
-            incremental=kwargs.get("incremental"),
-            total_output_limit=self.work_budgets.max_total_output_bytes,
-            analysis_complete=analysis_complete,
-            wall_clock_ms=wall_clock_ms,
-            outer_deadline_ms=outer_deadline_ms,
-            **decision_kwargs,
-        )
-        status, diagnostic = self._run_outcome_for_result(result)
-        decision_status = (
-            result.decision_pass["status"]
-            if result.decision_pass is not None
-            else "incomplete"
-        )
-        return replace(
-            run,
-            result=result,
-            shadow_primary=(
-                run.result
-                if collect_shadow
-                and self.decision_configuration.verdict_mode == "shadow"
-                else None
-            ),
-            bounded_stop_execution=None,
-            analysis_complete=analysis_complete,
-            outcome=replace(
-                run.outcome,
-                status=status,
-                diagnostic=diagnostic,
-                provider_calls=tracker.provider_calls,
-                prompt_bytes=tracker.prompt_bytes,
-                response_bytes=tracker.response_bytes,
-                elapsed_ms=tracker.elapsed_ms(),
-                stage_summary={
-                    **run.outcome.stage_summary,
-                    "decision": str(decision_status),
-                },
-            ),
-        )
+        unqualified_before = tracker.unqualified_review_outputs
+        prior_partial = kwargs.get("prior_partial")
+
+        def unqualified_completion() -> bool:
+            return tracker.unqualified_review_outputs > unqualified_before or (
+                isinstance(prior_partial, ReviewResult)
+                and prior_partial.provider_completion == "unqualified"
+            )
+
+        with sanitization_scope(task_id=task_id, surface="primary_review") as session:
+
+            def finish(run: ReviewRun) -> ReviewRun:
+                run = replace(
+                    run,
+                    sanitization_provenance=session.snapshot_provenance(),
+                    _reconciliation_coverage=None,
+                )
+                review = run.result
+                if review is None or not unqualified_completion():
+                    return run
+                # Native Decision uses validated discovery coverage. A final
+                # review additionally needs evidence that generation stopped.
+                return replace(
+                    run,
+                    result=_withhold_provider_completion(review),
+                    outcome=replace(
+                        run.outcome,
+                        status="action_required",
+                        diagnostic=(
+                            run.outcome.diagnostic or "qualification_unverified"
+                        ),
+                        provider_completion="unqualified",
+                    ),
+                )
+
+            if not self.decision_configuration.enabled:
+                return finish(self._run_analysis(request, **kwargs))
+            from .review_decision import run_decisions
+
+            run = self._run_analysis(request, **kwargs)
+            if run.result is None:
+                return finish(run)
+            assert self.decision_provider is not None
+            snapshot_request = replace(
+                request,
+                base_sha=kwargs.get("trusted_base_sha") or request.base_sha,
+                head_sha=kwargs.get("trusted_head_sha") or request.head_sha,
+            )
+            analysis_complete = (
+                run.outcome.status == "reviewed"
+                and run.result.review_status == "complete"
+            )
+            # A trusted host may run its existing deterministic admission over this
+            # exact primary inventory. Do not turn reordered/selected/carried
+            # comments into original candidates, or infer class from model labels.
+            primary = run.result
+            shadow_primary = None
+            if collect_shadow and self.decision_configuration.verdict_mode == "shadow":
+                shadow_primary = (
+                    _withhold_provider_completion(primary)
+                    if unqualified_completion()
+                    else primary
+                )
+            if self.decision_configuration.verdict_mode == "enforce":
+                snapshot_request = replace(
+                    snapshot_request, head_sha=verified_snapshot_sha
+                )
+                if admit_primary is not None:
+                    classified = admit_primary(primary)
+                    if same_admitted_primary(primary, classified):
+                        primary = classified
+                        decision_kwargs["finding_classification"] = (
+                            "validated-inputs-v1"
+                        )
+                    else:
+                        decision_kwargs.pop("finding_classification", None)
+            unqualified_before_verification = tracker.unqualified_review_outputs
+            result = run_decisions(
+                snapshot_request,
+                primary,
+                provider=self.decision_provider,
+                review_provider=self.verification_provider
+                or kwargs.get("provider_override")
+                or self.provider,
+                settings=self.decision_configuration,
+                tracker=tracker,
+                incremental=kwargs.get("incremental"),
+                total_output_limit=self.work_budgets.max_total_output_bytes,
+                analysis_complete=analysis_complete,
+                wall_clock_ms=wall_clock_ms,
+                outer_deadline_ms=outer_deadline_ms,
+                **decision_kwargs,
+            )
+            coverage = run._reconciliation_coverage
+            if (
+                tracker.unqualified_review_outputs > unqualified_before_verification
+                and coverage is not None
+                and coverage.previous_findings
+            ):
+                result = replace(
+                    result,
+                    finding_lifecycles=_reconcile_lifecycles(
+                        run.result.comments, coverage, review_complete=False
+                    ),
+                    publication_selection=None,
+                )
+            status, diagnostic = self._run_outcome_for_result(result)
+            decision_status = (
+                result.decision_pass["status"]
+                if result.decision_pass is not None
+                else "incomplete"
+            )
+            return finish(
+                replace(
+                    run,
+                    result=result,
+                    shadow_primary=shadow_primary,
+                    bounded_stop_execution=None,
+                    analysis_complete=analysis_complete,
+                    outcome=replace(
+                        run.outcome,
+                        status=status,
+                        diagnostic=diagnostic,
+                        provider_calls=tracker.provider_calls,
+                        prompt_bytes=tracker.prompt_bytes,
+                        response_bytes=tracker.response_bytes,
+                        elapsed_ms=tracker.elapsed_ms(),
+                        stage_summary={
+                            **run.outcome.stage_summary,
+                            "decision": str(decision_status),
+                        },
+                    ),
+                )
+            )
 
     def _run_analysis(
         self,
@@ -1470,7 +1640,7 @@ class ReviewService:
         mismatched key before change orchestration or any provider/cache work.
         """
 
-        if self.work_budgets.mode == "unified" or self.decision_configuration.enabled:
+        if self.work_policy_digest is not None:
             if (
                 request.work_policy_digest is not None
                 and request.work_policy_digest != self.work_policy_digest
@@ -1564,6 +1734,7 @@ class ReviewService:
                 sleeper=sleeper or time.sleep,
             )
         effective_budget = tracker.budget
+        unqualified_before = tracker.unqualified_review_outputs
         if self.work_budgets.mode == "unified" or self.decision_configuration.enabled:
             tracker.request_window_bytes = tracker.input_window(
                 self.request_window_bytes(
@@ -1699,6 +1870,7 @@ class ReviewService:
             run = self._review_chunks_run(
                 request,
                 change_plan,
+                provider=active_provider,
                 tracker=tracker,
                 stage_summary=stage_summary,
                 incremental=incremental,
@@ -1764,6 +1936,7 @@ class ReviewService:
                 status=self._run_outcome_for_result(result)[0],
                 stage_summary=stage_summary,
                 result=result,
+                reconciliation_coverage=coverage,
                 repository=request.repository,
                 pull_request_number=request.pull_request_number,
             )
@@ -1821,7 +1994,13 @@ class ReviewService:
             response_model = last_model
             stage_provider = self._provider_for_stage(stage, default=active_provider)
             stage_completed = False
-            correction_limit = tracker.budget.primary_output_retry_limit
+            operational = provider_stage_limits(stage_provider)
+            allow_retry = getattr(stage_provider, "allow_automatic_retry", True)
+            correction_limit = (
+                tracker.budget.primary_output_retry_limit if allow_retry else 0
+            )
+            if operational.max_retries is not None:
+                correction_limit = min(correction_limit, operational.max_retries)
             for attempt in range(correction_limit + 1):
                 calls_before_attempt = tracker.provider_calls
                 retryable_format_error: ReviewFormatError | None = None
@@ -1858,6 +2037,9 @@ class ReviewService:
                             request=request,
                             max_prompt_bytes=prompt_limit,
                             max_response_bytes=available_output,
+                        )
+                        provider_request = bind_primary_model(
+                            stage_provider, provider_request
                         )
                     except ReviewInputError as exc:
                         size = utf8_size(current_prompt, label="review prompt")
@@ -1910,6 +2092,8 @@ class ReviewService:
                             # Transport retries repeat the same correction.
                             structural_retry=attempt > 0
                             and tracker.provider_calls == calls_before_attempt,
+                            transport_retry=tracker.provider_calls
+                            > calls_before_attempt,
                         )
                     except RequestHeld as exc:
                         return self._finish_run(
@@ -1973,10 +2157,10 @@ class ReviewService:
                                 repository=request.repository,
                                 pull_request_number=request.pull_request_number,
                             )
-                        if exc.transient:
-                            retry_diagnostic = tracker.admit_transport_retry(
-                                exc.retry_after_seconds
-                            )
+                        if exc.transient and allow_retry:
+                            retry_diagnostic = tracker.admit_stage(
+                                operational, retry=True
+                            ) or tracker.admit_transport_retry(exc.retry_after_seconds)
                             if retry_diagnostic is None:
                                 tracker.sleep_transport_retry(exc.retry_after_seconds)
                                 continue
@@ -2122,6 +2306,7 @@ class ReviewService:
                 response_provider = response.provider
                 if response.model:
                     response_model = response.model
+                tracker.record_review_output(stage_provider)
                 stage_completed = True
                 break
 
@@ -2244,6 +2429,9 @@ class ReviewService:
                 review_status=review_status,
                 source_context_coverage=self._source_context_coverage(request),
                 coverage=coverage,
+                completion_unqualified=(
+                    tracker.unqualified_review_outputs > unqualified_before
+                ),
             )
         except ReviewInputError as exc:
             error = ReviewFormatError(
@@ -2274,6 +2462,7 @@ class ReviewService:
             stage_summary=stage_summary,
             diagnostic=diagnostic,
             result=result,
+            reconciliation_coverage=coverage,
             repository=request.repository,
             pull_request_number=request.pull_request_number,
         )
@@ -2294,6 +2483,7 @@ class ReviewService:
         bounded_stop: bool = False,
         pending_reasons: tuple[str, ...] = (),
         analysis_accounted: bool = False,
+        reconciliation_coverage: _CoverageDecision | None = None,
     ) -> ReviewRun:
         return ReviewRun(
             RunOutcome(
@@ -2315,6 +2505,7 @@ class ReviewService:
             bounded_stop_execution=tracker.execution_identity if bounded_stop else None,
             pending_reasons=pending_reasons,
             analysis_accounted=analysis_accounted,
+            _reconciliation_coverage=reconciliation_coverage,
         )
 
     def _coverage_decision(
@@ -2429,20 +2620,9 @@ class ReviewService:
         review_status: str,
         coverage: _CoverageDecision,
         source_context_coverage: object | None = None,
+        completion_unqualified: bool = False,
     ) -> ReviewResult:
-        current = tuple(
-            finding_lifecycle_for_comment(comment, generation=coverage.generation)
-            for comment in comments
-        )
-        review_complete = review_status == "complete"
-        lifecycles = reconcile_finding_set(
-            coverage.previous_findings,
-            current,
-            review_complete=review_complete,
-            reviewed_paths=coverage.reviewed_paths_bound,
-            evidence_confirmed_concerns=coverage.evidence_confirmed,
-            generation=coverage.generation,
-        )
+        review_complete = review_status == "complete" and not completion_unqualified
         result = ReviewResult(
             summary=summary,
             comments=comments,
@@ -2453,9 +2633,8 @@ class ReviewService:
             review_status=review_status,
             source_context_coverage=source_context_coverage,
             coverage_mode=coverage.mode,
-            finding_lifecycles=tuple(
-                FindingLifecycleRecord(item.fingerprint, item.state)
-                for item in lifecycles
+            finding_lifecycles=_reconcile_lifecycles(
+                comments, coverage, review_complete=review_complete
             ),
         )
         # Only a validated complete pass may become the authoritative cache
@@ -2472,12 +2651,14 @@ class ReviewService:
             self.cache.invalidate_incompatible(coverage.current_key)
             self.cache.put_if_newer(
                 coverage.current_key,
-                (coverage.generation, coverage.mode, len(lifecycles)),
+                (coverage.generation, coverage.mode, len(result.finding_lifecycles)),
                 generation=coverage.generation,
             )
         return _remember_result_work_policy(
             result,
-            self.work_policy_digest if self.work_budgets.mode == "unified" else None,
+            self.work_policy_digest
+            if self.work_budgets.mode == "unified" or self._uses_stage_limits
+            else None,
         )
 
     def admit_legacy_batch(
@@ -2506,6 +2687,7 @@ class ReviewService:
                 rendered = self._provider_request(
                     prompt, request=selected, max_prompt_bytes=window
                 )
+                rendered = bind_primary_model(provider, rendered)
                 fits, encoded = probe_primary_wire(provider, rendered, window=window)
                 return len(encoded.body) if fits and encoded is not None else window + 1
 

@@ -89,14 +89,17 @@ from review_sensei_github.v6_recovery_ledger import (
 from review_sensei_github.v6_transport import DualCredentialGitHubClient
 from review_sensei_github.v6_workflow_event import WorkflowOperation
 
-OWNER = "octo"
-REPO = "repo"
-REPO_ID = 101
-PR_NUMBER = 12
-APP_ID = 424242
-INSTALLATION_ID = 7777
-BOT_LOGIN = "reviewsensei[bot]"
-BOT_USER_ID = 9001
+from tests.support.v6_fixture_identity import (
+    APP_ID,
+    BOT_LOGIN,
+    BOT_USER_ID,
+    INSTALLATION_ID,
+    OWNER,
+    PR_NUMBER,
+    REPO,
+    REPO_ID,
+)
+
 HEAD_A = "a" * 40
 HEAD_B = "b" * 40
 WORKFLOW_SHA = "c" * 40
@@ -389,7 +392,16 @@ class _SimulatedCoordinatorStore:
                 elif eff_kind == "pull_request_review_comment":
                     found_native = any(
                         rc["id"] == eff_id
-                        and verify_app_authored_record(rc, expected_app_id=APP_ID)
+                        and isinstance(rc.get("user"), Mapping)
+                        and rc["user"].get("type") == "Bot"
+                        and verify_app_authored_record(
+                            rc,
+                            expected_app_id=APP_ID
+                            if rc.get("performed_via_github_app") is not None
+                            else None,
+                            expected_bot_login=BOT_LOGIN,
+                            expected_bot_user_id=BOT_USER_ID,
+                        )
                         and _effect_tag(intent.operation_id, intent.payload_sha256)
                         in rc["body"]
                         for rc in pr.review_comments
@@ -1231,6 +1243,16 @@ class _SimulatedPRSurface:
 class V6OneWriterRunnerTests(unittest.TestCase):
     """Comprehensive Phase 4 tests for v6 runner, workflow, and PR-only recovery."""
 
+    def _gateway_policy(self) -> Path:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / ".reviewsensei.yml").write_text(
+            "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4o-mini\n"
+            "advanced:\n  endpoint:\n    base_url: https://127.0.0.1:8443/v1\n"
+            "    allow_custom_endpoint: true\n    credential_env: OPENAI_COMPATIBLE_API_KEY\n",
+            encoding="utf-8",
+        )
+        return root
+
     def test_status_requires_explicit_active_run_confirmation_when_requested(
         self,
     ) -> None:
@@ -1551,6 +1573,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         summary_buf: list[str] = []
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -2007,6 +2031,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         issued_once = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -2177,6 +2203,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -2235,6 +2263,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             )
             outcome = runner.run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -2316,6 +2346,10 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             code = github_main(
                 [
                     "v6-pilot-run",
+                    "--provider",
+                    "local-ollama",
+                    "--model",
+                    "qwen3.5:4b",
                     "--repository",
                     f"{OWNER}/{REPO}",
                     "--repository-id",
@@ -2378,6 +2412,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -2613,6 +2649,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             clock=lambda: now,
         )
         config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -2766,6 +2804,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -2898,6 +2938,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                     clock=lambda: now,
                 )
                 config = V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -2973,6 +3015,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3068,6 +3112,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         first_run = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3113,6 +3159,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         # Successor takes over from RECONCILING -> Gate 2 (proved_not_submitted) -> IDLE -> acquires Gen 2 -> publishes ONCE -> Gate 1 + Gate 2 -> IDLE!
         second_run = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3363,6 +3411,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         self.assertEqual(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3537,6 +3587,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3645,6 +3697,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         hold_outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -3839,6 +3893,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4089,6 +4145,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertNotEqual(op1, op_b)
 
         cfg_no_transport = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -4096,6 +4154,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             head_sha=HEAD_A,
             operation_id=op1,
             analyze_fresh_pr=True,
+            policy_commit=HEAD_B,
         )
         with self.assertRaises(ReviewInputError) as missing_tok:
             _build_initial_result_loader(
@@ -4116,6 +4175,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             assert loader is not None
             loader()
             fake_analyze.assert_called_once()
+            self.assertEqual(fake_analyze.call_args.kwargs["policy_commit"], HEAD_B)
 
         captured_configs: list[V6PilotRunConfig] = []
 
@@ -4129,7 +4189,13 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             policy_dir = Path(tmpdir) / "policy"
             policy_dir.mkdir()
             with (
-                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "GITHUB_TOKEN": "ghp_test_token",
+                        "V6_EXPECTED_POLICY_COMMIT": HEAD_B,
+                    },
+                ),
                 mock.patch(
                     "review_sensei_github.v6_pilot_runner.run_v6_pilot",
                     side_effect=_fake_run_v6_pilot,
@@ -4181,6 +4247,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         self.assertEqual(captured_configs[0].operation_id, op1)
         self.assertTrue(captured_configs[0].analyze_fresh_pr)
         self.assertEqual(captured_configs[0].policy_root, policy_dir)
+        self.assertEqual(captured_configs[0].policy_commit, HEAD_B)
         self.assertEqual(captured_configs[0].provider, "openai-compatible")
         self.assertEqual(captured_configs[0].model, "gpt-4o-mini")
         self.assertEqual(
@@ -4280,6 +4347,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4312,6 +4381,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         bad_outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4611,7 +4682,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 )
 
         with (
-            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-key"}),
+            mock.patch.dict(
+                os.environ, {"OPENAI_COMPATIBLE_API_KEY": "synthetic-gateway"}
+            ),
             mock.patch(
                 "review_sensei_github.v6_fresh_analysis.ReviewService",
                 _FakeService,
@@ -4626,6 +4699,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                 provider="openai-compatible",
                 model="gpt-4o-mini",
+                policy_root=self._gateway_policy(),
                 provider_base_url="https://127.0.0.1:8443/v1",
                 allow_custom_endpoint=True,
                 batch_max_bytes=700,
@@ -4701,6 +4775,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4787,6 +4863,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         cold_outcome = runner_cold.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4842,6 +4920,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         orphan_outcome = runner_orphan.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4898,6 +4978,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_413 = runner_413.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4966,6 +5048,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5035,6 +5119,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         ok_outcome = runner_ok.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5108,6 +5194,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5191,6 +5279,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out1 = runner1.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5254,6 +5344,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out2 = runner2.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5353,6 +5445,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_sup = runner_sup.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5431,6 +5525,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_closed = runner_closed.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -5482,7 +5578,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             pdir = Path(tmpdir)
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: true\n",
                 encoding="utf-8",
             )
             out_writes_off = runner.run(
@@ -5501,7 +5597,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             self.assertEqual(coord_calls, [])
 
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n  automatic_reviews: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  automatic_reviews: false\n",
                 encoding="utf-8",
             )
             out_auto_off = runner.run(
@@ -5524,7 +5620,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
             # operation_entry: disabled skips even when writes=false & analyze_fresh_pr=True
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: false\n  automatic_reviews: true\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: false\n  automatic_reviews: true\n",
                 encoding="utf-8",
             )
             out_entry_off = runner.run(
@@ -5548,7 +5644,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
 
             # mentions: false skips reply operations, not explicit issue_comment rescans.
             (pdir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
                 encoding="utf-8",
             )
             out_reply_off = runner.run(
@@ -5843,7 +5939,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             raise AssertionError(f"unexpected call: {call}")
 
         with (
-            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-key"}),
+            mock.patch.dict(
+                os.environ, {"OPENAI_COMPATIBLE_API_KEY": "synthetic-gateway"}
+            ),
             mock.patch(
                 "review_sensei_github.v6_fresh_analysis.ReviewService", _FakeService
             ),
@@ -5857,6 +5955,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                 provider="openai-compatible",
                 model="gpt-4o-mini",
+                policy_root=self._gateway_policy(),
                 provider_base_url="https://127.0.0.1:8443/v1",
                 allow_custom_endpoint=True,
             )
@@ -5906,7 +6005,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             raise AssertionError(f"unexpected call: {call}")
 
         with (
-            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-key"}),
+            mock.patch.dict(
+                os.environ, {"OPENAI_COMPATIBLE_API_KEY": "synthetic-gateway"}
+            ),
             mock.patch(
                 "review_sensei_github.v6_fresh_analysis.ReviewService", _FakeService
             ),
@@ -5920,6 +6021,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                 provider="openai-compatible",
                 model="gpt-4o-mini",
+                policy_root=self._gateway_policy(),
                 provider_base_url="https://127.0.0.1:8443/v1",
                 allow_custom_endpoint=True,
             )
@@ -5941,7 +6043,9 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             raise AssertionError(f"unexpected call: {call}")
 
         with (
-            mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-key"}),
+            mock.patch.dict(
+                os.environ, {"OPENAI_COMPATIBLE_API_KEY": "synthetic-gateway"}
+            ),
             self.assertRaises(ReviewInputError) as mb_exc,
         ):
             run_v6_fresh_pr_analysis(
@@ -5953,6 +6057,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                 provider="openai-compatible",
                 model="gpt-4o-mini",
+                policy_root=self._gateway_policy(),
                 provider_base_url="https://127.0.0.1:8443/v1",
                 allow_custom_endpoint=True,
             )
@@ -6009,7 +6114,7 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_dir = Path(tmpdir)
             (policy_dir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  reviews: auto-approve\n",
                 encoding="utf-8",
             )
             outcome = runner.run(
@@ -6075,7 +6180,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             policy_dir = Path(tmpdir)
             (policy_dir / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: true\n", encoding="utf-8"
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n",
+                encoding="utf-8",
             )
             with (
                 mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}),
@@ -6130,6 +6236,497 @@ class V6OneWriterRunnerTests(unittest.TestCase):
             captured_configs[0].capabilities,
             ("review_publish", "check_publish", "thread_resolve"),
         )
+
+    def test_admission_pause_writes_step_summary_and_fails_cli_without_check_run(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        from review_sensei_github.v6_pilot_runner import V6PilotRunOutcome
+        from review_sensei_github.v6_recovery_engine import RecoveryPaused
+
+        now = 1_798_786_436.0
+        resume_epoch = 1_798_788_498.0
+        pr = _SimulatedPRSurface(head_sha=HEAD_A)
+        coord_store = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr)
+        coord_client = V6CoordinatorClient(
+            base_url="https://coordinator.invalid",
+            oidc_token_provider=lambda: "oidc-jwt-token",
+            opener=coord_store.opener,
+            clock=lambda: now,
+        )
+
+        class _ThrottledAdmissionTransport(_ScriptedTransport):
+            def request(
+                self,
+                method: str,
+                path: str,
+                **kwargs: Any,
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if method == "GET" and path.startswith(
+                    f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments"
+                ):
+                    return (
+                        403,
+                        {
+                            "x-ratelimit-remaining": "0",
+                            "x-ratelimit-reset": str(int(resume_epoch)),
+                        },
+                        {"message": "API rate limit exceeded"},
+                    )
+                return super().request(method, path, **kwargs)
+
+        class _ThrottledReviewsTransport(_ScriptedTransport):
+            def request(
+                self,
+                method: str,
+                path: str,
+                **kwargs: Any,
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if method == "GET" and path.startswith(
+                    f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+                ):
+                    return (
+                        403,
+                        {
+                            "x-ratelimit-remaining": "0",
+                            "x-ratelimit-reset": str(int(resume_epoch)),
+                        },
+                        {"message": "API rate limit exceeded"},
+                    )
+                return super().request(method, path, **kwargs)
+
+        class _UnavailableCheckPatchTransport(_ScriptedTransport):
+            def request(
+                self,
+                method: str,
+                path: str,
+                **kwargs: Any,
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if method == "PATCH" and "/check-runs/" in path:
+                    return (503, {}, {"message": "service unavailable"})
+                return super().request(method, path, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary_path = Path(tmpdir) / "step-summary.md"
+            summary_confirmed_path = Path(tmpdir) / "step-summary-confirmed.md"
+            summary_stale_path = Path(tmpdir) / "step-summary-stale.md"
+            runner = V6PilotRunner(
+                coordinator=coord_client,
+                workflow_token_transport=_ThrottledAdmissionTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: now,
+            )
+            policy_dir = Path(tmpdir) / "policy"
+            policy_dir.mkdir()
+            (policy_dir / ".reviewsensei.yml").write_text(
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n"
+                "github:\n  writes: true\n  reviews: auto-approve\n",
+                encoding="utf-8",
+            )
+            event_path = Path(tmpdir) / "pr-event.json"
+            event_path.write_text(
+                json.dumps(
+                    {
+                        "action": "synchronize",
+                        "repository": {
+                            "id": REPO_ID,
+                            "full_name": f"{OWNER}/{REPO}",
+                            "owner": {"login": OWNER},
+                            "name": REPO,
+                            "private": True,
+                        },
+                        "pull_request": {
+                            "number": PR_NUMBER,
+                            "head": {
+                                "sha": HEAD_A,
+                                "ref": "feat/test",
+                                "repo": {"id": REPO_ID, "full_name": f"{OWNER}/{REPO}"},
+                            },
+                            "base": {
+                                "sha": pr.base_sha,
+                                "ref": "main",
+                                "repo": {"id": REPO_ID, "full_name": f"{OWNER}/{REPO}"},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            base_cli_args = [
+                "--repository",
+                f"{OWNER}/{REPO}",
+                "--repository-id",
+                str(REPO_ID),
+                "--pull-request",
+                str(PR_NUMBER),
+                "--head-sha",
+                HEAD_A,
+                "--expected-app-id",
+                str(APP_ID),
+                "--step-summary-path",
+                str(summary_path),
+                "--policy-root",
+                str(policy_dir),
+                "--workflow-event-path",
+                str(event_path),
+                "--analyze-fresh-pr",
+            ]
+            cli_args = [*base_cli_args, "--require-published-verdict"]
+            fake_op = mock.Mock(
+                operation="review",
+                head_sha=HEAD_A,
+                base_sha=pr.base_sha,
+                source_id=None,
+                full_rescan=False,
+                review_remaining=False,
+                targeted_reassessment=False,
+                conversation=None,
+                verify=lambda: None,
+            )
+            cli_env = {
+                "GITHUB_TOKEN": "ghp_test_token",
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REPOSITORY": f"{OWNER}/{REPO}",
+                "GITHUB_REPOSITORY_ID": str(REPO_ID),
+            }
+
+            # 1. Admission throttle: no check published -> exit 1 under strict mode, 0 otherwise.
+            with (
+                mock.patch.dict(os.environ, cli_env),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                    return_value=_ThrottledAdmissionTransport(pr.handle_wf),
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.read_workflow_event",
+                    return_value=fake_op,
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    side_effect=lambda cfg, **_kw: runner.run(cfg),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_no_check = run_v6_pilot_cli(cli_args)
+            self.assertEqual(rc_no_check, 1)
+            self.assertEqual(pr.check_runs, [])
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("### ReviewSensei: GitHub throttle", summary)
+            self.assertIn("rate_limit_wait_exceeds_in_job_cap", summary)
+            self.assertIn("workflow_github_token", summary)
+            self.assertIn("2027-01-01T07:28:18Z", summary)
+            self.assertIn("No ReviewSensei check run was published", summary)
+            self.assertIn("re-run failed jobs", summary)
+
+            with (
+                mock.patch.dict(os.environ, cli_env),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                    return_value=_ThrottledAdmissionTransport(pr.handle_wf),
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.read_workflow_event",
+                    return_value=fake_op,
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    side_effect=lambda cfg, **_kw: runner.run(cfg),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_without_req = run_v6_pilot_cli(base_cli_args)
+            self.assertEqual(rc_without_req, 0)
+
+            # 2. Confirmed non-passing pause check via simulated GitHub surface -> exit 0.
+            pr_pos = _SimulatedPRSurface(
+                head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+            )
+            coord_pos = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr_pos)
+            coord_pos_client = V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "oidc-jwt-token",
+                opener=coord_pos.opener,
+                clock=lambda: now,
+            )
+            runner_pos = V6PilotRunner(
+                coordinator=coord_pos_client,
+                workflow_token_transport=_ThrottledReviewsTransport(pr_pos.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr_pos.handle_app),
+                clock=lambda: now,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=lambda _p: {
+                    "repository_id": REPO_ID,
+                    "pull_request": PR_NUMBER,
+                    "pr_head_sha": HEAD_A,
+                    "pr_state": "open",
+                    "active_writer_epoch": coord_pos.lease_epoch,
+                    "active_run_id": 5002,
+                    "active_run_attempt": 1,
+                    "run_status": "in_progress",
+                    "verified_by_broker": True,
+                },
+            )
+            pos_outcomes: list[V6PilotRunOutcome] = []
+            with (
+                mock.patch.dict(os.environ, cli_env),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                    return_value=_ThrottledReviewsTransport(pr_pos.handle_wf),
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.read_workflow_event",
+                    return_value=fake_op,
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    side_effect=lambda cfg, **_kw: (
+                        pos_outcomes.append(
+                            runner_pos.run(
+                                replace(
+                                    cfg,
+                                    expected_bot_login=BOT_LOGIN,
+                                    expected_bot_user_id=BOT_USER_ID,
+                                    run_id=5002,
+                                    run_attempt=1,
+                                    workflow_sha=WORKFLOW_SHA,
+                                )
+                            )
+                        )
+                        or pos_outcomes[-1]
+                    ),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_confirmed = run_v6_pilot_cli(cli_args)
+            self.assertEqual(rc_confirmed, 0)
+            self.assertEqual(len(pos_outcomes), 1)
+            self.assertEqual(pos_outcomes[0].status, "paused")
+            self.assertEqual(pos_outcomes[0].check_conclusion, "action_required")
+            self.assertEqual(len(pr_pos.check_runs), 1)
+            self.assertEqual(pr_pos.check_runs[0]["conclusion"], "action_required")
+            self.assertEqual(pr_pos.check_runs[0]["head_sha"], HEAD_A)
+            self.assertEqual(pr_pos.check_runs[0]["app"]["id"], APP_ID)
+
+            paused_confirmed_no_ckpt = V6PilotRunOutcome(
+                status="paused",
+                diagnostic="rate_limit_wait_exceeds_in_job_cap",
+                check_run_id=pos_outcomes[0].check_run_id,
+                check_conclusion="action_required",
+                recovery_outcome=RecoveryPaused(
+                    operation_id="op-adm-pause",
+                    resume_after_epoch=resume_epoch,
+                    checkpoint_state=None,
+                    reason="rate_limit_wait_exceeds_in_job_cap",
+                    throttled_credential="workflow_github_token",
+                    operation_model_calls_unknown=True,
+                ),
+                operation_model_calls_total="unknown",
+            )
+            runner_pos._write_outcome(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id="op-adm-pause",
+                    step_summary_sink=summary_confirmed_path,
+                ),
+                paused_confirmed_no_ckpt,
+            )
+            summary_confirmed = summary_confirmed_path.read_text(encoding="utf-8")
+            self.assertIn("### ReviewSensei: GitHub throttle", summary_confirmed)
+            self.assertIn("@reviewsensei review", summary_confirmed)
+            self.assertNotIn("re-run failed jobs", summary_confirmed)
+
+            # 3. Unconfirmed update to an earlier success check via simulated GitHub surface -> exit 1.
+            pr_stale = _SimulatedPRSurface(
+                head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+            )
+            coord_stale = _SimulatedCoordinatorStore(clock=lambda: now, pr=pr_stale)
+            coord_stale_client = V6CoordinatorClient(
+                base_url="https://coordinator.invalid",
+                oidc_token_provider=lambda: "oidc-jwt-token",
+                opener=coord_stale.opener,
+                clock=lambda: now,
+            )
+            runner_stale_seed = V6PilotRunner(
+                coordinator=coord_stale_client,
+                workflow_token_transport=_ScriptedTransport(pr_stale.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(
+                    pr_stale.handle_app
+                ),
+                clock=lambda: now,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=lambda _p: {
+                    "repository_id": REPO_ID,
+                    "pull_request": PR_NUMBER,
+                    "pr_head_sha": HEAD_A,
+                    "pr_state": "open",
+                    "active_writer_epoch": coord_stale.lease_epoch,
+                    "active_run_id": 5003,
+                    "active_run_attempt": 1,
+                    "run_status": "in_progress",
+                    "verified_by_broker": True,
+                },
+            )
+            clean_envelope = (
+                {
+                    "_v6_review_envelope": "reviewsensei:v6:review_envelope:v1",
+                    "review_body": "Everything looks clean.",
+                    "event": "COMMENT",
+                    "comments": [],
+                    "findings": [],
+                    "finding_classification": V6_FINDING_CLASSIFICATION,
+                    "provider": "openai-compatible",
+                    "model": "gpt-4o-mini",
+                    "review_status": "complete",
+                    "content_digest": "e" * 64,
+                },
+            )
+            seed_outcome = runner_stale_seed.run(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id="op-seed-success",
+                    base_sha=pr_stale.base_sha,
+                    capabilities=("review_publish", "check_publish", "thread_resolve"),
+                    run_id=5003,
+                    run_attempt=1,
+                    workflow_sha=WORKFLOW_SHA,
+                    expected_app_id=APP_ID,
+                    expected_bot_login=BOT_LOGIN,
+                    expected_bot_user_id=BOT_USER_ID,
+                    policy_root=policy_dir,
+                    initial_result_loader=lambda: (clean_envelope, ()),
+                )
+            )
+            self.assertEqual(seed_outcome.status, "completed")
+            self.assertEqual(len(pr_stale.check_runs), 1)
+            self.assertEqual(pr_stale.check_runs[0]["conclusion"], "success")
+
+            runner_stale_pause = V6PilotRunner(
+                coordinator=coord_stale_client,
+                workflow_token_transport=_ThrottledReviewsTransport(pr_stale.handle_wf),
+                app_transport_factory=lambda _g: _UnavailableCheckPatchTransport(
+                    pr_stale.handle_app
+                ),
+                clock=lambda: now,
+                sleeper=lambda _s: None,
+                broker_fence_verifier=lambda _p: {
+                    "repository_id": REPO_ID,
+                    "pull_request": PR_NUMBER,
+                    "pr_head_sha": HEAD_A,
+                    "pr_state": "open",
+                    "active_writer_epoch": coord_stale.lease_epoch,
+                    "active_run_id": 5004,
+                    "active_run_attempt": 1,
+                    "run_status": "in_progress",
+                    "verified_by_broker": True,
+                },
+            )
+            rescan_op = mock.Mock(
+                operation="review",
+                head_sha=HEAD_A,
+                base_sha=pr_stale.base_sha,
+                source_id=None,
+                full_rescan=True,
+                review_remaining=False,
+                targeted_reassessment=False,
+                conversation=None,
+                verify=lambda: None,
+            )
+            stale_outcomes: list[V6PilotRunOutcome] = []
+            with (
+                mock.patch.dict(os.environ, cli_env),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                    return_value=_ThrottledReviewsTransport(pr_stale.handle_wf),
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.read_workflow_event",
+                    return_value=rescan_op,
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    side_effect=lambda cfg, **_kw: (
+                        stale_outcomes.append(
+                            runner_stale_pause.run(
+                                replace(
+                                    cfg,
+                                    expected_bot_login=BOT_LOGIN,
+                                    expected_bot_user_id=BOT_USER_ID,
+                                    run_id=5004,
+                                    run_attempt=1,
+                                    workflow_sha=WORKFLOW_SHA,
+                                )
+                            )
+                        )
+                        or stale_outcomes[-1]
+                    ),
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_unconfirmed = run_v6_pilot_cli(cli_args)
+            self.assertEqual(rc_unconfirmed, 1)
+            self.assertEqual(len(stale_outcomes), 1)
+            self.assertEqual(stale_outcomes[0].status, "paused")
+            self.assertIsNone(stale_outcomes[0].check_conclusion)
+            self.assertEqual(pr_stale.check_runs[0]["conclusion"], "success")
+
+            # 4. Paused outcome carrying a check_run_id with conclusion="success" -> exit 1.
+            paused_with_success_check = V6PilotRunOutcome(
+                status="paused",
+                diagnostic="rate_limit_wait_exceeds_in_job_cap",
+                check_run_id=pr_stale.check_runs[0]["id"],
+                check_conclusion="success",
+                recovery_outcome=RecoveryPaused(
+                    operation_id="op-adm-pause",
+                    resume_after_epoch=resume_epoch,
+                    checkpoint_state=None,
+                    reason="rate_limit_wait_exceeds_in_job_cap",
+                    throttled_credential="workflow_github_token",
+                    operation_model_calls_unknown=True,
+                ),
+                operation_model_calls_total="unknown",
+            )
+            runner_stale_pause._write_outcome(
+                V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id="op-adm-pause",
+                    step_summary_sink=summary_stale_path,
+                ),
+                paused_with_success_check,
+            )
+            summary_stale = summary_stale_path.read_text(encoding="utf-8")
+            self.assertIn("could not confirm a non-passing check run", summary_stale)
+            self.assertIn("re-run failed jobs", summary_stale)
+            with (
+                mock.patch.dict(os.environ, cli_env),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                    return_value=_ScriptedTransport(pr_stale.handle_wf),
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.read_workflow_event",
+                    return_value=fake_op,
+                ),
+                mock.patch(
+                    "review_sensei_github.v6_pilot_runner.run_v6_pilot",
+                    return_value=paused_with_success_check,
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_stale_success = run_v6_pilot_cli(cli_args)
+            self.assertEqual(rc_stale_success, 1)
 
     def test_stale_head_orphaned_intent_recovers_across_push_and_rescan_and_fails_closed(
         self,
@@ -6277,6 +6874,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 ):
                     outcome = runner.run(
                         V6PilotRunConfig(
+                            provider="local-ollama",
+                            model="qwen3.5:4b",
                             owner=OWNER,
                             repo=REPO,
                             repository_id=REPO_ID,
@@ -6341,6 +6940,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         pr_same, coord_same, _, _ = _setup_held_orphaned_pr(live_head_sha=HEAD_A)
         out_same = _make_runner(pr_same, coord_same).run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6374,6 +6975,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_uncl = _make_runner(pr_uncl, coord_uncl).run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6448,6 +7051,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         ):
             out_land = runner_land.run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -6599,6 +7204,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         pr_rem, coord_rem = _setup_held_prior_head_analysis_hold()
         out_rem = _make_runner(pr_rem, coord_rem).run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6666,6 +7273,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         ):
             out_full = _make_runner(pr_full, coord_full).run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -6748,6 +7357,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out1 = runner1.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6817,6 +7428,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out2 = runner2.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6914,6 +7527,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_neg = runner_neg.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -6996,6 +7611,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         out_big = runner_big.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7227,6 +7844,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         first_out = seed_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7273,6 +7892,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         second_out = seed_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7322,6 +7943,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         seed_budget = budget_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7343,6 +7966,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         budget_pauses.extend([{"retry_after_ms": 500}])
         static_out = budget_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7381,6 +8006,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         stalled_out = budget_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7420,6 +8047,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         over_wait_out = budget_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7451,6 +8080,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         exhaust_out = budget_runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7599,6 +8230,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -7704,6 +8337,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
         )
         outcome = runner.run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,

@@ -35,6 +35,7 @@ from ..v6_recovery_ledger import (
 )
 from .batch_planning import (
     _evidence_binding_for_request,
+    _has_exact_result_tags,
     _input_binding_tags,
     _reconstruct_partitioned_result,
     _request_input_digest,
@@ -474,23 +475,12 @@ def _verified_aggregate(
         expected_tags = _input_binding_tags(request, pr_head_sha=head)
         if (
             len(tags) != len(expected_tags)
-            or any(
-                result.required_evidence_digests.count(tag) != 1
-                or sum(
-                    d.startswith(tag.rsplit(":", 1)[0] + ":")
-                    for d in result.required_evidence_digests
-                )
-                != 1
-                for tag in expected_tags
-            )
-            or any(
-                result.required_evidence_digests.count(f"v6:{field}:{value}") != 1
-                or sum(
-                    d.startswith(f"v6:{field}:")
-                    for d in result.required_evidence_digests
-                )
-                != 1
-                for field, value in plan_scope.items()
+            or not _has_exact_result_tags(
+                result.required_evidence_digests,
+                (
+                    *expected_tags,
+                    *(f"v6:{field}:{value}" for field, value in plan_scope.items()),
+                ),
             )
             or (
                 request.observed_evidence_digests is not None

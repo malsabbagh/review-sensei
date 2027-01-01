@@ -1,0 +1,430 @@
+{
+  "analyzer_version": "1.0.0",
+  "baseline_digest": "f249243d8e4daaa3678119e1eec6c53dc6cb0351534752d76f60a1f5ee638a64",
+  "baseline_revision": "r6-v1",
+  "conclusion": "drift",
+  "coverage": [
+    {
+      "evidence": [
+        {
+          "blob": "37d3dac3065bea9598eae4d957a0081502bd7677",
+          "end_line": 10,
+          "line": 10,
+          "path": "gateway/handler.py",
+          "repo_id": "gateway"
+        }
+      ],
+      "kind": "boundary",
+      "reason": "",
+      "repo_id": "gateway",
+      "rule_id": "RESILIENCE-001",
+      "scope": "gateway/handler.py",
+      "status": "assessed"
+    }
+  ],
+  "evaluated_at": "2026-12-26T00:00:00Z",
+  "execution": "completed",
+  "findings": [
+    {
+      "basis": "static_worst_case_bound",
+      "bound_status": "proven",
+      "comparison": {
+        "current_bound": 9,
+        "delta_percent": -67,
+        "introducing_layers": [],
+        "previous_bound": 27,
+        "reason": "still_violating",
+        "status": "unchanged"
+      },
+      "dependency": "ledger-api",
+      "disposition": "confirmed_drift",
+      "evidence": [
+        {
+          "blob": "37d3dac3065bea9598eae4d957a0081502bd7677",
+          "end_line": 10,
+          "line": 10,
+          "path": "gateway/handler.py",
+          "repo_id": "gateway"
+        },
+        {
+          "blob": "27b37abd520fac5653e5186ec79c720a0bf9b45f",
+          "end_line": 14,
+          "line": 14,
+          "path": "service/billing.py",
+          "repo_id": "service"
+        },
+        {
+          "blob": "d94724d5ef6695ba790fb0eb9e2c6e26fa7c420d",
+          "end_line": 18,
+          "line": 18,
+          "path": "client/ledger.py",
+          "repo_id": "client"
+        }
+      ],
+      "exception_id": null,
+      "expected": "At most 3 total attempts per request across gateway -> service -> client for POST /v1/payments -> ledger-api; only gateway may retry with backoff and jitter.",
+      "finding_id": "67a4ffa31911300e88877e74ea235d6883531ae629c5829a8d0d965fe06b1d93",
+      "limit": 3,
+      "obligation": "budget",
+      "obligations": {
+        "backoff": "pass",
+        "budget": "fail",
+        "jitter": "pass",
+        "owner": "fail",
+        "retry_layers": "fail"
+      },
+      "operation": "POST /v1/payments",
+      "ordered_factors": [
+        {
+          "backoff": "enabled",
+          "budget_scope": "local",
+          "file": "gateway/handler.py",
+          "is_owner": true,
+          "jitter": "enabled",
+          "layer": "gateway",
+          "line": 10,
+          "normalized_attempts": 3,
+          "raw_unit": "retries",
+          "raw_value": 2,
+          "repo": "gateway",
+          "retryable_predicate": "5xx_timeout"
+        },
+        {
+          "backoff": "enabled",
+          "budget_scope": "local",
+          "file": "service/billing.py",
+          "is_owner": false,
+          "jitter": "enabled",
+          "layer": "service",
+          "line": 14,
+          "normalized_attempts": 3,
+          "raw_unit": "retries",
+          "raw_value": 2,
+          "repo": "service",
+          "retryable_predicate": "5xx_timeout"
+        },
+        {
+          "backoff": "not_applicable",
+          "budget_scope": "none",
+          "file": "client/ledger.py",
+          "is_owner": false,
+          "jitter": "not_applicable",
+          "layer": "client",
+          "line": 18,
+          "normalized_attempts": 1,
+          "raw_unit": "retries",
+          "raw_value": 0,
+          "repo": "client",
+          "retryable_predicate": "5xx_timeout"
+        }
+      ],
+      "proven_bound": 9,
+      "repo_id": "gateway",
+      "rule_id": "RESILIENCE-001",
+      "scope": "gateway/handler.py",
+      "unit": "attempts_per_request",
+      "unknown_reasons": []
+    },
+    {
+      "basis": "static_worst_case_bound",
+      "bound_status": "proven",
+      "comparison": {
+        "current_bound": 9,
+        "delta_percent": -67,
+        "introducing_layers": [],
+        "previous_bound": 27,
+        "reason": "still_violating",
+        "status": "unchanged"
+      },
+      "dependency": "ledger-api",
+      "disposition": "confirmed_drift",
+      "evidence": [
+        {
+          "blob": "37d3dac3065bea9598eae4d957a0081502bd7677",
+          "end_line": 10,
+          "line": 10,
+          "path": "gateway/handler.py",
+          "repo_id": "gateway"
+        },
+        {
+          "blob": "27b37abd520fac5653e5186ec79c720a0bf9b45f",
+          "end_line": 14,
+          "line": 14,
+          "path": "service/billing.py",
+          "repo_id": "service"
+        },
+        {
+          "blob": "d94724d5ef6695ba790fb0eb9e2c6e26fa7c420d",
+          "end_line": 18,
+          "line": 18,
+          "path": "client/ledger.py",
+          "repo_id": "client"
+        }
+      ],
+      "exception_id": null,
+      "expected": "At most 3 total attempts per request across gateway -> service -> client for POST /v1/payments -> ledger-api; only gateway may retry with backoff and jitter.",
+      "finding_id": "02aaa5d2df4e6ec3d5aff9914dd943f381ef633101d0d07ddda7e3c38a73e9cc",
+      "limit": 3,
+      "obligation": "retry_layers",
+      "obligations": {
+        "backoff": "pass",
+        "budget": "fail",
+        "jitter": "pass",
+        "owner": "fail",
+        "retry_layers": "fail"
+      },
+      "operation": "POST /v1/payments",
+      "ordered_factors": [
+        {
+          "backoff": "enabled",
+          "budget_scope": "local",
+          "file": "gateway/handler.py",
+          "is_owner": true,
+          "jitter": "enabled",
+          "layer": "gateway",
+          "line": 10,
+          "normalized_attempts": 3,
+          "raw_unit": "retries",
+          "raw_value": 2,
+          "repo": "gateway",
+          "retryable_predicate": "5xx_timeout"
+        },
+        {
+          "backoff": "enabled",
+          "budget_scope": "local",
+          "file": "service/billing.py",
+          "is_owner": false,
+          "jitter": "enabled",
+          "layer": "service",
+          "line": 14,
+          "normalized_attempts": 3,
+          "raw_unit": "retries",
+          "raw_value": 2,
+          "repo": "service",
+          "retryable_predicate": "5xx_timeout"
+        },
+        {
+          "backoff": "not_applicable",
+          "budget_scope": "none",
+          "file": "client/ledger.py",
+          "is_owner": false,
+          "jitter": "not_applicable",
+          "layer": "client",
+          "line": 18,
+          "normalized_attempts": 1,
+          "raw_unit": "retries",
+          "raw_value": 0,
+          "repo": "client",
+          "retryable_predicate": "5xx_timeout"
+        }
+      ],
+      "proven_bound": 9,
+      "repo_id": "gateway",
+      "rule_id": "RESILIENCE-001",
+      "scope": "gateway/handler.py",
+      "unit": "attempts_per_request",
+      "unknown_reasons": []
+    },
+    {
+      "basis": "static_worst_case_bound",
+      "bound_status": "proven",
+      "comparison": {
+        "current_bound": 9,
+        "delta_percent": -67,
+        "introducing_layers": [],
+        "previous_bound": 27,
+        "reason": "still_violating",
+        "status": "unchanged"
+      },
+      "dependency": "ledger-api",
+      "disposition": "confirmed_drift",
+      "evidence": [
+        {
+          "blob": "37d3dac3065bea9598eae4d957a0081502bd7677",
+          "end_line": 10,
+          "line": 10,
+          "path": "gateway/handler.py",
+          "repo_id": "gateway"
+        },
+        {
+          "blob": "27b37abd520fac5653e5186ec79c720a0bf9b45f",
+          "end_line": 14,
+          "line": 14,
+          "path": "service/billing.py",
+          "repo_id": "service"
+        },
+        {
+          "blob": "d94724d5ef6695ba790fb0eb9e2c6e26fa7c420d",
+          "end_line": 18,
+          "line": 18,
+          "path": "client/ledger.py",
+          "repo_id": "client"
+        }
+      ],
+      "exception_id": null,
+      "expected": "At most 3 total attempts per request across gateway -> service -> client for POST /v1/payments -> ledger-api; only gateway may retry with backoff and jitter.",
+      "finding_id": "49c56a22b95a5942bf7c0cf1b7e1a84370cffb5e134fb4629519c3878cd0ecf5",
+      "limit": 3,
+      "obligation": "owner",
+      "obligations": {
+        "backoff": "pass",
+        "budget": "fail",
+        "jitter": "pass",
+        "owner": "fail",
+        "retry_layers": "fail"
+      },
+      "operation": "POST /v1/payments",
+      "ordered_factors": [
+        {
+          "backoff": "enabled",
+          "budget_scope": "local",
+          "file": "gateway/handler.py",
+          "is_owner": true,
+          "jitter": "enabled",
+          "layer": "gateway",
+          "line": 10,
+          "normalized_attempts": 3,
+          "raw_unit": "retries",
+          "raw_value": 2,
+          "repo": "gateway",
+          "retryable_predicate": "5xx_timeout"
+        },
+        {
+          "backoff": "enabled",
+          "budget_scope": "local",
+          "file": "service/billing.py",
+          "is_owner": false,
+          "jitter": "enabled",
+          "layer": "service",
+          "line": 14,
+          "normalized_attempts": 3,
+          "raw_unit": "retries",
+          "raw_value": 2,
+          "repo": "service",
+          "retryable_predicate": "5xx_timeout"
+        },
+        {
+          "backoff": "not_applicable",
+          "budget_scope": "none",
+          "file": "client/ledger.py",
+          "is_owner": false,
+          "jitter": "not_applicable",
+          "layer": "client",
+          "line": 18,
+          "normalized_attempts": 1,
+          "raw_unit": "retries",
+          "raw_value": 0,
+          "repo": "client",
+          "retryable_predicate": "5xx_timeout"
+        }
+      ],
+      "proven_bound": 9,
+      "repo_id": "gateway",
+      "rule_id": "RESILIENCE-001",
+      "scope": "gateway/handler.py",
+      "unit": "attempts_per_request",
+      "unknown_reasons": []
+    }
+  ],
+  "inventory_digest": "4e8eff05cbbfa9e59fc265f4748b4afb8bfd94b4f96aeca0acafc3e72778435c",
+  "mode": "full",
+  "profile": "static-v1",
+  "project_id": "payments",
+  "repo_id": "gateway",
+  "report_digest": "94f0ce20f0745054286e21a86aee192fac2650935ffadc460db357b943011878",
+  "request_digest": "5fa910d7658b2783537d0b82c8ecc3e3756dd390d8f579f04c05fffa96358bc0",
+  "retry_assessments": [
+    {
+      "active_retry_layers": 2,
+      "basis": "static_worst_case_bound",
+      "bound_status": "proven",
+      "comparison": {
+        "current_bound": 9,
+        "delta_percent": -67,
+        "introducing_layers": [],
+        "previous_bound": 27,
+        "reason": "still_violating",
+        "status": "unchanged"
+      },
+      "dependency": "ledger-api",
+      "limit": 3,
+      "max_retry_layers": 1,
+      "obligations": {
+        "backoff": "pass",
+        "budget": "fail",
+        "jitter": "pass",
+        "owner": "fail",
+        "retry_layers": "fail"
+      },
+      "operation": "POST /v1/payments",
+      "ordered_factors": [
+        {
+          "backoff": "enabled",
+          "budget_scope": "local",
+          "file": "gateway/handler.py",
+          "is_owner": true,
+          "jitter": "enabled",
+          "layer": "gateway",
+          "line": 10,
+          "normalized_attempts": 3,
+          "raw_unit": "retries",
+          "raw_value": 2,
+          "repo": "gateway",
+          "retryable_predicate": "5xx_timeout"
+        },
+        {
+          "backoff": "enabled",
+          "budget_scope": "local",
+          "file": "service/billing.py",
+          "is_owner": false,
+          "jitter": "enabled",
+          "layer": "service",
+          "line": 14,
+          "normalized_attempts": 3,
+          "raw_unit": "retries",
+          "raw_value": 2,
+          "repo": "service",
+          "retryable_predicate": "5xx_timeout"
+        },
+        {
+          "backoff": "not_applicable",
+          "budget_scope": "none",
+          "file": "client/ledger.py",
+          "is_owner": false,
+          "jitter": "not_applicable",
+          "layer": "client",
+          "line": 18,
+          "normalized_attempts": 1,
+          "raw_unit": "retries",
+          "raw_value": 0,
+          "repo": "client",
+          "retryable_predicate": "5xx_timeout"
+        }
+      ],
+      "proven_bound": 9,
+      "repo_id": "gateway",
+      "retry_owner": "gateway",
+      "rule_id": "RESILIENCE-001",
+      "unit": "attempts_per_request",
+      "unknown_reasons": []
+    }
+  ],
+  "schema": "architecture-report/v1",
+  "snapshot": [
+    {
+      "commit": "b6c7a19fc6e64abbc06af7f9e3165ded84488a78",
+      "repo_id": "client",
+      "tree": "50abae65206d6ec727034c18d5339ef5c312751e"
+    },
+    {
+      "commit": "08b3427451b0ced20809eec7e5cf05da27ce7ec3",
+      "repo_id": "gateway",
+      "tree": "1dd99362b74dd39d1343dfafa84e4d9710e5e3c9"
+    },
+    {
+      "commit": "442699524caac5b5faf58115c85db5b193a581ac",
+      "repo_id": "service",
+      "tree": "41b9d34fb3771a5b223d24b6d952ad184cb39b5c"
+    }
+  ]
+}

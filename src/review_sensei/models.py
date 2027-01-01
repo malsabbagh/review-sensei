@@ -14,6 +14,7 @@ from .errors import ReviewInputError, ReviewResultSizeError
 from .evidence import EvidenceSnapshot, HunkFragment, TargetedDiffEvidence
 from .generated_mirrors import VerifiedMirrorAttestation
 from .review_verdict import ReviewVerdict, comment_admission, comment_selection_digest
+from .stage_limits import valid_tokens
 from .validation import (
     DEFAULT_REVIEW_LIMITS,
     DEFAULT_TOTAL_WORK_BUDGET,
@@ -149,6 +150,7 @@ _CONTENT_DIGEST_FIELDS = (
     "finding_lifecycles",
     "coverage",
     "persistence_status",
+    "provider_completion",
 )
 _CONTENT_DIGEST_REQUIRED_FIELDS = (
     "summary",
@@ -259,9 +261,19 @@ def _validate_configuration_context(value: Mapping[str, object]) -> None:
     if not isinstance(stages, list):
         raise ReviewInputError("review transaction stages are invalid")
     for stage in stages:
-        if not isinstance(stage, Mapping) or set(stage) != _TRANSACTION_STAGE_KEYS:
+        if not isinstance(stage, Mapping) or set(stage) not in (
+            _TRANSACTION_STAGE_KEYS,
+            _TRANSACTION_STAGE_KEYS | {"id", "prompt_sha256"},
+        ):
             raise ReviewInputError("review transaction stage identity is invalid")
         _configuration_text(stage.get("name"), label="stage.name")
+        if "id" in stage:
+            _configuration_text(stage.get("id"), label="stage.id")
+        if "prompt_sha256" in stage and (
+            not isinstance(stage.get("prompt_sha256"), str)
+            or not _SHA256.fullmatch(stage["prompt_sha256"])
+        ):
+            raise ReviewInputError("review transaction stage prompt_sha256 is invalid")
         outputs = stage.get("outputs")
         categories = stage.get("categories")
         if not isinstance(outputs, list) or any(
@@ -305,15 +317,21 @@ def transaction_stage_identity(
 ) -> tuple[list[dict[str, object]], list[str]]:
     """Stage and category identity used by the transaction configuration digest."""
 
-    stage_identity = [
-        {
+    stage_identity: list[dict[str, object]] = []
+    for stage in stages:
+        entry: dict[str, object] = {
             "name": stage.name,
             "outputs": list(stage.outputs),
             "categories": [category.id for category in stage.categories],
             "provider_profile": stage.provider_profile,
         }
-        for stage in stages
-    ]
+        stage_id = getattr(stage, "id", None)
+        if stage_id is not None:
+            entry["id"] = stage_id
+            entry["prompt_sha256"] = hashlib.sha256(
+                stage.prompt_template.encode("utf-8")
+            ).hexdigest()
+        stage_identity.append(entry)
     category_policy = sorted(
         {category.id for stage in stages for category in stage.categories}
     )
@@ -1512,8 +1530,16 @@ class ReviewResult:
     decision_origin_provenance: Mapping[str, object] | None = field(
         default=None, repr=False, compare=False
     )
+    provider_completion: str | None = None
 
     def __post_init__(self) -> None:
+        if self.provider_completion is not None and (
+            self.provider_completion != "unqualified"
+            or self.review_status == "complete"
+            or self.coverage_only_partial
+            or self.publication_selection is not None
+        ):
+            raise ReviewInputError("review result provider completion is invalid")
         if self.decision_pass is not None:
             from .review_decision_receipt import canonical_decision_receipt
 
@@ -1809,6 +1835,8 @@ class ReviewResult:
         # can distinguish an omitted legacy status (parsed as incomplete) from
         # a trusted service aggregate (explicitly complete).
         value["review_status"] = self.review_status
+        if self.provider_completion is not None:
+            value["provider_completion"] = self.provider_completion
         if self.decision_pass is not None:
             value["decision_pass"] = deepcopy(dict(self.decision_pass))
         if self.persistence_status is not None:
@@ -2079,6 +2107,7 @@ class ReviewResult:
             review_verdict=verdict,
             publication_selection=selection,
             decision_pass=cast(Mapping[str, object] | None, value.get("decision_pass")),
+            provider_completion=cast(str | None, value.get("provider_completion")),
         )
 
 
@@ -2395,12 +2424,16 @@ class ProviderRequest:
     limits: ReviewLimits = DEFAULT_REVIEW_LIMITS
     max_output_tokens: int | None = None
     timeout_seconds: float | None = None
+    minimum_response_bytes: int = 1
 
     def __post_init__(self) -> None:
-        if self.max_output_tokens is not None and (
-            isinstance(self.max_output_tokens, bool)
-            or not isinstance(self.max_output_tokens, int)
-            or not 1 <= self.max_output_tokens <= 16_384
+        if (
+            type(self.minimum_response_bytes) is not int
+            or self.minimum_response_bytes < 1
+        ):
+            raise ReviewInputError("invalid minimum response envelope")
+        if self.max_output_tokens is not None and not valid_tokens(
+            self.max_output_tokens
         ):
             raise ReviewInputError("provider output token budget is invalid")
         if self.timeout_seconds is not None and (
@@ -2439,7 +2472,7 @@ class ProviderRequest:
                 "provider max_prompt_bytes exceeds the configured limit"
             )
         if (
-            self.max_response_bytes < 1
+            self.max_response_bytes < self.minimum_response_bytes
             or self.max_response_bytes > self.limits.max_provider_response_bytes
         ):
             raise ReviewInputError(
@@ -2474,22 +2507,36 @@ def _validate_observed_identifier(value: str, maximum: int, *, label: str) -> No
 class ProviderTokenUsage:
     """Optional provider-reported counters, independent of local work budgets.
 
-    Missing counters stay unknown. No counter is derived from another counter,
-    and no pricing, reasoning or arbitrary provider data is retained.
+    Missing counters stay unknown. Cached input is a subset of prompt tokens.
+    The adapter declares whether reported reasoning is already in completion.
     """
 
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
     total_tokens: int | None = None
+    cached_prompt_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    reasoning_in_completion: bool | None = None
 
     def __post_init__(self) -> None:
-        for value in (self.prompt_tokens, self.completion_tokens, self.total_tokens):
+        for value in (
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.total_tokens,
+            self.cached_prompt_tokens,
+            self.reasoning_tokens,
+        ):
             if value is not None and (
                 isinstance(value, bool)
                 or not isinstance(value, int)
                 or not 0 <= value <= MAX_PROVIDER_TOKEN_COUNT
             ):
                 raise ReviewInputError("provider-reported token count is invalid")
+        if (
+            self.reasoning_in_completion is not None
+            and type(self.reasoning_in_completion) is not bool
+        ):
+            raise ReviewInputError("provider-reported token basis is invalid")
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -2513,12 +2560,16 @@ class ProviderResponse:
     observed_upstream: str | None = None
     revision_source: str | None = None
     token_usage: ProviderTokenUsage | None = None
+    # None denotes a legacy protocol with no completion metadata.
+    finish_reason: str | None = None
 
     @property
     def max_response_bytes(self) -> int:
         return self.limits.max_provider_response_bytes
 
     def __post_init__(self) -> None:
+        if self.finish_reason is not None and self.finish_reason != "stop":
+            raise ReviewInputError("provider response did not complete")
         if not isinstance(self.limits, ReviewLimits):
             raise ReviewInputError(
                 "provider response limits must be a ReviewLimits value"

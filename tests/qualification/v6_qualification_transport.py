@@ -6,6 +6,7 @@ import base64
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import re
 import runpy
@@ -19,6 +20,8 @@ from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 
+_SOURCE_ROOT = Path(__file__).resolve().parents[2]
+
 
 def _git(repo, *args):
     return subprocess.check_output(
@@ -28,20 +31,64 @@ def _git(repo, *args):
             "PATH": os.defpath,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": os.devnull,
+            # Ancestry, package trees and workflow bytes must name the same objects.
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_NO_LAZY_FETCH": "1",
         },
     )
 
 
 def _changed_files(repo, base, head):
     files = []
-    for entry in (
-        _git(repo, "diff", "--name-status", "-M", base, head).decode().splitlines()
-    ):
-        code, *names = entry.split("\t")
+    output = _git(
+        repo,
+        "--literal-pathspecs",
+        "diff",
+        "--name-status",
+        "-z",
+        "-M",
+        base,
+        head,
+    )
+    if output and not output.endswith(b"\0"):
+        raise ValueError("truncated name-status record")
+    entries = output.split(b"\0")
+    index = 0
+    while index < len(entries):
+        status = entries[index]
+        index += 1
+        if not status:
+            if index != len(entries):
+                raise ValueError("malformed name-status record")
+            break
+        try:
+            code = status.decode("ascii")
+        except UnicodeDecodeError:
+            raise ValueError("malformed name-status record") from None
+        if re.fullmatch(r"[AMDR][0-9]*", code) is None:
+            raise ValueError(f"unsupported status in name-status record: {code!r}")
+        names = []
+        for _ in range(2 if code[0] == "R" else 1):
+            if index >= len(entries) or not entries[index]:
+                raise ValueError("truncated name-status record")
+            try:
+                names.append(entries[index].decode("utf-8"))
+            except UnicodeDecodeError:
+                raise ValueError("non-UTF8 path in name-status record") from None
+            index += 1
         path = names[-1]
         diff = _git(
-            repo, "diff", "--no-ext-diff", "--no-color", "-M", base, head, "--", *names
-        ).decode()
+            repo,
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "-M",
+            base,
+            head,
+            "--",
+            *names,
+        ).decode("utf-8")
         lines = diff.splitlines()
         start = next(
             (i for i, line in enumerate(lines) if line.startswith("@@ ")), len(lines)
@@ -59,15 +106,24 @@ def _changed_files(repo, base, head):
     return files
 
 
-def _git_reader(repo, original):
+def _git_reader(repo, original, git_reads=None, missing_blob_path=None):
     def read(call):
         path = urlsplit(call["path"]).path
         oid = path.rsplit("/", 1)[-1]
-        if "/compare/" in path:
+        if (
+            missing_blob_path is not None
+            and call["method"] == "GET"
+            and path == missing_blob_path
+        ):
+            # The one permitted cold issue-comment fault hides exactly this
+            # immutable object at its GitHub API path; every other object still
+            # serves the checkout's real Git bytes.
+            response = (404, {}, {"message": "Not Found"})
+        elif "/compare/" in path:
             old, new = oid.split("...")
             merge_base = _git(repo, "merge-base", old, new).decode().strip()
             if "diff" in call["headers"].get("Accept", ""):
-                return (
+                response = (
                     200,
                     {},
                     _git(
@@ -80,27 +136,35 @@ def _git_reader(repo, original):
                         new,
                     ).decode(),
                 )
-            return (
-                200,
-                {},
-                {
-                    "merge_base_commit": {"sha": merge_base},
-                    "status": "identical" if old == new else "ahead",
-                    "files": _changed_files(repo, merge_base, new),
-                },
-            )
-        if "/git/trees/" in path:
-            tree = []
-            for entry in _git(repo, "ls-tree", "-r", oid).decode().splitlines():
-                mode_type_sha, filename = entry.split("\t", 1)
-                mode, object_type, sha = mode_type_sha.split()
-                tree.append(
-                    {"mode": mode, "type": object_type, "sha": sha, "path": filename}
+            else:
+                response = (
+                    200,
+                    {},
+                    {
+                        "merge_base_commit": {"sha": merge_base},
+                        "status": "identical" if old == new else "ahead",
+                        "files": _changed_files(repo, merge_base, new),
+                    },
                 )
-            return 200, {}, {"sha": oid, "tree": tree, "truncated": False}
-        if "/git/blobs/" in path:
+        elif "/git/trees/" in path:
+            tree = []
+            for entry in _git(repo, "ls-tree", "-r", "-z", oid).split(b"\0"):
+                if not entry:
+                    continue
+                mode_type_sha, filename = entry.split(b"\t", 1)
+                mode, object_type, sha = mode_type_sha.decode("ascii").split()
+                tree.append(
+                    {
+                        "mode": mode,
+                        "type": object_type,
+                        "sha": sha,
+                        "path": filename.decode("utf-8"),
+                    }
+                )
+            response = (200, {}, {"sha": oid, "tree": tree, "truncated": False})
+        elif "/git/blobs/" in path:
             blob = _git(repo, "cat-file", "blob", oid)
-            return (
+            response = (
                 200,
                 {},
                 {
@@ -110,7 +174,39 @@ def _git_reader(repo, original):
                     "content": base64.b64encode(blob).decode(),
                 },
             )
-        return original(call)
+        else:
+            return original(call)
+        if git_reads is not None:
+            git_reads.append(
+                {"method": call["method"], "path": path, "status": response[0]}
+            )
+        return response
+
+    read.git_reads = git_reads
+    return read
+
+
+def _budgeted_fixture_read(original):
+    """Accept the installed feedback reader's bodiless, budgeted GET contract.
+
+    The harness mock owns the authoritative PR, permission, comment and native
+    state, but declares only ``token``. The installed publisher wraps it in a
+    budgeted reader that also passes ``body`` and ``timeout_seconds``. Forward
+    genuine reads to the same fixture handler so its responses and path checks
+    stay authoritative, while writes and read bodies remain rejected.
+    """
+
+    def read(method, path, *, token, body=None, timeout_seconds=None):
+        if method != "GET" or body is not None:
+            raise AssertionError("qualified reads require a bodiless GET")
+        if timeout_seconds is not None and (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise AssertionError("qualified reads require a positive timeout")
+        return original(method, path, token=token)
 
     return read
 
@@ -297,9 +393,7 @@ def _qualification_artifacts(candidate_archives=None, source_sha=None):
                     raise ValueError(
                         f"{name} differs from the specified candidate archive"
                     )
-                _verify_candidate_source(
-                    archive, name, source_sha, Path(__file__).resolve().parents[2]
-                )
+                _verify_candidate_source(archive, name, source_sha, _SOURCE_ROOT)
             for member in archive.namelist():
                 # Pip rewrites RECORD to include the installed console scripts.
                 if member.endswith(".dist-info/RECORD"):
@@ -313,6 +407,7 @@ def _qualification_artifacts(candidate_archives=None, source_sha=None):
 def _worker(request_file, mode, argv):
     # Import both installed distributions before making checkout-only test helpers available.
     import review_sensei_github
+    from review_sensei_github import v6_workflow_event
     from review_sensei_github.v6_workflow_event import plan_workflow
 
     import review_sensei
@@ -328,18 +423,36 @@ def _worker(request_file, mode, argv):
             "runner imported product code from outside the installed environment"
         )
     sys.path.append(str(Path(__file__).resolve().parents[2]))
+    from tests.github.test_v6_one_writer_runner import _ScriptedTransport
     from tests.github.test_v6_wave2b_integration import _Wave2BHarness
 
     request = json.loads(request_file.read_text())
+    issue_comment = request.get("issue_comment")
     artifacts = _qualification_artifacts(
         request.get("candidate_archives"), request["workflow_sha"]
     )
     run_env = dict(os.environ)
     repo, state_dir = Path(request["repo"]), Path(request["state_dir"])
     ledger = state_dir / "host.json"
+    # Capture the installed registry before the inherited harness replaces it
+    # with its canned provider factory. Cold issue_comment execution restores
+    # it so the existing loopback-only qualification responder is used.
+    real_registry = v6_workflow_event.default_registry
     h = _Wave2BHarness()
     h.setUp()
     try:
+        if issue_comment is not None:
+            h.source_comment.update(
+                {"id": issue_comment["id"], "body": issue_comment["body"]}
+            )
+            h.actor_permission = issue_comment["permission"]
+            run_env.update(
+                {
+                    "GITHUB_ACTOR": h.actor["login"],
+                    "GITHUB_ACTOR_ID": str(h.actor["id"]),
+                    "GITHUB_TRIGGERING_ACTOR": h.actor["login"],
+                }
+            )
         h.sandbox.enter_context(patch.dict(os.environ, run_env))
         h.sandbox.enter_context(
             patch(
@@ -356,16 +469,34 @@ def _worker(request_file, mode, argv):
         h.pr.base_sha = h.pull["base"]["sha"] = base
         h.pr.run_id = request["run_id"]
         h.files = _changed_files(repo, base, head)
-        if mode == "plan":
-            event = h._event("pull_request")
+
+        def write_event():
+            if issue_comment is None:
+                event = h._event("pull_request")
+            else:
+                event = h._event("issue_comment")
             event["action"] = request["event_action"]
             Path(os.environ["GITHUB_EVENT_PATH"]).write_text(json.dumps(event))
+
+        if mode == "plan":
+            write_event()
             plan_workflow()
             return
+        if issue_comment is not None:
+            write_event()
+
         from tests.qualification.v6_qualification_provider import install
 
         events = []
+        git_reads = [] if issue_comment is not None else None
         fault = request.get("fault") or {}
+        missing_blob = fault.get("missing_blob") if issue_comment is not None else None
+        missing_blob_path = (
+            f"/repos/{h.slug}/git/blobs/{missing_blob}"
+            if isinstance(missing_blob, str)
+            and re.fullmatch(r"[0-9a-f]{40}", missing_blob)
+            else None
+        )
 
         def checkpoint(rc, *, interrupted=None):
             # The two simulated remote services survive, not this runner's
@@ -382,21 +513,28 @@ def _worker(request_file, mode, argv):
             temp = ledger.with_suffix(".tmp")
             temp.write_text(json.dumps({"pr": pr, "coordinator": coordinator}))
             temp.replace(ledger)
-            Path(request["report"]).write_text(
-                json.dumps(
-                    {
-                        "rc": rc,
-                        "interrupted": interrupted,
-                        "events": events,
-                        "pid": os.getpid(),
-                        "imports": imports,
-                        "artifacts": artifacts,
-                        "coordinator_calls": [path for path, _ in h.store.calls],
-                    }
-                )
-            )
+            report_data = {
+                "rc": rc,
+                "interrupted": interrupted,
+                "events": events,
+                "pid": os.getpid(),
+                "imports": imports,
+                "artifacts": artifacts,
+                "coordinator_calls": [path for path, _ in h.store.calls],
+            }
+            if git_reads is not None:
+                report_data["git_reads"] = git_reads
+            Path(request["report"]).write_text(json.dumps(report_data))
 
-        read = _git_reader(repo, h.pr.handle_wf)
+        if git_reads is None:
+            read = _git_reader(repo, h.pr.handle_wf)
+        else:
+            read = _git_reader(
+                repo,
+                h.pr.handle_wf,
+                git_reads,
+                missing_blob_path=missing_blob_path,
+            )
         original_write = h.pr.handle_app
 
         def permitted_write(call):
@@ -486,19 +624,45 @@ def _worker(request_file, mode, argv):
                 )
             return response
 
-        h.sandbox.enter_context(
-            patch.object(
-                h.pr,
-                "handle_wf",
-                read_at_head_change if advance_to or after_scan else read,
-            )
-        )
+        effective_read = read_at_head_change if advance_to or after_scan else read
+        h.sandbox.enter_context(patch.object(h.pr, "handle_wf", effective_read))
         h.sandbox.enter_context(
             patch.object(
                 h.pr, "handle_app", crash_after_accepted_write if kill_after else write
             )
         )
         install(h.sandbox, request["scenario"], events)
+        if issue_comment is not None:
+            # The inherited harness answers cold Git reads with fixture objects
+            # from unrelated paths and builds providers from a canned registry.
+            # Cold issue_comment preparation and execution instead use the same
+            # recording Git-backed workflow-token transport as the installed
+            # qualification job, plus the installed provider registry behind the
+            # existing loopback-only qualification responder.
+            h.sandbox.enter_context(
+                patch(
+                    "review_sensei_github.v6_pilot_runner.UrllibGitHubTransport",
+                    new=lambda *args, **kwargs: _ScriptedTransport(effective_read),
+                )
+            )
+            h.sandbox.enter_context(
+                patch(
+                    "review_sensei_github.v6_workflow_event.default_registry",
+                    new=real_registry,
+                )
+            )
+            # The installed feedback publisher budgets authenticated reads
+            # through this same workflow-token HTTP fixture. The inherited
+            # mock serves the authoritative PR state but declares only a
+            # token, so accept its bodiless, budgeted GET contract here while
+            # still rejecting writes or read bodies.
+            h.sandbox.enter_context(
+                patch.object(
+                    h.http.request,
+                    "side_effect",
+                    _budgeted_fixture_read(h._http_get),
+                )
+            )
         sys.argv = [request["launcher"], *argv]
         try:
             runpy.run_path(request["launcher"], run_name="__main__")
@@ -512,6 +676,59 @@ def _worker(request_file, mode, argv):
         h.doCleanups()
 
 
+def _validate_issue_comment(issue_comment):
+    if not isinstance(issue_comment, dict):
+        raise ValueError("issue_comment must be a mapping")
+    comment_id = issue_comment.get("id")
+    body = issue_comment.get("body")
+    permission = issue_comment.get("permission")
+    if (
+        type(comment_id) is not int
+        or comment_id <= 0
+        or not isinstance(body, str)
+        or not body.strip()
+        or permission not in ("read", "write")
+    ):
+        raise ValueError(
+            "issue_comment requires a positive integer id, a public command body, "
+            "and read or write permission"
+        )
+
+
+class MixedIssueCommentAction(ValueError):
+    """The qualifier was asked to combine two incompatible GitHub event shapes."""
+
+    def __init__(self, action):
+        self.action = action
+        super().__init__(
+            "event_action for an issue_comment job must be omitted or "
+            f"'created'; got {action!r}"
+        )
+
+
+def _resolve_event_action(event_action, issue_comment):
+    """Return the only valid action for the selected event shape.
+
+    A pull_request job defaults to ``synchronize`` and keeps an explicit action
+    such as ``opened``. An issue_comment job accepts only ``created``.
+    """
+    if issue_comment is not None:
+        if event_action not in (None, "created"):
+            raise MixedIssueCommentAction(event_action)
+        return "created"
+    if event_action is None:
+        return "synchronize"
+    # Match the pull_request triggers in the v6 caller and its event validator.
+    if not isinstance(event_action, str) or event_action not in {
+        "opened",
+        "reopened",
+        "synchronize",
+        "ready_for_review",
+    }:
+        raise ValueError("unsupported event_action for a pull_request job")
+    return event_action
+
+
 def run_installed(
     *,
     launcher: Path,
@@ -523,10 +740,19 @@ def run_installed(
     scenario: dict,
     workflow_sha: str,
     candidate_archives: dict[str, str] | None = None,
-    event_action: str = "synchronize",
+    event_action: str | None = None,
     fault: dict[str, str] | None = None,
+    issue_comment: dict[str, int | str] | None = None,
+    workspace: Path | None = None,
 ) -> dict:
-    """Execute a planner and a runner process; keep the synthetic PR and coordinator between jobs."""
+    """Execute a planner and a runner process; keep the synthetic PR and coordinator between jobs.
+
+    A pull_request job defaults to ``synchronize`` and keeps an explicit action
+    such as ``opened``. An issue_comment job accepts only the ``created`` action.
+    """
+    if issue_comment is not None:
+        _validate_issue_comment(issue_comment)
+    event_action = _resolve_event_action(event_action, issue_comment)
     if fault:
         if set(fault) == {"kill_after"} and fault["kill_after"] in {
             "COMMENT",
@@ -555,6 +781,13 @@ def run_installed(
             and next(iter(fault.values())) != head
         ):
             pass
+        elif (
+            issue_comment is not None
+            and set(fault) == {"missing_blob"}
+            and isinstance(fault["missing_blob"], str)
+            and re.fullmatch(r"[0-9a-f]{40}", fault["missing_blob"])
+        ):
+            pass
         else:
             raise ValueError(
                 "choose one known interruption or one different head at readback"
@@ -563,9 +796,8 @@ def run_installed(
     launcher = launcher.absolute()
     # An actual workflow invocation selects its own Bash argv. The local shim installs
     # only the fixture transports before passing those exact arguments to the installed script.
-    source = Path(__file__).resolve().parents[2]
     workflow = _git(
-        source, "show", f"{workflow_sha}:.github/workflows/review-sensei-v6.yml"
+        _SOURCE_ROOT, "show", f"{workflow_sha}:.github/workflows/review-sensei-v6.yml"
     ).decode()
     _, step = workflow.split("      - name: Run ReviewSensei v6 review\n", 1)
     block = step.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
@@ -590,6 +822,7 @@ def run_installed(
                     "workflow_sha": workflow_sha,
                     "candidate_archives": candidate_archives,
                     "event_action": event_action,
+                    "issue_comment": issue_comment,
                     "launcher": str(launcher),
                     "report": str(report),
                     "fault": fault,
@@ -602,6 +835,9 @@ def run_installed(
             '#!/bin/sh\nexec "$FIXTURE_PYTHON" -I "$FIXTURE_DRIVER" "$FIXTURE_REQUEST" run "$@"\n'
         )
         shim.chmod(0o700)
+        comment_job = issue_comment is not None
+        event_kind = "issue_comment" if comment_job else "pull_request"
+        head_ref = "refs/heads/main" if comment_job else "refs/pull/12/merge"
         env = {
             "PATH": os.defpath,
             "HOME": scratch,
@@ -610,9 +846,9 @@ def run_installed(
             "FIXTURE_PYTHON": str(launcher.with_name("python")),
             "FIXTURE_DRIVER": str(Path(__file__).resolve()),
             "FIXTURE_REQUEST": str(request),
-            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_NAME": event_kind,
             "GITHUB_EVENT_PATH": str(job / "event.json"),
-            "GITHUB_REF": "refs/pull/12/merge",
+            "GITHUB_REF": head_ref,
             "GITHUB_RUN_ID": str(run_id),
             "GITHUB_OUTPUT": str(job / "outputs"),
             "GITHUB_STEP_SUMMARY": str(job / "summary"),
@@ -620,9 +856,9 @@ def run_installed(
             "REPOSITORY": "octo/repo",
             "REPOSITORY_ID": "101",
             "PULL_REQUEST": "12",
-            "HEAD_SHA": head,
+            "HEAD_SHA": "" if comment_job else head,
             "REVIEW_SENSEI_WORKFLOW_SHA": workflow_sha,
-            "EVENT_KIND": "pull_request",
+            "EVENT_KIND": event_kind,
             "EFFECT_KIND": "pr_review_publish",
             "OPERATION_ID": "",
         }
@@ -638,9 +874,13 @@ def run_installed(
         )
         if plan["head_sha"] != head or plan["enabled"] != "true":
             raise AssertionError(f"workflow did not enable this exact head: {plan}")
+        if comment_job:
+            env["HEAD_SHA"] = plan["head_sha"]
         env["V6_EXPECTED_PLAN_SHA"] = plan["plan_sha"]
         if fault == {"invalid_runner_input": "pull_request"}:
             env["PULL_REQUEST"] = "invalid-number"
+        if workspace is not None:
+            env["SENSEI_DIR"] = str(workspace.absolute())
         completed = subprocess.run(
             ["bash", "-c", textwrap.dedent(block)],
             cwd=repo,

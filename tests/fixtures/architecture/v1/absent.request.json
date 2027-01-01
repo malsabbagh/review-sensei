@@ -1,0 +1,17 @@
+{
+  "baseline": null,
+  "baseline_digest": null,
+  "evaluated_at": "2026-01-01T00:00:00Z",
+  "mode": "full",
+  "profile": "static-v1",
+  "project_id": "demo",
+  "repo_id": "app",
+  "schema": "architecture-request/v1",
+  "snapshot": [
+    {
+      "commit": "2f4a66a40805233263b240ab4d319e2183d9854e",
+      "repo_id": "app",
+      "tree": "8f1bde5f7f365bd8fef5d2c3a05bd380a47bd97e"
+    }
+  ]
+}

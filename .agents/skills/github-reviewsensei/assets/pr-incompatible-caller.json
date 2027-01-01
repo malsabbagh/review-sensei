@@ -1,0 +1,34 @@
+{
+  "pull_request": {
+    "number": 42,
+    "draft": false,
+    "head": {"sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "ref": "feature/legacy-caller"},
+    "base": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "main"}
+  },
+  "caller": {
+    "path": ".github/workflows/review-sensei-review.yml",
+    "uses": "malsabbagh/review-sensei/.github/workflows/review-sensei-v5.yml@v5",
+    "resolved_workflow_sha": "ffffffffffffffffffffffffffffffffffffffff",
+    "contract_version": "v5",
+    "supported_operations": ["status", "verify"]
+  },
+  "requested_operation": "review remaining",
+  "check_runs": [
+    {
+      "id": 5011,
+      "name": "ReviewSensei",
+      "head_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "status": "completed",
+      "conclusion": "action_required",
+      "title": "Review incomplete",
+      "app_slug": "reviewsensei"
+    }
+  ],
+  "reviews": [],
+  "workflow_runs": [
+    {"id": 8011, "status": "completed", "conclusion": "failure", "head_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+  ],
+  "open_blocking": [],
+  "pending_text_files": ["src/engine.py"],
+  "hold": "unsupported_caller_operation:review remaining"
+}

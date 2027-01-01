@@ -136,13 +136,18 @@ above proves the whole App installation is also repository-only.
 
 GitHub may omit bypass actor lists from metadata readers. The guard instead
 requires its effective `current_user_can_bypass` result to be `always` for the
-unchanged isolated PR rule and `never` for all applicable main non-PR rulesets.
-When actor lists are visible it also validates them. Any missing/unknown result,
-mixed PR/core ruleset, broad App permission, wrong repository or core-rule bypass
-fails closed. Do not add Administration permission as a workaround. The real
-probe must confirm this API contract for the narrow token before readiness is
-claimed. Runtime checks applicable main rulesets; owner setup verifies actor
-isolation across all active repository rulesets.
+unchanged isolated PR rule (`main-reviewed-source`), optionally `always` for an
+isolated `main`-only `required_status_checks` ruleset (such as
+`main-ci-required`, because Marshal pushes the generated release commit before
+`qualify-prepared` verifies exact-head CI on it), and `never` for all other
+applicable main non-PR rulesets (including `deletion`, `non_fast_forward`, and
+`required_linear_history`). When actor lists are visible it also validates them.
+Any missing/unknown result, mixed PR/core or status-checks/core ruleset, broad
+App permission, wrong repository or core-rule bypass fails closed. Do not add
+Administration permission as a workaround. The real probe must confirm this API
+contract for the narrow token before readiness is claimed. Runtime checks
+applicable main rulesets; owner setup verifies actor isolation across all active
+repository rulesets.
 
 Only after readiness succeeds, use [Prepare release](releasing.md#prepare-main-before-signing-and-building)
 to generate and commit the package versions, dated reviewed changelog notes and

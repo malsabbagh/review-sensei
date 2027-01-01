@@ -8,11 +8,17 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .errors import ReviewInputError
+from .llm_capability_data import hosted_openrouter_qualification
+from .ollama_model import is_ollama_cloud_tag
 from .providers.gemini import (
-    DEFAULT_GEMINI_MODEL,
     GEMINI_BASE_URL,
     require_gemini_endpoint,
     valid_gemini_model,
+)
+from .providers.openai_compatible import (
+    DEFAULT_OPENAI_BASE_URL,
+    OPENAI_CHAT_BACKENDS,
+    require_openai_chat_endpoint,
 )
 from .providers.openrouter import (
     DEFAULT_OPENROUTER_BASE_URL,
@@ -22,24 +28,13 @@ from .providers.openrouter import (
 from .providers.profiles import ProviderProfile, get_provider_profile
 from .validation import DEFAULT_REVIEW_LIMITS, validate_bounded_text
 
-DEFAULT_LOCAL_MODEL = "qwen3.5:4b"
-DEFAULT_CLOUD_MODEL = "deepseek-v4.1-flash:cloud"
 DEFAULT_LOCAL_BASE_URL = "http://127.0.0.1:11434/api"
 DEFAULT_CLOUD_BASE_URL = "https://ollama.com/api"
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
-DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash"
 DEFAULT_OPENROUTER_UPSTREAM = "morph"
 LOCAL_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-HOSTED_OPENROUTER_DEFAULTS = frozenset(
-    {
-        (DEFAULT_OPENROUTER_MODEL, DEFAULT_OPENROUTER_UPSTREAM),
-        ("anthropic/claude-3.5-sonnet", "anthropic"),
-        ("openai/gpt-4o-mini", "openai"),
-    }
-)
+HOSTED_OPENROUTER_DEFAULTS = frozenset(hosted_openrouter_qualification().items())
 _OPENROUTER_MODEL_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$")
 _OLLAMA_MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]+$")
 
@@ -57,7 +52,7 @@ def hosted_openrouter_upstream(
 ) -> str:
     """Return upstream provider for a hosted OpenRouter model slug."""
 
-    value = model.strip() or DEFAULT_OPENROUTER_MODEL
+    value = model.strip()
     upstream: str | None = None
     for hosted_model, hosted_upstream in HOSTED_OPENROUTER_DEFAULTS:
         if hosted_model == value:
@@ -95,12 +90,8 @@ def resolve_hosted_workflow_model(
 ) -> str:
     """Return the hosted workflow model slug used for validation."""
 
-    value = model.strip()
-    if value:
-        return value
-    if _effective_hosted_backend(provider_mode, workflow_mode) == "openrouter":
-        return DEFAULT_OPENROUTER_MODEL
-    return ""
+    _effective_hosted_backend(provider_mode, workflow_mode)
+    return model.strip()
 
 
 def resolve_hosted_job_model(
@@ -122,10 +113,9 @@ def resolve_hosted_job_model(
     default = backend_default.strip()
     if default:
         return default
-    return resolve_hosted_workflow_model(
-        provider_mode=provider_mode,
-        workflow_mode=workflow_mode,
-        model="",
+    raise ReviewInputError(
+        "llm_route_unconfigured: configure an explicit hosted model",
+        diagnostic="llm_route_unconfigured",
     )
 
 
@@ -333,15 +323,6 @@ def _default_ollama_base_url(provider_mode: str) -> str:
     )
 
 
-def _default_ollama_model(provider_mode: str) -> str:
-    configured = os.getenv("OLLAMA_MODEL")
-    if configured:
-        return configured
-    if provider_mode == "cloud":
-        return os.getenv("REVIEWSENSEI_CLOUD_MODEL", DEFAULT_CLOUD_MODEL)
-    return os.getenv("REVIEWSENSEI_LOCAL_MODEL", DEFAULT_LOCAL_MODEL)
-
-
 def _is_loopback_url(url: str) -> bool:
     parsed = urlparse(url)
     host = (parsed.hostname or "").strip().casefold()
@@ -360,6 +341,21 @@ def _openrouter_policy_summary(
     return dict(policy.identity_fields())
 
 
+def require_ollama_cli_route_options(
+    *,
+    base_url: str | None,
+    api_key_env: str | None,
+    allow_custom_endpoint: bool = False,
+) -> None:
+    """The native process uses the configured Ollama daemon and its account."""
+    if base_url or api_key_env is not None or allow_custom_endpoint:
+        raise ReviewInputError(
+            "Ollama CLI uses daemon authentication and does not accept "
+            "a review endpoint, credential variable, or custom endpoint permission",
+            diagnostic="llm_route_incompatible",
+        )
+
+
 def resolve_effective_provider_configuration(
     *,
     profile: str | None = None,
@@ -368,10 +364,34 @@ def resolve_effective_provider_configuration(
     model: str | None = None,
     api_key_env: str | None = None,
     provider_mode: str | None = None,
+    defer_credentials: bool = False,
 ) -> dict[str, Any]:
     """Return the effective provider configuration without reading secret values."""
 
     mode = provider_mode_default(provider_mode)
+    raw_provider = (
+        provider if provider is not None else os.getenv("REVIEWSENSEI_PROVIDER")
+    )
+    raw_model = model if model is not None else os.getenv("REVIEWSENSEI_MODEL")
+    if profile is None and (
+        not isinstance(raw_provider, str) or not raw_provider.strip()
+    ):
+        raise ReviewInputError(
+            "llm_route_unconfigured: configure an explicit provider",
+            diagnostic="llm_route_unconfigured",
+        )
+    requested_provider = (
+        raw_provider.strip().lower() if isinstance(raw_provider, str) else None
+    )
+    if requested_provider == "fixture" and profile is None and raw_model is None:
+        resolved_model = "fixture-v1"
+    elif not isinstance(raw_model, str) or not raw_model.strip():
+        raise ReviewInputError(
+            "llm_route_unconfigured: configure an explicit model",
+            diagnostic="llm_route_unconfigured",
+        )
+    else:
+        resolved_model = raw_model.strip()
     selected_profile: ProviderProfile | None = None
     if profile is not None:
         if not isinstance(profile, str) or not profile.strip():
@@ -379,40 +399,37 @@ def resolve_effective_provider_configuration(
         validate_profile_provider_match(profile_name=profile, provider_name=provider)
         selected_profile = get_provider_profile(profile)
         provider_name = selected_profile.provider
-        resolved_model = selected_profile.model
+        if resolved_model != selected_profile.model:
+            raise ReviewInputError(
+                "llm_route_incompatible: selected model is not qualified for the profile",
+                diagnostic="llm_route_incompatible",
+            )
         resolved_base_url = selected_profile.base_url
         credential_env = selected_profile.api_key_env
         qualification_status: str = selected_profile.qualification_status
         openrouter_policy = selected_profile.openrouter_policy
         timeout_seconds = selected_profile.timeout_seconds
     else:
-        provider_name = (
-            (
-                provider
-                if provider is not None
-                else os.getenv("REVIEWSENSEI_PROVIDER", "ollama")
-            )
-            .strip()
-            .lower()
-        )
-        if not provider_name:
-            raise ReviewInputError("provider must be non-empty")
+        assert requested_provider is not None
+        provider_name = requested_provider
         if provider_name == "gemini":
             resolved_base_url = GEMINI_BASE_URL if base_url is None else base_url
             require_gemini_endpoint(resolved_base_url)
-            resolved_model = DEFAULT_GEMINI_MODEL if model is None else model
             if not valid_gemini_model(resolved_model):
                 raise ReviewInputError("Gemini requires a bare model ID")
             credential_env = api_key_env or "GEMINI_API_KEY"
             openrouter_policy = None
             timeout_seconds = 120.0
-        elif provider_name == "openai-compatible":
-            resolved_base_url = (
-                base_url or os.getenv("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
-            ).strip()
-            resolved_model = (
-                model or os.getenv("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL
-            ).strip()
+        elif provider_name in OPENAI_CHAT_BACKENDS:
+            if provider_name == "openai":
+                resolved_base_url = (
+                    DEFAULT_OPENAI_BASE_URL if base_url is None else base_url
+                )
+                require_openai_chat_endpoint(resolved_base_url)
+            else:
+                resolved_base_url = (
+                    base_url or os.getenv("OPENAI_BASE_URL") or DEFAULT_OPENAI_BASE_URL
+                ).strip()
             credential_env = api_key_env or "OPENAI_API_KEY"
             openrouter_policy = None
             timeout_seconds = None
@@ -422,32 +439,53 @@ def resolve_effective_provider_configuration(
                 or os.getenv("OPENROUTER_BASE_URL")
                 or DEFAULT_OPENROUTER_BASE_URL
             ).strip()
-            resolved_model = (
-                model or os.getenv("OPENROUTER_MODEL") or DEFAULT_OPENROUTER_MODEL
-            ).strip()
             credential_env = api_key_env or "OPENROUTER_API_KEY"
             openrouter_policy = openrouter_policy_from_env()
             timeout_seconds = openrouter_timeout_default()
         elif provider_name == "fixture":
             resolved_base_url = (base_url or "").strip()
-            resolved_model = (model or "fixture-v1").strip()
             credential_env = None
             openrouter_policy = None
             timeout_seconds = None
-        else:
-            resolved_base_url = (base_url or _default_ollama_base_url(mode)).strip()
-            resolved_model = (model or _default_ollama_model(mode)).strip()
+        elif provider_name == "ollama-cli":
+            require_ollama_cli_route_options(base_url=base_url, api_key_env=api_key_env)
+            resolved_base_url = ""
+            credential_env = None
+            openrouter_policy = None
+            timeout_seconds = None
+        elif provider_name in {"ollama", "local-ollama", "cloud-ollama"}:
+            selected_mode = (
+                "cloud"
+                if provider_name == "cloud-ollama"
+                else "local"
+                if provider_name == "local-ollama"
+                else mode
+            )
+            resolved_base_url = (
+                base_url or _default_ollama_base_url(selected_mode)
+            ).strip()
+            provider_name = "ollama"
             credential_env = api_key_env or "OLLAMA_API_KEY"
             openrouter_policy = None
             timeout_seconds = None
+        else:
+            raise ReviewInputError(
+                "llm_route_incompatible: unsupported provider",
+                diagnostic="llm_route_incompatible",
+            )
         qualification_status = "unknown"
     if selected_profile is not None:
         credential_required = selected_profile.requires_api_key
-    elif provider_name in {"openrouter", "openai-compatible", "gemini"}:
+    elif (
+        provider_name in {"openrouter", "gemini"}
+        or provider_name in OPENAI_CHAT_BACKENDS
+    ):
         credential_required = True
     else:
         credential_required = False
-    credential_present = bool(credential_env and os.getenv(credential_env))
+    credential_present = bool(
+        not defer_credentials and credential_env and os.getenv(credential_env)
+    )
     if provider_name == "openrouter" and not is_allowlisted_openrouter_endpoint(
         resolved_base_url
     ):
@@ -458,7 +496,11 @@ def resolve_effective_provider_configuration(
         "model": resolved_model,
         "base_url": resolved_base_url,
         "execution_location": "local",
-        "inference_location": _inference_location(resolved_base_url),
+        "inference_location": (
+            "remote" if is_ollama_cloud_tag(resolved_model) else "local"
+        )
+        if provider_name == "ollama-cli"
+        else _inference_location(resolved_base_url),
         "credential_env": credential_env,
         "credential_required": credential_required,
         "credential_present": credential_present,
@@ -469,7 +511,6 @@ def resolve_effective_provider_configuration(
 
 
 __all__ = [
-    "DEFAULT_OPENROUTER_MODEL",
     "DEFAULT_OPENROUTER_UPSTREAM",
     "HOSTED_OPENROUTER_DEFAULTS",
     "hosted_openrouter_upstream",

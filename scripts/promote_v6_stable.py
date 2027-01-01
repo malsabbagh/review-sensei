@@ -32,6 +32,18 @@ ORIGIN = f"https://github.com/{docs.REPOSITORY}.git"
 WORKFLOW = f"{docs.REPOSITORY}/.github/workflows/promote-v6-stable.yml@refs/heads/main"
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ("APPROVED", "CHANGES_REQUESTED")
+REPO_ID = "1336322077"
+RELEASE_WORKFLOWS = {
+    ".github/workflows/release.yml": 337032351,
+    ".github/workflows/release-github.yml": 382222068,
+}
+ACTIVATE = "V6_STABLE_AUTO_PROMOTION"
+MAX_EVENT_BYTES = 2 * 1024 * 1024
+CANONICAL_RELEASE_TAG_RE = re.compile(
+    r"(?:github-)?v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z"
+)
+DOCS_ONLY_PREFIXES = ("docs/",)
+DOCS_ONLY_FILES = frozenset({"README.md", "CHANGELOG.md"})
 
 
 class Hold(ValueError):
@@ -54,19 +66,88 @@ class Intent:
     runs: tuple[int, int]
 
 
-def intent(env):
-    prep.workflow_context()
+def _is_canonical_repo(repository):
+    return (
+        isinstance(repository, dict)
+        and repository.get("full_name") == docs.REPOSITORY
+        and str(repository.get("id")) == REPO_ID
+    )
+
+
+def _is_docs_only_path(path):
+    return (
+        isinstance(path, str)
+        and bool(path)
+        and (path.startswith(DOCS_ONLY_PREFIXES) or path in DOCS_ONLY_FILES)
+    )
+
+
+def _load_workflow_run_trigger(env):
+    event_path = env.get("GITHUB_EVENT_PATH", "")
+    if not event_path:
+        raise Hold("missing workflow_run event payload")
+    with Path(event_path).open("rb") as handle:
+        raw = handle.read(MAX_EVENT_BYTES + 1)
+    if len(raw) > MAX_EVENT_BYTES:
+        raise Hold("workflow_run event exceeds its size bound")
+    event = json.loads(raw)
+    if not isinstance(event, dict) or event.get("action") != "completed":
+        raise Hold("unsupported workflow_run action")
+    if not _is_canonical_repo(event.get("repository")):
+        raise Hold("workflow_run repository mismatch")
+    run = event.get("workflow_run")
+    if (
+        not isinstance(run, dict)
+        or not _is_canonical_repo(run.get("repository"))
+        or not _is_canonical_repo(run.get("head_repository"))
+        or run.get("event") != "push"
+        or run.get("status") != "completed"
+        or run.get("conclusion") != "success"
+        or run.get("path") not in RELEASE_WORKFLOWS
+        or run.get("workflow_id") != RELEASE_WORKFLOWS[run["path"]]
+    ):
+        raise Hold("workflow_run is not a successful canonical release run")
+    workflow = event.get("workflow")
+    if isinstance(workflow, dict) and (
+        workflow.get("id") != run["workflow_id"] or workflow.get("path") != run["path"]
+    ):
+        raise Hold("workflow_run workflow metadata mismatch")
+    tag = run.get("head_branch", "")
+    if not isinstance(tag, str) or not CANONICAL_RELEASE_TAG_RE.fullmatch(tag):
+        raise Hold("workflow_run ref is not a canonical release tag")
+    event_source = sha(run.get("head_sha", ""))
+    _, signed_source = publication.signed_release(tag)
+    if signed_source != event_source:
+        raise Hold("workflow_run commit does not match verified signed tag")
+    return tag, signed_source
+
+
+def validate_workflow_context(env):
+    """Validate common protected-main invariants for dispatch or release workflow_run."""
     main = sha(env["GITHUB_SHA"])
     if (
-        env.get("GITHUB_WORKFLOW_REF") != WORKFLOW
+        env.get("GITHUB_REPOSITORY") != docs.REPOSITORY
+        or env.get("GITHUB_REPOSITORY_ID") != REPO_ID
+        or env.get("GITHUB_REF") != "refs/heads/main"
+        or env.get("GITHUB_WORKFLOW_REF") != WORKFLOW
         or env.get("GITHUB_WORKFLOW_SHA") != main
-        or env.get("GITHUB_REPOSITORY_ID") != "1336322077"
         or env.get("GITHUB_RUN_ATTEMPT") != "1"
         or git(ROOT, "rev-parse", "HEAD") != main
         or git(ROOT, "remote", "get-url", "origin").removesuffix(".git")
         != ORIGIN.removesuffix(".git")
     ):
-        raise Hold("expected a fresh dispatch of the protected main workflow")
+        raise Hold("expected a fresh run of the protected main workflow")
+    event_name = env.get("GITHUB_EVENT_NAME")
+    if event_name == "workflow_dispatch":
+        prep.workflow_context()
+        return main, None
+    if event_name == "workflow_run":
+        return main, _load_workflow_run_trigger(env)
+    raise Hold("unsupported trigger event for stable promotion")
+
+
+def intent(env):
+    main, _ = validate_workflow_context(env)
     previous = env["OLD_STABLE_OBJECT"]
     if previous != "absent":
         sha(previous)
@@ -92,8 +173,220 @@ def intent(env):
 
 def current_main(plan):
     branch = docs.api("branches/main")
-    if branch.get("protected") is not True or branch["commit"]["sha"] != plan.main:
+    if branch.get("protected") is not True:
         raise Hold("protected main changed during stable qualification")
+    live_main = branch["commit"]["sha"]
+    if live_main == plan.main:
+        return
+    compare = docs.api(f"compare/{plan.main}...{live_main}")
+    files = compare.get("files")
+    if (
+        compare.get("status") != "ahead"
+        or compare.get("behind_by") != 0
+        or compare.get("truncated") is True
+        or not isinstance(files, list)
+        or not files
+        or len(files) >= 300
+        or not all(_is_docs_only_path(item.get("filename")) for item in files)
+    ):
+        raise Hold("protected main changed during stable qualification")
+
+
+def _matches_fixture_patch(pr_number, multiplier):
+    files = canary.api(f"pulls/{pr_number}/files?per_page=2")
+    if len(files) != 1 or files[0].get("filename") != "duration.py":
+        return False
+    additions = [
+        line[1:]
+        for line in files[0].get("patch", "").splitlines()
+        if line.startswith("+") and line[1:].strip()
+    ]
+    return (
+        additions
+        == [
+            "def hours_to_seconds(hours: int) -> int:",
+            '    """Convert whole hours to seconds."""',
+            f"    return hours * {multiplier}",
+        ]
+        and files[0].get("deletions") == 0
+    )
+
+
+def discover_canary_prs():
+    """Find the unique open clean (3600) and required-fix (60) canary PRs."""
+    pulls = canary.api("pulls?state=open&base=main&per_page=100")
+    if not isinstance(pulls, list) or len(pulls) >= 100:
+        raise Hold("incomplete canary pull request inventory")
+    clean = []
+    required = []
+    for pr in pulls:
+        number = pr.get("number")
+        if type(number) is not int or number < 1:
+            continue
+        try:
+            canary.ready_pr_head(pr)
+        except ValueError:
+            continue
+        if _matches_fixture_patch(number, 3600):
+            clean.append(number)
+        elif _matches_fixture_patch(number, 60):
+            required.append(number)
+    if len(clean) != 1 or len(required) != 1 or clean[0] == required[0]:
+        raise Hold("expected exactly one clean and one required-fix canary PR")
+    return clean[0], required[0]
+
+
+def _current_stable_object():
+    try:
+        return signed_identity(docs.api, TAG)
+    except (ValueError, subprocess.SubprocessError):
+        prep.absent_github(f"git/ref/tags/{TAG}")
+        return "absent", None
+
+
+def _ineligible(reason, **extra):
+    return {
+        "eligible": "false",
+        "drive_canary": "false",
+        "should_promote": "false",
+        "release_tag": "",
+        "source_sha": "",
+        "old_stable_object": "",
+        "clean_pr": "",
+        "required_pr": "",
+        "clean_run": "",
+        "required_run": "",
+        "reason": reason,
+        **extra,
+    }
+
+
+def resolve_run(env, *, publication_attempts=1, publication_delay=15):
+    """Resolve promotion inputs for manual dispatch or automated release workflow_run."""
+    main, trigger = validate_workflow_context(env)
+    event_name = env.get("GITHUB_EVENT_NAME")
+    clean_run_raw = env.get("CLEAN_RUN", "").strip()
+    required_run_raw = env.get("REQUIRED_RUN", "").strip()
+
+    if event_name == "workflow_dispatch" and (clean_run_raw or required_run_raw):
+        if not (clean_run_raw and required_run_raw):
+            raise Hold("both CLEAN_RUN and REQUIRED_RUN are required together")
+        plan = intent(env)
+        should_promote = "true" if env.get("PROMOTE") == "true" else "false"
+        return {
+            "eligible": "true",
+            "drive_canary": "false",
+            "should_promote": should_promote,
+            "release_tag": plan.release,
+            "source_sha": plan.source,
+            "old_stable_object": plan.previous,
+            "clean_pr": str(plan.prs[0]),
+            "required_pr": str(plan.prs[1]),
+            "clean_run": str(plan.runs[0]),
+            "required_run": str(plan.runs[1]),
+            "reason": "manual-explicit-runs",
+        }
+
+    # Automated workflow_run or one-click dispatch without explicit canary runs.
+    probe = Intent(main, main, "v0.0.0", "absent", (1, 2), (1, 2))
+    current_main(probe)
+    latest = git(ROOT, "rev-list", "--first-parent", "-1", main, "--", prep.RECEIPT)
+    prepared = prep.receipt_record(ROOT)
+    engine_tag = prepared.get("engine_tag", "")
+    github_tag = prepared.get("github_tag", "")
+
+    if trigger is not None:
+        trigger_tag, trigger_source = trigger
+        if (
+            trigger_source != latest
+            or not github_tag
+            or trigger_tag not in {engine_tag, github_tag}
+        ):
+            return _ineligible("not-latest-pair", source_sha=latest)
+
+    source_raw = env.get("RELEASE_SOURCE", "").strip() if trigger is None else ""
+    tag_raw = env.get("RELEASE_TAG", "").strip() if trigger is None else ""
+    old_raw = env.get("OLD_STABLE_OBJECT", "").strip() if trigger is None else ""
+    clean_pr_raw = env.get("CLEAN_PR", "").strip() if trigger is None else ""
+    required_pr_raw = env.get("REQUIRED_PR", "").strip() if trigger is None else ""
+
+    source = sha(source_raw) if source_raw else sha(latest)
+    release_tag = tag_raw or engine_tag
+    docs.version_tuple(release_tag)
+    if source != latest or release_tag != engine_tag or not github_tag:
+        raise Hold("release must be the latest paired, signed Marshal preparation")
+
+    if old_raw:
+        if old_raw != "absent":
+            sha(old_raw)
+        old_object = old_raw
+        prior_source = None
+        if old_object != "absent":
+            current_obj, prior_source = signed_identity(docs.api, TAG)
+            if current_obj != old_object:
+                raise Hold(
+                    "stale object lease, duplicate promotion or non-forward source"
+                )
+    else:
+        old_object, prior_source = _current_stable_object()
+
+    if prior_source == source:
+        return _ineligible(
+            "already-current", source_sha=source, release_tag=release_tag
+        )
+    if (
+        prior_source is not None
+        and git(ROOT, "merge-base", prior_source, source) != prior_source
+    ):
+        raise Hold("stale object lease, duplicate promotion or non-forward source")
+
+    if clean_pr_raw or required_pr_raw:
+        if not (
+            re.fullmatch("[1-9][0-9]{0,18}", clean_pr_raw)
+            and re.fullmatch("[1-9][0-9]{0,18}", required_pr_raw)
+            and clean_pr_raw != required_pr_raw
+        ):
+            raise Hold("two distinct positive PR IDs required")
+        clean_pr, required_pr = int(clean_pr_raw), int(required_pr_raw)
+    else:
+        clean_pr, required_pr = discover_canary_prs()
+
+    plan = Intent(
+        main, source, release_tag, old_object, (clean_pr, required_pr), (1, 2)
+    )
+    for attempt in range(max(1, publication_attempts)):
+        try:
+            publication_identity(plan, trigger_tag=trigger[0] if trigger else None)
+            break
+        except publication.PublicationPending:
+            if trigger is None:
+                raise
+            if attempt + 1 < publication_attempts:
+                time.sleep(publication_delay)
+                continue
+            return _ineligible(
+                "awaiting-paired-publication",
+                source_sha=source,
+                release_tag=release_tag,
+            )
+
+    if trigger is not None:
+        should_promote = "true" if env.get(ACTIVATE) == "true" else "false"
+    else:
+        should_promote = "true" if env.get("PROMOTE") == "true" else "false"
+    return {
+        "eligible": "true",
+        "drive_canary": "true",
+        "should_promote": should_promote,
+        "release_tag": release_tag,
+        "source_sha": source,
+        "old_stable_object": old_object,
+        "clean_pr": str(clean_pr),
+        "required_pr": str(required_pr),
+        "clean_run": "",
+        "required_run": "",
+        "reason": "auto-canary-ready",
+    }
 
 
 def lease(plan):
@@ -129,7 +422,7 @@ def resolve(plan):
     return prepared
 
 
-def publication_identity(plan):
+def publication_identity(plan, *, trigger_tag=None):
     """Observe only public metadata. This never substitutes for verified wheels."""
     prepared = resolve(plan)
     projects = {}
@@ -152,11 +445,19 @@ def publication_identity(plan):
         ),
     ):
         obj, source = publication.signed_release(tag)
-        run = publication.publication_run(source, tag, workflow, jobs, publisher)
+        if source != plan.source:
+            raise Hold("publisher source differs from signed preparation")
+        run = publication.publication_run(
+            source,
+            tag,
+            workflow,
+            jobs,
+            publisher,
+            awaiting_pair=trigger_tag is not None and tag != trigger_tag,
+        )
         latest = docs.api(f"actions/runs/{run['run_id']}")
         if (
-            source != plan.source
-            or latest["run_attempt"] != run["run_attempt"]
+            latest["run_attempt"] != run["run_attempt"]
             or latest["status"] != "completed"
             or latest["conclusion"] != "success"
         ):
@@ -211,7 +512,7 @@ def current_case(pr, run_id, expected, source, tag, obj):
         raise Hold("stale, superseded or unrelated canary run")
     workflow = canary.validate_caller(run, source, tag, obj)
     review_id, submitted = canary.validate_native_review(
-        canary.api(f"pulls/{pr}/reviews?per_page=100"),
+        pr,
         head,
         expected,
         run["run_started_at"],
@@ -332,10 +633,216 @@ def materialize_release(plan, directory):
     return checkout
 
 
+WORKER_CALLER = "deploy/cloudflare/fixtures/v6-new-install-caller.yml"
+STABLE_CALLEE = ".github/workflows/review-sensei-v6.yml"
+SETUP_CONTRACT = "packages/python/review-sensei-github/src/review_sensei_github/fixtures/v6-setup-contract.json"
+# The signed v0.9.11 caller shipped by the Worker. Refresh this only after
+# qualifying a replacement against both deployed and proposed contracts.
+WORKER_CALLER_SHA256 = (
+    "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499"
+)
+
+
+# Keep the interfaces of installed callers even after the bundled caller
+# changes. Retire one only through an explicit supported-channel decision.
+SHIPPED_CALLERS = {
+    # Signed stable v0.9.11, 59cf44a6f81f4acc7562854a38fc4ac82219684d.
+    "v0.9.11": (
+        frozenset(
+            {
+                "repository",
+                "repository_id",
+                "pull_request_number",
+                "head_sha",
+                "head_repository",
+                "event",
+            }
+        ),
+        frozenset({"OLLAMA_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY"}),
+        {
+            "contents": "read",
+            "pull-requests": "read",
+            "issues": "read",
+            "checks": "read",
+            "actions": "read",
+            "id-token": "write",
+        },
+    ),
+}
+
+# Public callers can omit every optional argument or supply the entire
+# signed surface. Check both ends so optional fields cannot become required
+# or disappear when they happen to be unused by the Worker fixture.
+_v0911_inputs, _v0911_secrets, _v0911_permissions = SHIPPED_CALLERS["v0.9.11"]
+SHIPPED_CALLERS["v0.9.11-public-minimal"] = (
+    frozenset({"repository", "repository_id", "pull_request_number", "head_sha"}),
+    frozenset(),
+    _v0911_permissions,
+)
+SHIPPED_CALLERS["v0.9.11-public-full"] = (
+    _v0911_inputs | {"operation_id", "effect_kind", "hosted_runner"},
+    _v0911_secrets,
+    _v0911_permissions,
+)
+
+
+def require_compatible_caller(candidate, inputs, secrets, permissions):
+    contract = candidate["on"]["workflow_call"]
+    levels = {"none": 0, "read": 1, "write": 2}
+    for job in candidate["jobs"].values():
+        # Omission inherits the caller token. Explicit null or malformed
+        # permissions are not equivalent to an omitted declaration.
+        if "permissions" not in job and "permissions" not in candidate:
+            continue
+        requested = job.get("permissions", candidate.get("permissions"))
+        if not isinstance(requested, dict) or any(
+            levels[level] > levels[permissions.get(scope, "none")]
+            for scope, level in requested.items()
+        ):
+            raise Hold("stable candidate exceeds Worker caller permissions")
+    for section, supplied in (("inputs", inputs), ("secrets", secrets)):
+        declared = contract.get(section, {})
+        if not isinstance(declared, dict) or any(
+            not isinstance(spec, dict) for spec in declared.values()
+        ):
+            raise Hold("invalid stable workflow_call declaration")
+        required = {
+            key
+            for key, spec in declared.items()
+            if spec.get("required", "").lower() == "true"
+        }
+        if not required <= supplied <= declared.keys():
+            raise Hold("stable candidate incompatible with Worker caller")
+    if any(contract["inputs"][key]["type"] != "string" for key in inputs):
+        raise Hold("stable candidate changed a Worker input type")
+
+
+def verify_worker_contract(callee: bytes):
+    """Compare the protected Worker fixture with the signed candidate's callable."""
+    import yaml  # Only the read-only preflight installs this dependency.
+
+    caller = (ROOT / WORKER_CALLER).read_bytes()
+    if hashlib.sha256(caller).hexdigest() != WORKER_CALLER_SHA256:
+        raise Hold("unqualified Worker caller fixture")
+    try:
+        workflow = yaml.load(caller, Loader=yaml.BaseLoader)
+        job = workflow["jobs"]["review"]
+        candidate = yaml.load(callee, Loader=yaml.BaseLoader)
+        require_compatible_caller(
+            candidate,
+            set(job["with"]),
+            set(job["secrets"]),
+            job.get("permissions", workflow.get("permissions", {})),
+        )
+        for interface in SHIPPED_CALLERS.values():
+            require_compatible_caller(candidate, *interface)
+    except yaml.YAMLError:
+        raise Hold("unreadable stable callable contract") from None
+
+
+def verify_published_workflow(callee, metadata):
+    contract = json.loads(metadata)
+    if (
+        contract.get("workflow_path") != STABLE_CALLEE
+        or contract.get("stable_installation") != "exact-published-python-pair/v1"
+        or contract.get("workflow_sha256") != hashlib.sha256(callee).hexdigest()
+    ):
+        raise Hold("stable published workflow contract mismatch")
+    verify_worker_contract(callee)
+
+
+def check_worker_deployment():
+    """Read only the exact signed live callee. Never execute release code."""
+    identity = signed_identity(docs.api, TAG)
+    _, source = identity
+
+    verify_published_workflow(
+        docs.release_file(source, STABLE_CALLEE),
+        docs.release_file(source, SETUP_CONTRACT),
+    )
+    if signed_identity(docs.api, TAG) != identity:
+        raise Hold("stable changed during Worker qualification")
+    return source
+
+
+def effective_default(spec):
+    # GitHub workflow_call inputs have typed defaults even when omitted.
+    implicit = {"string": "", "boolean": "false", "number": "0"}
+    kind = spec["type"]
+    value = spec.get("default", implicit[kind])
+    if not isinstance(value, str):
+        raise Hold("invalid public stable default")
+    if kind == "boolean":
+        return value.lower()
+    if kind == "number":
+        from decimal import Decimal, InvalidOperation
+
+        try:
+            result = Decimal(value)
+        except InvalidOperation:
+            raise Hold("invalid public stable numeric default") from None
+        if not result.is_finite():
+            raise Hold("invalid public stable numeric default")
+        return result
+    return value
+
+
+def verify_public_upgrade(previous: bytes, candidate: bytes):
+    """Retain the callable surface of the signed source under the promotion lease."""
+    import yaml
+
+    try:
+        old, new = (
+            yaml.load(workflow, Loader=yaml.BaseLoader)["on"]["workflow_call"]
+            for workflow in (previous, candidate)
+        )
+    except yaml.YAMLError:
+        raise Hold("unreadable public stable workflow") from None
+    for section in ("inputs", "secrets", "outputs"):
+        before, after = old.get(section, {}), new.get(section, {})
+        for fields in (before, after):
+            if not isinstance(fields, dict) or any(
+                not isinstance(spec, dict) for spec in fields.values()
+            ):
+                raise Hold("invalid public stable interface")
+        if not before.keys() <= after.keys():
+            raise Hold("removed public stable parameter")
+        if section == "outputs":
+            continue
+        for key, spec in after.items():
+            prior = before.get(key, {})
+            if (
+                spec.get("required", "false").lower() == "true"
+                and prior.get("required", "false").lower() != "true"
+            ):
+                raise Hold("newly required public stable parameter")
+            if section == "inputs" and key in before and spec["type"] != prior["type"]:
+                raise Hold("changed public stable input type")
+            if (
+                section == "inputs"
+                and key in before
+                and prior.get("required", "false").lower() != "true"
+                and effective_default(prior) != effective_default(spec)
+            ):
+                raise Hold("changed public stable input default")
+
+
+def verify_published_rollback(
+    current_callee: bytes, rollback_callee: bytes, rollback_metadata: bytes
+):
+    """Verify rollback contract and preserve current callers' public interface."""
+    verify_published_workflow(rollback_callee, rollback_metadata)
+    verify_public_upgrade(current_callee, rollback_callee)
+
+
 def preflight(plan, directory):
     current_main(plan)
-    lease(plan)
+    prior = lease(plan)
     checkout = materialize_release(plan, directory)
+    callee = (checkout / STABLE_CALLEE).read_bytes()
+    verify_published_workflow(callee, (checkout / SETUP_CONTRACT).read_bytes())
+    if prior is not None:
+        verify_public_upgrade(docs.release_file(prior, STABLE_CALLEE), callee)
     # These scripts run only in the read-only job, from the signed release.
     wheels = directory / "wheels"
     runtime = directory / "runtime"
@@ -563,10 +1070,20 @@ def smoke(plan, obj, confirmed, pair_hash, *, polls=45):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("preflight", "promote", "smoke"))
+    parser.add_argument(
+        "operation", choices=("resolve", "preflight", "promote", "smoke")
+    )
     args = parser.parse_args()
     try:
         env = os.environ
+        if args.operation == "resolve":
+            result = resolve_run(env, publication_attempts=3, publication_delay=15)
+            outputs = {key: str(value) for key, value in result.items()}
+            with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+                for key, value in outputs.items():
+                    print(f"{key}={value}", file=output)
+            print(json.dumps({"operation": "resolve", **outputs}))
+            return 0
         if args.operation == "promote":
             token = env.pop("MARSHAL_WRITE_TOKEN")
             signing = {name: env.pop(name) for name in signer.SIGNING_SECRET_NAMES}

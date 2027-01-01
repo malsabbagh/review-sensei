@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/autofix-result.schema.json",
+  "title": "CodeSensei proposal observation",
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    "run": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", "maxLength": 36},
+    "label": {"type": "string", "minLength": 1, "maxLength": 256},
+    "text": {"oneOf": [{"$ref": "#/$defs/label"}, {"type": "null"}]},
+    "counter": {"type": ["integer", "null"], "minimum": 0, "maximum": 9007199254740991},
+    "optional_digest": {"oneOf": [{"$ref": "#/$defs/digest"}, {"type": "null"}]}
+  },
+  "type": "object", "additionalProperties": false,
+  "required": ["schema", "operation_key", "request_sha256", "state", "run_id", "plan_sha256", "configuration_sha256", "patch_sha256", "proposal_sha256", "reason", "provenance"],
+  "properties": {
+    "schema": {"const": "sensei.autofix-result/1"},
+    "operation_key": {"$ref": "#/$defs/digest"},
+    "request_sha256": {"$ref": "#/$defs/digest"},
+    "configuration_sha256": {"$ref": "#/$defs/digest"},
+    "state": {"enum": ["proposal_ready", "disputed", "needs_planning", "held", "refused"]},
+    "run_id": {"oneOf": [{"$ref": "#/$defs/run"}, {"type": "null"}]},
+    "plan_sha256": {"$ref": "#/$defs/optional_digest"},
+    "patch_sha256": {"$ref": "#/$defs/optional_digest"},
+    "proposal_sha256": {"$ref": "#/$defs/optional_digest"},
+    "reason": {"type": ["string", "null"], "pattern": "^[a-z][a-z0-9_]{0,95}$"},
+    "provenance": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "provider", "backend", "model", "effort", "reported_model", "effective_effort", "input_tokens", "output_tokens", "controller_submissions", "owned_descendant_cessation"],
+      "properties": {
+        "version": {"$ref": "#/$defs/label"},
+        "provider": {"enum": ["codex", "claude-code", "antigravity"]},
+        "backend": {"enum": [null, "native-chatgpt", "existing-ollama-proxy", "anthropic", "ollama-local", "ollama-cloud"]},
+        "model": {"$ref": "#/$defs/label"},
+        "effort": {"$ref": "#/$defs/text"},
+        "reported_model": {"$ref": "#/$defs/text"},
+        "effective_effort": {"$ref": "#/$defs/text"},
+        "input_tokens": {"$ref": "#/$defs/counter"},
+        "output_tokens": {"$ref": "#/$defs/counter"},
+        "controller_submissions": {"enum": [0, 1, null]},
+        "owned_descendant_cessation": {"enum": ["observed", "unknown"]}
+      }
+    }
+  },
+  "if": {"properties": {"state": {"const": "proposal_ready"}}},
+  "then": {
+    "properties": {
+      "run_id": {"$ref": "#/$defs/run"},
+      "plan_sha256": {"$ref": "#/$defs/digest"},
+      "patch_sha256": {"$ref": "#/$defs/digest"},
+      "proposal_sha256": {"$ref": "#/$defs/digest"},
+      "reason": {"type": "null"},
+      "provenance": {"properties": {"controller_submissions": {"const": 1}}}
+    }
+  },
+  "else": {"properties": {"reason": {"type": "string"}, "patch_sha256": {"type": "null"}, "proposal_sha256": {"type": "null"}}}
+}

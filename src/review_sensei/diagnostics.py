@@ -12,7 +12,7 @@ import importlib.metadata
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -23,6 +23,8 @@ from urllib.request import Request, urlopen
 from .baseline import VerificationScope, preview_verification_scope
 from .configuration import (
     IGNORED_PROVIDER_ENVIRONMENT_SETTINGS,
+    RETIRED_ENVIRONMENT_SETTINGS,
+    ProviderEnvironment,
     load_configuration,
     resolve_inference,
 )
@@ -35,14 +37,23 @@ from .convergence import (
 )
 from .diff import analyze_diff
 from .errors import ReviewInputError, ReviewSenseiError
+from .llm_routing import LLMRouteError, review_route_environment_names
+from .local_decision_route import resolve_local_decision_model
 from .provider_config import (
     LOCAL_LOOPBACK_HOSTS,
     is_allowlisted_openrouter_endpoint,
     provider_mode_default,
+    require_ollama_cli_route_options,
     resolve_effective_provider_configuration,
 )
 from .providers.gemini import require_gemini_endpoint
-from .providers.openai_compatible import validate_openai_compatible_endpoint
+from .providers.native_cli import NATIVE_CLI_BACKENDS, NativeCLIBinding
+from .providers.openai_compatible import (
+    OPENAI_CHAT_BACKENDS,
+    require_openai_chat_endpoint,
+    validate_openai_compatible_endpoint,
+)
+from .providers.profiles import get_provider_profile
 from .release_manifest import validate_compatibility_manifest
 from .service import DEFAULT_CATEGORY_CATALOG, DEFAULT_STAGES
 from .session import (
@@ -84,6 +95,7 @@ def _diagnostic_provider_configuration(
     model: str | None,
     api_key_env: str | None,
     provider_mode: str | None,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     for name, value in (
         ("provider", provider),
@@ -93,7 +105,29 @@ def _diagnostic_provider_configuration(
     ):
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ReviewInputError(f"--{name} requires a non-empty value")
-    configuration_file = load_configuration(config)
+    configuration_file = load_configuration(config, include_shared_routing=True)
+    source = os.environ if environ is None else environ
+    decision = resolve_local_decision_model(configuration_file, environ=source)
+    routed = configuration_file.is_declared("routing")
+
+    def credential_present(endpoint: str, key: str | None, required: bool) -> bool:
+        if not required and api_key_env is None:
+            key = None
+        configuration_file.validate_role_credentials(endpoint, key)
+        return bool(key and source.get(key, "").strip())
+
+    # Only provider and model overrides participate in selecting the route.
+    # Read the selected key after validating the final CLI endpoint and name.
+    environment = ProviderEnvironment(
+        source,
+        frozenset(
+            review_route_environment_names()
+            | (
+                RETIRED_ENVIRONMENT_SETTINGS.keys()
+                - IGNORED_PROVIDER_ENVIRONMENT_SETTINGS.keys()
+            )
+        ),
+    )
     # Explicit legacy mode is a display-only compatibility seam. The normal
     # CLI path shares review's canonical file/environment/default resolution.
     if profile is not None or provider_mode is not None:
@@ -102,15 +136,40 @@ def _diagnostic_provider_configuration(
                 "--allow-custom-endpoint cannot be combined with --profile or --provider-mode"
             )
         mode = provider_mode_default(provider_mode or "local")
+        selected_profile = (
+            get_provider_profile(profile) if profile is not None else None
+        )
+        canonical_provider = selected_profile.backend if selected_profile else provider
+        if canonical_provider == "ollama":
+            canonical_provider = "cloud-ollama" if mode == "cloud" else "local-ollama"
+        if (
+            selected_profile
+            and provider is not None
+            and not selected_profile.accepts_provider(provider)
+        ):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "provider does not match the qualified profile",
+            )
+        resolved_profile = resolve_inference(
+            configuration_file,
+            cli_provider=canonical_provider,
+            cli_model=model,
+            environ=environment,
+            defer_credentials=True,
+        )
         configuration = resolve_effective_provider_configuration(
             profile=profile,
             provider=(
-                "ollama" if provider in {"local-ollama", "cloud-ollama"} else provider
+                selected_profile.provider
+                if selected_profile is not None
+                else resolved_profile.backend
             ),
             base_url=base_url,
-            model=model,
+            model=resolved_profile.model,
             api_key_env=api_key_env,
             provider_mode=mode,
+            defer_credentials=routed,
         )
         if (
             profile is not None
@@ -121,19 +180,36 @@ def _diagnostic_provider_configuration(
             raise ReviewInputError(
                 "a local-only review profile cannot enable remote decisions"
             )
-        configuration["decision"] = configuration_file.decision.to_dict()
+        if routed:
+            configuration["credential_present"] = credential_present(
+                configuration["base_url"],
+                configuration["credential_env"],
+                configuration["credential_required"],
+            )
+        if resolved_profile.backend == "ollama-cli":
+            configuration["executable"] = "ollama"
+            configuration["reasoning_effort"] = resolved_profile.reasoning_effort
+            mode = (
+                "local" if resolved_profile.inference_location == "local" else "cloud"
+            )
+        configuration["decision"] = decision.to_dict()
+        if configuration_file.autofix.enabled:
+            configuration["autofix"] = configuration_file.autofix.requested()
         return mode, configuration
-    environment = {
-        key: value
-        for key, value in os.environ.items()
-        if key not in IGNORED_PROVIDER_ENVIRONMENT_SETTINGS
-    }
     resolved = resolve_inference(
         configuration_file,
         cli_provider=provider,
         cli_model=model,
         environ=environment,
+        defer_credentials=True,
     )
+    if resolved.backend in NATIVE_CLI_BACKENDS and (
+        base_url is not None or api_key_env is not None or allow_custom_endpoint
+    ):
+        raise ReviewInputError(
+            "native CLI review cannot use HTTP endpoint or credential overrides",
+            diagnostic="llm_route_incompatible",
+        )
     endpoint = base_url.strip() if base_url is not None else resolved.base_url
     if resolved.backend == "openrouter" and not is_allowlisted_openrouter_endpoint(
         endpoint
@@ -144,9 +220,24 @@ def _diagnostic_provider_configuration(
         if permission:
             raise ReviewInputError("Gemini requires its fixed HTTPS endpoint")
         require_gemini_endpoint(endpoint)
+    if resolved.backend == "openai":
+        require_openai_chat_endpoint(endpoint, allow_custom_endpoint=permission)
     if resolved.backend == "openai-compatible":
         validate_openai_compatible_endpoint(endpoint, allow_custom_endpoint=permission)
     credential_env = api_key_env if api_key_env is not None else resolved.credential_env
+    if resolved.backend == "ollama-cli":
+        require_ollama_cli_route_options(
+            base_url=endpoint,
+            api_key_env=credential_env,
+            allow_custom_endpoint=permission,
+        )
+    inference_location = resolved.inference_location
+    if resolved.backend != "ollama-cli":
+        inference_location = (
+            "local"
+            if resolved.backend == "fixture" or _is_loopback_url(endpoint)
+            else "remote"
+        )
     mode = "local" if resolved.inference_location == "local" else "cloud"
     provenance = {
         key: {"source": value.source, "detail": value.detail}
@@ -174,15 +265,19 @@ def _diagnostic_provider_configuration(
         "base_url": endpoint,
         "allow_custom_endpoint": permission,
         "execution_location": "local",
-        "inference_location": (
-            "local"
-            if resolved.backend == "fixture" or _is_loopback_url(endpoint)
-            else "remote"
+        "inference_location": inference_location,
+        **(
+            {
+                "executable": "ollama",
+                "reasoning_effort": resolved.reasoning_effort,
+            }
+            if resolved.backend == "ollama-cli"
+            else {}
         ),
         "credential_env": credential_env,
         "credential_required": resolved.credential_required,
-        "credential_present": bool(
-            credential_env and environment.get(credential_env, "").strip()
+        "credential_present": credential_present(
+            endpoint, credential_env, resolved.credential_required
         ),
         "openrouter_policy": (
             {"upstream_provider": resolved.upstream_provider}
@@ -191,8 +286,18 @@ def _diagnostic_provider_configuration(
         ),
         "timeout_seconds": resolved.timeout_seconds,
         "qualification_status": "unknown",
+        **(
+            {"host_binding": NativeCLIBinding.preview(resolved.backend, source)}
+            if resolved.backend in NATIVE_CLI_BACKENDS
+            else {}
+        ),
         "provenance": provenance,
-        "decision": configuration_file.decision.to_dict(),
+        "decision": decision.to_dict(),
+        **(
+            {"autofix": configuration_file.autofix.requested()}
+            if configuration_file.autofix.enabled
+            else {}
+        ),
     }
 
 
@@ -399,6 +504,11 @@ def _provider_network_probe_checks(
     allow_data_egress: bool,
     opener: Callable[..., Any],
 ) -> tuple[DiagnosticCheck, DiagnosticCheck]:
+    if provider == "ollama-cli":
+        return (
+            DiagnosticCheck("endpoint", "unknown", "Ollama CLI daemon not probed"),
+            DiagnosticCheck("model", "unknown", "Ollama CLI model not probed"),
+        )
     remote = not _is_loopback_url(base_url)
     if remote and not allow_data_egress:
         return (
@@ -413,7 +523,10 @@ def _provider_network_probe_checks(
                 "model inventory not probed for a remote endpoint",
             ),
         )
-    if provider in {"openrouter", "openai-compatible", "gemini", "fixture"}:
+    if (
+        provider in {"openrouter", "gemini", "fixture"}
+        or provider in OPENAI_CHAT_BACKENDS
+    ):
         return (
             DiagnosticCheck(
                 "endpoint",
@@ -620,6 +733,7 @@ def run_doctor(
     *,
     config: Path | None = None,
     stages_dir: Path | None = None,
+    stage_overlays_dir: Path | None = None,
     categories_dir: Path | None = None,
     context_root: Path | None = None,
     include_network: bool = False,
@@ -637,6 +751,7 @@ def run_doctor(
     opener: Callable[..., Any] = urlopen,
     session_ledger: Path | str | None = None,
     pull_request: int | None = None,
+    include_session: bool = False,
 ) -> dict[str, Any]:
     """Return bounded, side-effect-free installation diagnostics.
 
@@ -664,8 +779,12 @@ def run_doctor(
     ``session_ledger`` reports the issue #136 C3 durable session record when a
     local ledger path is supplied or ``REVIEWSENSEI_SESSION_LEDGER`` is set.
     Missing, expired, or tampered state is explicit. Doctor never writes.
-    Operator modes also report C4 verification scope and C5 automation
-    admission. Without a ledger, operator modes cannot enforce round budgets.
+    By default, ``run_doctor`` checks local workstation readiness and exits
+    ``0`` when configured checks pass. Pass ``include_session=True`` (CLI
+    ``--session`` / ``--ci``) or configure a session ledger to evaluate C5
+    ``automation-admission``; without a ready ledger, that check reports
+    ``status=action`` and exits ``2``.
+    Operator modes always report C4 verification scope.
     ``legacy`` stays unscoped. After a completed initial review the next pass
     is verification over existing concerns plus changed and related paths.
     """
@@ -783,6 +902,7 @@ def run_doctor(
     if (
         review_convergence is not None
         and review_convergence.mode in OPERATOR_REVIEW_MODES
+        and (include_session or session_check is not None)
     ):
         if session_check is None:
             checks.append(
@@ -856,6 +976,51 @@ def run_doctor(
             except (OSError, ReviewSenseiError) as exc:
                 configured_categories_error = str(exc)
 
+    if stages_dir is not None and stage_overlays_dir is not None:
+        checks.append(
+            DiagnosticCheck(
+                "stages",
+                "action",
+                "stages_dir and stage_overlays_dir cannot both be configured",
+            )
+        )
+    elif stage_overlays_dir is not None:
+        overlay_error: str | None = None
+        if configured_categories_error is not None:
+            overlay_error = (
+                "skipping stage-overlays validation because categories "
+                "configuration failed"
+            )
+        elif stage_overlays_dir.is_symlink() or not stage_overlays_dir.is_dir():
+            overlay_error = "configured directory is unavailable"
+        else:
+            try:
+                if not any(
+                    path.is_file() and not path.is_symlink()
+                    for path in stage_overlays_dir.iterdir()
+                ):
+                    overlay_error = "configured directory is empty"
+                else:
+                    from .stages import load_stages_with_overlays
+
+                    load_stages_with_overlays(
+                        stages_dir=None,
+                        stage_overlays_dir=stage_overlays_dir,
+                        categories_dir=categories_dir,
+                    )
+            except (OSError, ReviewSenseiError) as exc:
+                overlay_error = str(exc)
+        checks.append(
+            DiagnosticCheck(
+                "stage-overlays",
+                "action" if overlay_error else "pass",
+                (
+                    f"configured directory failed validation: {overlay_error}"
+                    if overlay_error
+                    else "configured trusted-base stage overlays validated"
+                ),
+            )
+        )
     for label, configured, expected in (
         ("stages", stages_dir, "stages"),
         ("categories", categories_dir, "categories"),
@@ -1203,6 +1368,11 @@ def render_diagnostic(document: dict[str, Any], *, as_json: bool = False) -> str
         timeout_seconds = provider_configuration.get("timeout_seconds")
         if timeout_seconds is not None:
             lines.append(f"timeout_seconds: {timeout_seconds}")
+        if "autofix" in provider_configuration:
+            lines.append(
+                "autofix: "
+                + json.dumps(provider_configuration["autofix"], sort_keys=True)
+            )
         if "decision" in provider_configuration:
             lines.append(
                 "decision: "

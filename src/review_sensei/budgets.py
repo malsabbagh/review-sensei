@@ -10,12 +10,17 @@ from dataclasses import asdict, dataclass
 from urllib.parse import unquote, urlsplit
 
 from .errors import ReviewInputError
-from .outcomes import ResourceBudget
+from .outcomes import DEFAULT_RESOURCE_BUDGET_MAX_PROMPT_BYTES, ResourceBudget
+from .stage_limits import (
+    GENERATION_POLICY,
+    MAX_EXACT_INTEGER,
+)
 from .validation import DEFAULT_REVIEW_LIMITS, ReviewLimits, utf8_size
 
 WORK_MODES = frozenset({"discovery", "reassessment"})
 MIN_PROMPT_BYTES = 256 * 1024
 ASSESSMENT_OUTPUT_BYTES = 16 * 1024
+MAX_HUMAN_FINDINGS = 20  # Maximum records in one assessment protocol message.
 MAX_TOTAL_OUTPUT_BYTES = 1024 * 1024
 COMPLETE_TEXT_CONTRACT = "bounded-complete-text-v1"
 
@@ -68,7 +73,7 @@ def provider_output_tokens(provider: object) -> int | None:
     """Read the configured adapter output cap, never infer model context size."""
     value = getattr(provider, "max_output_tokens", None)
     if value is not None:
-        _positive(value, 16384, "provider output token ceiling")
+        _positive(value, MAX_EXACT_INTEGER, "provider output token ceiling")
     return value
 
 
@@ -93,7 +98,7 @@ class ProviderCapabilities:
 
     def __post_init__(self) -> None:
         _positive(self.context_tokens, 4_194_304, "provider context tokens")
-        _positive(self.max_output_tokens, 16_384, "provider output tokens")
+        _positive(self.max_output_tokens, MAX_EXACT_INTEGER, "provider output tokens")
         _positive(self.framing_tokens, 16_384, "provider framing tokens")
         if (
             not isinstance(self.qualified, bool)
@@ -186,6 +191,7 @@ class EffectiveWorkBudget:
     max_output_tokens: int | None = None
     resource_budget: ResourceBudget | None = None
     primary_wire_admission: bool = False
+    context_output_reserve_tokens: int | None = None
 
     def __post_init__(self) -> None:
         for name, maximum in (
@@ -193,7 +199,7 @@ class EffectiveWorkBudget:
             ("batch_prompt_bytes", DEFAULT_REVIEW_LIMITS.max_prompt_bytes),
             ("batch_output_bytes", DEFAULT_REVIEW_LIMITS.max_provider_response_bytes),
             ("max_total_output_bytes", MAX_TOTAL_OUTPUT_BYTES),
-            ("max_findings_per_batch", 20),
+            ("max_findings_per_batch", MAX_HUMAN_FINDINGS),
         ):
             value = getattr(self, name)
             if (
@@ -209,7 +215,29 @@ class EffectiveWorkBudget:
         ):
             raise ReviewInputError("effective provider qualification is invalid")
         if self.max_output_tokens is not None:
-            _positive(self.max_output_tokens, 16384, "effective output tokens")
+            _positive(
+                self.max_output_tokens, MAX_EXACT_INTEGER, "effective output tokens"
+            )
+        if self.context_output_reserve_tokens is not None:
+            _positive(
+                self.context_output_reserve_tokens,
+                MAX_EXACT_INTEGER,
+                "context headroom",
+            )
+            if (
+                self.max_output_tokens is not None
+                and self.context_output_reserve_tokens < self.max_output_tokens
+            ):
+                raise ReviewInputError(
+                    "context headroom is below the requested output allowance"
+                )
+        if self.provider_qualified and self.capabilities is not None:
+            if (
+                self.context_output_reserve_tokens or self.max_output_tokens or 0
+            ) > self.capabilities.max_output_tokens:
+                raise ReviewInputError(
+                    "requested output allowance or headroom exceeds the qualified provider limit"
+                )
         if type(self.primary_wire_admission) is not bool:
             raise ReviewInputError("primary wire admission flag is invalid")
         if self.resource_budget is not None:
@@ -222,6 +250,8 @@ class EffectiveWorkBudget:
         from .evidence import evidence_digest
 
         payload = asdict(self)
+        if payload["context_output_reserve_tokens"] is None:
+            del payload["context_output_reserve_tokens"]
         if not payload["primary_wire_admission"]:
             del payload["primary_wire_admission"]
         return evidence_digest(payload)
@@ -234,10 +264,11 @@ class EffectiveWorkBudget:
             effective_output = (
                 self.max_output_tokens if output_tokens is None else output_tokens
             )
-            reserved = (
-                self.capabilities.max_output_tokens
-                if effective_output is None
-                else effective_output
+            reserved = max(
+                self.context_output_reserve_tokens or 0,
+                effective_output
+                or self.context_output_reserve_tokens
+                or self.capabilities.max_output_tokens,
             )
             _positive(
                 reserved, self.capabilities.max_output_tokens, "reserved output tokens"
@@ -254,17 +285,9 @@ class EffectiveWorkBudget:
         return self.batch_prompt_bytes
 
     def fits_prompt(self, prompt: str, *, output_tokens: int | None = None) -> bool:
-        if utf8_size(prompt, label="work prompt") > self.batch_prompt_bytes:
-            return False
-        return not self.provider_qualified or (
-            self.capabilities is not None
-            and self.capabilities.fits(
-                prompt,
-                output_tokens=self.max_output_tokens
-                if output_tokens is None
-                else output_tokens,
-            )
-        )
+        return utf8_size(
+            prompt, label="work prompt"
+        ) <= self.effective_prompt_ceiling_bytes(output_tokens=output_tokens)
 
 
 @dataclass(frozen=True)
@@ -275,6 +298,9 @@ class ReviewWorkBudgets:
     batch_diff_bytes: int = MIN_PROMPT_BYTES
     batch_prompt_bytes: int = MIN_PROMPT_BYTES
     max_total_output_bytes: int = MAX_TOTAL_OUTPUT_BYTES
+    assessment_planning_tokens: int = GENERATION_POLICY.assessment_planning_tokens
+    assessment_framing_tokens: int = GENERATION_POLICY.assessment_framing_tokens
+    assessment_tokens_per_finding: int = GENERATION_POLICY.assessment_tokens_per_finding
 
     def __post_init__(self) -> None:
         if self.mode not in {"legacy", "unified"}:
@@ -283,8 +309,37 @@ class ReviewWorkBudgets:
             ("batch_diff_bytes", DEFAULT_REVIEW_LIMITS.max_diff_bytes),
             ("batch_prompt_bytes", DEFAULT_REVIEW_LIMITS.max_prompt_bytes),
             ("max_total_output_bytes", MAX_TOTAL_OUTPUT_BYTES),
+            ("assessment_planning_tokens", MAX_EXACT_INTEGER),
+            ("assessment_framing_tokens", MAX_EXACT_INTEGER),
+            ("assessment_tokens_per_finding", MAX_EXACT_INTEGER),
         ):
             _positive(getattr(self, label), maximum, f"review work {label}")
+
+    def policy_document(self) -> dict[str, object]:
+        """Keep existing scopes stable for unchanged reassessment defaults."""
+        policy = asdict(self)
+        for field in (
+            "assessment_planning_tokens",
+            "assessment_framing_tokens",
+            "assessment_tokens_per_finding",
+        ):
+            if policy[field] == getattr(GENERATION_POLICY, field):
+                del policy[field]
+        return policy
+
+    def prompt_resource_limit(self, limits: ReviewLimits) -> int:
+        """Build a new run's ceiling. Embedded caller budgets stay downward-only."""
+        target = self.batch_prompt_bytes if self.mode == "unified" else 0
+        return min(
+            limits.max_prompt_bytes,
+            max(DEFAULT_RESOURCE_BUDGET_MAX_PROMPT_BYTES, target),
+        )
+
+    def diff_resource_limit(self, caller_limit: int | None = None) -> int:
+        """Keep outer checkpoints stable when inner discovery chunks shrink."""
+        target = self.batch_diff_bytes if self.mode == "unified" else 0
+        outer = max(MIN_PROMPT_BYTES, target)
+        return outer if caller_limit is None else min(outer, caller_limit)
 
     def effective(
         self,
@@ -294,6 +349,7 @@ class ReviewWorkBudgets:
         mode: str,
         capabilities: ProviderCapabilities | None = None,
         output_tokens: int | None = None,
+        context_output_reserve_tokens: int | None = None,
     ) -> EffectiveWorkBudget:
         if mode not in WORK_MODES:
             raise ReviewInputError("review work requirement mode is invalid")
@@ -304,25 +360,27 @@ class ReviewWorkBudgets:
             raise ReviewInputError("review work provider capabilities are invalid")
         qualified = capabilities is not None and capabilities.qualified
         if output_tokens is not None:
-            _positive(output_tokens, 16384, "provider output token ceiling")
-        if capabilities is not None:
-            output_tokens = (
-                min(output_tokens, capabilities.max_output_tokens)
-                if output_tokens is not None
-                else capabilities.max_output_tokens
-            )
+            _positive(output_tokens, MAX_EXACT_INTEGER, "provider output token ceiling")
         prompt = min(
             self.batch_prompt_bytes, limits.max_prompt_bytes, resource.max_prompt_bytes
         )
         output = min(limits.max_provider_response_bytes, resource.max_output_bytes)
+        findings = MAX_HUMAN_FINDINGS
         if mode == "reassessment":
             output = min(output, ASSESSMENT_OUTPUT_BYTES)
-        findings = 4
-        if output_tokens is not None:
-            # Reserve framing and at least 512 output tokens per decision. This
-            # controls packing; strict normalized response validation still
-            # rejects an unexpectedly large or truncated provider result.
-            findings = min(findings, max(0, (output_tokens - 256) // 512))
+            # Size a complete structured response. The no-wire planning target
+            # neither asserts model capacity nor adds a generation parameter.
+            target = output_tokens or self.assessment_planning_tokens
+            if capabilities is not None and capabilities.qualified:
+                target = min(target, capabilities.max_output_tokens)
+            findings = min(
+                MAX_HUMAN_FINDINGS,
+                max(
+                    0,
+                    (target - self.assessment_framing_tokens)
+                    // self.assessment_tokens_per_finding,
+                ),
+            )
         return EffectiveWorkBudget(
             batch_diff_bytes=min(self.batch_diff_bytes, limits.max_diff_bytes),
             batch_prompt_bytes=prompt,
@@ -332,5 +390,6 @@ class ReviewWorkBudgets:
             provider_qualified=qualified,
             capabilities=capabilities,
             max_output_tokens=output_tokens,
+            context_output_reserve_tokens=context_output_reserve_tokens,
             resource_budget=resource,
         )

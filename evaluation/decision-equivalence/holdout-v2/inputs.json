@@ -1,0 +1,93 @@
+{
+  "moved_same_and_sibling": {
+    "new": {
+      "path": "billing/proration.py",
+      "line": 2,
+      "body": "Proration divides the monthly fee by zero when billing_days is zero."
+    },
+    "current": [
+      "def prorate_fee(monthly_cents, active_days, billing_days):",
+      "    per_day = monthly_cents / billing_days",
+      "    subtotal = per_day * active_days",
+      "    return subtotal"
+    ],
+    "prior": [
+      {
+        "id": "p0",
+        "path": "plans/calc.py",
+        "line": 44,
+        "body": "The legacy proration helper divided by total cycle days without rejecting a zero-day cycle, causing a division-by-zero crash."
+      },
+      {
+        "id": "p1",
+        "path": "plans/calc.py",
+        "line": 45,
+        "body": "The legacy proration helper returned floating-point cents instead of integer minor units, introducing rounding drift."
+      }
+    ]
+  },
+  "same_location_distinct": {
+    "new": {
+      "path": "limits/bucket.py",
+      "line": 3,
+      "body": "Refill does not cap tokens at burst_capacity, so idle callers accumulate unbounded credits."
+    },
+    "current": [
+      "def refill(tokens, elapsed_ms, rate_per_ms, burst_capacity):",
+      "    added = elapsed_ms * rate_per_ms",
+      "    return tokens + added"
+    ],
+    "prior": [
+      {
+        "id": "p0",
+        "path": "limits/bucket.py",
+        "line": 3,
+        "body": "A negative elapsed_ms value subtracts tokens during refill instead of clamping elapsed time to zero."
+      }
+    ]
+  },
+  "unseen_callee_ambiguous": {
+    "new": {
+      "path": "webhooks/dispatch.py",
+      "line": 2,
+      "body": "The dispatcher passes raw headers to deliver_event without normalizing signature casing here; HMAC verification may reject valid callbacks."
+    },
+    "current": [
+      "def dispatch_webhook(sender, endpoint, headers, payload):",
+      "    return sender.deliver_event(endpoint, headers, payload)"
+    ],
+    "prior": [
+      {
+        "id": "p0",
+        "path": "webhooks/signer.py",
+        "line": 19,
+        "body": "The signer compared the webhook signature header case-sensitively and dropped valid uppercase digests."
+      }
+    ]
+  },
+  "duplicate_matching_priors": {
+    "new": {
+      "path": "sessions/cookie.py",
+      "line": 2,
+      "body": "Session cookies are emitted without the HttpOnly flag, exposing session tokens to client-side scripts."
+    },
+    "current": [
+      "def format_session_cookie(token):",
+      "    return f'sid={token}; Path=/; Secure'"
+    ],
+    "prior": [
+      {
+        "id": "p0",
+        "path": "auth/cookies.py",
+        "line": 12,
+        "body": "The session cookie omits HttpOnly, allowing injected JavaScript to read the token."
+      },
+      {
+        "id": "p1",
+        "path": "auth/cookies.py",
+        "line": 27,
+        "body": "Response headers set the sid cookie without HttpOnly protection against script access."
+      }
+    ]
+  }
+}

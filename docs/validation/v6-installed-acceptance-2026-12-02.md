@@ -149,3 +149,22 @@ For the subsequently published 0.9.2/0.3.37 pair, see
 
 For separate native publications across three pushes, human-required findings,
 competing matches, and write fencing, see the [installed #557 lane](v6-three-head-finding-lifecycle.md).
+
+### Rename and deletion finding seeds (opt-in)
+
+With both candidate wheels installed as above, run these from the clean source
+checkout. Use the SHA-256 of each actual wheel file, not its version string:
+
+```sh
+candidate=$(git rev-parse HEAD)
+python -m tests.qualification.check_v6_installed_deleted_seed_qa "$candidate" "$CORE_WHEEL_SHA256" "$HOSTED_WHEEL_SHA256"
+python -m tests.qualification.check_v6_git_path_fixture_qa "$candidate" "$CORE_WHEEL_SHA256" "$HOSTED_WHEEL_SHA256"
+```
+
+Read the JSON `status` from **both** commands. A missing prerequisite is
+`blocked`; a mismatch after the fixture is ready is `failed`. The first checks
+two actual initial review threads and their source commit against the installed
+workflow, using a simulated GitHub service. The second checks only the
+scripted provider's filename selection against real Git output. Neither
+command makes a live provider request, approves a hosted PR, or proves that a
+later maintainer reply resolves those threads.

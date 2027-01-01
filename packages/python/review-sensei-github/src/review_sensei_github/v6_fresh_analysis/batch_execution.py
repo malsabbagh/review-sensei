@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import subprocess
 import time
 from collections import Counter
@@ -16,6 +15,7 @@ from review_sensei.budgets import (
     MAX_TOTAL_OUTPUT_BYTES,
     EffectiveWorkBudget,
 )
+from review_sensei.configuration import DEFAULT_CONFIG_FILENAME, GeneratedMirrorRule
 from review_sensei.context import (
     ContextSnapshot,
     PromptContextOverflow,
@@ -42,6 +42,7 @@ from review_sensei.evidence import (
 )
 from review_sensei.generated_mirrors import (
     VerifiedMirrorAttestation,
+    load_pinned_mirror_rules,
     verify_generated_mirrors,
 )
 from review_sensei.human_file_review import coverage_only_binary
@@ -51,6 +52,11 @@ from review_sensei.models import (
     ReviewRequest,
     ReviewResult,
 )
+from review_sensei.outbound_privacy import (
+    OutboundPrivacyRefused,
+    privacy_run,
+    require_outbound_clean,
+)
 from review_sensei.outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     ResourceBudget,
@@ -59,11 +65,13 @@ from review_sensei.outcomes import (
 from review_sensei.primary_diff_planner import (
     plan_primary_diff,
 )
+from review_sensei.providers.base import ReviewProvider
 from review_sensei.remaining_progress import (
     coverage_units,
     matches_remaining_coverage,
 )
 from review_sensei.request_packing import has_primary_wire_encoder
+from review_sensei.review_decision_receipt import LEGACY_COMPLETENESS_SCHEMA
 from review_sensei.review_verdict import (
     bind_review_verdict,
 )
@@ -71,16 +79,14 @@ from review_sensei.service import (
     ReviewRun,
     ReviewService,
 )
+from review_sensei.stage_limits import provider_stage_limits
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
+    DEFAULT_TOTAL_WORK_BUDGET,
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
     ReviewLimits,
 )
 
-from ..errors import (
-    GitHubHTTPError,
-    GitHubResponseTooLargeError,
-)
 from ..v6_batch_progress import (
     BatchProgressError,
     BatchWindow,
@@ -90,7 +96,6 @@ from ..v6_batch_progress import (
 )
 from ..v6_coverage_evidence import build_authenticated_coverage_manifest
 from ..v6_credential_matrix import (
-    CredentialKind,
     GitHubEventKind,
     RepositoryVisibility,
 )
@@ -103,6 +108,7 @@ from ..v6_deferred_decision import (
 from ..v6_finding_equivalence import assess_associations
 from ..v6_finding_history import (
     _MAX_PRIOR_INSTRUCTIONS_BYTES,
+    PriorFinding,
     PriorFindingHistory,
     PriorFindingResolution,
     build_prior_findings_metadata,
@@ -116,6 +122,8 @@ from ..v6_prior_finding_verification import (
 )
 from ..v6_recovery_ledger import (
     PARTIAL_BATCH_REASONS,
+    SERVICE_SETUP_EVIDENCE,
+    SERVICE_SETUP_FAILURE,
     canonical_sha256,
 )
 from ..v6_transport import DualCredentialGitHubClient, DualCredentialTransport
@@ -138,18 +146,18 @@ from .decision_scoping import (
 from .git_inventory import (
     _build_authoritative_inventory_and_diffs,
     _compute_hunk_id,
+    _extract_compare_files_summary,
     _fetch_compare_and_merge_base,
+    _fetch_compare_diff_records,
     _resolve_trusted_v6_stages,
     compute_trusted_policy_and_config_digests,
     verify_live_pr_head,
 )
 from .models import (
-    _COMPARE_MAX_FILES_THRESHOLD,
     _LOGGER,
     _MIN_BATCH_INVENTORY_BYTES,
     _PROBE_DIFF_TEXT,
     _REAL_REVIEW_SERVICE,
-    DEFAULT_BATCH_MAX_BYTES,
     DEFAULT_BATCH_MAX_FILES,
     DEFAULT_BATCH_MAX_HUNKS,
     V6DiffUnit,
@@ -176,13 +184,14 @@ def prepare_v6_fresh_analysis_context(
     visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
     granted_scopes: Collection[str] = (),
     policy_root: Path | None = None,
+    policy_commit: str | None = None,
     provider: str | None = None,
     model: str | None = None,
     provider_base_url: str | None = None,
     allow_custom_endpoint: bool = False,
     is_ghec: bool = False,
     clock: Callable[[], float] = time.time,
-    batch_max_bytes: int = DEFAULT_BATCH_MAX_BYTES,
+    batch_max_bytes: int | None = None,
     batch_max_files: int = DEFAULT_BATCH_MAX_FILES,
     batch_max_hunks: int = DEFAULT_BATCH_MAX_HUNKS,
     batch_prompt_bytes: int | None = None,
@@ -248,64 +257,23 @@ def prepare_v6_fresh_analysis_context(
         clock=clock,
     )
 
-    compare_files_by_path: dict[str, Mapping[str, Any]] = {}
-    compare_files_complete = False
-    compare_files_truncated = False
-    if not compare_too_large and compare_json is not None:
-        raw_files = compare_json.get("files")
-        if (
-            isinstance(raw_files, list)
-            and len(raw_files) < _COMPARE_MAX_FILES_THRESHOLD
-        ):
-            all_have_patch = True
-            for entry in raw_files:
-                if not isinstance(entry, Mapping):
-                    all_have_patch = False
-                    continue
-                fname = entry.get("filename")
-                if isinstance(fname, str) and fname.strip():
-                    compare_files_by_path[fname] = entry
-                patch = entry.get("patch")
-                if not isinstance(patch, str) or not patch.strip():
-                    all_have_patch = False
-            compare_files_complete = all_have_patch
-        elif isinstance(raw_files, list):
-            compare_files_truncated = True
-            for entry in raw_files:
-                if (
-                    isinstance(entry, Mapping)
-                    and str(entry.get("status") or "") == "renamed"
-                    and isinstance(fname := entry.get("filename"), str)
-                    and fname.strip()
-                ):
-                    compare_files_by_path[fname] = entry
-
-    compare_diff_records_by_path: dict[str, DiffFileRecord] = {}
-    if compare_files_complete:
-        try:
-            diff_resp = read_client.execute(
-                "pr_compare",
-                method="GET",
-                path=f"/repos/{owner}/{repo}/compare/{base_sha}...{head_sha}",
-                headers={"Accept": "application/vnd.github.v3.diff"},
-                event=event,
-                visibility=visibility,
-                granted_scopes=granted_scopes,
-                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
-                now_epoch=clock(),
-            )
-            if (
-                diff_resp.status == 200
-                and isinstance(diff_resp.body, str)
-                and diff_resp.body.strip()
-            ):
-                parsed_fast = _facade().analyze_diff(diff_resp.body)
-                for rec in parsed_fast.file_records:
-                    key = rec.canonical_path or rec.old_path or ""
-                    if key:
-                        compare_diff_records_by_path[key] = rec
-        except (GitHubResponseTooLargeError, GitHubHTTPError, ReviewInputError):
-            compare_diff_records_by_path = {}
+    compare_files_by_path, compare_files_complete, compare_files_truncated = (
+        _extract_compare_files_summary(
+            compare_json, compare_too_large=compare_too_large
+        )
+    )
+    compare_diff_records_by_path = _fetch_compare_diff_records(
+        read_client=read_client,
+        owner=owner,
+        repo=repo,
+        base_sha=base_sha,
+        head_sha=head_sha,
+        compare_files_complete=compare_files_complete,
+        event=event,
+        visibility=visibility,
+        granted_scopes=granted_scopes,
+        clock=clock,
+    )
 
     record_stage("diff_inventory")
     try:
@@ -344,29 +312,92 @@ def prepare_v6_fresh_analysis_context(
 
     record_stage("provider_setup")
     configuration = _load_trusted_configuration(policy_root)
+    mirror_repository: Path | None = None
+    mirror_rules: tuple[GeneratedMirrorRule, ...] = ()
+    if (
+        policy_root is not None
+        and policy_commit is not None
+        and _is_40_hex(policy_commit)
+    ):
+        try:
+            top = subprocess.run(
+                ["git", "-C", str(policy_root), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            top = None
+        if top is not None and top.returncode == 0 and top.stdout.strip():
+            mirror_repository = Path(top.stdout.rstrip("\r\n"))
+            mirror_rules = load_pinned_mirror_rules(
+                mirror_repository, policy_root / DEFAULT_CONFIG_FILENAME, policy_commit
+            )
     from ..v6_exception_policy import eligible_repository_change
 
     exception_eligible = (
         configuration.decision.verdict_mode == "enforce"
         and eligible_repository_change(pr_body, file_inventory, repository_id)
     )
-    real_decision = configuration.decision
-    if real_decision.verdict_mode == "shadow" or (
-        real_decision.verdict_mode == "enforce" and not exception_eligible
-    ):
-        real_decision = real_decision.legacy_configuration()
+    resolved_stages = _resolve_trusted_v6_stages(configuration, policy_root=policy_root)
     plan, settings = v6_provider_settings(
         configuration,
         provider=provider,
         model=model,
         provider_base_url=provider_base_url,
         allow_custom_endpoint=allow_custom_endpoint,
+        stages=resolved_stages,
     )
-    resolved_stages = _resolve_trusted_v6_stages(configuration, policy_root=policy_root)
+    configuration = replace(configuration, decision=plan.decision)
+    real_decision = plan.decision
+    if real_decision.verdict_mode == "shadow" or (
+        real_decision.verdict_mode == "enforce" and not exception_eligible
+    ):
+        real_decision = real_decision.legacy_configuration()
+    registry = _facade().default_registry()
     review_provider, stage_providers = _facade().bind_stage_providers(
-        registry=_facade().default_registry(),
+        registry=registry,
         settings=settings,
         stages=resolved_stages,
+        **plan.stage_options(),
+    )
+    # Share only the admitted slot. The Decision factory cannot discover another
+    # credential through the runner's process environment.
+    selected_key = (
+        {plan.credential_env: settings.api_key}
+        if real_decision.enabled
+        and plan.credential_env
+        and real_decision.api_key_env == plan.credential_env
+        and settings.api_key
+        else {}
+    )
+    decision_registry = _facade().default_decision_registry()
+    decision_provider = decision_registry.create(real_decision, selected_key)
+    equivalence = None
+    if real_decision.enabled:
+        equivalent_model = plan.route("finding-equivalence").model
+        if equivalent_model != real_decision.model:
+            equivalent = replace(real_decision, model=equivalent_model)
+            equivalent_provider = decision_registry.create(equivalent, selected_key)
+            if equivalent_provider is None:
+                raise ReviewInputError("hosted equivalence role is unavailable")
+            equivalence = (equivalent, equivalent_provider)
+
+    def review_role(role: str) -> ReviewProvider | None:
+        selected = plan.route(role)
+        if (selected.model, selected.effort, selected.limits) == (
+            settings.model,
+            settings.reasoning_effort,
+            settings.stage_limits,
+        ):
+            return None
+        return registry.create(plan.settings_for(role, settings))
+
+    prior_provider = review_role("prior-verification")
+    # Inheriting a scoped allowance cannot enable a Decision-only verifier.
+    evidence_provider = (
+        review_role("evidence-verification") if real_decision.enabled else None
     )
     max_provider_calls = (
         configuration.advanced.resources.max_provider_calls
@@ -376,23 +407,36 @@ def prepare_v6_fresh_analysis_context(
     budget_kwargs: dict[str, Any] = {
         "limits": DEFAULT_REVIEW_LIMITS,
         "max_provider_calls": max_provider_calls,
+        "max_prompt_bytes": configuration.advanced.review_work.prompt_resource_limit(
+            DEFAULT_REVIEW_LIMITS
+        ),
     }
     if review_deadline_seconds is not None:
         budget_kwargs["timeout_ms"] = review_deadline_seconds * 1000
     resource_budget = ResourceBudget.create(**budget_kwargs)
 
-    service = _facade().ReviewService(
-        review_provider,
-        stages=resolved_stages,
-        stage_providers=stage_providers,
-        work_budgets=configuration.advanced.review_work,
-        budget=resource_budget,
-        decision_configuration=real_decision,
-        decision_provider=_facade()
-        .default_decision_registry()
-        .create(real_decision, os.environ),
-        generated_mirrors=configuration.advanced.generated_mirrors,
-    )
+    try:
+        service = _facade().ReviewService(
+            review_provider,
+            stages=resolved_stages,
+            stage_providers=stage_providers,
+            work_budgets=configuration.advanced.review_work,
+            budget=resource_budget,
+            decision_configuration=real_decision,
+            decision_provider=decision_provider,
+            verification_provider=evidence_provider,
+            generated_mirrors=mirror_rules,
+        )
+    except ReviewInputError as exc:
+        # Only construction precedes review dispatch. Keep typed failures and
+        # their accounting intact, and never persist arbitrary adapter messages.
+        if type(exc) is not ReviewInputError:
+            raise
+        raise V6FreshAnalysisError(
+            SERVICE_SETUP_FAILURE,
+            SERVICE_SETUP_EVIDENCE,
+            provider_calls=0,
+        ) from None
 
     effective_work_budget: EffectiveWorkBudget = (
         configuration.advanced.review_work.effective(
@@ -417,11 +461,15 @@ def prepare_v6_fresh_analysis_context(
         provider_name=settings.name,
         model_name=settings.model,
         base_url=settings.base_url,
-        allow_custom_endpoint=settings.allow_custom_endpoint,
+        # Historical plans fingerprinted the invocation flag even at the
+        # packaged endpoint. It is identity data here, never a transport grant.
+        allow_custom_endpoint=bool(allow_custom_endpoint)
+        or settings.allow_custom_endpoint,
         upstream_provider=plan.upstream_provider,
         timeout_seconds=settings.timeout_seconds,
         policy_root=policy_root,
         stages=resolved_stages,
+        bound_plan=plan,
     )
 
     mode_arg = "advisory" if configuration.github.reviews == "advisory" else None
@@ -527,34 +575,15 @@ def prepare_v6_fresh_analysis_context(
     )
 
     verified_mirrors: tuple[VerifiedMirrorAttestation, ...] = ()
-    if policy_root is not None and configuration.advanced.generated_mirrors:
-        try:
-            top = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(policy_root),
-                    "-c",
-                    "core.hooksPath=",
-                    "rev-parse",
-                    "--show-toplevel",
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            top = None
-        if top is not None and top.returncode == 0 and top.stdout.strip():
-            verified_mirrors = verify_generated_mirrors(
-                Path(top.stdout.strip()),
-                rules=configuration.advanced.generated_mirrors,
-                base_sha=merge_base_sha,
-                head_sha=head_sha,
-                policy_commit=merge_base_sha,
-                changed_paths=changed_paths,
-            )
+    if mirror_repository is not None and policy_commit is not None and mirror_rules:
+        verified_mirrors = verify_generated_mirrors(
+            mirror_repository,
+            rules=mirror_rules,
+            base_sha=merge_base_sha,
+            head_sha=head_sha,
+            policy_commit=policy_commit,
+            changed_paths=changed_paths,
+        )
 
     propose_learnings = configuration.github.learning != "disabled"
 
@@ -693,37 +722,50 @@ def prepare_v6_fresh_analysis_context(
         )
 
     record_stage("batch_planning")
-    probe_prompt_bytes = _measure_fn_with_instructions(
-        _PROBE_DIFF_TEXT, prior_instructions
-    )
-    base_prompt_bytes = max(
-        0, probe_prompt_bytes - len(_PROBE_DIFF_TEXT.encode("utf-8"))
-    )
-    available_headroom = max(0, prompt_ceiling_bytes - base_prompt_bytes)
-    prior_bytes = len(prior_instructions.encode("utf-8")) if prior_instructions else 0
-    base_instr_bytes = len(instructions.encode("utf-8")) + 2 if instructions else 0
-    max_prior_bytes = prior_bytes
-    if (
-        prior_history.prior_findings
-        and prior_instructions is not None
-        and "additional prior finding(s) omitted)" in prior_instructions
-    ):
-        prior_cap = base_instr_bytes + min(
-            _MAX_PRIOR_INSTRUCTIONS_BYTES,
-            max(0, DEFAULT_REVIEW_LIMITS.max_instructions_bytes - base_instr_bytes),
+
+    def inventory_limits(
+        selected: tuple[PriorFinding, ...],
+        prior_text: str | None,
+        metadata: Mapping[str, str],
+    ) -> tuple[int, int]:
+        probe_prompt_bytes = _measure_fn_with_instructions(
+            _PROBE_DIFF_TEXT, prior_text, metadata=metadata
         )
-        max_prior_bytes = max(prior_bytes, prior_cap)
-    prior_slack = max(0, max_prior_bytes - prior_bytes)
-    remaining_instr_bytes = max(
-        0,
-        DEFAULT_REVIEW_LIMITS.max_instructions_bytes
-        - max_prior_bytes
-        - (2 if max_prior_bytes else 0),
-    )
-    inventory_budget_bytes = _compute_inventory_budget_cap(
-        prompt_ceiling_bytes=prompt_ceiling_bytes,
-        available_headroom=available_headroom,
-        remaining_instr_bytes=remaining_instr_bytes,
+        base_prompt_bytes = max(
+            0, probe_prompt_bytes - len(_PROBE_DIFF_TEXT.encode("utf-8"))
+        )
+        available_headroom = max(0, prompt_ceiling_bytes - base_prompt_bytes)
+        prior_bytes = len(prior_text.encode("utf-8")) if prior_text else 0
+        base_instr_bytes = len(instructions.encode("utf-8")) + 2 if instructions else 0
+        max_prior_bytes = prior_bytes
+        if (
+            selected
+            and prior_text is not None
+            and "additional prior finding(s) omitted)" in prior_text
+        ):
+            prior_cap = base_instr_bytes + min(
+                _MAX_PRIOR_INSTRUCTIONS_BYTES,
+                max(0, DEFAULT_REVIEW_LIMITS.max_instructions_bytes - base_instr_bytes),
+            )
+            max_prior_bytes = max(prior_bytes, prior_cap)
+        prior_slack = max(0, max_prior_bytes - prior_bytes)
+        remaining_instr_bytes = max(
+            0,
+            DEFAULT_REVIEW_LIMITS.max_instructions_bytes
+            - max_prior_bytes
+            - (2 if max_prior_bytes else 0),
+        )
+        inventory_budget_bytes = _compute_inventory_budget_cap(
+            prompt_ceiling_bytes=prompt_ceiling_bytes,
+            available_headroom=available_headroom,
+            remaining_instr_bytes=remaining_instr_bytes,
+        )
+        return inventory_budget_bytes, prior_slack
+
+    inventory_budget_bytes, prior_slack = inventory_limits(
+        prior_history.prior_findings,
+        prior_instructions,
+        prior_metadata,
     )
     sizing_instructions = _pad_sizing_instructions(
         prior_instructions,
@@ -770,7 +812,9 @@ def prepare_v6_fresh_analysis_context(
         primary_plan = plan_primary_diff(
             text_diffs,
             snapshot=snapshot,
-            batch_max_bytes=batch_max_bytes,
+            batch_max_bytes=configuration.advanced.review_work.diff_resource_limit(
+                batch_max_bytes
+            ),
             batch_max_files=batch_max_files,
             batch_max_hunks=batch_max_hunks,
             prompt_ceiling_bytes=prompt_ceiling_bytes,
@@ -825,17 +869,24 @@ def prepare_v6_fresh_analysis_context(
 
     def _finalize_batch_prompt_bytes(
         cap_bytes: int,
+        selected: tuple[PriorFinding, ...],
+        partition: tuple[V6PlannedBatch, ...],
+        *,
+        prior_head_sha: str | None = None,
     ) -> tuple[tuple[V6PlannedBatch, ...], int]:
+        effective_prior_head_sha = (
+            prior_history.prior_head_sha if prior_head_sha is None else prior_head_sha
+        )
         updated: list[V6PlannedBatch] = []
         max_excess = 0
-        for batch_idx, batch in enumerate(planned_batches):
+        for batch_idx, batch in enumerate(partition):
             batch_instructions = _facade().build_v6_batch_instructions(
                 context_instructions=instructions,
-                prior_findings=prior_history.prior_findings,
-                prior_head_sha=prior_history.prior_head_sha,
+                prior_findings=selected,
+                prior_head_sha=effective_prior_head_sha,
                 incremental_renames=prior_history.incremental_renames,
                 inventory=file_inventory,
-                planned_batches=planned_batches,
+                planned_batches=partition,
                 batch=batch,
                 batch_index=batch_idx,
                 max_inventory_bytes=cap_bytes,
@@ -845,11 +896,11 @@ def prepare_v6_fresh_analysis_context(
             if use_serialized_sizing:
                 batch_metadata = build_prior_findings_metadata(
                     _batch_prior_findings(
-                        prior_history.prior_findings,
+                        selected,
                         batch,
                         prior_history.incremental_renames,
                     ),
-                    prior_head_sha=prior_history.prior_head_sha,
+                    prior_head_sha=effective_prior_head_sha,
                 )
             measured_bytes = _measure_fn_with_instructions(
                 batch.diff_text, batch_instructions, metadata=batch_metadata
@@ -881,9 +932,20 @@ def prepare_v6_fresh_analysis_context(
             )
         return tuple(updated), max_excess
 
-    if planned_batches:
+    def size_partition(
+        selected: tuple[PriorFinding, ...],
+        partition: tuple[V6PlannedBatch, ...],
+        inventory_budget_bytes: int,
+        *,
+        prior_head_sha: str | None = None,
+    ) -> tuple[tuple[V6PlannedBatch, ...], int]:
+        if not partition:
+            return (), inventory_budget_bytes
         finalized_batches, max_excess = _finalize_batch_prompt_bytes(
-            inventory_budget_bytes
+            inventory_budget_bytes,
+            selected,
+            partition,
+            prior_head_sha=prior_head_sha,
         )
         for _ in range(4):
             if max_excess <= 0 or inventory_budget_bytes <= 0:
@@ -900,18 +962,129 @@ def prepare_v6_fresh_analysis_context(
                     inventory_budget_bytes, max_excess
                 )
             finalized_batches, max_excess = _finalize_batch_prompt_bytes(
-                inventory_budget_bytes
+                inventory_budget_bytes,
+                selected,
+                partition,
+                prior_head_sha=prior_head_sha,
             )
         if max_excess > 0 and inventory_budget_bytes > 0:
             inventory_budget_bytes = 0
-            finalized_batches, max_excess = _finalize_batch_prompt_bytes(0)
+            finalized_batches, max_excess = _finalize_batch_prompt_bytes(
+                0,
+                selected,
+                partition,
+                prior_head_sha=prior_head_sha,
+            )
         if use_serialized_sizing and max_excess > 0:
             raise V6FreshAnalysisError(
                 "v6_primary_wire_plan_unfit",
                 "The final required primary request does not fit the wire window.",
                 provider_calls=0,
             )
-        planned_batches = finalized_batches
+        return finalized_batches, inventory_budget_bytes
+
+    planned_batches, inventory_budget_bytes = size_partition(
+        prior_history.prior_findings,
+        planned_batches,
+        inventory_budget_bytes,
+    )
+
+    def measure_retained_priors(
+        selected: tuple[PriorFinding, ...],
+        partition: tuple[V6PlannedBatch, ...],
+        *,
+        prior_head_sha: str | None = None,
+    ) -> tuple[V6PlannedBatch, ...]:
+        # Reconstruct the historical partition from the exact current diff and
+        # historical prior inputs under the unchanged request ceiling, never
+        # copying original sizes, relaxing the ceiling, or restoring live priors.
+        effective_prior_head_sha = (
+            prior_history.prior_head_sha if prior_head_sha is None else prior_head_sha
+        )
+        prior_text = format_prior_findings_instructions(
+            selected,
+            prior_head_sha=effective_prior_head_sha,
+            base_instructions=instructions,
+        )
+        metadata = build_prior_findings_metadata(
+            selected, prior_head_sha=effective_prior_head_sha
+        )
+        cap, slack = inventory_limits(selected, prior_text, metadata)
+        selected_sizing_instructions = _pad_sizing_instructions(
+            prior_text,
+            target_additional_bytes=slack + (0 if use_serialized_sizing else cap),
+        )
+
+        def _selected_measure_fn(candidate_diff: str) -> int:
+            return _measure_fn_with_instructions(
+                candidate_diff,
+                selected_sizing_instructions,
+                metadata=metadata,
+            )
+
+        def _selected_measure_wire_fn(candidate_diff: str) -> int:
+            analysis = _facade().analyze_diff(candidate_diff)
+            scoped_prior = _prior_findings_for_paths(
+                selected,
+                paths={
+                    record.canonical_path
+                    for record in analysis.file_records
+                    if record.canonical_path is not None
+                },
+                diff_renames=dict(analysis.renamed_paths),
+                incremental_renames=prior_history.incremental_renames,
+            )
+            return measure_wire(
+                candidate_diff,
+                analysis,
+                _format_batch_prior_instructions(
+                    scoped_prior,
+                    prior_head_sha=effective_prior_head_sha,
+                    base_instructions=instructions,
+                    required_only=unified_wire,
+                ),
+                build_prior_findings_metadata(
+                    scoped_prior, prior_head_sha=effective_prior_head_sha
+                ),
+                targeted_sizing,
+            )
+
+        try:
+            rebuilt_plan = plan_primary_diff(
+                text_diffs,
+                snapshot=snapshot,
+                batch_max_bytes=configuration.advanced.review_work.diff_resource_limit(
+                    batch_max_bytes
+                ),
+                batch_max_files=batch_max_files,
+                batch_max_hunks=batch_max_hunks,
+                prompt_ceiling_bytes=prompt_ceiling_bytes,
+                measure_prompt_fn=_selected_measure_fn,
+                measure_input_fn=(
+                    _selected_measure_wire_fn if use_serialized_sizing else None
+                ),
+            )
+        except ReviewInputError as exc:
+            if exc.diagnostic == "v6_batch_partition_invalid":
+                raise V6FreshAnalysisError(
+                    "v6_batch_partition_invalid", str(exc)
+                ) from exc
+            raise
+        if rebuilt_plan.unsupported_by_path:
+            raise V6FreshAnalysisError(
+                "v6_primary_wire_plan_unfit",
+                "The reconstructed historical primary plan has unsupported ranges.",
+                provider_calls=0,
+            )
+        rebuilt_batches = tuple(
+            V6PlannedBatch.from_planned_batch(batch) for batch in rebuilt_plan.batches
+        )
+        return size_partition(
+            selected,
+            rebuilt_batches,
+            cap,
+            prior_head_sha=effective_prior_head_sha,
+        )[0]
 
     inventory_tuple = tuple(dict(entry) for entry in file_inventory)
     inventory_sha256 = canonical_sha256(inventory_tuple)
@@ -984,6 +1157,12 @@ def prepare_v6_fresh_analysis_context(
         provider_name=settings.name,
         model_name=settings.model,
         service=service,
+        prior_verification=(
+            (prior_provider, plan.route("prior-verification").model)
+            if prior_provider is not None
+            else None
+        ),
+        equivalence=equivalence,
         instructions=instructions,
         has_unsupported=has_unsupported,
         review_deadline_seconds=review_deadline_seconds,
@@ -1000,6 +1179,7 @@ def prepare_v6_fresh_analysis_context(
         deleted_lines=deleted_lines_map,
         prior_head_sha=prior_history.prior_head_sha,
         prior_findings=prior_history.prior_findings,
+        resolved_prior_findings=prior_history.resolved_prior_findings,
         incremental_changed_paths=prior_history.incremental_changed_paths,
         incremental_changed_lines=prior_history.incremental_changed_lines,
         incremental_deleted_lines=prior_history.incremental_deleted_lines,
@@ -1009,6 +1189,13 @@ def prepare_v6_fresh_analysis_context(
         incremental_renames=prior_history.incremental_renames,
         batch_inventory_max_bytes=inventory_budget_bytes,
         request_window_bytes=prompt_ceiling_bytes if unified_wire else None,
+        measure_retained_priors=(
+            measure_retained_priors
+            if unified_wire
+            and event == GitHubEventKind.ISSUE_COMMENT
+            and (prior_history.prior_head_sha or prior_history.resolved_prior_findings)
+            else None
+        ),
         legacy_prompt_ceiling_bytes=(
             prompt_ceiling_bytes if use_serialized_sizing and not unified_wire else None
         ),
@@ -1048,6 +1235,7 @@ def _run_budgeted_discovery(
     *,
     wall_clock_ms: Callable[[], int] | None = None,
     outer_deadline_ms: int | None = None,
+    stage_usage: dict[str, tuple[int, int]] | None = None,
 ) -> ReviewRun:
     # Unified discovery already intersects these allowances on entry. Bind the
     # same effective budget and absolute deadline to every remaining-work pass.
@@ -1063,6 +1251,8 @@ def _run_budgeted_discovery(
         ),
         remaining_discovery_chunks=remaining_chunks,
     )
+    if stage_usage is not None:
+        tracker.stage_usage = stage_usage
     prior = None
     while True:
         before_calls = tracker.provider_calls
@@ -1217,6 +1407,7 @@ def execute_v6_batch(
     remaining_provider_calls: int,
     window: BatchWindow | None = None,
     outer_deadline_ms: int | None = None,
+    stage_usage: dict[str, tuple[int, int]] | None = None,
 ) -> tuple[ReviewResult, int]:
     """Execute one planned batch against the configured ``ReviewService`` within budget."""
 
@@ -1270,7 +1461,20 @@ def execute_v6_batch(
         prior_head_sha=context.prior_head_sha,
     )
     source_digest = hashlib.sha256(batch.diff_text.encode("utf-8")).hexdigest()
+    # Anchor the plan to the operation, never to a transient remaining window.
+    # The tracker separately intersects the remaining calls and absolute deadline.
+    work_budget = DEFAULT_TOTAL_WORK_BUDGET
+    if (
+        context.budgeted_discovery
+        and context.max_provider_calls > work_budget.max_provider_calls
+    ):
+        work_budget = replace(
+            work_budget,
+            max_provider_calls=context.max_provider_calls,
+            max_chunks=context.max_provider_calls,
+        )
     req = ReviewRequest(
+        work_budget=work_budget,
         diff=batch.diff_text,
         targeted_diff_evidence=context.targeted_diff_evidence,
         repository=f"{context.owner}/{context.repo}",
@@ -1396,6 +1600,7 @@ def execute_v6_batch(
                 budget,
                 wall_clock_ms=batch_wall_clock,
                 outer_deadline_ms=batch_outer_deadline,
+                stage_usage=stage_usage,
             )
         else:
             tracker = (
@@ -1403,6 +1608,9 @@ def execute_v6_batch(
                 if window is not None and window.accounting is not None
                 else None
             )
+            if tracker is None and stage_usage is not None:
+                tracker = ResourceBudgetTracker(budget)
+                tracker.stage_usage = stage_usage
             try:
                 run = context.service.run(
                     req,
@@ -1764,6 +1972,9 @@ def verify_context_carried_forward_fixes(
         return {}, 0
     started = _facade().time.monotonic()
     provider = getattr(context.service, "provider", None)
+    prior_model = context.model_name
+    if prior_role := getattr(context, "prior_verification", None):
+        provider, prior_model = prior_role
     max_prompt_bytes = MAX_VERIFICATION_PROMPT_BYTES
     max_response_bytes = MAX_VERIFICATION_RESPONSE_BYTES
     effective_timeout = timeout_seconds
@@ -1795,7 +2006,7 @@ def verify_context_carried_forward_fixes(
         incremental_diff_covered_paths=context.incremental_diff_covered_paths,
         unsupported_paths=_unsupported_context_paths(context),
         provider=provider,
-        model=context.model_name,
+        model=prior_model,
         remaining_provider_calls=remaining_provider_calls,
         timeout_seconds=effective_timeout,
         max_prompt_bytes=max_prompt_bytes,
@@ -1832,6 +2043,13 @@ def _has_exact_prior_thread_fix_scope(
     result: ReviewResult,
     batch_results: Sequence[ReviewResult],
 ) -> bool:
+    decision_pass = result.decision_pass or {}
+    schema_version = decision_pass.get("schema_version")
+    decision_schema_ok = schema_version in ("1.0", "1.1") or (
+        schema_version == LEGACY_COMPLETENESS_SCHEMA
+        and decision_pass.get("primary_complete") is True
+        and decision_pass.get("head_sha") == context.head_sha
+    )
     if (
         context.has_unsupported
         or not context.planned_batches
@@ -1839,7 +2057,7 @@ def _has_exact_prior_thread_fix_scope(
         or any(item.get("disposition") != "text" for item in context.inventory)
         or result.coverage_only_partial
         or not is_decision_only_partial_result(result)
-        or (result.decision_pass or {}).get("schema_version") not in ("1.0", "1.1")
+        or not decision_schema_ok
         or len(batch_results) != len(context.planned_batches)
         or any(
             r.coverage_only_partial or not batch_has_complete_analysis_coverage(r)
@@ -2022,13 +2240,14 @@ def run_v6_fresh_pr_analysis(
     visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
     granted_scopes: Collection[str] = (),
     policy_root: Path | None = None,
+    policy_commit: str | None = None,
     provider: str | None = None,
     model: str | None = None,
     provider_base_url: str | None = None,
     allow_custom_endpoint: bool = False,
     is_ghec: bool = False,
     clock: Callable[[], float] = time.time,
-    batch_max_bytes: int = DEFAULT_BATCH_MAX_BYTES,
+    batch_max_bytes: int | None = None,
     batch_max_files: int = DEFAULT_BATCH_MAX_FILES,
     batch_max_hunks: int = DEFAULT_BATCH_MAX_HUNKS,
     batch_prompt_bytes: int | None = None,
@@ -2050,6 +2269,7 @@ def run_v6_fresh_pr_analysis(
         visibility=visibility,
         granted_scopes=granted_scopes,
         policy_root=policy_root,
+        policy_commit=policy_commit,
         provider=provider,
         model=model,
         provider_base_url=provider_base_url,
@@ -2090,22 +2310,31 @@ def analyze_v6_context(
     batch_results: list[ReviewResult] = []
     reviewed_hunk_ids: list[str] = []
     calls_used = 0
+    # This in-memory path has no BatchWindow to carry operation-wide counters.
+    shared_usage: dict[str, tuple[int, int]] = {}
+    metered = isinstance(context.service, _REAL_REVIEW_SERVICE) and any(
+        provider_stage_limits(adapter).metered
+        for adapter in (
+            context.service.provider,
+            *context.service.stage_providers.values(),
+        )
+    )
     for batch in context.planned_batches:
         remaining = context.max_provider_calls - calls_used
         if deadline_ms is not None and _facade().time.time() * 1000 >= deadline_ms:
             raise V6FreshAnalysisError("deadline_exceeded", provider_calls=calls_used)
         try:
-            if deadline_ms is None:
-                result, batch_calls = _facade().execute_v6_batch(
-                    context, batch, remaining_provider_calls=remaining
-                )
-            else:
-                result, batch_calls = _facade().execute_v6_batch(
-                    context,
-                    batch,
-                    remaining_provider_calls=remaining,
-                    outer_deadline_ms=deadline_ms,
-                )
+            result, batch_calls = _facade().execute_v6_batch(
+                context,
+                batch,
+                remaining_provider_calls=remaining,
+                **(
+                    {"outer_deadline_ms": deadline_ms}
+                    if deadline_ms is not None
+                    else {}
+                ),
+                **({"stage_usage": shared_usage} if metered else {}),
+            )
         except V6FreshAnalysisError as exc:
             if exc.provider_calls is not None:
                 exc.provider_calls += calls_used
@@ -2197,4 +2426,14 @@ def analyze_v6_context(
         assessments=assessments,
         merged_result=merged_result,
     )
+    try:
+        if privacy_run() is not None:
+            require_outbound_clean(
+                {"findings": list(findings), "digests": list(digests)},
+                surface="hosted_review_handoff",
+            )
+    except OutboundPrivacyRefused:
+        raise V6FreshAnalysisError(
+            "sanitization_unavailable", provider_calls=calls_used
+        ) from None
     return findings, digests, calls_used

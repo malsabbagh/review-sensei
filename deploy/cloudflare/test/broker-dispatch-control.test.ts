@@ -37,7 +37,8 @@ describe("opt-in broker physical dispatch control", () => {
       session_attestation: request, control_budget: bound,
     });
     expect(result.control_receipt).toEqual({ ...bound, dispatched: fixture.transportRequests.length });
-    expect(result.control_receipt!.dispatched).toBe(11);
+    expect(result.control_receipt!.dispatched).toBe(10);
+    expect(fixture.transportRequests.some(r => r.path.includes("/git/") || r.path.endsWith("/info/refs"))).toBe(false);
     expect(result.session_grant).toMatch(/^sg1\./);
   });
 
@@ -84,8 +85,8 @@ describe("opt-in broker physical dispatch control", () => {
     const budget = new BrokerDispatchControl(control(1));
     const before = fixture.transportRequests.length;
     expect(await fixture.broker.verifySessionGrant(issued.session_grant, issued.session_attestation, budget)).toEqual(issued.session_attestation);
-    expect(budget.receipt().dispatched).toBe(1);
-    expect(fixture.transportRequests.length - before).toBe(1);
+    expect(budget.receipt().dispatched).toBe(0);
+    expect(fixture.transportRequests.length - before).toBe(0);
   });
 
   it("keeps downward service controls separate from signed caller authority", async () => {

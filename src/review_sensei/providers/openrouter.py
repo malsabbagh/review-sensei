@@ -17,7 +17,10 @@ import ssl
 import stat
 import unicodedata
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, localcontext
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -32,20 +35,41 @@ import certifi
 
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import (
-    MAX_PROVIDER_TOKEN_COUNT,
     ProviderRequest,
     ProviderResponse,
-    ProviderTokenUsage,
-    _validate_observed_identifier,
 )
-from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..outbound_privacy import privacy_run, require_model_response_clean
+from ..provider_usage import (
+    ProviderCharge,
+    chat_token_usage,
+    mark_provider_response_received,
+    mark_provider_sent,
+    report_provider_usage,
+    usage_identifier,
+)
+from ..request_packing import (
+    EncodedRequest,
+    RequestHeld,
+    authorize_http_send,
+    consume_transport,
+    observes_provider_transport,
+    primary_adapter,
+    verify_http_outbound,
+)
+from ..stage_limits import (
+    GENERATION_POLICY,
+    StageLimits,
+    output_limit,
+    valid_tokens,
+)
 from ..validation import validate_bounded_text
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
     DestinationBoundHTTPSHandler,
     bounded_transport_timeout,
     parse_retry_after_seconds,
-    read_bounded_body,
+    read_bounded_http_body,
+    response_read_deadline,
     urllib_error_is_transient,
 )
 
@@ -160,11 +184,10 @@ class OpenRouterRoutingPolicy:
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, new):
+        if fp is not None:
+            with suppress(OSError):
+                fp.close()
         raise ProviderError("OpenRouter endpoint redirected")
-
-
-def _http_failure_is_transient(code: int) -> bool:
-    return code in {408, 425, 429} or 500 <= code < 600
 
 
 def _validate_openrouter_header_value(value: str, *, label: str) -> None:
@@ -196,7 +219,8 @@ class OpenRouterProvider:
         api_key: str,
         routing_policy: OpenRouterRoutingPolicy,
         timeout_seconds: float = 120,
-        max_output_tokens: int = 2048,
+        max_output_tokens: int | None = GENERATION_POLICY.output_default(name),
+        stage_limits: StageLimits = StageLimits(),
         allow_model_override: bool = True,
         app_referer: str = DEFAULT_APP_REFERER,
         app_title: str = DEFAULT_APP_TITLE,
@@ -246,14 +270,8 @@ class OpenRouterProvider:
             raise ValueError(
                 "OpenRouter timeout_seconds must be a finite positive number within the platform transport range"
             )
-        if isinstance(max_output_tokens, bool) or not isinstance(
-            max_output_tokens, int
-        ):
+        if max_output_tokens is not None and not valid_tokens(max_output_tokens):
             raise ValueError("OpenRouter max_output_tokens must be a positive integer")
-        if max_output_tokens < 1 or max_output_tokens > 16_384:
-            raise ValueError(
-                "OpenRouter max_output_tokens exceeds the configured limit"
-            )
         _validate_openrouter_header_value(app_referer, label="app_referer")
         _validate_openrouter_header_value(app_title, label="app_title")
         if not is_allowlisted_openrouter_endpoint(base_url):
@@ -270,6 +288,7 @@ class OpenRouterProvider:
         self.api_key = api_key
         self.routing_policy = routing_policy
         self.timeout_seconds = timeout_seconds
+        self.stage_limits = stage_limits
         self.max_output_tokens = max_output_tokens
         self.allow_model_override = allow_model_override
         self.app_referer = app_referer
@@ -423,18 +442,15 @@ class OpenRouterProvider:
                 "OpenRouter model exceeds the configured size limit"
             ) from exc
 
-        output_tokens = (
-            min(self.max_output_tokens, request.max_output_tokens)
-            if request.max_output_tokens is not None
-            else self.max_output_tokens
-        )
+        output_tokens = output_limit(self.max_output_tokens, request.max_output_tokens)
         payload: dict[str, object] = {
             "model": model,
             "messages": [{"role": "user", "content": request.prompt}],
             "stream": False,
-            "max_tokens": output_tokens,
             "provider": self.routing_policy.to_request_provider(),
         }
+        if output_tokens is not None:
+            payload["max_tokens"] = output_tokens
         if request.json_mode:
             payload["response_format"] = {"type": "json_object"}
         return EncodedRequest(
@@ -443,8 +459,10 @@ class OpenRouterProvider:
             self.endpoint,
             json.dumps(payload).encode("utf-8"),
             output_tokens,
+            privacy_paths=(("messages", 0, "content"),),
         )
 
+    @observes_provider_transport
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         timeout = bounded_transport_timeout(
@@ -466,30 +484,48 @@ class OpenRouterProvider:
             method="POST",
         )
 
+        builtin_opener = self._test_opener is None
+        open_response = (
+            self._safe_opener.open if builtin_opener else self._call_test_opener
+        )
+        outbound = verify_http_outbound(http_request, timeout)
         opened = False
         try:
-            if self._test_opener is None:
-                response_ctx = self._safe_opener.open(http_request, timeout=timeout)
-            else:
-                response_ctx = self._call_test_opener(http_request, timeout=timeout)
-            opened = True
-            with response_ctx as response:
-                body = read_bounded_body(
-                    response,
-                    request.max_response_bytes,
-                    label="OpenRouter response",
-                )
+            timeout = authorize_http_send(outbound)
+            if not builtin_opener or self._test_opener is not None:
+                if privacy_run() is not None:
+                    raise RequestHeld("sanitization_unavailable")
+                if outbound.has_dispatch_fence:
+                    raise RequestHeld("transport_route_denied")
+            with response_read_deadline(
+                timeout if builtin_opener else None, deadline_limit=outbound.deadline
+            ):
+                mark_provider_sent(preauthorized=True)
+                response_ctx = open_response(http_request, timeout=timeout)
+                opened = True
+                with response_ctx as response:
+                    mark_provider_response_received()
+                    body = read_bounded_http_body(
+                        response,
+                        request.max_response_bytes,
+                        label="OpenRouter",
+                    )
         except ProviderError:
             raise
         except HTTPError as exc:
-            failure = ProviderError if opened else ProviderHTTPRejected
+            mark_provider_response_received()
+            rejected = outbound.direct_rejection(exc.code, opened=opened)
+            failure = ProviderHTTPRejected if rejected else ProviderError
+            with suppress(OSError):
+                exc.close()
             raise failure(
                 f"OpenRouter request failed with HTTP {exc.code}",
-                transient=_http_failure_is_transient(exc.code),
+                transient=rejected and exc.code in {408, 425, 429, 503},
                 retry_after_seconds=parse_retry_after_seconds(exc),
             ) from exc
         except (TimeoutError, URLError) as exc:
-            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+            cause = exc.reason if isinstance(exc, URLError) else exc
+            if isinstance(cause, TimeoutError) or "timed out" in str(exc).lower():
                 raise ProviderError(
                     "OpenRouter request timed out", transient=True
                 ) from exc
@@ -499,7 +535,7 @@ class OpenRouterProvider:
             ) from exc
         except TypeError as exc:
             raise ProviderError("OpenRouter response could not be opened") from exc
-        except OSError as exc:
+        except (HTTPException, OSError) as exc:
             if "timed out" in str(exc).lower():
                 raise ProviderError(
                     "OpenRouter request timed out", transient=True
@@ -510,16 +546,47 @@ class OpenRouterProvider:
                 ) from exc
             raise ProviderError("OpenRouter request failed") from exc
 
+        require_model_response_clean(body, surface="model_response")
         try:
             body_text = body.decode("utf-8", errors="strict")
-            data = json.loads(body_text)
+            with localcontext() as context:
+                # Unrepresentable JSON numbers become non-finite, so an optional
+                # cost can stay unknown while the rest of the response is usable.
+                context.traps[InvalidOperation] = False
+                data = json.loads(body_text, parse_float=Decimal)
         except UnicodeDecodeError as exc:
             raise ProviderError("OpenRouter response was not valid UTF-8") from exc
         except (TypeError, ValueError) as exc:
             raise ProviderError("OpenRouter response was not valid JSON") from exc
 
-        if isinstance(data, dict) and data.get("error") is not None:
-            raise ProviderError("OpenRouter response reported an error")
+        # Capture allowlisted fields before validating the actual review output.
+        # Chat Completions reports the OpenRouter account charge in USD.
+        metadata = data if isinstance(data, dict) else {}
+        observed_model = usage_identifier(
+            metadata.get("model"), request.limits.max_model_bytes
+        )
+        observed_upstream = usage_identifier(
+            metadata.get("provider"), MAX_UPSTREAM_PROVIDER_BYTES
+        )
+        revision = usage_identifier(
+            metadata.get("system_fingerprint"), request.limits.max_revision_bytes
+        )
+        usage = metadata.get("usage")
+        token_usage = chat_token_usage(usage)
+        charge = (
+            ProviderCharge.from_report(usage.get("cost"), "USD")
+            if isinstance(usage, dict)
+            else None
+        )
+        if isinstance(data, dict):
+            report_provider_usage(
+                model=observed_model,
+                provider=observed_upstream,
+                tokens=token_usage,
+                charge=charge,
+            )
+            if data.get("error") is not None:
+                raise ProviderError("OpenRouter response reported an error")
 
         text: object = None
         finish_reason: object = None
@@ -538,6 +605,8 @@ class OpenRouterProvider:
             raise ProviderError("OpenRouter response was truncated")
         if finish_reason == "content_filter":
             raise ProviderError("OpenRouter response was filtered")
+        if finish_reason is not None and finish_reason != "stop":
+            raise ProviderError("OpenRouter response did not complete")
         if not isinstance(text, str) or not text.strip():
             raise ProviderError("OpenRouter response did not contain review text")
         try:
@@ -552,44 +621,6 @@ class OpenRouterProvider:
                 "OpenRouter review response exceeded the configured size limit"
             ) from exc
 
-        # Metadata is optional and untrusted. Invalid fields become unknown;
-        # retain only bounded protocol identifiers and allowlisted counters.
-        # Never use a model alias as a revision or infer an observed endpoint
-        # from our requested routing policy. No enrichment request is made.
-        def observed_identifier(key: str, maximum: int) -> str | None:
-            candidate = data.get(key) if isinstance(data, dict) else None
-            if not isinstance(candidate, str):
-                return None
-            try:
-                _validate_observed_identifier(
-                    candidate, maximum, label="OpenRouter metadata"
-                )
-            except ReviewInputError:
-                return None
-            return candidate
-
-        observed_model = observed_identifier("model", request.limits.max_model_bytes)
-        observed_upstream = observed_identifier("provider", MAX_UPSTREAM_PROVIDER_BYTES)
-        revision = observed_identifier(
-            "system_fingerprint", request.limits.max_revision_bytes
-        )
-        usage = data.get("usage") if isinstance(data, dict) else None
-        token_usage = None
-        if isinstance(usage, dict):
-            counters = {}
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                value = usage.get(key)
-                counters[key] = (
-                    value
-                    if (
-                        isinstance(value, int)
-                        and not isinstance(value, bool)
-                        and 0 <= value <= MAX_PROVIDER_TOKEN_COUNT
-                    )
-                    else None
-                )
-            if any(value is not None for value in counters.values()):
-                token_usage = ProviderTokenUsage(**counters)
         return ProviderResponse(
             text=text,
             provider=self.name,
@@ -600,6 +631,7 @@ class OpenRouterProvider:
             observed_upstream=observed_upstream,
             revision_source="provider-system-fingerprint" if revision else None,
             token_usage=token_usage,
+            finish_reason="stop" if finish_reason == "stop" else None,
         )
 
 

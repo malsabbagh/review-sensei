@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 from ..errors import ProviderError
+from ..stage_limits import StageLimits
 from ..stages import Stage
 from .base import ReviewProvider
 from .profiles import canonical_profile_name, get_provider_profile
@@ -120,14 +121,12 @@ def _stage_provider_settings(
             raise ProviderError(
                 "stage profile cannot reuse another profile's credential"
             )
-        settings = ProviderSettings.for_profile(resolved)
+        settings = ProviderSettings.for_profile(resolved, model=model)
     else:
         api_key = _api_key_for_stage_profile(
             resolved=resolved, run_settings=run_settings
         )
-        settings = ProviderSettings.for_profile(resolved, api_key=api_key)
-    if model != profile.model:
-        settings = replace(settings, model=model)
+        settings = ProviderSettings.for_profile(resolved, model=model, api_key=api_key)
     return settings
 
 
@@ -136,15 +135,15 @@ def bind_stage_providers(
     registry: ProviderRegistry,
     settings: ProviderSettings,
     stages: Sequence[Stage],
+    stage_models: Mapping[str, str] | None = None,
+    stage_efforts: Mapping[str, str | None] | None = None,
+    stage_limits: Mapping[str, StageLimits] | None = None,
 ) -> tuple[ReviewProvider, Mapping[str, ReviewProvider]]:
     """Create the run provider and any stage-specific providers.
 
-    The default provider serves every stage unless the stage explicitly sets
-    ``provider_profile`` or the run profile declares a per-stage model that
-    differs from the run default.  Profile narrowing always builds a fresh
-    credential-free adapter from ``ProviderSettings.for_profile``; per-stage
-    providers on the same profile re-derive canonical profile settings and only
-    reuse the run ``api_key`` when the profile requires one.
+    An unchanged profile inherits the already selected run model. A different
+    profile must receive an explicitly configured stage model. Qualification
+    metadata can restrict that model but never selects it implicitly.
     """
 
     if _run_uses_fixture_provider(settings) and any(
@@ -153,6 +152,22 @@ def bind_stage_providers(
         raise ProviderError(
             "fixture provider cannot be combined with stage provider_profile"
         )
+    selected_models = stage_models or {}
+    efforts = stage_efforts or {}
+    limits = stage_limits or {}
+    if set(limits) - set(selected_models):
+        raise ProviderError(
+            "llm_route_incompatible: stage limits require an admitted stage"
+        )
+    if set(efforts) - set(selected_models):
+        raise ProviderError(
+            "llm_route_incompatible: stage effort needs an explicit model"
+        )
+    if selected_models and (
+        _run_uses_fixture_provider(settings)
+        or set(selected_models) - {stage.name for stage in stages}
+    ):
+        raise ProviderError("invalid explicit discovery stage routes")
     default_provider = registry.create(settings)
     run_profile_name = (
         canonical_profile_name(settings.profile)
@@ -162,22 +177,60 @@ def bind_stage_providers(
     mapping: dict[str, ReviewProvider] = {}
     for stage in stages:
         resolved = resolve_stage_profile_name(
-            run_profile=settings.profile,
-            stage_profile=stage.provider_profile,
+            run_profile=settings.profile, stage_profile=stage.provider_profile
         )
+        model = selected_models.get(stage.name)
+        operational = limits.get(stage.name, settings.stage_limits)
+        if (
+            model is None
+            and stage.id is not None
+            and operational.metered
+            and resolved == run_profile_name
+            and not _run_uses_fixture_provider(settings)
+        ):
+            # Inherited per-stage ceilings apply independently to registered
+            # stages even when every model and option is the same.
+            scoped = operational.for_stage(f"primary-{stage.id}")
+            mapping[stage.name] = registry.create(settings.with_limits(scoped))
+            continue
         if resolved is None:
+            if model is not None:
+                mapping[stage.name] = registry.create_for_stage(
+                    replace(
+                        settings,
+                        model=model,
+                        freeze_model=True,
+                        reasoning_effort=efforts.get(stage.name),
+                    ).with_limits(operational)
+                )
+            continue
+        if efforts.get(stage.name) is not None:
+            raise ProviderError(
+                "llm_route_incompatible: named stages do not support reasoning overrides"
+            )
+        if model is None:
+            if resolved == run_profile_name:
+                continue
+            raise ProviderError(
+                "llm_route_unconfigured: profile narrowing requires an explicit stage model"
+            )
+        if (
+            resolved == run_profile_name
+            and model == settings.model
+            and operational == settings.stage_limits
+        ):
             continue
         profile = get_provider_profile(resolved)
-        model = profile.model_for_stage(stage.name)
-        default_model = default_provider.model or profile.model
-        if resolved == run_profile_name and model == default_model:
-            continue
+        if model not in (profile.model, profile.model_for_stage(stage.name)):
+            raise ProviderError(
+                "llm_route_incompatible: model is not qualified for the named stage profile"
+            )
         stage_settings = _stage_provider_settings(
             resolved=resolved,
             model=model,
             run_settings=settings,
             run_profile_name=run_profile_name,
-        )
+        ).with_limits(operational)
         if model != profile.model:
             mapping[stage.name] = registry.create_for_stage(stage_settings)
         else:

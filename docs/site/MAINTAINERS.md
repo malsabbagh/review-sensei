@@ -51,11 +51,38 @@ For a change to the setup routes, run the [onboarding browser regression](../../
    python scripts/validate_site_manifest.py
    python scripts/build_site_pages.py
    python scripts/build_site_pages.py --check
-   python -m unittest tests.test_site_manifest tests.test_site_claim_evidence
+   python -m unittest tests.workflows_and_release.test_site_manifest tests.workflows_and_release.test_site_claim_evidence
    ```
 
 6. Commit the manifest and regenerated HTML together. A mismatch is an error;
    missing evidence can be represented honestly using unverified states.
+
+### Provider evidence reviewed on 2026-12-26
+
+| Claim | Previous snapshot | Verified snapshot |
+| --- | --- | --- |
+| Published core and adapter source | 0.9.9 at `939f67c8` | [0.9.11](https://github.com/malsabbagh/review-sensei/actions/runs/51727592400) at [`59cf44a6`](https://github.com/malsabbagh/review-sensei/tree/59cf44a6f81f4acc7562854a38fc4ac82219684d), with all ten primary and Decision routes present |
+| Signed `@v6` workflow | `939f67c8` | [`b4022cce`](https://github.com/malsabbagh/review-sensei/actions/runs/51841486320), two local runner plans, six hosted runner plans and both Gemini roles refused |
+| Observed installation and hosted quality | Unverified | Unverified for every role |
+
+The wheel attestation binds the core to `59cf44a6`. The manifest uses that
+commit for `support_snapshot.source_commit` and the adapter source links.
+The two workflow channels have separate tag objects.
+
+| Channel | Signed tag object | Commit and use |
+| --- | --- | --- |
+| Production `@v6-stable` | [`db4b2a5d`](https://api.github.com/repos/malsabbagh/review-sensei/git/tags/db4b2a5d12c9d210bdb9f8c0a3c5de70411079e0) | `59cf44a6` runs the published pair |
+| Source-built `@v6` | [`a63e1440`](https://api.github.com/repos/malsabbagh/review-sensei/git/tags/a63e14403218c2a8dc435c08787ca0e99ed4f404) | `b4022cce` supplies the workflow YAML for the signed workflow column |
+
+Only the `@v6` row supplies `support_snapshot.workflow.tag_object` and
+`support_snapshot.workflow.commit`. Check both against `gate.json`.
+The production pair includes [`review-sensei-github` 0.3.46](https://github.com/malsabbagh/review-sensei/actions/runs/51727596508)
+with wheel SHA-256 `37669013e8e56ad896d7b25667f4bd797047fa044295df49b3205c2d97ecdebe`.
+The installed pair and the source build gave the same result for each
+configuration with an empty environment. No live provider ran.
+Deployment verification remains in
+[#126](https://github.com/malsabbagh/review-sensei/issues/126) and
+[#130](https://github.com/malsabbagh/review-sensei/issues/130).
 
 ### Updating or rolling back support evidence
 
@@ -65,17 +92,17 @@ records **before** changing the cutoff in `scripts/site_evidence/cutoff.json`
 and its SHA-256 in `scripts/site_claim_evidence.py`. Hashing a draft manifest,
 re-pinning a failed check, or copying a green job URL is not this process.
 
-* **Core wheel:** get the exact file from the [versioned PyPI index](https://pypi.org/pypi/review-sensei/0.9.2/json),
-  match its sha256 to that index, then verify the [release workflow](https://github.com/malsabbagh/review-sensei/actions/runs/46830475080)
-  subject, source and signer. The IDs below replay the December 4 cutoff, not a future release. On an update,
-  use the independently verified source/run for the new release. For this cutoff, run:
+* Get the core wheel from the [versioned PyPI index](https://pypi.org/pypi/review-sensei/0.9.11/json),
+  compare its SHA-256 with the index and verify the release workflow subject,
+  source and signer. Use the following command for the December 26 snapshot.
+  Verify the source and run independently for each new release.
 
   ```sh
-  gh attestation verify review_sensei-0.9.2-py3-none-any.whl \
+  gh attestation verify review_sensei-0.9.11-py3-none-any.whl \
     --bundle scripts/site_evidence/wheel.sigstore.json \
-    --repo malsabbagh/review-sensei --source-ref refs/tags/v0.9.2 \
+    --repo malsabbagh/review-sensei --source-ref refs/tags/v0.9.11 \
     --signer-workflow malsabbagh/review-sensei/.github/workflows/release.yml \
-    --source-digest 783f4ff2ec936f92efcb40891fcb98d8b19706c7 --deny-self-hosted-runners
+    --source-digest 59cf44a6f81f4acc7562854a38fc4ac82219684d --deny-self-hosted-runners
   ```
 
   For a new release obtain a newly verified attestation bundle and inspect
@@ -84,9 +111,9 @@ re-pinning a failed check, or copying a green job URL is not this process.
   Sigstore bundle; routine validation checks its pinned bytes and the subject,
   workflow, release run and source in its signed statement. Signature
   verification happens at cutoff admission, not on every PR.
-* **Workflow:** download the [green major-channel run](https://github.com/malsabbagh/review-sensei/actions/runs/47245749121)'s
-  exact artifact (`15793171675` for this cutoff). Compare the archive SHA-256
-  with the digest from GitHub's artifacts API; retain its original `gate.json`.
+* Download artifact `17870491733` from the [signed workflow validation](https://github.com/malsabbagh/review-sensei/actions/runs/51841486320).
+  Compare the archive SHA-256 with the digest from GitHub's artifacts API
+  and retain the original `gate.json`.
   Require an object-bound signed tag, peeled commit, and passing data-only
   caller check. Compare the two YAML files at that commit with
   `source_data_sha256`. In an isolated checkout at that SHA, run

@@ -16,6 +16,10 @@ from review_sensei.decision_diagnostics import DecisionAnswerError, DecisionReas
 from review_sensei.decision_execution import DecisionExecution
 from review_sensei.errors import ProviderError, ReviewInputError
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+from review_sensei.provider_usage import (
+    capture_provider_usage,
+    inclusive_completion_tokens,
+)
 from review_sensei.providers import decision
 from review_sensei.providers.decision import (
     OllamaDecisionProvider,
@@ -30,6 +34,13 @@ from review_sensei.request_packing import _attempt
 from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
+)
+
+HTTP_DECISION_ADAPTERS = (
+    ("ollama", "local-small:1", decision.OllamaDecisionProvider),
+    ("cloud-ollama", "clef", decision.OllamaCloudDecisionProvider),
+    ("openrouter", "typesafe/jev-1.13", decision.OpenRouterDecisionProvider),
+    ("openai", "gpt-6-luna", decision.OpenAIDecisionProvider),
 )
 
 
@@ -151,12 +162,7 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
     def test_preflight_serializer_matches_metered_wire_on_every_builtin_http_route(
         self,
     ):
-        for name, model, cls in (
-            ("ollama", "local-small:1", decision.OllamaDecisionProvider),
-            ("cloud-ollama", "clef", decision.OllamaCloudDecisionProvider),
-            ("openrouter", "typesafe/jev-1.13", decision.OpenRouterDecisionProvider),
-            ("openai", "gpt-6-luna", decision.OpenAIDecisionProvider),
-        ):
+        for name, model, cls in HTTP_DECISION_ADAPTERS:
             with self.subTest(provider=name):
                 remote = (
                     {"allow_remote": True, "api_key_env": "DECISION_TEST_KEY"}
@@ -387,18 +393,63 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                     self.assertEqual(execution.tracker.provider_calls, 1)
 
     def test_request_binding_refuses_before_dispatch(self):
-        for provider in ("ollama", "openrouter"):
-            configuration = settings(provider)
-            for changes in ({"provider": "other"}, {"model": "other-model"}):
-                with self.subTest(provider=provider, changes=changes):
-                    wire = Wire(response_for(configuration))
+        for name, model, cls in HTTP_DECISION_ADAPTERS:
+            remote = name != "ollama"
+            configuration = settings(
+                name,
+                model=model,
+                allow_remote=remote,
+                api_key_env="DECISION_TEST_KEY" if remote else None,
+            )
+            wire = Wire(raw=b"{}")
+            adapter = cls(
+                configuration, opener=wire, key="synthetic-key" if remote else None
+            )
+            for changes in (
+                {"provider": "other"},
+                {"model": "other-model"},
+                {"provider": "other", "model": "other-model"},
+            ):
+                with self.subTest(provider=name, changes=changes):
+                    invalid_request = replace(request_for(configuration), **changes)
                     execution = self.execution(configuration)
-                    with self.assertRaises(ReviewInputError):
-                        self.adapter(configuration, wire).evaluate(
-                            replace(request_for(configuration), **changes), execution
-                        )
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "adapter identity conflicts"
+                    ):
+                        adapter.encode_request(invalid_request)
+                    with self.assertRaisesRegex(
+                        ReviewInputError, "adapter identity conflicts"
+                    ):
+                        adapter.evaluate(invalid_request, execution)
                     self.assertEqual(wire.requests, [])
+                    self.assertEqual(execution.calls, 0)
                     self.assertEqual(execution.tracker.provider_calls, 0)
+
+    def test_systemone_decoder_rejects_identity_mismatch_without_request_admission(
+        self,
+    ):
+        for cls in (
+            decision.OpenRouterDecisionProvider,
+            decision.OllamaCloudDecisionProvider,
+        ):
+            configuration = settings(
+                cls.name, allow_remote=True, api_key_env="DECISION_TEST_KEY"
+            )
+            request = request_for(configuration)
+            document = response_for(configuration)
+            if cls.name == "cloud-ollama":
+                document["model"] = configuration.model
+            wire = Wire(document)
+            adapter = cls(configuration, key="synthetic-key", opener=wire)
+            result = adapter._decode(request, document)
+            self.assertEqual(
+                (result.provider, result.requested_model), (adapter.name, adapter.model)
+            )
+            for changes in ({"provider": "other"}, {"model": "other-model"}):
+                with self.subTest(provider=adapter.name, changes=changes):
+                    with self.assertRaisesRegex(ReviewInputError, "identity conflicts"):
+                        adapter._decode(replace(request, **changes), document)
+            self.assertEqual(wire.requests, [])
 
     def test_systemone_only_a_declared_refusal_is_bound_to_a_subject(self):
         configuration = settings("openrouter")
@@ -735,18 +786,10 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                     adapter = self.adapter(configuration, opener)
                     execution = self.execution(configuration)
                     if framing in {"premature_eof", "missing_final_chunk"}:
-                        with self.assertRaises(ProviderError) as raised:
+                        with self.assertRaisesRegex(
+                            ProviderError, "decision HTTP response was truncated"
+                        ):
                             adapter.evaluate(request_for(configuration), execution)
-                        if framing == "premature_eof":
-                            self.assertEqual(
-                                str(raised.exception),
-                                "decision HTTP response was truncated",
-                            )
-                            self.assertIsNone(raised.exception.__cause__)
-                        else:
-                            self.assertIsInstance(
-                                raised.exception.__cause__, IncompleteRead
-                            )
                         self.assertEqual(execution.output_reserved, 8192)
                         self.assertEqual(
                             execution.tracker.response_bytes_reserved, 8192
@@ -757,6 +800,47 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                         self.assertEqual(execution.output_reserved, len(body))
                     opener.assert_called_once()
                     self.assertEqual(execution.tracker.provider_calls, 1)
+
+    def test_builtin_decision_requires_a_complete_chunk_trailer(self):
+        for provider in ("ollama", "openrouter"):
+            configuration = settings(provider)
+            body = json.dumps(response_for(configuration)).encode()
+            chunked = (
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + f"{len(body):x}\r\n".encode()
+                + body
+                + b"\r\n0\r\nX-Fixture: complete\r\n"
+            )
+            for terminator in (b"\r\n", b""):
+                with (
+                    self.subTest(provider=provider, complete=bool(terminator)),
+                    patch(
+                        "urllib.request.OpenerDirector.open",
+                        return_value=http_response(io.BytesIO(chunked + terminator)),
+                    ) as opener,
+                ):
+                    adapter = self.adapter(configuration, None)
+                    execution = self.execution(configuration)
+                    reservation = execution.remaining_response_bytes()
+                    request = request_for(configuration)
+                    if terminator:
+                        self.assertEqual(
+                            adapter.evaluate(request, execution).answers[0].choice,
+                            "uncertain",
+                        )
+                        self.assertEqual(execution.output_reserved, len(body))
+                    else:
+                        with self.assertRaisesRegex(
+                            ProviderError, "decision HTTP response was truncated"
+                        ):
+                            adapter.evaluate(request, execution)
+                        self.assertEqual(execution.output_reserved, reservation)
+                        self.assertEqual(
+                            execution.tracker.response_bytes_reserved, reservation
+                        )
+                    opener.assert_called_once()
+                    self.assertEqual(execution.tracker.provider_calls, 1)
+                    self.assertEqual(execution.tracker.transport_retries, 0)
 
     def test_response_byte_limit_accepts_exact_and_rejects_one_extra(self):
         configuration = settings()
@@ -829,8 +913,11 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
 
     def test_original_deadline_caps_transport_and_late_response_cannot_succeed(self):
         for late in (False, True):
-            with self.subTest(late=late):
-                clock = [0.0]
+            clock = [0.0]
+            with (
+                self.subTest(late=late),
+                patch("review_sensei.request_packing.monotonic", lambda: clock[0]),
+            ):
                 configuration = settings(timeout_ms=5000)
                 tracker = ResourceBudgetTracker(
                     ResourceBudget(timeout_ms=1000), monotonic=lambda: clock[0]
@@ -858,3 +945,90 @@ class ReviewDecisionAdapterTests(unittest.TestCase):
                         request_for(configuration), execution
                     )
                 self.assertEqual(len(wire.requests), 1)
+
+
+def test_explicit_native_openai_decision_does_not_inherit_chat_effort():
+    from review_sensei.configuration import parse_configuration_text
+    from review_sensei.llm_routing import LLMRouteError
+    from review_sensei.local_decision_route import resolve_local_decision_model
+
+    cfg = parse_configuration_text("""schema: 1
+inference:
+  backend: openai-compatible
+  model: gpt-6.2-sol
+decision:
+  enabled: true
+  provider: openai
+  model: gpt-6-luna
+  allow_remote: true
+  api_key_env: OPENAI_API_KEY
+""")
+    inherited = {
+        "SENSEI_PROVIDER": "openai-compatible",
+        "SENSEI_MODEL": "gpt-6.2-sol",
+        "SENSEI_REASONING": "medium",
+    }
+    wire = Wire(
+        {
+            "model": "gpt-6-luna",
+            "answers": [
+                {
+                    "type": "choice",
+                    "name": "concern",
+                    "choice": "uncertain",
+                    "confidence": 0.6,
+                    "probabilities": [
+                        {"value": "behavioral_defect", "probability": 0.25},
+                        {"value": "uncertain", "probability": 0.75},
+                    ],
+                }
+            ],
+            "usage": {
+                "input_tokens": 23,
+                "input_tokens_details": {"cached_tokens": 8},
+                "output_tokens": 7,
+                "output_tokens_details": {"reasoning_tokens": 4},
+                "total_tokens": 30,
+            },
+        }
+    )
+    with unittest.TestCase().assertRaisesRegex(
+        LLMRouteError, "native Decision protocol"
+    ):
+        resolve_local_decision_model(cfg, environ=inherited)
+    assert wire.requests == []
+    with unittest.TestCase().assertRaisesRegex(
+        LLMRouteError, "native Decision protocol"
+    ):
+        resolve_local_decision_model(cfg, environ={"SENSEI_REASONING": "medium"})
+    assert wire.requests == []
+
+    selected = resolve_local_decision_model(
+        cfg,
+        environ=inherited
+        | {
+            "SENSEI_REVIEW_DECISION_PROVIDER": "openai-compatible",
+            "SENSEI_REVIEW_DECISION_MODEL": "gpt-6-luna",
+        },
+    )
+    assert selected is cfg.decision
+    adapter = decision.OpenAIDecisionProvider(selected, key="synthetic", opener=wire)
+    request = request_for(selected)
+    execution = DecisionExecution(
+        ResourceBudgetTracker(ResourceBudget.create()), selected, 16
+    )
+    with capture_provider_usage() as scope:
+        result = adapter.evaluate(request, execution)
+        (attempt,) = scope.snapshot()
+    assert attempt.tokens is not None
+    assert attempt.tokens.cached_prompt_tokens == 8
+    assert attempt.tokens.reasoning_tokens == 4
+    assert inclusive_completion_tokens(attempt.tokens) == 7
+    assert result.request_sha256 == request.digest()
+    assert result.answers[0].choice == "uncertain"
+    [(sent, _)] = wire.requests
+    assert sent.full_url == "https://api.openai.com/v1/decisions"
+    payload = json.loads(sent.data)
+    assert set(payload) == {"model", "input", "questions"}
+    assert payload["model"] == selected.model
+    assert payload["input"][0]["content"][0]["type"] == "input_json"

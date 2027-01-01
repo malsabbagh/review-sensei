@@ -101,7 +101,7 @@ class AdapterCase:
     settings: ProviderSettings
     constructor: str
     cli_backend: str
-    cli_inference_yaml: str = ""
+    chat_token_field: str = "max_tokens"
     credential_env: str | None = None
     cli_advanced_yaml: str = ""
     cli_negative_overrides: tuple[str, ...] = ()
@@ -113,8 +113,7 @@ class AdapterCase:
         return (
             "schema: 1\ninference:\n  backend: "
             + self.cli_backend
-            + "\n"
-            + self.cli_inference_yaml
+            + f"\n  model: {json.dumps(self.settings.model)}\n"
             + "advanced:\n  egress:\n    allow_data_egress: true\n"
             + (self.cli_advanced_yaml if advanced_yaml is None else advanced_yaml)
         )
@@ -138,11 +137,13 @@ class AdapterCase:
         )
 
     def output_tokens(self, payload):
-        return (
-            payload["options"]["num_predict"]
-            if self.ollama_envelope
-            else payload["max_tokens"]
-        )
+        if self.ollama_envelope:
+            return payload["options"]["num_predict"]
+        if set(payload) & {"max_tokens", "max_completion_tokens"} != {
+            self.chat_token_field
+        }:
+            raise AssertionError("unexpected output token field for this Chat adapter")
+        return payload[self.chat_token_field]
 
     @contextmanager
     def transport_scope(self, transport):
@@ -206,7 +207,6 @@ ADAPTER_CASES = (
         ),
         "OllamaProvider",
         cli_backend="cloud-ollama",
-        cli_inference_yaml="  model: glm-5.3:cloud\n",
         credential_env="OLLAMA_API_KEY",
         ollama_envelope=True,
     ),
@@ -222,6 +222,7 @@ ADAPTER_CASES = (
         ),
         "OpenAICompatibleProvider",
         cli_backend="openai-compatible",
+        chat_token_field="max_completion_tokens",
         credential_env="OPENAI_API_KEY",
     ),
     AdapterCase(
@@ -237,10 +238,10 @@ ADAPTER_CASES = (
         ),
         "OpenAICompatibleProvider",
         cli_backend="openai-compatible",
-        credential_env="CUSTOM_OPENAI_KEY",
-        cli_advanced_yaml="  endpoint:\n    base_url: https://gateway.example.test/v1\n    allow_custom_endpoint: true\n    credential_env: CUSTOM_OPENAI_KEY\n",
+        credential_env="OPENAI_COMPATIBLE_API_KEY",
+        cli_advanced_yaml="  endpoint:\n    base_url: https://gateway.example.test/v1\n    allow_custom_endpoint: true\n    credential_env: OPENAI_COMPATIBLE_API_KEY\n",
         cli_negative_overrides=(
-            "  endpoint:\n    base_url: https://gateway.example.test/v1\n    allow_custom_endpoint: false\n    credential_env: CUSTOM_OPENAI_KEY\n",
+            "  endpoint:\n    base_url: https://gateway.example.test/v1\n    allow_custom_endpoint: false\n    credential_env: OPENAI_COMPATIBLE_API_KEY\n",
         ),
     ),
     AdapterCase(
@@ -432,6 +433,11 @@ class _CommonFlows:
                     self.assertEqual(plan["backend"], self.case.cli_backend)
                     self.assertEqual(plan["model"], self.case.settings.model)
                     self.assertEqual(plan["base_url"], self.case.settings.base_url)
+                    if self.case.settings.allow_custom_endpoint:
+                        self.assertEqual(
+                            plan["credential_env"], self.case.credential_env
+                        )
+                        self.assertTrue(plan["credential_present"])
                     for name, value in environment.items():
                         if name.endswith("_KEY"):
                             self.assertNotIn(

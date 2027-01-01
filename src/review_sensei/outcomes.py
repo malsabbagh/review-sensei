@@ -25,7 +25,9 @@ from typing import Mapping
 
 from .broker_diagnostics import outcome_broker_diagnostic
 from .errors import ReviewInputError
+from .outbound_privacy import privacy_run, require_outbound_clean
 from .schemas import validate_public_document
+from .stage_limits import MAX_STAGE_RETRIES, StageLimits
 from .validation import (
     DEFAULT_REVIEW_LIMITS,
     DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS,
@@ -55,7 +57,7 @@ MAX_STAGE_SUMMARY_ENTRIES = 64
 MAX_STAGE_SUMMARY_KEY_LENGTH = 128
 MAX_STAGE_SUMMARY_VALUE_LENGTH = 128
 DEFAULT_RESOURCE_BUDGET_MAX_PROVIDER_CALLS = DEFAULT_TOTAL_WORK_MAX_PROVIDER_CALLS
-DEFAULT_RESOURCE_BUDGET_MAX_RETRY_ATTEMPTS = 2
+DEFAULT_RESOURCE_BUDGET_MAX_RETRY_ATTEMPTS = MAX_STAGE_RETRIES
 MAX_PRIMARY_OUTPUT_RETRIES = 3
 DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS = 600_000
 DEFAULT_RESOURCE_BUDGET_MAX_PROMPT_BYTES = 1_048_576
@@ -121,6 +123,7 @@ PUBLIC_DIAGNOSTICS = frozenset(
         "required_fixes_open",
         "review_incomplete",
         "review_threads_incomplete",
+        "sanitization_unavailable",
         "secret_redacted",
         "skipped_pr_state",
         "skipped_repository_mismatch",
@@ -268,6 +271,10 @@ def _canonical_recovery_result(result: Mapping[str, object]) -> str:
     if not isinstance(result, Mapping):
         raise ReviewInputError("recovery artifact result must be an object")
     document = dict(result)
+    if document.get("provider_completion") == "unqualified":
+        raise ReviewInputError(
+            "recovery artifact requires qualified provider completion"
+        )
     _json_value_depth(document)
     try:
         canonical = json.dumps(
@@ -423,6 +430,7 @@ class RunOutcome:
     response_bytes: int = 0
     elapsed_ms: int = 0
     diagnostic: str | None = None
+    provider_completion: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in RUN_STATUSES:
@@ -462,6 +470,8 @@ class RunOutcome:
             not isinstance(self.diagnostic, str) or len(self.diagnostic) > 512
         ):
             raise ReviewInputError("run outcome diagnostic is too long")
+        if self.provider_completion not in (None, "unqualified"):
+            raise ReviewInputError("run outcome provider completion is unsupported")
         _validate_stage_summary(self.stage_summary)
 
     def to_dict(self) -> dict[str, object]:
@@ -481,6 +491,8 @@ class RunOutcome:
             "elapsed_ms": self.elapsed_ms,
             "diagnostic": self.diagnostic,
         }
+        if self.provider_completion is not None:
+            value["provider_completion"] = self.provider_completion
         validate_public_document(value, "run-outcome")
         return value
 
@@ -750,6 +762,12 @@ def emit_host_outcome(outcome: RunOutcome, *, output_path: Path | None = None) -
         diagnostic=sanitize_diagnostic(outcome.diagnostic),
         stage_summary=stages,
     )
+    if privacy_run() is not None:
+        require_outbound_clean(outcome.to_dict(), surface="review_outcome")
+        if os.environ.get("GITHUB_STEP_SUMMARY"):
+            require_outbound_clean(
+                render_actions_summary(outcome), surface="actions_summary"
+            )
     if outcome.diagnostic is not None:
         reason = stages.get("baseline_recovery")
         print(
@@ -761,6 +779,12 @@ def emit_host_outcome(outcome: RunOutcome, *, output_path: Path | None = None) -
             )
             + f"{outcome.status}: {outcome.diagnostic}"
             + (f": {reason}" if reason is not None else ""),
+            file=sys.stderr,
+        )
+    if outcome.provider_completion == "unqualified":
+        print(
+            "review-sensei: Provider completion is unqualified. "
+            "The transport omitted its stop reason.",
             file=sys.stderr,
         )
     document = json.dumps(outcome.to_dict(), indent=2) + "\n"
@@ -847,10 +871,16 @@ class ResourceBudgetTracker:
     discovery_subdivision_remaining: int | None = field(default=None, init=False)
     # Unresolved response allowances share the same lifetime as observed bytes.
     response_bytes_reserved: int = field(default=0, init=False)
+    unqualified_review_outputs: int = field(default=0, init=False)
     # Hosts opt in only after binding this mode into the original operation.
     # Actual Decision API transport is counted but is not an LLM-cap debit.
     count_decision_api_against_call_limit: bool = field(default=True, init=False)
     decision_api_calls: int = field(default=0, init=False)
+
+    def record_review_output(self, provider: object) -> None:
+        if getattr(provider, "provider_completion", None) == "unqualified":
+            with self.dispatch_lock:
+                self.unqualified_review_outputs += 1
 
     @property
     def metered_provider_calls(self) -> int:
@@ -905,6 +935,46 @@ class ResourceBudgetTracker:
         if size > self.budget.max_prompt_bytes:
             return "prompt_budget"
         return None
+
+    # Meter actual sends under dispatch_lock. The parent tracker and original
+    # deadline remain authoritative even when a stage requests a larger budget.
+    stage_usage: dict[str, tuple[int, int]] = field(default_factory=dict, init=False)
+
+    _unattributed_stage_calls: int = field(default=0, init=False)
+    _unattributed_stage_retries: int = field(default=0, init=False)
+
+    def retain_unattributed_spend(self) -> None:
+        """Older aggregate receipts cannot grant a fresh per-stage allowance.
+
+        Treat unassigned spend as a possible charge against each stage. Never
+        manufacture attributed receipts or debit the aggregate a second time.
+        """
+        self._unattributed_stage_calls = max(
+            self._unattributed_stage_calls,
+            self.metered_provider_calls
+            - sum(row[0] for row in self.stage_usage.values()),
+        )
+        self._unattributed_stage_retries = max(
+            self._unattributed_stage_retries,
+            self.transport_retries
+            + self.structural_retries
+            - sum(row[1] for row in self.stage_usage.values()),
+        )
+
+    def admit_stage(self, limits: StageLimits, *, retry: bool = False) -> str | None:
+        calls, retries = self.stage_usage.get(limits.scope, (0, 0))
+        calls += self._unattributed_stage_calls
+        retries += self._unattributed_stage_retries
+        if limits.max_calls is not None and calls >= limits.max_calls:
+            return "provider_call_limit"
+        if retry and limits.max_retries is not None and retries >= limits.max_retries:
+            return "transport_retry_exhausted"
+        return None
+
+    def charge_stage(self, limits: StageLimits, *, retry: bool = False) -> None:
+        if limits.metered:
+            calls, retries = self.stage_usage.get(limits.scope, (0, 0))
+            self.stage_usage[limits.scope] = (calls + 1, retries + int(retry))
 
     def record_prompt_attempt(self, prompt: str) -> None:
         self.prompt_bytes += utf8_size(prompt, label="review prompt")

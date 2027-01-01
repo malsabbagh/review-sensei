@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reviewsensei.dev/schemas/v1/autofix-request.schema.json",
+  "title": "One direct repair request",
+  "description": "Data exported after live admission. The local repository, executable and credentials are chosen by the trusted host.",
+  "$defs": {
+    "id": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "sha": {"type": "string", "pattern": "^[0-9a-f]{40}$", "maxLength": 40},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    "file": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "access", "mode", "blob_sha"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "access": {"enum": ["read", "write"]},
+        "mode": {"enum": ["100644", "100755"]},
+        "blob_sha": {"$ref": "#/$defs/sha"}
+      }
+    }
+  },
+  "type": "object", "additionalProperties": false,
+  "required": [
+    "schema", "repository", "repository_id", "pull_request", "head_repository_id", "head_ref",
+    "base_sha", "merge_base_sha", "head_sha", "tree_sha", "review_id", "result_sha256",
+    "finding_id", "evidence_sha256", "diff_sha256", "actor_id", "source_kind", "source_id",
+    "source_sha256", "policy_sha256", "oracle_sha256", "behavior", "files", "provider",
+    "model", "configuration_sha256", "effects", "expires_at", "operation_key"
+  ],
+  "properties": {
+    "schema": {"const": "sensei.autofix-request/1"},
+    "repository": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}$"},
+    "repository_id": {"$ref": "#/$defs/id"},
+    "pull_request": {"$ref": "#/$defs/id"},
+    "head_repository_id": {"$ref": "#/$defs/id"},
+    "head_ref": {"type": "string", "minLength": 1, "maxLength": 255},
+    "base_sha": {"$ref": "#/$defs/sha"},
+    "merge_base_sha": {"$ref": "#/$defs/sha"},
+    "head_sha": {"$ref": "#/$defs/sha"},
+    "tree_sha": {"$ref": "#/$defs/sha"},
+    "review_id": {"$ref": "#/$defs/id"},
+    "result_sha256": {"$ref": "#/$defs/digest"},
+    "finding_id": {"$ref": "#/$defs/digest"},
+    "evidence_sha256": {"$ref": "#/$defs/digest"},
+    "diff_sha256": {"$ref": "#/$defs/digest"},
+    "actor_id": {"$ref": "#/$defs/id"},
+    "source_kind": {"enum": ["cli", "issue_comment"]},
+    "source_id": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/id"}]},
+    "source_sha256": {"$ref": "#/$defs/digest"},
+    "policy_sha256": {"$ref": "#/$defs/digest"},
+    "oracle_sha256": {"$ref": "#/$defs/digest"},
+    "behavior": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "files": {"type": "array", "minItems": 1, "maxItems": 52, "items": {"$ref": "#/$defs/file"}},
+    "provider": {"enum": ["codex", "claude-code", "antigravity"]},
+    "model": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,255}$", "maxLength": 256},
+    "configuration_sha256": {"$ref": "#/$defs/digest"},
+    "effects": {"const": ["propose"]},
+    "expires_at": {"$ref": "#/$defs/id"},
+    "operation_key": {"$ref": "#/$defs/digest"}
+  },
+  "if": {"properties": {"source_kind": {"const": "cli"}}},
+  "then": {"properties": {"source_id": {"type": "null"}}},
+  "else": {"properties": {"source_id": {"$ref": "#/$defs/id"}}}
+}

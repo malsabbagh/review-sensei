@@ -121,7 +121,7 @@ class FinalEvidenceAdmissionTests(unittest.TestCase):
             )
             return io.BytesIO(json.dumps({"response": response}).encode())
 
-        provider = OllamaProvider(opener=opener)
+        provider = OllamaProvider(model="qwen3.5:4b", opener=opener)
         encode = provider.encode_request
 
         def capture(request):

@@ -9,8 +9,15 @@ from .budgets import MAX_TOTAL_OUTPUT_BYTES
 from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import DecisionReason, DecisionUnavailable
 from .errors import ReviewInputError
+from .outbound_privacy import OutboundPrivacyRefused, require_model_response_clean
 from .outcomes import ResourceBudgetTracker
-from .request_packing import check_decision_body
+from .provider_usage import (
+    admit_provider_usage,
+    mark_opaque_dispatch,
+    mark_provider_response_received,
+)
+from .request_packing import RequestHeld, check_decision_body
+from .stage_limits import StageLimits
 
 
 @dataclass
@@ -81,19 +88,58 @@ class DecisionExecution:
         """Charge an actual Decision API request at the adapter boundary."""
         return self._execute(payload, send, decision_api=True)
 
-    def execute_primary(self, payload: str, send: Callable[[float, int], str]) -> str:
+    def execute_primary(
+        self,
+        payload: str,
+        send: Callable[[float, int], str],
+        *,
+        stage_limits: StageLimits = StageLimits(),
+    ) -> str:
         """Charge LLM verification to the LLM cap, even during Decision work."""
-        return self._execute(payload, send, decision_api=False)
+        return self._execute(
+            payload, send, decision_api=False, stage_limits=stage_limits
+        )
 
     def _execute(
-        self, payload: str, send: Callable[[float, int], str], *, decision_api: bool
+        self,
+        payload: str,
+        send: Callable[[float, int], str],
+        *,
+        decision_api: bool,
+        stage_limits: StageLimits = StageLimits(),
     ) -> str:
-        check_decision_body(payload)
+        payload = check_decision_body(payload)
         with self.tracker.dispatch_lock:
+            if not decision_api and self.tracker.admit_stage(stage_limits):
+                raise DecisionUnavailable(
+                    DecisionReason.BUDGET, "verification stage budget exhausted"
+                )
             response_limit = self._reserve(payload, decision_api=decision_api)
-        raw = send(self.remaining_seconds(), response_limit)
+            if not decision_api:
+                self.tracker.charge_stage(stage_limits)
+            admit_provider_usage()
+        if decision_api:
+            # Extensions without a transport witness may refuse in the callback.
+            mark_opaque_dispatch()
+        try:
+            raw = send(self.remaining_seconds(), response_limit)
+        except RequestHeld:
+            if decision_api:
+                mark_opaque_dispatch(preflight_refused=True)
+            raise
+        if decision_api and isinstance(raw, str):
+            mark_provider_response_received()
         with self.tracker.dispatch_lock:
-            return self._settle(raw, response_limit)
+            settled = self._settle(raw, response_limit)
+        if decision_api:
+            try:
+                require_model_response_clean(settled, surface="decision_response")
+            except OutboundPrivacyRefused:
+                raise DecisionUnavailable(
+                    DecisionReason.UNKNOWN,
+                    "decision response privacy verification refused",
+                ) from None
+        return settled
 
     def _reserve(self, payload: str, *, decision_api: bool) -> int:
         if self._output_bound_exceeded:

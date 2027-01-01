@@ -13,12 +13,12 @@ change affects durable contracts; documentation alone need not create a new ADR.
 
 ## Development tools and context
 
-The user chooses whether to use TaskAlong, ReviewSensei or ReleaseMarshal through
+The user chooses whether to use Code Sensei, ReviewSensei or ReleaseMarshal through
 current task instructions. They are permitted workflow options, not mandatory
 steps. This guidance does not grant execution permission, force a custom approval
 rule, bypass tool/platform policy, or waive repository protections.
 
-- **TaskAlong:** use it for development orchestration when selected by the user.
+- **Code Sensei:** use it for development orchestration when selected by the user.
   Keep the configured provider, model, account, default development context and
   approved budgets. Normal task context can include relevant source, diffs,
   tests, task instructions, and the configured development tool catalog, rules
@@ -46,7 +46,10 @@ rule, bypass tool/platform policy, or waive repository protections.
   fall back to another provider/model/account, or expand budgets outside the
   approved scope. Reconcile uncertain external writes before another mutation;
   preserve history, usage accounting, receipts and holds rather than resetting
-  them to obtain a successful result.
+  them to obtain a successful result. V6 command replies (`inline_reply` and
+  `issue_reply`) require durable `WriteIntentRecord` and
+  `CompletionReceiptRecord` accounting; unreceipted legacy command acks stay
+  held during recovery.
 
 ## Release authority and evidence
 

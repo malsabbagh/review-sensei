@@ -1,0 +1,13 @@
+{
+  "schema": "sensei.review.diff-tree-inventory/1.0",
+  "base_sha": "1111111111111111111111111111111111111111",
+  "merge_base_sha": "1111111111111111111111111111111111111111",
+  "head_sha": "2222222222222222222222222222222222222222",
+  "head_tree_sha": "3333333333333333333333333333333333333333",
+  "diff_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "inventory_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "entries": [],
+  "working_tree_observed": false,
+  "uncommitted_entries": [],
+  "unexpected_extra_field": true
+}

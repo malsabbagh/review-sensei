@@ -125,8 +125,11 @@ artifact without changing tracked files. Public documentation and example
 source links are pinned to that SHA; unversioned current pip installation snippets are
 pinned to that release version. Every HTML page shows the cutoff and links to
 `data/release-provenance.json`, whose schema lives at
-`schemas/release-provenance.schema.json`. The separate `@v5` workflow channel
-remains operator-managed and is not promoted by documentation publication.
+`schemas/release-provenance.schema.json`. New builds record `v6-stable` as the
+published workflow channel. Existing `v5` provenance and its generated index
+remain verifiable. The source-built `@v6` channel follows qualified main.
+Documentation publication does not move either tag. Keep historical provider
+support evidence pinned to the workflow that was actually tested.
 
 Current installation snippets are explicitly delimited by paired HTML comments
 `<!-- release-installation:NAME:start -->` and

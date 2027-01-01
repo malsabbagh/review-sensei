@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import io
+import itertools
 import json
 import os
 import tempfile
@@ -118,7 +119,7 @@ class ReadOnlyAnalysisTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             policy = Path(tmp)
             (policy / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n"
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: true\n"
             )
             summary = []
             verify = Mock()
@@ -146,7 +147,7 @@ class ReadOnlyAnalysisTests(unittest.TestCase):
             workflow.request.assert_not_called()
             self.assertEqual(verify.call_count, 2)
             (policy / ".reviewsensei.yml").write_text(
-                "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: false\n"
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: false\n"
             )
             self.assertEqual(
                 runner.run(config).diagnostic, "v6_policy_automatic_reviews_disabled"
@@ -282,7 +283,8 @@ class InstalledWorkflowTests(unittest.TestCase):
             )
         )
         (self.tmp / ".reviewsensei.yml").write_text(
-            "schema: 1\ngithub:\n  writes: true\n", encoding="utf-8"
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n",
+            encoding="utf-8",
         )
 
     def get(self, method, path, *, token):
@@ -619,7 +621,7 @@ class InstalledWorkflowTests(unittest.TestCase):
 
     def test_read_only_push_identifies_failed_preparation_stage_without_payload(self):
         (self.tmp / ".reviewsensei.yml").write_text(
-            "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: true\n",
             encoding="utf-8",
         )
         bind_providers = self.sandbox.enter_context(
@@ -900,7 +902,10 @@ class InstalledWorkflowTests(unittest.TestCase):
 
     def test_writes_off_and_mentions_off_for_actual_comment_events(self):
         config = self.tmp / ".reviewsensei.yml"
-        config.write_text("schema: 1\ngithub:\n  writes: false\n", encoding="utf-8")
+        config.write_text(
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n",
+            encoding="utf-8",
+        )
         status = SimpleNamespace(state="IDLE", slot_key="fixture")
         with (
             patch.object(self.coordinator, "status", return_value=status) as check,
@@ -918,7 +923,7 @@ class InstalledWorkflowTests(unittest.TestCase):
                 "updated value", (self.tmp / "summary").read_text(encoding="utf-8")
             )
             config.write_text(
-                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
                 encoding="utf-8",
             )
             self.assertEqual(
@@ -1129,7 +1134,7 @@ class InstalledWorkflowTests(unittest.TestCase):
 
         # 2. artifacts=diagnostics emitted cleanly.
         config_path.write_text(
-            "schema: 1\ngithub:\n  writes: true\n  artifacts: diagnostics\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  artifacts: diagnostics\n",
             encoding="utf-8",
         )
         output_path.unlink(missing_ok=True)
@@ -1139,7 +1144,7 @@ class InstalledWorkflowTests(unittest.TestCase):
 
         # 3. mentions=false disables reply events, but NOT explicit @sensei rescan.
         config_path.write_text(
-            "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
             encoding="utf-8",
         )
         for kind in ("issue_comment", "pull_request_review_comment"):
@@ -1154,7 +1159,7 @@ class InstalledWorkflowTests(unittest.TestCase):
 
         # 4. operation_entry=disabled sets enabled=false across all event routes.
         config_path.write_text(
-            "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n  mentions: true\n  automatic_reviews: true\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: true\n  mentions: true\n  automatic_reviews: true\n",
             encoding="utf-8",
         )
         for kind in (
@@ -1225,7 +1230,7 @@ class InstalledWorkflowTests(unittest.TestCase):
             service=service,
         )
         config_path.write_text(
-            "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
             encoding="utf-8",
         )
         with (
@@ -1241,7 +1246,7 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.assertEqual(self.pr.reaction_log, [])
 
         config_path.write_text(
-            "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: true\n",
             encoding="utf-8",
         )
         with patch.dict(self.source, {"body": "@sensei rescan"}):
@@ -1255,26 +1260,274 @@ class InstalledWorkflowTests(unittest.TestCase):
         self.assertEqual(result["status"], "hold", result)
         self.assertEqual(len(self.writes), 1)
 
-    def test_fork_manual_and_inline_refused_before_coordinator(self):
-        events = {
+    def test_fork_auto_inline_non_maintainer_and_deleted_fork_refused(self):
+        same_repo_events = {
             kind: self.event(kind)
-            for kind in (
-                "workflow_dispatch",
-                "issue_comment",
-                "pull_request_review_comment",
-            )
+            for kind in ("pull_request", "pull_request_review_comment")
         }
-        self.pull["head"]["repo"] = {**self.repo, "id": 99, "fork": True}
-        for kind, event in events.items():
+        fork_repo = {
+            **self.repo,
+            "id": 99,
+            "full_name": "external/widgets",
+            "fork": True,
+        }
+        self.pull["head"]["repo"] = fork_repo
+        for kind, event in same_repo_events.items():
             with (
-                self.subTest(kind=kind),
+                self.subTest(live_fork=kind),
                 self.assertRaisesRegex(
                     ReviewInputError, "v6_untrusted_head_repository"
                 ),
             ):
                 self.invoke(kind, event)
+        for kind in ("pull_request", "pull_request_review_comment"):
+            with (
+                self.subTest(payload_fork=kind),
+                self.assertRaisesRegex(ReviewInputError, "v6_event_binding_invalid"),
+            ):
+                self.invoke(kind, self.event(kind))
+
+        orig_get = self.get
+
+        def read_only_get(method, path, *, token):
+            if path.endswith("/collaborators/maintainer/permission"):
+                return 200, {"permission": "read", "user": self.actor}
+            return orig_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=read_only_get)
+        for kind in ("workflow_dispatch", "issue_comment"):
+            with (
+                self.subTest(non_maintainer=kind),
+                self.assertRaisesRegex(
+                    ReviewInputError, "v6_rescan_permission_unverified"
+                ),
+            ):
+                self.invoke(kind, self.event(kind))
+
+        self.http.request = Mock(side_effect=self.get)
+        self.pull["head"]["repo"] = None
+        for kind in ("workflow_dispatch", "issue_comment"):
+            with (
+                self.subTest(deleted_fork=kind),
+                self.assertRaisesRegex(
+                    ReviewInputError, "v6_untrusted_head_repository"
+                ),
+            ):
+                self.invoke(kind, self.event(kind))
         self.provider.complete.assert_not_called()
         self.assertEqual(self.pr.comments, [])
+
+    def test_fork_maintainer_issue_comment_mention_and_rescan_allowed(self):
+        from review_sensei_github.v6_credential_matrix import GitHubEventKind
+        from review_sensei_github.v6_workflow_event import resolve_workflow_event
+
+        self.pull["head"]["repo"] = {
+            **self.repo,
+            "id": 99,
+            "full_name": "external/widgets",
+            "fork": True,
+        }
+        self.check_mention("issue_comment")
+
+        rescan_comment = {
+            **self.source,
+            "id": 19,
+            "body": f"@reviewsensei rescan commit {HEAD_A}",
+            "created_at": "2026-01-02T05:00:00Z",
+            "updated_at": "2026-01-02T05:00:00Z",
+        }
+        rescan_event = self.event("issue_comment")
+        rescan_event["comment"] = rescan_comment
+        orig_get = self.get
+
+        def rescan_get(method, path, *, token):
+            if path.endswith("/comments/19"):
+                return 200, rescan_comment
+            return orig_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=rescan_get)
+        output = self.invoke("issue_comment", rescan_event, plan=True)
+        self.assertIn("enabled=true", output)
+        self.assertIn(f"head_sha={HEAD_A}", output)
+
+        op = resolve_workflow_event(
+            event=GitHubEventKind.ISSUE_COMMENT,
+            payload=rescan_event,
+            repository=self.slug,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            expected_head="",
+            ref="refs/heads/main",
+            http=self.http,
+            token="fixture",
+        )
+        self.assertEqual(op.operation, "review")
+        self.assertTrue(op.full_rescan)
+        self.assertEqual(op.head_sha, HEAD_A)
+
+        edited_comment = {
+            **rescan_comment,
+            "updated_at": "2026-01-02T05:01:00Z",
+        }
+        edited_event = {**rescan_event, "comment": edited_comment}
+
+        def edited_get(method, path, *, token):
+            if path.endswith("/comments/19"):
+                return 200, edited_comment
+            return orig_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=edited_get)
+        with self.assertRaisesRegex(ReviewInputError, "v6_mention_edited_rescan"):
+            self.invoke("issue_comment", edited_event, plan=True)
+
+        def read_only_rescan_get(method, path, *, token):
+            if path.endswith("/collaborators/maintainer/permission"):
+                return 200, {"permission": "read", "user": self.actor}
+            return rescan_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=read_only_rescan_get)
+        with self.assertRaisesRegex(
+            ReviewInputError, "v6_rescan_permission_unverified"
+        ):
+            self.invoke("issue_comment", rescan_event, plan=True)
+
+    def test_review_and_aliases_route_to_full_review_on_same_repo_and_fork(self):
+        from review_sensei_github.v6_credential_matrix import GitHubEventKind
+        from review_sensei_github.v6_workflow_event import resolve_workflow_event
+
+        orig_get = self.get
+        fork = {
+            **self.repo,
+            "id": 99,
+            "full_name": "external/widgets",
+            "fork": True,
+        }
+        for head_repo, command, selector in itertools.product(
+            (self.repo, fork),
+            ("review", "rescan", "re-scan", "re scan"),
+            ("", f" commit {HEAD_A}"),
+        ):
+            body = f"@reviewsensei {command}{selector}"
+            with self.subTest(repository=head_repo["full_name"], body=body):
+                self.pull["head"]["repo"] = head_repo
+                comment = {
+                    **self.source,
+                    "id": 23,
+                    "body": body,
+                    "created_at": "2026-01-02T05:00:00Z",
+                    "updated_at": "2026-01-02T05:00:00Z",
+                }
+                event = self.event("issue_comment")
+                event["comment"] = comment
+
+                def get_comment(method, path, *, token, _comment=comment):
+                    if path.endswith("/comments/23"):
+                        return 200, _comment
+                    return orig_get(method, path, token=token)
+
+                self.http.request = Mock(side_effect=get_comment)
+                output = self.invoke("issue_comment", event, plan=True)
+                self.assertIn("enabled=true", output)
+                self.assertIn(f"head_sha={HEAD_A}", output)
+
+                op = resolve_workflow_event(
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    payload=event,
+                    repository=self.slug,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    expected_head="",
+                    ref="refs/heads/main",
+                    http=self.http,
+                    token="fixture",
+                )
+                self.assertEqual(op.operation, "review")
+                self.assertTrue(op.full_rescan)
+                self.assertFalse(op.review_remaining)
+                self.assertEqual(op.head_sha, HEAD_A)
+
+        # Reject edited comment, non-maintainer, and mismatched commit SHA on fork PR.
+        self.pull["head"]["repo"] = fork
+        review_comment = {
+            **self.source,
+            "id": 23,
+            "body": "@reviewsensei review",
+            "created_at": "2026-01-02T05:00:00Z",
+            "updated_at": "2026-01-02T05:00:00Z",
+        }
+        review_event = self.event("issue_comment")
+        review_event["comment"] = review_comment
+        edited_comment = {**review_comment, "updated_at": "2026-01-02T05:01:00Z"}
+        edited_event = {**review_event, "comment": edited_comment}
+
+        def get_edited(method, path, *, token):
+            if path.endswith("/comments/23"):
+                return 200, edited_comment
+            return orig_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=get_edited)
+        with self.assertRaisesRegex(ReviewInputError, "v6_mention_edited_rescan"):
+            self.invoke("issue_comment", edited_event, plan=True)
+
+        def get_read_only(method, path, *, token):
+            if path.endswith("/comments/23"):
+                return 200, review_comment
+            if path.endswith("/collaborators/maintainer/permission"):
+                return 200, {"permission": "read", "user": self.actor}
+            return orig_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=get_read_only)
+        with self.assertRaisesRegex(
+            ReviewInputError, "v6_rescan_permission_unverified"
+        ):
+            self.invoke("issue_comment", review_event, plan=True)
+
+        mismatched_comment = {
+            **review_comment,
+            "body": f"@reviewsensei review commit {'0' * 40}",
+        }
+        mismatched_event = {**review_event, "comment": mismatched_comment}
+
+        def get_mismatched(method, path, *, token):
+            if path.endswith("/comments/23"):
+                return 200, mismatched_comment
+            return orig_get(method, path, token=token)
+
+        self.http.request = Mock(side_effect=get_mismatched)
+        with self.assertRaisesRegex(
+            ReviewInputError, "v6_mention_review_target_invalid"
+        ):
+            self.invoke("issue_comment", mismatched_event, plan=True)
+
+    def test_fork_maintainer_workflow_dispatch_head_repository_binding(self):
+        self.pull["head"]["repo"] = {
+            **self.repo,
+            "id": 99,
+            "full_name": "external/widgets",
+            "fork": True,
+        }
+        for head_repo in ("", "external/widgets"):
+            event = self.event("workflow_dispatch")
+            event["inputs"]["head_repository"] = head_repo
+            with self.subTest(head_repository=head_repo):
+                output = self.invoke(
+                    "workflow_dispatch",
+                    event,
+                    plan=True,
+                    env_overrides={"HEAD_REPOSITORY": head_repo},
+                )
+                self.assertIn("enabled=true", output)
+                self.assertIn(f"head_sha={HEAD_A}", output)
+
+        mismatched = self.event("workflow_dispatch")
+        mismatched["inputs"]["head_repository"] = "other/widgets"
+        with self.assertRaisesRegex(ReviewInputError, "v6_dispatch_binding_invalid"):
+            self.invoke(
+                "workflow_dispatch",
+                mismatched,
+                plan=True,
+                env_overrides={"HEAD_REPOSITORY": "other/widgets"},
+            )
 
     def test_missing_edited_cross_pr_bot_and_wrong_root_fail_closed(self):
         for key, value in [
@@ -1370,7 +1623,13 @@ class InstalledWorkflowTests(unittest.TestCase):
             rem_result["diagnostic"], "v6_remaining_requires_retained_coverage"
         )
         self.assertEqual(rem_result["model_calls_started"], 0)
-        for event in ("issue_comment", "pull_request_review_comment"):
+        for event, expected_write in (
+            ("issue_comment", f"/repos/{OWNER}/{REPO}/issues/{PR_NUMBER}/comments"),
+            (
+                "pull_request_review_comment",
+                f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/comments/17/replies",
+            ),
+        ):
             with (
                 self.subTest(event=event),
                 patch.dict(self.source, {"body": "@sensei review pause"}),
@@ -1379,8 +1638,8 @@ class InstalledWorkflowTests(unittest.TestCase):
                 pause_result = self.invoke(event)
                 self.assertEqual(pause_result["status"], "completed", pause_result)
                 self.assertTrue(pause_result["lease_released"])
+                self.assertEqual(self.writes, [expected_write])
         self.provider.complete.assert_not_called()
-        self.assertEqual(self.writes, [])
 
     def _reset_pr_surface(self):
         self.pr = _SimulatedPRSurface()
@@ -1399,7 +1658,7 @@ class InstalledWorkflowTests(unittest.TestCase):
         )
         self.writes.clear()
 
-    def test_mention_provider_model_and_endpoint_overrides_in_both_modes(self):
+    def test_mention_uses_a_trusted_gateway_and_explicit_model_in_both_modes(self):
         config_path = self.tmp / ".reviewsensei.yml"
         overrides = (
             "--provider",
@@ -1412,7 +1671,10 @@ class InstalledWorkflowTests(unittest.TestCase):
         )
         for writes in (False, True):
             config_path.write_text(
-                f"schema: 1\ngithub:\n  writes: {'true' if writes else 'false'}\n",
+                "schema: 1\ninference:\n  backend: openai-compatible\n  model: trusted-model\n"
+                "advanced:\n  endpoint:\n    base_url: https://custom.example/v1\n"
+                "    allow_custom_endpoint: true\n    credential_env: OPENAI_COMPATIBLE_API_KEY\n"
+                f"github:\n  writes: {'true' if writes else 'false'}\n",
                 encoding="utf-8",
             )
             for kind in ("issue_comment", "pull_request_review_comment"):
@@ -1460,7 +1722,10 @@ class InstalledWorkflowTests(unittest.TestCase):
                             kind,
                             payload,
                             extra_args=overrides,
-                            env_overrides={"OPENAI_API_KEY": "sk-test-custom"},
+                            env_overrides={
+                                "OPENAI_COMPATIBLE_API_KEY": "synthetic-custom",
+                                "OPENAI_API_KEY": "synthetic-unselected",
+                            },
                         )
                     self.assertEqual(
                         result["status"],
@@ -1471,13 +1736,14 @@ class InstalledWorkflowTests(unittest.TestCase):
                     self.assertEqual(settings.name, "openai-compatible")
                     self.assertEqual(settings.model, "custom-model")
                     self.assertEqual(settings.base_url, "https://custom.example/v1")
+                    self.assertEqual(settings.api_key, "synthetic-custom")
                     self.assertTrue(settings.allow_custom_endpoint)
 
     def test_mention_rejects_disallowed_endpoint_and_plan_drift_before_inference(self):
         config_path = self.tmp / ".reviewsensei.yml"
         for writes in (False, True):
             config_path.write_text(
-                f"schema: 1\ngithub:\n  writes: {'true' if writes else 'false'}\n",
+                f"schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: {'true' if writes else 'false'}\n",
                 encoding="utf-8",
             )
             with self.subTest(case="disallowed-endpoint", writes=writes):
@@ -1511,7 +1777,11 @@ class InstalledWorkflowTests(unittest.TestCase):
                 self.registry.return_value.create.assert_not_called()
                 self.provider.complete.assert_not_called()
 
-        expected_sha = workflow_plan_digest(plan_hosted_execution())
+        expected_sha = workflow_plan_digest(
+            plan_hosted_execution(
+                cli_provider="local-ollama", cli_model="qwen3.5:4b", environ={}
+            )
+        )
         for extra in (
             ("--model", "drifted-model"),
             (

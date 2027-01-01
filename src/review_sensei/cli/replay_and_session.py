@@ -26,7 +26,6 @@ from ..providers.profiles import get_provider_profile
 from ..validation import read_bounded_utf8
 from .inference_config import (
     DEFAULT_LOCAL_SESSION_SLOT,
-    _apply_provider_defaults,
     _explicit_cli_options,
     _facade,
 )
@@ -222,6 +221,11 @@ def _local_session_replay_context(args: argparse.Namespace) -> str:
         "provider",
         "base_url",
         "model",
+        "max_calls",
+        "timeout_seconds",
+        "max_retries",
+        "max_output_tokens",
+        "context_output_reserve_tokens",
         "review_mode",
         "instructions",
         "learning_root",
@@ -341,10 +345,10 @@ def _transaction_provider_identity(
 
     provider_name = settings.name.strip().lower()
     profile = get_provider_profile(settings.profile) if settings.profile else None
-    model = settings.model or (profile.model if profile is not None else None)
+    model = settings.model
     base_url = settings.base_url or (profile.base_url if profile is not None else None)
     timeout_seconds = settings.timeout_seconds
-    max_output_tokens = settings.max_output_tokens
+    max_output_tokens = settings.wire_output_tokens
     allow_custom_endpoint = settings.allow_custom_endpoint
     routing_policy = settings.openrouter_policy
     if profile is not None:
@@ -373,11 +377,17 @@ def _transaction_provider_identity(
             else None
         ),
     }
+    if settings.native_cli_binding is not None:
+        # The frozen context shape already has one opaque destination identity.
+        # Bind the executable, operator home and effort without retaining paths.
+        provider_identity["base_url"] = settings.native_cli_binding.route_identity(
+            provider_name, settings.reasoning_effort
+        )
     return provider_identity, model
 
 
 class _ProviderArgumentParser(argparse.ArgumentParser):
-    """Argument parser that applies adapter-specific defaults after parsing."""
+    """Remember explicitly supplied flags without inventing an inference route."""
 
     def parse_args(
         self,
@@ -387,7 +397,6 @@ class _ProviderArgumentParser(argparse.ArgumentParser):
         raw_arguments = list(args) if args is not None else sys.argv[1:]
         parsed = super().parse_args(args, namespace)
         parsed._explicit_cli_options = _explicit_cli_options(self, raw_arguments)
-        _apply_provider_defaults(parsed, raw_arguments)
         return parsed
 
 

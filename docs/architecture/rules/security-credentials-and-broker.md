@@ -5,7 +5,7 @@
   - Default workflow permissions MUST stay `contents: read` (plus `id-token: write` only where OIDC token exchange is required).
   - Third-party GitHub Actions MUST be pinned to exact 40-hex commit SHAs with a release-tag comment.
   - `review-sensei prepare-diff` (`src/review_sensei/workflow.py`) validates `base_ref`, `head_ref`, `head_repository`, and `review_sensei_version` before `git`, uses list `argv`, and writes bounded triple-dot diffs without checking out or executing head commits.
-  - Fork PRs MUST be rejected before any OIDC exchange, broker call, or write job.
+  - Automatic `pull_request` and inline `pull_request_review_comment` fork PRs, deleted forks, and fork base repositories MUST be rejected before any OIDC exchange, broker call, or write job. Per ADR 0154, maintainer-triggered `issue_comment` and `workflow_dispatch` runs on the trusted default branch (`refs/heads/<default_branch>`) may target open non-draft fork PR heads after live collaborator permission verification (`admin`, `maintain`, or `write`) in both the runner and coordinator, without checking out or executing PR-head code.
 - **OIDC & token broker isolation (`oidc.py`, `broker.py`, `broker_client.py`):**
   - The broker is strictly an issuance-only boundary. It MUST NOT accept, persist, or forward diffs, prompts, source code, review prose, or provider output.
   - Verify Actions OIDC identity, repository/PR scope, and installation state; reject forks, suspended/missing installations, HTTP redirects, and mismatched receipts.

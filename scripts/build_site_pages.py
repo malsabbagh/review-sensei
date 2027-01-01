@@ -122,9 +122,10 @@ h2{font-size:clamp(28px,3vw,40px);line-height:1.08;letter-spacing:-.04em;margin:
 .support th,.support td{border-bottom:1px solid #383d42;vertical-align:top;padding:9px 12px}
 .support code{overflow-wrap:anywhere}
 .card[id]{scroll-margin-top:90px}
-.footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#70756f;font-size:12px}
+.footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#8a8f89;font-size:12px}
 .footer-inner{display:flex;justify-content:space-between;gap:20px;align-items:center;flex-wrap:wrap}
 .footer-links{display:flex;gap:18px;flex-wrap:wrap}
+.nav-links a:focus-visible,.footer-links a:focus-visible,.matrix-scroll:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px;border-radius:4px}
 @media (max-width:980px){.provider-grid{grid-template-columns:1fr}}
 @media (max-width:640px){
   .container{width:min(100% - 24px,1180px)}
@@ -171,7 +172,7 @@ def _page_shell(
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="nav">
   <div class="container nav-inner">
-    <a class="brand" href="/" aria-label="ReviewSensei home">
+    <a class="brand" href="/" aria-label="ReviewSensei.dev home">
       <span>ReviewSensei<span class="dev">.dev</span></span>
     </a>
     <nav class="nav-links" aria-label="Primary">

@@ -459,8 +459,9 @@ class InstalledHumanFinding(InstalledPRCase):
             self.first,
             {"findings": [finding(B, 8)]},
             run_id=5101,
-            expect_hold=True,
         )
+        self.assertEqual(initial["outcome"]["published_review_verdict"], 2)
+        self.assertEqual(initial["outcome"]["check_conclusion"], "action_required")
         (original,) = env["findings"]
         self.assertTrue(original["needs_human"])
         (thread,) = initial["pr"]["review_threads"]
@@ -477,8 +478,8 @@ class InstalledHumanFinding(InstalledPRCase):
             head,
             {"assessments": [fix(B, stock_fix, "Subtracting the sale reduces stock.")]},
             run_id=5102,
-            expect_hold=True,
         )
+        self.assertEqual(out["outcome"]["published_review_verdict"], 2)
         self.assertFalse(
             any(e["kind"] in {"infer_verify", "resolve_thread"} for e in out["events"])
         )

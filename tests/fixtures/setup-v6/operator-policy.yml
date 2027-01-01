@@ -6,7 +6,7 @@ advanced:
   endpoint:
     base_url: https://gateway.example.invalid/v1
     allow_custom_endpoint: true
-    credential_env: OPENAI_API_KEY
+    credential_env: OPENAI_COMPATIBLE_API_KEY
 github:
   automatic_reviews: false
   writes: false

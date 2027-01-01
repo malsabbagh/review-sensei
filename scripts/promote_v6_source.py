@@ -8,10 +8,10 @@ import json
 import os
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from decimal import Decimal
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -42,12 +42,9 @@ TAG_REF = "refs/tags/v6"
 ACTIVATE = "V6_SOURCE_AUTO_PROMOTION"
 MAX_EVENT_BYTES = 2 * 1024 * 1024
 CORE_MANIFEST = "pyproject.toml"
-WORKFLOW_SURFACE = frozenset(
-    {
-        ".github/workflows/review-sensei-review.yml",
-        ".github/workflows/review-sensei-v6.yml",
-    }
-)
+CALLER = ".github/workflows/review-sensei-review.yml"
+CALLABLE = ".github/workflows/review-sensei-v6.yml"
+WORKFLOW_SURFACE = frozenset({CALLER, CALLABLE})
 SURFACE = WORKFLOW_SURFACE | {CORE_MANIFEST, HOSTED_MANIFEST}
 
 
@@ -150,79 +147,35 @@ def surface_files(source: str) -> dict[str, bytes]:
     return {path: gate.source_file(source, path) for path in sorted(SURFACE)}
 
 
-def manifest_without_release_fields(
-    files: dict[str, bytes],
-) -> dict[str, dict[str, Any]]:
-    """Mask only verified release fields; leave all other TOML data in place."""
+def validate_candidate_manifests(files: dict[str, bytes]) -> None:
+    """Require a valid matched Python package pair with an exact engine pin."""
     try:
         manifests = {
-            path: tomllib.loads(files[path].decode("utf-8"), parse_float=Decimal)
+            path: tomllib.loads(files[path].decode("utf-8"))
             for path in (CORE_MANIFEST, HOSTED_MANIFEST)
         }
         core = manifests[CORE_MANIFEST]["project"]
         hosted = manifests[HOSTED_MANIFEST]["project"]
         if (core["name"], hosted["name"]) != (ENGINE, HOSTED):
             raise ValueError("unexpected distribution name")
-        version = exact_version(core.pop("version"))
-        exact_version(hosted.pop("version"))
+        version = exact_version(core["version"])
+        exact_version(hosted["version"])
         dependencies = hosted["dependencies"]
         if not isinstance(dependencies, list) or any(
             not isinstance(dependency, str) for dependency in dependencies
         ):
             raise ValueError("invalid hosted dependencies")
         require_hosted_pin(dependencies, version)
-        # TOML cannot contain None: mask the exact pin without dropping its slot
-        # or overlooking a change to the remaining entries.
-        dependencies[dependencies.index(f"{ENGINE}=={version}")] = None
-        return manifests
     except (argparse.ArgumentTypeError, KeyError, TypeError, ValueError) as exc:
         raise Refused(
             "bare v6 candidate requires a valid matched Python package pair"
         ) from exc
 
 
-def same_manifest_values(prior: Any, current: Any) -> bool:
-    if type(prior) is not type(current):
-        return False
-    if isinstance(prior, dict):
-        return prior.keys() == current.keys() and all(
-            same_manifest_values(value, current[key]) for key, value in prior.items()
-        )
-    if isinstance(prior, list):
-        return len(prior) == len(current) and all(
-            same_manifest_values(old, new)
-            for old, new in zip(prior, current, strict=True)
-        )
-    if isinstance(prior, Decimal):
-        # Compare without floating-point rounding or NaN equality.
-        return prior.as_tuple() == current.as_tuple()
-    # TOML date/time values are not needed for the current manifests. Do not
-    # guess equivalence for unfamiliar scalar types in a changed manifest.
-    return (prior is None or isinstance(prior, (str, bool, int))) and prior == current
-
-
-def require_automatic_surface(
-    previous: str, candidate: str, *, receipt_hashes: dict[str, str] | None = None
-) -> None:
+def validate_candidate_surface(candidate: str) -> dict[str, str]:
     current = surface_files(candidate)
-    if receipt_hashes is not None and receipt_hashes != {
-        path: sha256(raw).hexdigest() for path, raw in current.items()
-    }:
-        raise Refused("the bare v6 candidate receipt does not bind the exact surface")
-    prior = surface_files(previous)
-    if any(current[path] != prior[path] for path in WORKFLOW_SURFACE):
-        raise Refused("caller or callable changed; qualify the manual cutover")
-
-    # Signer jobs use only the standard-library TOML reader; no package or
-    # workflow from the candidate is loaded as executable code.
-    prior_manifests = manifest_without_release_fields(prior)
-    current_manifests = manifest_without_release_fields(current)
-    if any(
-        prior[path] != current[path]
-        and not same_manifest_values(prior_manifests[path], current_manifests[path])
-        for path in prior_manifests
-    ):
-        raise Refused("non-version package manifest change; qualify the manual cutover")
+    validate_candidate_manifests(current)
+    return {path: sha256(raw).hexdigest() for path, raw in current.items()}
 
 
 def verify_forward(previous: str, source: str) -> None:
@@ -250,6 +203,7 @@ def admit(selected: SourceRun, output: Path) -> dict[str, Any]:
     if previous == selected.source:
         return {**asdict(selected), "eligible": False, "status": "already-current"}
     verify_forward(previous, selected.source)
+    expected_hashes = validate_candidate_surface(selected.source)
     receipt = qualify_v6_candidate.qualify(selected.source, old, output)
     ci = receipt["installed_ci"]
     candidate_hashes = receipt["source_data_sha256"]
@@ -264,9 +218,8 @@ def admit(selected: SourceRun, output: Path) -> dict[str, Any]:
         or set(candidate_hashes) != SURFACE
     ):
         raise Refused("the bare v6 candidate receipt does not bind the exact run")
-    require_automatic_surface(
-        previous, selected.source, receipt_hashes=candidate_hashes
-    )
+    if candidate_hashes != expected_hashes:
+        raise Refused("the bare v6 candidate receipt does not bind the exact surface")
     require_lease(old, previous)
     protected_main(selected.source)
     return {
@@ -341,7 +294,7 @@ def promote(
     # The preflight job is useful for refusing bad events before key access,
     # but its outputs alone cannot authorize the current promotion.
     qualify_v6_candidate.installed_entry_smoke(run, selected.source)
-    require_automatic_surface(previous, selected.source)
+    validate_candidate_surface(selected.source)
     protected_main(selected.source)
 
     app_id = environ.get("RELEASE_DOCS_APP_ID", "")
@@ -368,11 +321,27 @@ def promote(
         require_lease(old, previous)
         protected_main(selected.source)
         leased_push(root, tag_object, old, child_env)
-        if gate.signed_major(TAG) != (tag_object, selected.source):
-            raise Refused(
-                "bare v6 did not read back as the exact signed promoted object"
-            )
-    return {**asdict(selected), "status": "promoted", "tag_object": tag_object}
+        observed = gate.signed_major(TAG)
+
+    # Recheck only the exact pre-push pair, after the signer has cleaned up.
+    # Never repeat the write or wait through a competing update.
+    for _ in range(2):
+        if observed != (old, previous):
+            break
+        time.sleep(15)
+        protected_main(selected.source)
+        observed = gate.signed_major(TAG)
+    if observed == (old, previous):
+        raise Refused(
+            "bare v6 still reports the previous signed object after three reads"
+        )
+    if observed != (tag_object, selected.source):
+        raise Refused("bare v6 did not read back as the exact signed promoted object")
+    return {
+        **asdict(selected),
+        "status": "promoted",
+        "tag_object": tag_object,
+    }
 
 
 def main() -> int:

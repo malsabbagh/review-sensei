@@ -2,6 +2,84 @@
 
 ## Unreleased
 
+## 0.9.12 - 2026-12-30
+
+- Recheck delivery evidence before reusing a hosted review on the same commit. A changed contract or CI result now holds the verdict without repeating the review ([#864](https://github.com/malsabbagh/review-sensei/issues/864)).
+
+- Keep legacy instance IDs and historical disposition matches visible without applying a live-head decision to another projection ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
+- Rebuild opted-in hosted review workspaces from PR evidence and check the exact native approval and check after lease release ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
+
+- Separate confirmed GitHub writes from current approval in hosted workspace projections and hold conflicting readbacks ([#867](https://github.com/malsabbagh/review-sensei/issues/867)).
+
+- Add the optional [architecture audit](docs/architecture-audit.md) with pinned Git evidence, scoped rules and incremental replay ([#879](https://github.com/malsabbagh/review-sensei/issues/879)).
+
+## review-sensei-github 0.3.47 - 2026-12-30
+
+- Pin `review-sensei==0.9.12`.
+
+## 0.9.11 - 2026-12-24
+
+Changes since [v0.9.10](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.10), from [cfd72f99d78e22a3176b4b7b002b4cf8fb29381d](https://github.com/malsabbagh/review-sensei/commit/cfd72f99d78e22a3176b4b7b002b4cf8fb29381d) through [9fc6d29a646e44bb74f3c683a78e9859d281b394](https://github.com/malsabbagh/review-sensei/commit/9fc6d29a646e44bb74f3c683a78e9859d281b394).
+
+Previous annotated tag object: `6fe44e7db041aa571514f6553d0c1b61f72e14c5`.
+
+- docs: record released v0.9.10 ([f5ff132051a4d6684badea95e69133ac9c7f44cc](https://github.com/malsabbagh/review-sensei/commit/f5ff132051a4d6684badea95e69133ac9c7f44cc)).
+- Recover token-cleared ownerless v6 continuity holds \(\#863\) ([9fc6d29a646e44bb74f3c683a78e9859d281b394](https://github.com/malsabbagh/review-sensei/commit/9fc6d29a646e44bb74f3c683a78e9859d281b394)).
+
+## review-sensei-github 0.3.46 - 2026-12-24
+
+- Pin `review-sensei==0.9.11`.
+
+## 0.9.10 - 2026-12-24
+
+Changes since [v0.9.9](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.9), from [939f67c8992dc2f012da64af8a330cfca27f3211](https://github.com/malsabbagh/review-sensei/commit/939f67c8992dc2f012da64af8a330cfca27f3211) through [f8b868704070b0ca55383e9d6a385861323726e4](https://github.com/malsabbagh/review-sensei/commit/f8b868704070b0ca55383e9d6a385861323726e4).
+
+Previous annotated tag object: `f54b8ac8414852b0e639c28395c915bccc7e91c4`.
+
+- Verify the original canary approval when GitHub retargets a review \(\#849\) ([22ebf0acd9bb9f3468b8fcd4b65e6998502f9013](https://github.com/malsabbagh/review-sensei/commit/22ebf0acd9bb9f3468b8fcd4b65e6998502f9013)).
+- docs: default user-facing guides to @v6-stable and clarify @v6 dev channel \(\#850\) ([1e824e51c2581ba5431a7f66cf77c6ecd2cae28b](https://github.com/malsabbagh/review-sensei/commit/1e824e51c2581ba5431a7f66cf77c6ecd2cae28b)).
+- docs: record released v0.9.9 ([304c26f7fa2a474d7babe5f17259465cdb89336b](https://github.com/malsabbagh/review-sensei/commit/304c26f7fa2a474d7babe5f17259465cdb89336b)).
+- Isolate generated-mirror verification \(\#853\) ([3e05c3377ce16b76e2673e2852942d2055e248a2](https://github.com/malsabbagh/review-sensei/commit/3e05c3377ce16b76e2673e2852942d2055e248a2)).
+- docs\(site\): refresh provider matrix and retained evidence for v0.9.9 \(\#126\) \(\#854\) ([f4dd6ee4965375c12419acc311141ee70f9c000b](https://github.com/malsabbagh/review-sensei/commit/f4dd6ee4965375c12419acc311141ee70f9c000b)).
+- Align reassessment diff anchors with fresh review Compare reconciliation \(\#855\) ([af65cde7c76b3e5787301b78069d90970164de9b](https://github.com/malsabbagh/review-sensei/commit/af65cde7c76b3e5787301b78069d90970164de9b)).
+- fix\(site\): address WCAG contrast, heading order, focus styles, and noscript CLI fallback \(\#856\) ([5e8104002d12a3938c53ec5e286db49d06d8185d](https://github.com/malsabbagh/review-sensei/commit/5e8104002d12a3938c53ec5e286db49d06d8185d)).
+- Recover historical zero-call mention holds after ownerless runs \(\#860\) ([63ed82e3292a85fc75cadf222e813f09619fed79](https://github.com/malsabbagh/review-sensei/commit/63ed82e3292a85fc75cadf222e813f09619fed79)).
+- feat\(shadow\): add read-only pre-decision snapshot capture tool \(\#861\) ([0a89c791a0a2df666f2191eafb19ce3d5bf7bd5a](https://github.com/malsabbagh/review-sensei/commit/0a89c791a0a2df666f2191eafb19ce3d5bf7bd5a)).
+- fix\(v6\): exact-instance prior-thread resolution on complete reviews \(\#862\) ([f8b868704070b0ca55383e9d6a385861323726e4](https://github.com/malsabbagh/review-sensei/commit/f8b868704070b0ca55383e9d6a385861323726e4)).
+
+## review-sensei-github 0.3.45 - 2026-12-24
+
+- Pin `review-sensei==0.9.10`.
+
+## 0.9.9 - 2026-12-24
+
+Changes since [v0.9.8](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.8), from [c54f131d691653de8f9049fdb1bc327ab362a9fb](https://github.com/malsabbagh/review-sensei/commit/c54f131d691653de8f9049fdb1bc327ab362a9fb) through [31b33c2971959630b13fed2833c87ac73acb1891](https://github.com/malsabbagh/review-sensei/commit/31b33c2971959630b13fed2833c87ac73acb1891).
+
+Previous annotated tag object: `9a138651359fd94d6c924fca0f9783cde458502e`.
+
+- Wait for stable canary PR metadata to match the leased push \(\#848\) ([31b33c2971959630b13fed2833c87ac73acb1891](https://github.com/malsabbagh/review-sensei/commit/31b33c2971959630b13fed2833c87ac73acb1891)).
+
+## review-sensei-github 0.3.44 - 2026-12-24
+
+- Pin `review-sensei==0.9.9`.
+
+## 0.9.8 - 2026-12-24
+
+- The GitHub runner now reads later pages of pull request reviews when GitHub uses a numeric repository ID in the next link. This lets the runner confirm an existing approval after a lost response without submitting it again.
+
+## review-sensei-github 0.3.43 - 2026-12-24
+
+- Pin `review-sensei==0.9.8`.
+
+## 0.9.7 - 2026-12-23
+
+- Keep `local-reviewsensei` review-only by default, keep `github-reviewsensei` triage read-only, add self-contained skill docs/fixtures and `docs/skills.md`, and update `AGENTS.md` to refer to Code Sensei (#785, #786).
+- Paginate `migrate-reviewsensei-v6` owner discovery across all visible pages, fail closed on incomplete or conflicting discovery, require a strictly validated `--from-preview` for every `--apply` path (binding `repo_id`, default branch, caller hash, and replacement hash), reconcile human and JSON summaries, and make the skill folder self-contained with safe POSIX `/bin/sh` install/update/remove snippets (Refs #787).
+
+## review-sensei-github 0.3.42 - 2026-12-23
+
+- Pin `review-sensei==0.9.7`.
+
 ## 0.9.6 - 2026-12-21
 
 Changes since [v0.9.5](https://github.com/malsabbagh/review-sensei/releases/tag/v0.9.5), from [22f452ee1e934cd95a8ac61278a4f54dbf48da32](https://github.com/malsabbagh/review-sensei/commit/22f452ee1e934cd95a8ac61278a4f54dbf48da32) through [00fdb06dc865eb4928814a91821d77d48c45fd3f](https://github.com/malsabbagh/review-sensei/commit/00fdb06dc865eb4928814a91821d77d48c45fd3f).

@@ -187,26 +187,26 @@ PR bodies, logs, or errors.
 
 ### Updating an existing installation
 
-Generated setup files carry a `ReviewSensei setup version` marker. After a
-Worker deployment, the next setup-triggering installation delivery inspects the
-three generated paths on the repository default branch. Older generated files,
-including byte-exact v3 workflows with older SHA pins and managed v4 workflows
-following an older tag, are refreshed through a migration pull request; current
-files are left alone.
-The bootstrap skips custom, malformed, or future-version files instead of
-overwriting them. A deployment does not replay historical deliveries, so
-accept the App's permission update (`new_permissions_accepted`) or remove and
-re-add the repository to emit a fresh setup event. Merge the migration PR after
-review; an uninstall/reinstall cycle is not required.
+Ordinary setup inspects the three generated paths at the default branch
+commit and leaves existing callers unchanged. A recognized legacy caller
+returns `skipped_v6_enrollment_required` even with a read-only starter.
+Only verified enrollment can propose replacing an exact managed v5 caller.
+For manual cutover, fence prior writers, settle pending writes, drain
+outstanding tokens and check stable admission before switching callers.
+A Worker deployment does not replay historical deliveries.
 
-## Issue-64 setup-v5 lifecycle
+## GitHub App setup lifecycle
 
-Setup-v5 adds the public reusable workflow boundary and makes
-`.reviewsensei.yml` the only configuration source. The operator-managed `v5`
-git tag is the update channel: the Worker validates it before setup and the
-generated caller follows the tag. The caller requests
-`contents: read`, `pull-requests: read`, `issues: read`, and `id-token: write`,
-and reads no repository variables. Package defaults keep `github.writes: false`
+If stable admission is off or unset, new proposals are drafts. Enable
+stable admission before marking them ready. If the operator has explicitly
+pinned a different workflow ref, ordinary
+setup opens a draft and explains the conflict. The operator must align the
+pin with stable or remove the override before marking the proposal ready.
+
+The App generates a caller for `review-sensei-v6.yml@v6-stable` and keeps
+`.reviewsensei.yml` as the repository configuration. The caller requests
+`contents: read`, `pull-requests: read`, `issues: read`, `checks: read`,
+`actions: read` and `id-token: write`. It reads no repository variables. Package defaults keep `github.writes: false`
 and `github.artifacts: none`, so nothing publishes and no artifact uploads
 until the operator enables them; `github.automatic_reviews` and
 `github.mentions` default to `true`, and `github.reviews` defaults to
@@ -225,17 +225,22 @@ setup PR. Add the secret manually when enabling cloud mode.
 
 | Delivery | Reconciliation | Write rule |
 | --- | --- | --- |
-| `installation.created` | Inspect every selected repository, including reinstall | Absent/legacy/v2/stale managed v3/v4 -> one setup-v5 PR; current tag-following setup-v5 -> no-op |
+| `installation.created` | Inspect every selected repository, including reinstall | Propose stable for new setups. Ordinary delivery preserves every existing caller. |
 | `installation.new_permissions_accepted` | Repeat the same selected-repository inspection | Reuse one open setup PR; custom/malformed/future -> zero writes |
-| `installation_repositories.added` | Inspect only added repositories | At most one deterministic setup-v5 PR per repository |
+| `installation_repositories.added` | Inspect only added repositories | At most one deterministic stable setup PR per repository |
 | removed/deleted/suspended/unsupported | Do not reconcile setup | No setup write |
 
-The Worker validates the configured tag and resolves it through GitHub before
-generation. It then branches from the current default-branch head, writes only
-the three generated paths, and never writes directly to the default branch. A
-failed or unavailable capability, fork, insufficient permission, replay, or
-rate limit fails closed. The OIDC broker resolves the same tag at exchange time
-using GitHub's public Git ref advertisement first (with a bounded REST fallback)
-and requires both the tag workflow ref and its runtime-resolved SHA.
+In receipt mode, only the authenticated selection from the original
+installation event can create a proposal. Permission updates and repository
+additions can recognize an existing proposal. After granting permissions,
+redeliver the original signed installation event for the selected repositories.
+Enrolled proposals start in draft even when stable admission is enabled.
+Check the promoted release against the enrollment pin before marking one ready.
+
+The Worker creates a branch from the default branch head and proposes only
+the generated paths. An empty repository needs a first commit before setup.
+Setup never fetches the release channel. Runtime authorization checks GitHub's
+signed workflow ref and SHA plus repository and installation identity. A tag
+move alone does not revoke a run. See [ADR 0176](adr/0176-stable-setup-and-oidc.md).
 Release ordering and rollback are documented in [`docs/installation.md`](installation.md)
 and [`deploy/cloudflare/README.md`](../deploy/cloudflare/README.md).

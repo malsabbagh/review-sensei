@@ -23,6 +23,7 @@ from .evidence import evidence_digest
 from .models import ProviderRequest, ProviderResponse
 from .outcomes import ResourceBudgetTracker
 from .planning import ReviewWorkPlan, WorkBatch
+from .provider_usage import admit_provider_usage, new_usage_route, observe_usage_route
 from .providers.base import ReviewProvider
 from .request_packing import (
     PACKING_POLICY,
@@ -31,6 +32,8 @@ from .request_packing import (
     complete_primary,
     pack_primary,
 )
+from .scope import ScopeDenialDetail, ScopeRequestDenied
+from .stage_limits import provider_stage_limits
 from .validation import validate_bounded_text
 
 _LOGGER = logging.getLogger(__name__)
@@ -264,6 +267,7 @@ def emit_invalid_provider_output_diagnostic(
     retrying: bool,
     repairable: bool,
     response_bytes: int | None,
+    scope_denial: ScopeDenialDetail | None = None,
 ) -> None:
     """Emit one sanitized structured warning with only fixed-vocabulary codes."""
     safe_stage = (
@@ -282,6 +286,8 @@ def emit_invalid_provider_output_diagnostic(
         "retrying": bool(retrying),
         "stage": safe_stage,
     }
+    if isinstance(scope_denial, ScopeDenialDetail):
+        payload["scope_denial"] = scope_denial
     _LOGGER.warning(
         "review-sensei: invalid_provider_output %s",
         json.dumps(payload, sort_keys=True, separators=(",", ":")),
@@ -354,10 +360,25 @@ def provider_work_identity(provider: ReviewProvider) -> str:
         "allow_model_override": getattr(provider, "allow_model_override", True),
         "routing_policy": fields,
     }
+    operational = provider_stage_limits(provider)
+    if (
+        operational.sources
+        or operational.metered
+        or operational.max_output_tokens is not None
+        or operational.context_output_reserve_tokens is not None
+    ):
+        identity["stage_limits"] = operational.identity()
+    if (effort := getattr(provider, "reasoning_effort", None)) is not None:
+        identity["reasoning_effort"] = effort
+    if (transport := getattr(provider, "transport_identity", None)) is not None:
+        identity["transport"] = transport
     contract = getattr(provider, "completion_contract", None)
     if contract is not None:
         identity["completion_contract"] = contract
         identity["endpoint"] = getattr(provider, "endpoint", None)
+    completion = getattr(provider, "provider_completion", None)
+    if completion == "unqualified":
+        identity["provider_completion"] = completion
     return evidence_digest(identity)
 
 
@@ -540,6 +561,8 @@ def execute_call(
             "work execution resource envelope changed after planning"
         )
     original = request
+    stage_limits = provider_stage_limits(provider)
+    is_retry = False
     output_accounting = output_accounting or OutputAccounting()
     # On continuation a dispatch without a known outcome retains its full cap.
     output_accounting.uncertain()
@@ -555,7 +578,11 @@ def execute_call(
         if primary_output_retries
         else tracker.budget.max_retry_attempts
     )
+    allow_retry = getattr(provider, "allow_automatic_retry", True)
+    if not allow_retry:
+        retry_limit = 0
     validation_reasons: list[str] = []
+    scope_denials: list[ScopeDenialDetail | None] = []
 
     def stopped(diagnostic: str, *, stopped_by: str | None = None) -> CallResult[T]:
         if allow_mixed_scope_json_repair and validation_reasons:
@@ -567,6 +594,11 @@ def execute_call(
                 json.dumps(
                     {
                         "validation_reasons": validation_reasons,
+                        **(
+                            {"scope_denials": scope_denials}
+                            if any(scope_denials)
+                            else {}
+                        ),
                         "stopped_by": cause
                         if cause in _TARGETED_REPAIR_STOPS
                         else "unknown_stop",
@@ -586,9 +618,13 @@ def execute_call(
             ) or provider.model
             budgets.capabilities.require_provider(provider, model=selected_model)
 
-    def admit_attempt(plan: PlannedRequest, window: int) -> tuple[str | None, int]:
+    def check_attempt_budget(
+        plan: PlannedRequest, window: int
+    ) -> tuple[str | None, int]:
         """Probe under the dispatch lock, before backoff and again before charging."""
-        if reason := tracker.admit_call(request.prompt):
+        if reason := tracker.admit_call(request.prompt) or tracker.admit_stage(
+            stage_limits, retry=is_retry
+        ):
             return reason, 0
         if plan.input_bytes > window or not budgets.fits_prompt(
             request.prompt, output_tokens=request.max_output_tokens
@@ -601,7 +637,7 @@ def execute_call(
             - tracker.response_bytes
             - tracker.response_bytes_reserved,
         )
-        if output_limit <= 0:
+        if output_limit < request.minimum_response_bytes:
             return "output_budget", 0
         return None, output_limit
 
@@ -619,7 +655,7 @@ def execute_call(
             return stopped(exc.diagnostic or "request_encoding_unavailable")
         planned_request = None
         with tracker.dispatch_lock:
-            diagnostic, output_limit = admit_attempt(plan, window)
+            diagnostic, output_limit = check_attempt_budget(plan, window)
             if diagnostic:
                 return stopped(diagnostic)
             timeout = tracker.remaining_seconds()
@@ -633,6 +669,25 @@ def execute_call(
             tracker.record_packed_request(
                 plan.source_bytes, plan.input_bytes if plan.wire is not None else None
             )
+            tracker.charge_stage(stage_limits, retry=is_retry)
+            usage_route = new_usage_route(
+                provider,
+                plan.wire.model
+                if plan.wire is not None
+                else (
+                    request.model
+                    if getattr(provider, "allow_model_override", True)
+                    else None
+                )
+                or getattr(provider, "model", None),
+                retry="structural"
+                if correction_pending
+                else "transport"
+                if is_retry
+                else "initial",
+            )
+            if usage_route is not None:
+                admit_provider_usage(usage_route)
             if correction_pending:
                 tracker.structural_retries += 1
                 correction_pending = False
@@ -651,6 +706,7 @@ def execute_call(
                         "output_tokens": bounded.max_output_tokens,
                         "max_prompt_bytes": bounded.max_prompt_bytes,
                         "max_response_bytes": bounded.max_response_bytes,
+                        "minimum_response_bytes": bounded.minimum_response_bytes,
                         "timeout_seconds": bounded.timeout_seconds,
                         "provider_call": tracker.provider_calls,
                         **(
@@ -688,9 +744,14 @@ def execute_call(
             return stopped("deadline_exceeded")
         bounded = replace(bounded, timeout_seconds=min(timeout, remaining))
         try:
-            response = complete_primary(
-                provider, bounded, plan, tracker.remaining_seconds
-            )
+            with observe_usage_route(usage_route):
+                response = complete_primary(
+                    provider,
+                    bounded,
+                    plan,
+                    tracker.remaining_seconds,
+                    clock=tracker.monotonic,
+                )
         except RequestHeld as exc:
             output_accounting.uncertain()
             if after_accounting is not None:
@@ -709,16 +770,41 @@ def execute_call(
                 after_accounting()
             if tracker.remaining_seconds() <= 0:
                 return stopped("deadline_exceeded")
-            if not exc.transient:
+            if not exc.transient or not allow_retry:
                 return stopped("provider_failed")
+            is_retry = True
             reason = tracker.admit_transport_retry(exc.retry_after_seconds)
             if reason:
                 return stopped(reason)
             # A failed attempt may have spent the last call or byte allowance.
+            retry_stop = None
             with tracker.dispatch_lock:
-                reason, _ = admit_attempt(plan, window)
-            if reason:
-                return stopped(reason)
+                reason, _ = check_attempt_budget(plan, window)
+                terminal_diagnostic = reason
+                if reason == "output_budget":
+                    # This is a local retry decision. Do not infer a provider
+                    # finish reason or expose the exception, request or body.
+                    retry_stop = {
+                        "stopped_by": "output_budget",
+                        "call": tracker.provider_calls,
+                        "output_bytes": tracker.response_bytes,
+                        "output_reserved": tracker.response_bytes_reserved,
+                    }
+                    # A reservation can block a retry while the observed
+                    # output still leaves room for the minimum response.
+                    if (
+                        tracker.response_bytes_reserved > 0
+                        and tracker.response_bytes + request.minimum_response_bytes
+                        <= budgets.max_total_output_bytes
+                    ):
+                        terminal_diagnostic = "provider_failed"
+            if retry_stop is not None:
+                _LOGGER.warning(
+                    "review-sensei: transport_retry_stopped %s",
+                    json.dumps(retry_stop, sort_keys=True, separators=(",", ":")),
+                )
+            if terminal_diagnostic:
+                return stopped(terminal_diagnostic, stopped_by=reason)
             tracker.sleep_transport_retry(exc.retry_after_seconds)
             if after_accounting is not None:
                 after_accounting()
@@ -801,7 +887,11 @@ def execute_call(
                     in map(_correction_class, validation_reasons)
                     else "incompatible_correction_class"
                 )
-            elif tracker.structural_retries >= retry_limit:
+            elif tracker.structural_retries >= retry_limit or (
+                stage_limits.max_retries is not None
+                and tracker.stage_usage.get(stage_limits.scope, (0, 0))[1]
+                >= stage_limits.max_retries
+            ):
                 stop_reason = "structural_retry_limit"
             else:
                 stop_reason = None
@@ -835,6 +925,15 @@ def execute_call(
                     correction_unfit = True
             retry_eligible = stop_reason is None
             validation_reasons.append(reason)
+            # Scope details are log-only. The base reason drives repair classification.
+            scope_denial = None
+            if (
+                reason == "scope_request_out_of_scope"
+                and isinstance(exc, ScopeRequestDenied)
+                and isinstance(exc.detail, ScopeDenialDetail)
+            ):
+                scope_denial = exc.detail
+            scope_denials.append(scope_denial)
             response_bytes = (
                 len(response.text.encode("utf-8", errors="replace"))
                 if isinstance(response.text, str)
@@ -847,6 +946,7 @@ def execute_call(
                 retrying=retry_eligible,
                 repairable=repairable,
                 response_bytes=response_bytes,
+                scope_denial=scope_denial,
             )
             if not retry_eligible:
                 return stopped(
@@ -862,6 +962,7 @@ def execute_call(
                 tracker.structural_retries += 1
                 if after_accounting is not None:
                     after_accounting()
+            is_retry = True
             request = replace(original, prompt=correction_prompt)
             continue
         if tracker.elapsed_ms() >= tracker.budget.timeout_ms:
@@ -981,6 +1082,7 @@ def execute_plan(
                 "output_tokens": request.max_output_tokens,
                 "max_prompt_bytes": request.max_prompt_bytes,
                 "max_response_bytes": request.max_response_bytes,
+                "minimum_response_bytes": request.minimum_response_bytes,
                 "budget": budgets.digest,
                 **(
                     {
@@ -1064,6 +1166,8 @@ def execute_plan(
             raise ReviewInputError(
                 "work continuation requires the original authority, snapshot, and resource budget"
             )
+        if checkpoint_loaded or recovery_admission_checked or recovery is not None:
+            tracker.retain_unattributed_spend()
         cached = {item.batch.batch_id: item for item in prior.completed}
         # A durable receipt snapshots the aggregate liability at dispatch. The
         # same live tracker may already include that charge or later losses.

@@ -1,0 +1,40 @@
+{
+  "pull_request": {
+    "number": 42,
+    "draft": false,
+    "head": {"sha": "7777777777777777777777777777777777777777", "ref": "feature/wrong-app"},
+    "base": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "main"}
+  },
+  "caller": {
+    "path": ".github/workflows/review-sensei-review.yml",
+    "uses": "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable",
+    "resolved_workflow_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "contract_version": "v6",
+    "supported_operations": ["status", "verify", "rescan", "review remaining", "pause", "continue"]
+  },
+  "check_runs": [
+    {
+      "id": 5007,
+      "name": "ReviewSensei",
+      "head_sha": "7777777777777777777777777777777777777777",
+      "status": "completed",
+      "conclusion": "success",
+      "title": "No required fixes",
+      "app_slug": "other-app"
+    }
+  ],
+  "reviews": [
+    {
+      "id": 7007,
+      "state": "APPROVED",
+      "commit_id": "7777777777777777777777777777777777777777",
+      "author_app": "other-app"
+    }
+  ],
+  "workflow_runs": [
+    {"id": 8007, "status": "completed", "conclusion": "success", "head_sha": "7777777777777777777777777777777777777777"}
+  ],
+  "open_blocking": [],
+  "pending_text_files": [],
+  "hold": "non_authoritative_check_app"
+}

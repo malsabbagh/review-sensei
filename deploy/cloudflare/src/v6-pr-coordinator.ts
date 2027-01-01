@@ -1,10 +1,11 @@
-import { V6_ONBOARDING_TAG, V6_STABLE_TAG, V6_ONBOARDING_WORKFLOW, stableV6Enabled, stableV6CandidateTag, onboardingRuntimeMatches, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
+import { STABLE_WORKFLOW_REF, explicitWorkflowRef, stableV6Enabled, stableV6CandidateTag, requireV6Admission, v6RollbackRepositories, verifyOnboardingEventRef } from "./v6-onboarding";
 import { DurableObject } from "cloudflare:workers";
 import { brokerDiagnostic } from "./broker-diagnostics";
 import type { BrokerDispatchControl } from "./broker-dispatch-control";
 import type { WorkerEnv } from "./env";
 import {
   GitHubApi,
+  MAX_NATIVE_GITHUB_BODY_BYTES,
   type IssueCommentsScanOptions,
   type LiveCheckRun,
   type LiveIssueComment,
@@ -12,7 +13,6 @@ import {
   type LivePullRequestReview,
   type LivePullRequestReviewComment,
   type PullRequestBinding,
-  type PublicWorkflowRuntimeShas,
   type RevocationResult,
   type WorkflowRunAttemptInfo,
 } from "./github-api";
@@ -201,7 +201,6 @@ export interface V6AuditSink {
 
 export interface V6ProviderAdapter {
   verifyOidc(token: string, options?: OidcValidationOptions): Promise<OidcClaims>;
-  workflowRuntimeShas(refOrTag: string): Promise<PublicWorkflowRuntimeShas>;
   appBotLogin(): Promise<string>;
   installationFor(repository: string): Promise<number | null>;
   readOnlyToken(
@@ -227,6 +226,10 @@ export interface V6ProviderAdapter {
     pullRequest: number,
     headSha: string,
     commentId: number,
+    token: string,
+  ): Promise<boolean>;
+  verifyMaintainerActor?(
+    claims: OidcClaims,
     token: string,
   ): Promise<boolean>;
   issueComment(
@@ -1433,10 +1436,6 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
     });
   }
 
-  async workflowRuntimeShas(tag: string): Promise<PublicWorkflowRuntimeShas> {
-    return this.github.publicWorkflowRuntimeShas(tag);
-  }
-
   async appBotLogin(): Promise<string> {
     return this.github.appBotLogin();
   }
@@ -1498,11 +1497,32 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
         typeof source.author !== "string" ||
         source.author.toLowerCase() !== claims.actor.toLowerCase() ||
         typeof source.body !== "string") return false;
-    const rescan = /^@(?:reviewsensei|sensei)[ \t]+re[ \t-]?scan(?:[ \t]+commit[ \t]+([a-f0-9]{7,40}))?$/i
-      .exec(source.body.trim());
-    if (rescan === null || (rescan[1] && !headSha.startsWith(rescan[1].toLowerCase()))) return false;
+    // A standalone command uses ASCII, so each accepted character is one UTF-8 byte.
+    const body = source.body;
+    if (body.length > 4096 || /[^\x00-\x7F]/.test(body)) return false;
+    const fullReview = /^(@reviewsensei|@sensei)[ \t]+(?:review|rescan|re-scan|re[ \t]scan)(?:[ \t]+commit[ \t]+([a-fA-F0-9]{7,40}))?[ \t\r\n]*$/i
+      .exec(body);
+    if (fullReview === null) return false;
+    const [, handle, commit] = fullReview;
+    // The legacy handle is lowercase; the canonical handle is ASCII case-insensitive.
+    if (handle.toLowerCase() === "@sensei" && handle !== "@sensei") return false;
+    if (commit && !headSha.startsWith(commit.toLowerCase())) return false;
     const permission = await this.github.actorRepositoryPermission(
       claims.repository, token, claims.actor_id, source.author,
+    );
+    return ["admin", "write"].includes(permission.repository_permission) ||
+      permission.repository_role === "maintain";
+  }
+
+  async verifyMaintainerActor(
+    claims: OidcClaims,
+    token: string,
+  ): Promise<boolean> {
+    const permission = await this.github.actorRepositoryPermission(
+      claims.repository,
+      token,
+      claims.actor_id,
+      claims.actor,
     );
     return ["admin", "write"].includes(permission.repository_permission) ||
       permission.repository_role === "maintain";
@@ -1519,7 +1539,7 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
       pullRequest,
       commentId,
       token,
-      V6_PR_LEDGER_MAX_BYTES,
+      MAX_NATIVE_GITHUB_BODY_BYTES,
     );
   }
 
@@ -1532,7 +1552,7 @@ export class GitHubV6ProviderAdapter implements V6ProviderAdapter {
   ): Promise<LiveIssueCommentPage> {
     return this.github.issueCommentsSince(repository, pullRequest, sinceIso, token, {
       ...options,
-      maxBodyBytes: V6_PR_LEDGER_MAX_BYTES,
+      maxBodyBytes: MAX_NATIVE_GITHUB_BODY_BYTES,
     });
   }
 
@@ -1677,6 +1697,37 @@ export class V6PrCoordinatorEngine {
     });
   }
 
+  private async isAuthorizedMaintainerForkTrigger(
+    edge: VerifiedEdgeContext,
+  ): Promise<boolean> {
+    if (
+      edge.claims.event_name !== "issue_comment" &&
+      edge.claims.event_name !== "workflow_dispatch"
+    ) {
+      return false;
+    }
+    if (!edge.defaultBranch) {
+      return false;
+    }
+    const defaultRef = `refs/heads/${edge.defaultBranch}`;
+    const expectedWorkflowPrefix = `${edge.claims.repository.toLowerCase()}/.github/workflows/`;
+    if (
+      edge.claims.ref !== defaultRef ||
+      !edge.claims.workflow_ref.toLowerCase().startsWith(expectedWorkflowPrefix) ||
+      !edge.claims.workflow_ref.endsWith(`@${defaultRef}`)
+    ) {
+      return false;
+    }
+    if (typeof this.provider.verifyMaintainerActor !== "function") {
+      return false;
+    }
+    try {
+      return await this.provider.verifyMaintainerActor(edge.claims, edge.readToken);
+    } catch {
+      return false;
+    }
+  }
+
   private async verifyTupleAndEdge(
     env: WorkerEnv,
     body: Record<string, unknown>,
@@ -1719,15 +1770,11 @@ export class V6PrCoordinatorEngine {
     );
     const pr = body.pull_request ?? parseCanonicalSlotKey(body.slot_key)?.pullRequest;
     if (enrollment === null) {
-      await this.verifyPinnedWorkflow(env, claims, isPositiveSafeInt(pr) ? pr : undefined);
+      this.verifyPinnedWorkflow(env, claims);
     }
 
     const installationId = await this.provider.installationFor(claims.repository);
     if (installationId === null || (enrollment !== null && installationId !== enrollment.installationId)) {
-      throw new Error("v6_lease_unauthorized_tuple");
-    }
-    if (enrollment !== null &&
-        !onboardingRuntimeMatches(enrollment, await this.provider.workflowRuntimeShas(V6_ONBOARDING_TAG))) {
       throw new Error("v6_lease_unauthorized_tuple");
     }
     const readToken = await this.provider.readOnlyToken(
@@ -1759,8 +1806,13 @@ export class V6PrCoordinatorEngine {
     };
   }
 
-  private async verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims, pullRequest: number | undefined): Promise<void> {
-    const pinnedRef = env.V6_WORKFLOW_REF?.trim() || env.V6_PILOT_WORKFLOW_REF?.trim();
+  private verifyPinnedWorkflow(env: WorkerEnv, claims: OidcClaims): void {
+    // verifyOidcAssertion binds this run to its original workflow identity.
+    // Tag promotion must not invalidate an already authenticated run.
+    if (!SHA1_HEX40_PATTERN.test(claims.job_workflow_sha)) {
+      throw new Error("v6_lease_unauthorized_tuple");
+    }
+    const pinnedRef = explicitWorkflowRef(env);
     const pinnedTag = env.V6_WORKFLOW_TAG?.trim() || env.V6_PILOT_WORKFLOW_TAG?.trim();
 
     if (pinnedRef) {
@@ -1778,38 +1830,19 @@ export class V6PrCoordinatorEngine {
         }
         return;
       }
-      if (refPart.startsWith("refs/tags/")) {
-        const tag = validatePublicWorkflowTag(refPart.slice("refs/tags/".length));
-        const runtime = await this.provider.workflowRuntimeShas(tag);
-        if (
-          claims.job_workflow_sha !== runtime.commitSha &&
-          claims.job_workflow_sha !== runtime.refSha
-        ) {
-          throw new Error("v6_lease_unauthorized_tuple");
-        }
-        return;
-      }
-      const runtime = await this.provider.workflowRuntimeShas(refPart);
-      if (
-        claims.job_workflow_sha !== runtime.commitSha &&
-        claims.job_workflow_sha !== runtime.refSha
-      ) {
+      if (!refPart.startsWith("refs/tags/")) throw new Error("v6_lease_unauthorized_tuple");
+      validatePublicWorkflowTag(refPart.slice("refs/tags/".length));
+      return;
+    }
+
+    if (claims.job_workflow_ref === STABLE_WORKFLOW_REF) {
+      if (!stableV6Enabled(env)) {
         throw new Error("v6_lease_unauthorized_tuple");
       }
       return;
     }
 
-    const stableRef = `${PUBLIC_REPOSITORY}/${V6_ONBOARDING_WORKFLOW}@refs/tags/${V6_STABLE_TAG}`;
-    const candidateTag = stableV6CandidateTag(env, claims, pullRequest);
-    if (claims.job_workflow_ref === stableRef || candidateTag !== null) {
-      if (candidateTag === null && !stableV6Enabled(env)) {
-        throw new Error("v6_lease_unauthorized_tuple");
-      }
-      const runtime = await this.provider.workflowRuntimeShas(candidateTag ?? V6_STABLE_TAG);
-      if (runtime.refSha === runtime.commitSha ||
-          (claims.job_workflow_sha !== runtime.commitSha && claims.job_workflow_sha !== runtime.refSha)) {
-        throw new Error("v6_lease_unauthorized_tuple");
-      }
+    if (stableV6CandidateTag(env, claims) !== null) {
       return;
     }
 
@@ -1821,13 +1854,6 @@ export class V6PrCoordinatorEngine {
         `${PUBLIC_REPOSITORY}/.github/workflows/review-sensei-run.yml@refs/tags/${validatedTag}`,
       ]);
       if (!acceptedRefs.has(claims.job_workflow_ref)) {
-        throw new Error("v6_lease_unauthorized_tuple");
-      }
-      const runtime = await this.provider.workflowRuntimeShas(validatedTag);
-      if (
-        claims.job_workflow_sha !== runtime.commitSha &&
-        claims.job_workflow_sha !== runtime.refSha
-      ) {
         throw new Error("v6_lease_unauthorized_tuple");
       }
       return;
@@ -2868,18 +2894,28 @@ export class V6PrCoordinatorEngine {
         pullRequest,
         edge.readToken,
       );
-      if (prBinding === null || prBinding.base_repo_id !== edge.baseRepoId || prBinding.state !== "open") {
+      if (
+        prBinding === null ||
+        prBinding.base_repo_id !== edge.baseRepoId ||
+        prBinding.state !== "open" ||
+        prBinding.draft === true
+      ) {
         return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
       }
       if (edge.firstPrAfter !== undefined &&
           !(Date.parse(prBinding.created_at ?? "") > edge.firstPrAfter)) {
         return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
       }
-      if (
-        (prBinding.is_fork_pr || prBinding.head_repo_id !== prBinding.base_repo_id) &&
-        (requestedScope.hasWriteScope || edge.claims.event_name !== "pull_request")
-      ) {
-        return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
+      const isForkPr = prBinding.is_fork_pr || prBinding.head_repo_id !== prBinding.base_repo_id;
+      if (isForkPr) {
+        if (prBinding.draft !== false) {
+          return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
+        }
+        const allowedReadOnlyPr =
+          !requestedScope.hasWriteScope && edge.claims.event_name === "pull_request";
+        if (!allowedReadOnlyPr && !(await this.isAuthorizedMaintainerForkTrigger(edge))) {
+          return await abortBeforeMint(403, "v6_lease_unauthorized_tuple");
+        }
       }
       if (prBinding.head_sha !== headSha) {
         return await abortBeforeMint(409, "v6_lease_head_changed");
@@ -4401,12 +4437,22 @@ export class V6PrCoordinatorEngine {
         initialPageSize,
         maxRequests: scanMaxRequests,
         nowMs: this.clock.nowMs(),
+        allowOversizedNonLedgerBodies: true,
       },
     );
 
     const scannedVerifiedLedger = new Map<number, ParsedPrLedgerRecord>();
     for (const comment of page.comments) {
       if (comment.userType !== "Bot" || comment.login.toLowerCase() !== botLogin.toLowerCase()) {
+        continue;
+      }
+      if (comment.bodyOversized === true) {
+        if (
+          comment.oversizedContainsLedgerMarker === true ||
+          comment.body.includes("<!-- reviewsensei:v6:record ")
+        ) {
+          throw new Error("v6_lease_reconciliation_evidence_invalid");
+        }
         continue;
       }
       if (!comment.body.includes("<!-- reviewsensei:v6:record ")) {
@@ -4578,7 +4624,12 @@ export class V6PrCoordinatorEngine {
               pullRequest,
               sinceIso,
               edge.readToken,
-              { startPage: 1, initialPageSize: 100, nowMs: this.clock.nowMs() },
+              {
+                startPage: 1,
+                initialPageSize: 100,
+                nowMs: this.clock.nowMs(),
+                allowOversizedNonLedgerBodies: true,
+              },
             );
             if (fullScan.truncated || fullScan.incomplete) {
               throw new Error("v6_lease_reconciliation_evidence_invalid");
@@ -4597,6 +4648,9 @@ export class V6PrCoordinatorEngine {
             )
           ) {
             return false;
+          }
+          if (comment.bodyOversized === true) {
+            throw new Error("v6_lease_reconciliation_evidence_invalid");
           }
           const nonLedgerBody = comment.body
             .split(/\r?\n/)
@@ -5412,9 +5466,11 @@ export class V6PrCoordinatorEngine {
           return diagnosticResponse(403, "v6_lease_rollback_blocked", { rayId });
         }
         const pr = await this.provider.pullRequestBinding(edge.claims.repository, body.pull_request, edge.readToken);
-        if (pr === null || pr.state !== "open" || pr.is_fork_pr || pr.base_repo_id !== edge.baseRepoId ||
-            pr.head_repo_id !== edge.baseRepoId || pr.head_sha !== body.analysis_head_sha ||
-            (edge.firstPrAfter !== undefined && !(Date.parse(pr.created_at ?? "") > edge.firstPrAfter))) {
+        const isForkPr = pr !== null && (pr.is_fork_pr || pr.head_repo_id !== edge.baseRepoId);
+        if (pr === null || pr.state !== "open" || pr.draft === true || pr.base_repo_id !== edge.baseRepoId ||
+            pr.head_sha !== body.analysis_head_sha ||
+            (edge.firstPrAfter !== undefined && !(Date.parse(pr.created_at ?? "") > edge.firstPrAfter)) ||
+            (isForkPr && (pr.draft !== false || !(await this.isAuthorizedMaintainerForkTrigger(edge))))) {
           return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
         }
         view.analysis_head_sha = pr.head_sha;
@@ -5455,9 +5511,11 @@ export class V6PrCoordinatorEngine {
         return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
       }
       const pr = await this.provider.pullRequestBinding(repository, pullRequest, edge.readToken);
-      if (pr === null || pr.state !== "open" || pr.is_fork_pr || pr.head_repo_id !== edge.baseRepoId ||
+      const isForkPr = pr !== null && (pr.is_fork_pr || pr.head_repo_id !== edge.baseRepoId);
+      if (pr === null || pr.state !== "open" || pr.draft === true ||
           pr.base_repo_id !== edge.baseRepoId || pr.head_sha !== headSha ||
-          (edge.firstPrAfter !== undefined && !(Date.parse(pr.created_at ?? "") > edge.firstPrAfter))) {
+          (edge.firstPrAfter !== undefined && !(Date.parse(pr.created_at ?? "") > edge.firstPrAfter)) ||
+          (isForkPr && (pr.draft !== false || !rescan || !(await this.isAuthorizedMaintainerForkTrigger(edge))))) {
         return diagnosticResponse(403, "v6_lease_unauthorized_tuple", { rayId });
       }
       // issue_comment executes on the default branch. Bind that Actions run
@@ -5583,6 +5641,7 @@ export class V6PrCoordinatorEngine {
     let verifiedInheritedPriorOwner: {
       commentId: number;
       generation: number;
+      leaseEpoch: number;
       slotGeneration: number;
     } | null = null;
     if (anchorCommentId !== undefined) {
@@ -5597,7 +5656,40 @@ export class V6PrCoordinatorEngine {
         verifiedAnchor = verified.parsed;
         const anchorSchema = verifiedAnchor.payload.schema;
         if (anchorSchema === "reviewsensei:v6:owner:v1") {
-          // Owner attestations are verified by verifyLedgerComment(..., "any").
+          // A token-cleared ownerless hold may retain the immediately preceding
+          // generation's owner after a nonterminal reconcile or continuity refusal.
+          // The slot run/head fields belong to the ownerless current generation;
+          // its retained owner ID and digest bind the predecessor. Gate 2 verifies every
+          // current-generation intent before IDLE.
+          const slotSnap = await this.readSlot(slotKey);
+          const priorGen = verifiedAnchor.payload.generation;
+          const priorEpoch = verifiedAnchor.payload.lease_epoch;
+          if (
+            holdCommentId === undefined &&
+            slotSnap !== null &&
+            slotSnap.state === "HOLD" &&
+            (slotSnap.last_reason_code === "v6_lease_slot_continuity_unproved" ||
+              slotSnap.last_reason_code === "v6_lease_hold") &&
+            slotSnap.generation === reqGeneration &&
+            slotSnap.token_cleared &&
+            slotSnap.encrypted_escrow === null &&
+            slotSnap.reservation_id === null &&
+            slotSnap.owner_comment_id === anchorCommentId &&
+            slotSnap.owner_record_sha256 !== null &&
+            slotSnap.owner_record_sha256 === verifiedAnchor.sha256 &&
+            isPositiveSafeInt(priorGen) &&
+            priorGen === reqGeneration - 1 &&
+            isPositiveSafeInt(priorEpoch) &&
+            priorEpoch < slotSnap.lease_epoch &&
+            verifiedAnchor.payload.slot_key === slotKey
+          ) {
+            verifiedInheritedPriorOwner = {
+              commentId: anchorCommentId,
+              generation: priorGen,
+              leaseEpoch: priorEpoch,
+              slotGeneration: reqGeneration,
+            };
+          }
         } else if (
           holdCommentId === undefined &&
           anchorSchema === "reviewsensei:v6:intent:v1" &&
@@ -5623,6 +5715,7 @@ export class V6PrCoordinatorEngine {
             verifiedInheritedPriorOwner = {
               commentId: slotSnap.owner_comment_id,
               generation: priorGen,
+              leaseEpoch: Number(verifiedPrior.parsed.payload.lease_epoch),
               slotGeneration: slotSnap.generation,
             };
           }
@@ -5637,7 +5730,8 @@ export class V6PrCoordinatorEngine {
         }
         if (
           verifiedAnchor.payload.generation !== undefined &&
-          verifiedAnchor.payload.generation !== reqGeneration
+          verifiedAnchor.payload.generation !== reqGeneration &&
+          verifiedInheritedPriorOwner?.commentId !== anchorCommentId
         ) {
           throw new Error("v6_lease_slot_continuity_unproved");
         }
@@ -5720,6 +5814,26 @@ export class V6PrCoordinatorEngine {
           slot.last_reason_code === "v6_lease_reconciliation_evidence_invalid" &&
           verifiedAnchor !== null &&
           verifiedAnchor.payload.schema === "reviewsensei:v6:intent:v1";
+        const isOwnerlessClearedPriorOwner =
+          holdRecord === null &&
+          resolutionKind === "enter_reconcile" &&
+          slot.token_cleared &&
+          slot.encrypted_escrow === null &&
+          slot.reservation_id === null &&
+          (slot.last_reason_code === "v6_lease_slot_continuity_unproved" ||
+            slot.last_reason_code === "v6_lease_hold") &&
+          verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1" &&
+          verifiedInheritedPriorOwner !== null &&
+          verifiedInheritedPriorOwner.commentId === slot.owner_comment_id &&
+          slot.owner_record_sha256 !== null &&
+          slot.owner_record_sha256 === verifiedAnchor.sha256 &&
+          verifiedInheritedPriorOwner.slotGeneration === slot.generation &&
+          verifiedInheritedPriorOwner.generation === slot.generation - 1 &&
+          verifiedInheritedPriorOwner.leaseEpoch < slot.lease_epoch &&
+          slot.owner_head_sha !== null &&
+          staleHeadPrBinding?.state === "open" &&
+          staleHeadPrBinding.base_repo_id === edge.baseRepoId &&
+          staleHeadPrBinding.head_sha !== slot.owner_head_sha;
 
         try {
           if (holdRecord !== null) {
@@ -5729,6 +5843,10 @@ export class V6PrCoordinatorEngine {
               lease_epoch: slot.lease_epoch,
               owner_head_sha: slot.owner_head_sha,
             });
+          } else if (isOwnerlessClearedPriorOwner) {
+            // verifyLedgerComment proved the prior owner's shape and MAC; its
+            // stored digest/ID were checked above. The current generation's
+            // run/head fields may differ and must not be overwritten by it.
           } else if (isOwnerlessEvidenceInvalidIntentAnchor) {
             const inheritedPriorOk =
               slot.owner_comment_id === null ||
@@ -5761,7 +5879,11 @@ export class V6PrCoordinatorEngine {
               throw new Error("v6_lease_slot_continuity_unproved");
             }
           }
-          if (verifiedAnchor !== null && !isOwnerlessEvidenceInvalidIntentAnchor) {
+          if (
+            verifiedAnchor !== null &&
+            !isOwnerlessEvidenceInvalidIntentAnchor &&
+            !isOwnerlessClearedPriorOwner
+          ) {
             assertRecordMatchesSlot(verifiedAnchor.payload, {
               slot_key: slotKey,
               generation: slot.generation,
@@ -5806,7 +5928,9 @@ export class V6PrCoordinatorEngine {
         }
 
         const nextState: CoordinatorState = "RECONCILING";
-        const resolvedOwnerAnchor = verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1";
+        const resolvedOwnerAnchor =
+          verifiedAnchor?.payload.schema === "reviewsensei:v6:owner:v1" &&
+          !isOwnerlessClearedPriorOwner;
         const resolvedAcquiredAtMs =
           slot.acquired_at_ms ??
           (resolvedOwnerAnchor

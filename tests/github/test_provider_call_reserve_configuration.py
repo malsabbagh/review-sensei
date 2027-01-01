@@ -118,7 +118,20 @@ class ProviderCallReserveConfigurationTests(unittest.TestCase):
                 output = io.StringIO()
                 with redirect_stdout(output):
                     self.assertEqual(
-                        main(["config", "show", "--explain", "--config", str(path)]), 0
+                        main(
+                            [
+                                "config",
+                                "show",
+                                "--explain",
+                                "--config",
+                                str(path),
+                                "--provider",
+                                "local-ollama",
+                                "--model",
+                                "fixture",
+                            ]
+                        ),
+                        0,
                     )
                 self.assertIn("  " + expected, output.getvalue().splitlines())
 

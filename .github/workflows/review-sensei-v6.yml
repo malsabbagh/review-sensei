@@ -6,7 +6,9 @@ name: ReviewSensei v6 runner
 # Security & isolation invariants:
 #  * Read-only GITHUB_TOKEN scopes plus id-token: write only.
 #  * Never checks out pull-request head code, actions, or config in the write job.
-#  * Rejects fork-controlled pull requests before any OIDC/coordinator call.
+#  * Rejects automatic/inline fork pull requests before any OIDC/coordinator call;
+#    maintainer-triggered issue_comment/workflow_dispatch on the default branch
+#    may target fork PR heads without checking out or executing PR-head code.
 #  * Pins every third-party Action to an exact 40-hex commit SHA + release tag.
 on:
   workflow_call:
@@ -44,12 +46,34 @@ on:
         required: false
         default: ubuntu-latest
         type: string
+      delivery_integrity_contract:
+        description: Optional trusted default-branch relative path to a delivery-integrity contract JSON
+        required: false
+        default: ''
+        type: string
+      delivery_integrity_claims:
+        description: Optional trusted default-branch relative path to delivery-integrity claims JSON
+        required: false
+        default: ''
+        type: string
+      delivery_integrity_qa_receipts:
+        description: Optional trusted default-branch relative path to QA verify-export receipts JSON
+        required: false
+        default: ''
+        type: string
+      delivery_integrity_pstack_receipts:
+        description: Optional trusted default-branch relative path to passive P-Stack receipts JSON
+        required: false
+        default: ''
+        type: string
     secrets:
       OLLAMA_API_KEY:
         required: false
       OPENROUTER_API_KEY:
         required: false
       OPENAI_API_KEY:
+        required: false
+      OPENAI_COMPATIBLE_API_KEY:
         required: false
 
 permissions:
@@ -132,12 +156,97 @@ jobs:
           EVENT_KIND: ${{ inputs.event }}
           REVIEWSENSEI_PROVIDER: ${{ vars.REVIEWSENSEI_PROVIDER }}
           REVIEWSENSEI_MODEL: ${{ vars.REVIEWSENSEI_MODEL }}
+          SENSEI_PROVIDER: ${{ vars.SENSEI_PROVIDER }}
+          SENSEI_MODEL: ${{ vars.SENSEI_MODEL }}
+          SENSEI_REASONING: ${{ vars.SENSEI_REASONING }}
+          SENSEI_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_MAX_OUTPUT_TOKENS }}
+          SENSEI_TIMEOUT_SECONDS: ${{ vars.SENSEI_TIMEOUT_SECONDS }}
+          SENSEI_MAX_CALLS: ${{ vars.SENSEI_MAX_CALLS }}
+          SENSEI_MAX_RETRIES: ${{ vars.SENSEI_MAX_RETRIES }}
+          SENSEI_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_PROVIDER: ${{ vars.SENSEI_REVIEW_PROVIDER }}
+          SENSEI_REVIEW_MODEL: ${{ vars.SENSEI_REVIEW_MODEL }}
+          SENSEI_REVIEW_REASONING: ${{ vars.SENSEI_REVIEW_REASONING }}
+          SENSEI_REVIEW_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_MAX_CALLS: ${{ vars.SENSEI_REVIEW_MAX_CALLS }}
+          SENSEI_REVIEW_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_MAX_RETRIES }}
+          SENSEI_REVIEW_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_PRIMARY_PROVIDER: ${{ vars.SENSEI_REVIEW_PRIMARY_PROVIDER }}
+          SENSEI_REVIEW_PRIMARY_MODEL: ${{ vars.SENSEI_REVIEW_PRIMARY_MODEL }}
+          SENSEI_REVIEW_PRIMARY_REASONING: ${{ vars.SENSEI_REVIEW_PRIMARY_REASONING }}
+          SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_PRIMARY_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_PRIMARY_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_PRIMARY_MAX_CALLS: ${{ vars.SENSEI_REVIEW_PRIMARY_MAX_CALLS }}
+          SENSEI_REVIEW_PRIMARY_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_PRIMARY_MAX_RETRIES }}
+          SENSEI_REVIEW_PRIMARY_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_PRIMARY_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_REPLY_PROVIDER: ${{ vars.SENSEI_REVIEW_REPLY_PROVIDER }}
+          SENSEI_REVIEW_REPLY_MODEL: ${{ vars.SENSEI_REVIEW_REPLY_MODEL }}
+          SENSEI_REVIEW_REPLY_REASONING: ${{ vars.SENSEI_REVIEW_REPLY_REASONING }}
+          SENSEI_REVIEW_REPLY_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_REPLY_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_REPLY_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_REPLY_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_REPLY_MAX_CALLS: ${{ vars.SENSEI_REVIEW_REPLY_MAX_CALLS }}
+          SENSEI_REVIEW_REPLY_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_REPLY_MAX_RETRIES }}
+          SENSEI_REVIEW_REPLY_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_REPLY_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_REASSESSMENT_PROVIDER: ${{ vars.SENSEI_REVIEW_REASSESSMENT_PROVIDER }}
+          SENSEI_REVIEW_REASSESSMENT_MODEL: ${{ vars.SENSEI_REVIEW_REASSESSMENT_MODEL }}
+          SENSEI_REVIEW_REASSESSMENT_REASONING: ${{ vars.SENSEI_REVIEW_REASSESSMENT_REASONING }}
+          SENSEI_REVIEW_REASSESSMENT_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_REASSESSMENT_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_REASSESSMENT_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_REASSESSMENT_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_REASSESSMENT_MAX_CALLS: ${{ vars.SENSEI_REVIEW_REASSESSMENT_MAX_CALLS }}
+          SENSEI_REVIEW_REASSESSMENT_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_REASSESSMENT_MAX_RETRIES }}
+          SENSEI_REVIEW_REASSESSMENT_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_REASSESSMENT_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_PROVIDER: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_PROVIDER }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_MODEL: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_MODEL }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_REASONING: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_REASONING }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_CALLS: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_CALLS }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_RETRIES }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_PROVIDER: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_PROVIDER }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_MODEL: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_MODEL }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_REASONING: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_REASONING }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_CALLS: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_CALLS }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_RETRIES }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_DECISION_PROVIDER: ${{ vars.SENSEI_REVIEW_DECISION_PROVIDER }}
+          SENSEI_REVIEW_DECISION_MODEL: ${{ vars.SENSEI_REVIEW_DECISION_MODEL }}
+          SENSEI_REVIEW_DECISION_REASONING: ${{ vars.SENSEI_REVIEW_DECISION_REASONING }}
+          SENSEI_REVIEW_DECISION_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_DECISION_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_DECISION_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_DECISION_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_DECISION_MAX_CALLS: ${{ vars.SENSEI_REVIEW_DECISION_MAX_CALLS }}
+          SENSEI_REVIEW_DECISION_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_DECISION_MAX_RETRIES }}
+          SENSEI_REVIEW_DECISION_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_DECISION_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_PROVIDER: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_PROVIDER }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_MODEL: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_MODEL }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_REASONING: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_REASONING }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_CALLS: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_CALLS }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_RETRIES }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_DECISION_SHADOW_PROVIDER: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_PROVIDER }}
+          SENSEI_REVIEW_DECISION_SHADOW_MODEL: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_MODEL }}
+          SENSEI_REVIEW_DECISION_SHADOW_REASONING: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_REASONING }}
+          SENSEI_REVIEW_DECISION_SHADOW_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_DECISION_SHADOW_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_DECISION_SHADOW_MAX_CALLS: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_MAX_CALLS }}
+          SENSEI_REVIEW_DECISION_SHADOW_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_MAX_RETRIES }}
+          SENSEI_REVIEW_DECISION_SHADOW_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_STAGE_ROUTES: ${{ vars.SENSEI_STAGE_ROUTES }}
         run: |
           set -euo pipefail
-          [[ -z "$HEAD_REPOSITORY" || "$HEAD_REPOSITORY" == "$GITHUB_REPOSITORY" ]]
+          if [[ -n "$HEAD_REPOSITORY" && "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]]; then
+            [[ "$EVENT_KIND" == "workflow_dispatch" || "$EVENT_KIND" == "issue_comment" ]]
+            [[ "$HEAD_REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]
+          fi
           export POLICY_ROOT="$GITHUB_WORKSPACE/trusted-policy"
           policy="$(git -C "$POLICY_ROOT" rev-parse HEAD)"
           [[ "$policy" =~ ^[0-9a-f]{40}$ ]]
+          export V6_EXPECTED_POLICY_COMMIT="$policy"
           echo "policy=$policy" >> "$GITHUB_OUTPUT"
           cd "$RUNNER_TEMP"
           python_bin="$RUNNER_TEMP/v6-plan/bin/python"
@@ -196,8 +305,14 @@ jobs:
             exit 1
           fi
           if [[ -n "$HEAD_REPOSITORY" && "$HEAD_REPOSITORY" != "$REPOSITORY" ]]; then
-            echo '::error::v6 pilot refuses fork/untrusted head repository execution in write job' >&2
-            exit 1
+            if [[ "$EVENT_KIND" != "workflow_dispatch" && "$EVENT_KIND" != "issue_comment" ]]; then
+              echo '::error::v6 pilot refuses fork/untrusted head repository execution in write job' >&2
+              exit 1
+            fi
+            if [[ ! "$HEAD_REPOSITORY" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo '::error::head_repository input is invalid' >&2
+              exit 1
+            fi
           fi
           if [[ ! "$REPOSITORY_ID" =~ ^[1-9][0-9]*$ ]]; then
             echo '::error::repository_id must be a positive decimal integer' >&2
@@ -378,11 +493,94 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           V6_EXPECTED_PLAN_SHA: ${{ needs.plan.outputs.plan_sha }}
+          V6_EXPECTED_POLICY_COMMIT: ${{ needs.plan.outputs.policy }}
           OLLAMA_API_KEY: ${{ needs.plan.outputs.credential == 'OLLAMA_API_KEY' && secrets.OLLAMA_API_KEY || '' }}
           OPENROUTER_API_KEY: ${{ needs.plan.outputs.credential == 'OPENROUTER_API_KEY' && secrets.OPENROUTER_API_KEY || '' }}
           OPENAI_API_KEY: ${{ needs.plan.outputs.credential == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY || '' }}
+          OPENAI_COMPATIBLE_API_KEY: ${{ needs.plan.outputs.credential == 'OPENAI_COMPATIBLE_API_KEY' && secrets.OPENAI_COMPATIBLE_API_KEY || '' }}
           REVIEWSENSEI_PROVIDER: ${{ vars.REVIEWSENSEI_PROVIDER }}
           REVIEWSENSEI_MODEL: ${{ vars.REVIEWSENSEI_MODEL }}
+          SENSEI_PROVIDER: ${{ vars.SENSEI_PROVIDER }}
+          SENSEI_MODEL: ${{ vars.SENSEI_MODEL }}
+          SENSEI_REASONING: ${{ vars.SENSEI_REASONING }}
+          SENSEI_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_MAX_OUTPUT_TOKENS }}
+          SENSEI_TIMEOUT_SECONDS: ${{ vars.SENSEI_TIMEOUT_SECONDS }}
+          SENSEI_MAX_CALLS: ${{ vars.SENSEI_MAX_CALLS }}
+          SENSEI_MAX_RETRIES: ${{ vars.SENSEI_MAX_RETRIES }}
+          SENSEI_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_PROVIDER: ${{ vars.SENSEI_REVIEW_PROVIDER }}
+          SENSEI_REVIEW_MODEL: ${{ vars.SENSEI_REVIEW_MODEL }}
+          SENSEI_REVIEW_REASONING: ${{ vars.SENSEI_REVIEW_REASONING }}
+          SENSEI_REVIEW_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_MAX_CALLS: ${{ vars.SENSEI_REVIEW_MAX_CALLS }}
+          SENSEI_REVIEW_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_MAX_RETRIES }}
+          SENSEI_REVIEW_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_PRIMARY_PROVIDER: ${{ vars.SENSEI_REVIEW_PRIMARY_PROVIDER }}
+          SENSEI_REVIEW_PRIMARY_MODEL: ${{ vars.SENSEI_REVIEW_PRIMARY_MODEL }}
+          SENSEI_REVIEW_PRIMARY_REASONING: ${{ vars.SENSEI_REVIEW_PRIMARY_REASONING }}
+          SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_PRIMARY_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_PRIMARY_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_PRIMARY_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_PRIMARY_MAX_CALLS: ${{ vars.SENSEI_REVIEW_PRIMARY_MAX_CALLS }}
+          SENSEI_REVIEW_PRIMARY_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_PRIMARY_MAX_RETRIES }}
+          SENSEI_REVIEW_PRIMARY_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_PRIMARY_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_REPLY_PROVIDER: ${{ vars.SENSEI_REVIEW_REPLY_PROVIDER }}
+          SENSEI_REVIEW_REPLY_MODEL: ${{ vars.SENSEI_REVIEW_REPLY_MODEL }}
+          SENSEI_REVIEW_REPLY_REASONING: ${{ vars.SENSEI_REVIEW_REPLY_REASONING }}
+          SENSEI_REVIEW_REPLY_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_REPLY_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_REPLY_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_REPLY_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_REPLY_MAX_CALLS: ${{ vars.SENSEI_REVIEW_REPLY_MAX_CALLS }}
+          SENSEI_REVIEW_REPLY_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_REPLY_MAX_RETRIES }}
+          SENSEI_REVIEW_REPLY_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_REPLY_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_REASSESSMENT_PROVIDER: ${{ vars.SENSEI_REVIEW_REASSESSMENT_PROVIDER }}
+          SENSEI_REVIEW_REASSESSMENT_MODEL: ${{ vars.SENSEI_REVIEW_REASSESSMENT_MODEL }}
+          SENSEI_REVIEW_REASSESSMENT_REASONING: ${{ vars.SENSEI_REVIEW_REASSESSMENT_REASONING }}
+          SENSEI_REVIEW_REASSESSMENT_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_REASSESSMENT_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_REASSESSMENT_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_REASSESSMENT_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_REASSESSMENT_MAX_CALLS: ${{ vars.SENSEI_REVIEW_REASSESSMENT_MAX_CALLS }}
+          SENSEI_REVIEW_REASSESSMENT_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_REASSESSMENT_MAX_RETRIES }}
+          SENSEI_REVIEW_REASSESSMENT_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_REASSESSMENT_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_PROVIDER: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_PROVIDER }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_MODEL: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_MODEL }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_REASONING: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_REASONING }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_CALLS: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_CALLS }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_MAX_RETRIES }}
+          SENSEI_REVIEW_PRIOR_VERIFICATION_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_PRIOR_VERIFICATION_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_PROVIDER: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_PROVIDER }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_MODEL: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_MODEL }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_REASONING: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_REASONING }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_CALLS: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_CALLS }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_MAX_RETRIES }}
+          SENSEI_REVIEW_EVIDENCE_VERIFICATION_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_EVIDENCE_VERIFICATION_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_DECISION_PROVIDER: ${{ vars.SENSEI_REVIEW_DECISION_PROVIDER }}
+          SENSEI_REVIEW_DECISION_MODEL: ${{ vars.SENSEI_REVIEW_DECISION_MODEL }}
+          SENSEI_REVIEW_DECISION_REASONING: ${{ vars.SENSEI_REVIEW_DECISION_REASONING }}
+          SENSEI_REVIEW_DECISION_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_DECISION_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_DECISION_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_DECISION_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_DECISION_MAX_CALLS: ${{ vars.SENSEI_REVIEW_DECISION_MAX_CALLS }}
+          SENSEI_REVIEW_DECISION_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_DECISION_MAX_RETRIES }}
+          SENSEI_REVIEW_DECISION_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_DECISION_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_PROVIDER: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_PROVIDER }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_MODEL: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_MODEL }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_REASONING: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_REASONING }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_CALLS: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_CALLS }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_MAX_RETRIES }}
+          SENSEI_REVIEW_FINDING_EQUIVALENCE_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_FINDING_EQUIVALENCE_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_REVIEW_DECISION_SHADOW_PROVIDER: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_PROVIDER }}
+          SENSEI_REVIEW_DECISION_SHADOW_MODEL: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_MODEL }}
+          SENSEI_REVIEW_DECISION_SHADOW_REASONING: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_REASONING }}
+          SENSEI_REVIEW_DECISION_SHADOW_MAX_OUTPUT_TOKENS: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_MAX_OUTPUT_TOKENS }}
+          SENSEI_REVIEW_DECISION_SHADOW_TIMEOUT_SECONDS: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_TIMEOUT_SECONDS }}
+          SENSEI_REVIEW_DECISION_SHADOW_MAX_CALLS: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_MAX_CALLS }}
+          SENSEI_REVIEW_DECISION_SHADOW_MAX_RETRIES: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_MAX_RETRIES }}
+          SENSEI_REVIEW_DECISION_SHADOW_CONTEXT_OUTPUT_RESERVE_TOKENS: ${{ vars.SENSEI_REVIEW_DECISION_SHADOW_CONTEXT_OUTPUT_RESERVE_TOKENS }}
+          SENSEI_STAGE_ROUTES: ${{ vars.SENSEI_STAGE_ROUTES }}
           REPOSITORY: ${{ inputs.repository }}
           REPOSITORY_ID: ${{ inputs.repository_id }}
           PULL_REQUEST: ${{ inputs.pull_request_number }}
@@ -391,6 +589,10 @@ jobs:
           EVENT_KIND: ${{ inputs.event }}
           EFFECT_KIND: ${{ inputs.effect_kind }}
           REVIEW_SENSEI_WORKFLOW_SHA: ${{ job.workflow_sha }}
+          DELIVERY_INTEGRITY_CONTRACT: ${{ inputs.delivery_integrity_contract }}
+          DELIVERY_INTEGRITY_CLAIMS: ${{ inputs.delivery_integrity_claims }}
+          DELIVERY_INTEGRITY_QA_RECEIPTS: ${{ inputs.delivery_integrity_qa_receipts }}
+          DELIVERY_INTEGRITY_PSTACK_RECEIPTS: ${{ inputs.delivery_integrity_pstack_receipts }}
         run: |
           set -euo pipefail
           args=(
@@ -410,6 +612,53 @@ jobs:
           )
           if [[ -n "$OPERATION_ID" ]]; then
             args+=(--operation-id "$OPERATION_ID")
+          fi
+          if [[ -n "${DELIVERY_INTEGRITY_CONTRACT:-}" ]]; then
+            policy_root="$GITHUB_WORKSPACE/trusted-policy"
+            di_flags_file="$RUNNER_TEMP/v6-di-flags.txt"
+            "$RUNNER_TEMP/review-sensei-v6-venv/bin/python" - "$policy_root" "$di_flags_file" <<'PY'
+          import os
+          import pathlib
+          import sys
+
+          policy_root = pathlib.Path(sys.argv[1]).resolve(strict=True)
+          out_path = pathlib.Path(sys.argv[2])
+          entries = [
+              ("--delivery-integrity-contract", os.environ.get("DELIVERY_INTEGRITY_CONTRACT", "")),
+              ("--delivery-integrity-claims", os.environ.get("DELIVERY_INTEGRITY_CLAIMS", "")),
+              ("--delivery-integrity-qa-receipts", os.environ.get("DELIVERY_INTEGRITY_QA_RECEIPTS", "")),
+              ("--delivery-integrity-pstack-receipts", os.environ.get("DELIVERY_INTEGRITY_PSTACK_RECEIPTS", "")),
+          ]
+          lines = ["--delivery-integrity-github-api"]
+          for flag, raw in entries:
+              if not raw:
+                  continue
+              rel = pathlib.PurePosixPath(raw)
+              if raw.startswith("/") or rel.is_absolute() or ".." in rel.parts or "\\" in raw:
+                  raise SystemExit(f"Invalid delivery-integrity path for {flag}: must be repository-relative")
+              candidate = policy_root / raw
+              # Reject symlinks along any path segment inside policy_root.
+              cur = policy_root
+              for part in rel.parts:
+                  cur = cur / part
+                  if cur.is_symlink():
+                      raise SystemExit(f"Symlink rejected for {flag}")
+              resolved = candidate.resolve(strict=True)
+              try:
+                  resolved.relative_to(policy_root)
+              except ValueError as exc:
+                  raise SystemExit(f"Path escapes trusted policy root for {flag}") from exc
+              if not resolved.is_file():
+                  raise SystemExit(f"Delivery-integrity input for {flag} is not a regular file")
+              lines.extend([flag, str(resolved)])
+          out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+            while IFS= read -r di_arg; do
+              args+=("$di_arg")
+            done < "$di_flags_file"
+          elif [[ -n "${DELIVERY_INTEGRITY_CLAIMS:-}" || -n "${DELIVERY_INTEGRITY_QA_RECEIPTS:-}" || -n "${DELIVERY_INTEGRITY_PSTACK_RECEIPTS:-}" ]]; then
+            echo '::error::delivery_integrity_claims/qa_receipts/pstack_receipts require delivery_integrity_contract' >&2
+            exit 1
           fi
           "$RUNNER_TEMP/review-sensei-v6-venv/bin/review-sensei-github" "${args[@]}"
 

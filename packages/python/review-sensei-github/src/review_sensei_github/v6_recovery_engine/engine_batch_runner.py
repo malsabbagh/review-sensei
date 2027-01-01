@@ -16,16 +16,24 @@ from review_sensei.budgets import (
     MAX_TOTAL_OUTPUT_BYTES,
     ReviewWorkBudgets,
 )
-from review_sensei.errors import ReviewInputError
+from review_sensei.decision_configuration import DecisionConfiguration
+from review_sensei.errors import ReviewInputError, ReviewSenseiError
 from review_sensei.models import ReviewResult
 from review_sensei.outcomes import (
     DEFAULT_RESOURCE_BUDGET_TIMEOUT_MS,
     RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
     ResourceBudget,
 )
+from review_sensei.provider_usage import (
+    ProviderUsageObservation,
+    UsageCapture,
+    capture_provider_usage,
+    take_provider_usage,
+)
 from review_sensei.review_decision_receipt import canonical_decision_receipt
 
 from ..errors import (
+    GitHubHTTPRateLimitError,
     GitHubHTTPTransientError,
 )
 from ..v6_batch_checkpoint import (
@@ -63,8 +71,14 @@ from ..v6_pagination import (
     NoProgressGuard,
     PaginatedRecord,
 )
+from ..v6_provider_usage import adoption_digest
 from ..v6_recovery_ledger import (
+    INVENTORY_FAILURE,
     MAX_MARKER_ENCODED_BYTES,
+    PREPLAN_FAILURE,
+    PREPLAN_FAILURE_EVIDENCE,
+    SERVICE_SETUP_EVIDENCE,
+    SERVICE_SETUP_FAILURE,
     VALID_BATCH_ATTEMPT_STATUSES,
     VALID_NON_SUBMISSION_PROOF_KINDS,
     AdvisoryProgressHint,
@@ -100,6 +114,7 @@ from ..v6_remaining_review import (
 from ..v6_throttle_resume import (
     within_workflow_window,
 )
+from ..v6_transport import evaluate_throttle_wait
 from .batch_planning import (
     _evidence_binding_for_request,
     _partition_storage_id,
@@ -109,6 +124,7 @@ from .batch_planning import (
     _request_input_digest,
     _split_batch_plan_into_parts,
 )
+from .decision_plan_replay import DecisionPlanReplay, decision_plan_replay
 from .effects_and_fencing import (
     _exact_ledger_marker_at,
 )
@@ -132,12 +148,15 @@ from .ledger_window import (
     _sanitize_attempt_diagnostic,
 )
 from .models import (
+    _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE,
+    _INTERRUPTED_FETCH,
     _LOGGER,
     REVIEW_REMAINING_RERUN_COMMAND,
     MutationSanityBoundError,
     RecoveryHold,
     RecoveryPaused,
     RecoveryRequest,
+    StaleWriterOwnershipError,
     _AmbiguousReceiptOutcomeError,
     _AmbiguousWriteOutcomeError,
     _facade,
@@ -827,11 +846,39 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         assert context_loader is not None
         try:
             context = context_loader()
+        except (
+            GitHubHTTPRateLimitError,
+            _ThrottlePausedSignal,
+            StaleWriterOwnershipError,
+        ):
+            raise
         except V6FreshAnalysisError as exc:
+            evidence = str(exc)
+            reported_calls: int | None = calls_started_this_run
+            if exc.diagnostic == SERVICE_SETUP_FAILURE:
+                reported_calls = exc.provider_calls
+                if reported_calls is None or known_op_calls is None:
+                    op_calls_unknown = True
+                else:
+                    known_op_calls += reported_calls
+                pause_accounting.update(
+                    run_calls=reported_calls or 0,
+                    op_calls_total=known_op_calls,
+                    op_calls_unknown=op_calls_unknown,
+                )
+                # The setup witness is reserved for the exact pre-dispatch
+                # rejection. Keep uncertain or charged work on hold.
+                if (
+                    evidence != SERVICE_SETUP_EVIDENCE
+                    or reported_calls != 0
+                    or op_calls_unknown
+                    or known_op_calls != 0
+                ):
+                    evidence = "unverified_service_setup"
             return (
                 request,
                 None,
-                0,
+                reported_calls or 0,
                 owners,
                 owner_cid,
                 unresolved_results,
@@ -845,7 +892,58 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     blocker=_normalize_hold_blocker(
                         exc.diagnostic, default="v6_fresh_analysis_failed"
                     ),
-                    missing_evidence=(str(exc),),
+                    missing_evidence=(evidence,),
+                    model_calls_started=reported_calls,
+                    operation_model_calls_total=(
+                        None if op_calls_unknown else known_op_calls
+                    ),
+                    operation_model_calls_unknown=op_calls_unknown,
+                ),
+            )
+        except ReviewSenseiError as exc:
+            raw_diag = getattr(exc, "diagnostic", None)
+            raw_message = str(exc)
+            if (
+                calls_started_this_run == 0
+                and known_op_calls == 0
+                and not op_calls_unknown
+            ):
+                if (
+                    raw_diag == INVENTORY_FAILURE
+                    and _INTERRUPTED_FETCH.fullmatch(raw_message) is not None
+                ):
+                    blocker = INVENTORY_FAILURE
+                    missing_evidence: tuple[str, ...] = (raw_message,)
+                elif (
+                    isinstance(raw_diag, str)
+                    and raw_diag in _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE
+                ):
+                    blocker = PREPLAN_FAILURE
+                    missing_evidence = (PREPLAN_FAILURE_EVIDENCE, raw_diag)
+                else:
+                    blocker = PREPLAN_FAILURE
+                    missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
+            else:
+                blocker = _normalize_hold_blocker(
+                    raw_diag, default="v6_fresh_analysis_failed"
+                )
+                missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
+            return (
+                request,
+                None,
+                calls_started_this_run,
+                owners,
+                owner_cid,
+                unresolved_results,
+                result_parts,
+                result_manifests,
+                comment_ids_by_record_id,
+                self._finalize_hold(
+                    request=request,
+                    guard=guard,
+                    prior_hint=prior_hint,
+                    blocker=blocker,
+                    missing_evidence=missing_evidence,
                     model_calls_started=calls_started_this_run,
                     operation_model_calls_total=(
                         None if op_calls_unknown else known_op_calls
@@ -985,6 +1083,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 ),
             )
 
+        historical_replay: DecisionPlanReplay | None = None
         retained_coverage: V6RetainedCoverageSummary | None = None
         if scoped_request.review_remaining:
             if not context.planned_batches:
@@ -1103,35 +1202,55 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     unresolved_results=tuple(retained_unresolved),
                 )
             except ReviewInputError as exc:
-                return (
-                    scoped_request,
-                    None,
-                    calls_started_this_run,
-                    owners,
-                    owner_cid,
-                    unresolved_results,
-                    result_parts,
-                    result_manifests,
-                    comment_ids_by_record_id,
-                    self._finalize_hold(
-                        request=(
-                            replace(scoped_request, emit_durable_hold_on_pr=False)
-                            if exc.diagnostic
-                            == "v6_remaining_requires_retained_coverage"
-                            else scoped_request
+                if exc.diagnostic == "v6_remaining_requires_retained_coverage":
+                    historical_replay = decision_plan_replay(
+                        context=context,
+                        ledger=collected,
+                        unresolved_results=retained_unresolved,
+                        disposed_instances=scoped_request.remaining_disposed_instances,
+                        allowed_operations=prior_window.remaining_operations,
+                        current_operation=scoped_request.operation_id,
+                        request=scoped_request,
+                    )
+                if historical_replay is None:
+                    return (
+                        scoped_request,
+                        None,
+                        calls_started_this_run,
+                        owners,
+                        owner_cid,
+                        unresolved_results,
+                        result_parts,
+                        result_manifests,
+                        comment_ids_by_record_id,
+                        self._finalize_hold(
+                            request=(
+                                replace(scoped_request, emit_durable_hold_on_pr=False)
+                                if exc.diagnostic
+                                == "v6_remaining_requires_retained_coverage"
+                                else scoped_request
+                            ),
+                            guard=guard,
+                            prior_hint=prior_hint,
+                            blocker=(
+                                exc.diagnostic
+                                or "v6_remaining_requires_retained_coverage"
+                            ),
+                            missing_evidence=("retained_batch_coverage",),
+                            model_calls_started=0,
+                            operation_model_calls_total=(
+                                None if op_calls_unknown else known_op_calls
+                            ),
+                            operation_model_calls_unknown=op_calls_unknown,
                         ),
-                        guard=guard,
-                        prior_hint=prior_hint,
-                        blocker=(
-                            exc.diagnostic or "v6_remaining_requires_retained_coverage"
-                        ),
-                        missing_evidence=("retained_batch_coverage",),
-                        model_calls_started=0,
-                        operation_model_calls_total=(
-                            None if op_calls_unknown else known_op_calls
-                        ),
-                        operation_model_calls_unknown=op_calls_unknown,
-                    ),
+                    )
+                context = historical_replay.context
+                retained_coverage = historical_replay.coverage
+                expected_plan_content_sha = historical_replay.plan_content_sha
+                # The separate verified event gets at most the original base;
+                # the completed source's allowance and reserve are not reopened.
+                prior_window.base_calls = min(
+                    prior_window.base_calls, historical_replay.original_call_limit
                 )
 
         if owner_cid is None:
@@ -1353,6 +1472,31 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         == set(planned_by_id[adopted_rec.batch_id].primary_hunk_ids)
                     ):
                         outputs_by_id[batch_id] = adopted_rec
+
+            if historical_replay is not None and set(outputs_by_id) != set(
+                planned_by_id
+            ):
+                return (
+                    scoped_request,
+                    None,
+                    calls_started_this_run,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=scoped_request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="v6_remaining_requires_retained_coverage",
+                        missing_evidence=("retained_batch_coverage",),
+                        model_calls_started=0,
+                        operation_model_calls_total=known_op_calls,
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
 
             known_op_calls, op_calls_unknown, used_provider_calls = (
                 _facade()._summarize_operation_provider_calls(
@@ -1993,6 +2137,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     accounting=batch_accounting,
                 )
                 batch_accounting_after: BatchAccounting | None = None
+                batch_usage: UsageCapture | None = None
 
                 def record_batch_usage(after: BatchAccounting) -> None:
                     nonlocal batch_accounting_after
@@ -2184,6 +2329,9 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                                 else None
                             ),
                             effect_kind_label="batch_attempt",
+                            usage_rows=batch_usage.snapshot()
+                            if batch_usage is not None
+                            else (),
                             find_existing_cid=_find_attempt_cid,
                         )
                         comment_ids_by_record_id[attempt_rec.record_id] = acid
@@ -2310,27 +2458,29 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         scope_calls = (
                             context.max_provider_calls + context.provider_call_reserve
                         )
-                    batch_res, batch_calls = _facade().execute_v6_batch(
-                        context,
-                        b,
-                        remaining_provider_calls=min(
-                            RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
-                            prior_window.call_limit - metered_calls,
-                        ),
-                        window=BatchWindow(
-                            deadline_ms,
-                            self.now_fn,
-                            min(
-                                RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING, scope_calls
+                    with capture_provider_usage() as batch_usage:
+                        batch_res, batch_calls = _facade().execute_v6_batch(
+                            context,
+                            b,
+                            remaining_provider_calls=min(
+                                RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
+                                prior_window.call_limit - metered_calls,
                             ),
-                            prior_checkpoint,
-                            bool(prior_attempt and newly_funded(b.batch_id)),
-                            accounting=batch_accounting,
-                            settle=record_batch_usage
-                            if batch_accounting is not None
-                            else None,
-                        ),
-                    )
+                            window=BatchWindow(
+                                deadline_ms,
+                                self.now_fn,
+                                min(
+                                    RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING,
+                                    scope_calls,
+                                ),
+                                prior_checkpoint,
+                                bool(prior_attempt and newly_funded(b.batch_id)),
+                                accounting=batch_accounting,
+                                settle=record_batch_usage
+                                if batch_accounting is not None
+                                else None,
+                            ),
+                        )
                     if batch_accounting is not None:
                         if batch_accounting_after is None or (
                             batch_accounting_after.usage.provider_calls
@@ -2682,6 +2832,9 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         prior_hint=prior_hint,
                         record=output_rec,
                         effect_kind_label="batch_output",
+                        usage_rows=batch_usage.snapshot()
+                        if batch_usage is not None
+                        else (),
                         find_existing_cid=_find_output_cid,
                         # A prior batch may have stopped, then the last independent
                         # sibling finished. Attach the same single escalation to
@@ -2966,12 +3119,42 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         diagnostic="v6_mutation_sanity_bound_exceeded",
                     )
                 try:
+                    usage_rows = (
+                        take_provider_usage()
+                        if part_rec.part_payload.get("kind") == "outcome"
+                        else ()
+                    )
+                    adoption = None
+                    settings = getattr(context.service, "decision_configuration", None)
+                    if (
+                        usage_rows
+                        and scoped_request.review_remaining
+                        and part_rec.operation_id == scoped_request.operation_id
+                    ):
+                        batch_id = part_rec.part_payload.get("originating_batch_id")
+                        origin = (
+                            outputs_by_id.get(batch_id)
+                            if isinstance(batch_id, str)
+                            else None
+                        )
+                        if (
+                            origin is not None
+                            and origin.operation_id != part_rec.operation_id
+                            and verified_output_plans.get(origin.operation_id)
+                            == origin.plan_sha256
+                        ):
+                            adoption = adoption_digest(part_rec, origin)
                     pcid = self._post_ledger_marker_with_rescan(
                         request=scoped_request,
                         guard=guard,
                         prior_hint=prior_hint,
                         record=part_rec,
                         effect_kind_label="deferred_decision_part",
+                        usage_rows=usage_rows,
+                        usage_adoption=adoption,
+                        usage_decision_policy=settings.digest()
+                        if usage_rows and isinstance(settings, DecisionConfiguration)
+                        else None,
                         find_existing_cid=lambda snap: (
                             snap.comment_ids_by_record_id.get(part_rec.record_id)
                         ),
@@ -3206,33 +3389,34 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                             )
                         ordered_batch_results = list(replayed_prior.batch_results)
 
-            deferred_outcome: DeferredDecisionPassOutcome = (
-                _facade().run_deferred_decision_pass(
-                    context=context,
-                    plan_sha256=plan_sha256_for_deferred,
-                    verified_output_plans=verified_output_plans,
-                    operation_id=scoped_request.operation_id,
-                    batch_results=ordered_batch_results,
-                    outputs_by_id=outputs_by_id,
-                    remaining_review_calls=remaining_deferred_calls,
-                    verify_deadline_ms=verify_deadline_ms,
-                    now_fn=self.now_fn,
-                    existing_parts=verified_deferred_parts,
-                    persist_part=_persist_deferred_part,
-                    on_primary_usage=record_primary_usage,
-                    total_output_limit=total_output_limit,
-                    primary_usage=(
-                        batch_accounting.usage
-                        if batch_accounting
-                        and not accounting_unverified
-                        and not op_calls_unknown
-                        else None
-                    ),
-                    reset_window_allowance=bool(
-                        scoped_request.review_remaining and prior_source_ops
-                    ),
+            with capture_provider_usage("decision"):
+                deferred_outcome: DeferredDecisionPassOutcome = (
+                    _facade().run_deferred_decision_pass(
+                        context=context,
+                        plan_sha256=plan_sha256_for_deferred,
+                        verified_output_plans=verified_output_plans,
+                        operation_id=scoped_request.operation_id,
+                        batch_results=ordered_batch_results,
+                        outputs_by_id=outputs_by_id,
+                        remaining_review_calls=remaining_deferred_calls,
+                        verify_deadline_ms=verify_deadline_ms,
+                        now_fn=self.now_fn,
+                        existing_parts=verified_deferred_parts,
+                        persist_part=_persist_deferred_part,
+                        on_primary_usage=record_primary_usage,
+                        total_output_limit=total_output_limit,
+                        primary_usage=(
+                            batch_accounting.usage
+                            if batch_accounting
+                            and not accounting_unverified
+                            and not op_calls_unknown
+                            else None
+                        ),
+                        reset_window_allowance=bool(
+                            scoped_request.review_remaining and prior_source_ops
+                        ),
+                    )
                 )
-            )
             if deferred_outcome.new_calls > 0:
                 calls_started_this_run += deferred_outcome.new_calls
                 if known_op_calls is not None and not op_calls_unknown:
@@ -3274,6 +3458,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
 
         merged_result = merge_and_admit_v6_batch_results(context, ordered_batch_results)
         assessments: dict[str, PriorFindingResolution] = {}
+        carried_usage: tuple[ProviderUsageObservation, ...] = ()
         verify_calls = 0
         verify_primary_calls = 0
         can_associate_at_primary_limit = (
@@ -3281,8 +3466,11 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
             and bool(merged_result.comments)
             and getattr(context.service, "decision_provider", None) is not None
         )
+        # Deferred Decision above checks its own allowance. The recovered scope
+        # authorizes no additional carried-thread verification here.
         if (
-            not accounting_unverified
+            historical_replay is None
+            and not accounting_unverified
             and not op_calls_unknown
             and known_op_calls is not None
         ):
@@ -3408,15 +3596,19 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                                 operation_model_calls_unknown=op_calls_unknown,
                             ),
                         )
-            assessments, verify_calls = _facade().verify_context_carried_forward_fixes(
-                context,
-                merged_result=merged_result,
-                batch_results=ordered_batch_results,
-                remaining_provider_calls=remaining_verify_calls,
-                timeout_seconds=verify_timeout_seconds,
-                tracker=verification_tracker,
-                total_output_limit=total_output_limit,
-            )
+            with capture_provider_usage("carried-verification") as verify_usage:
+                assessments, verify_calls = (
+                    _facade().verify_context_carried_forward_fixes(
+                        context,
+                        merged_result=merged_result,
+                        batch_results=ordered_batch_results,
+                        remaining_provider_calls=remaining_verify_calls,
+                        timeout_seconds=verify_timeout_seconds,
+                        tracker=verification_tracker,
+                        total_output_limit=total_output_limit,
+                    )
+                )
+            carried_usage = verify_usage.snapshot()
             if verification_tracker is not None and primary_only:
                 verify_primary_calls = verification_tracker.metered_provider_calls
                 if verify_primary_calls:
@@ -3427,6 +3619,40 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 pause_accounting["run_calls"] = calls_started_this_run
                 pause_accounting["op_calls_total"] = known_op_calls
                 pause_accounting["op_calls_unknown"] = op_calls_unknown
+        if scoped_request.post_analysis_transform is not None:
+            try:
+                merged_result = scoped_request.post_analysis_transform(merged_result)
+            except GitHubHTTPRateLimitError as exc:
+                # Do not repeat the read or the paid analysis. The enclosing
+                # pause handler attaches the run and operation call counts.
+                wait = evaluate_throttle_wait(
+                    exc,
+                    max_in_job_sleep_seconds=0,
+                    remaining_job_seconds=0,
+                    now_epoch=self.now_fn(),
+                )
+                raise _ThrottlePausedSignal(
+                    RecoveryPaused(
+                        operation_id=scoped_request.operation_id,
+                        resume_after_epoch=wait.resume_after_epoch,
+                        checkpoint_state=guard.to_advisory_hint(),
+                        reason=wait.reason,
+                        throttled_credential=exc.credential_kind,
+                    )
+                ) from exc
+            except (ReviewSenseiError, OSError) as exc:
+                # Late inventory and check reads can fail after paid analysis.
+                # Keep the original blocker and the current run's exact spend.
+                raise V6FreshAnalysisError(
+                    getattr(exc, "diagnostic", None)
+                    or "v6_delivery_integrity_inputs_unverified",
+                    "Delivery evidence could not be verified after analysis",
+                    provider_calls=calls_started_this_run,
+                ) from exc
+        has_di_blockers = scoped_request.post_analysis_transform is not None and any(
+            c.category == "delivery_integrity" and c.blocks_approval
+            for c in merged_result.comments
+        )
         raw_findings, raw_digests = finalize_v6_fresh_analysis_result(
             context,
             ordered_batch_results,
@@ -3440,6 +3666,32 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 else {}
             ),
         )
+        if scoped_request.delivery_integrity_digest is not None:
+            if scoped_request.post_analysis_transform is None or len(raw_findings) != 1:
+                raise ReviewInputError(
+                    "Missing delivery assessment or ambiguous review envelope",
+                    diagnostic="v6_delivery_integrity_inputs_missing",
+                )
+            # Bind the external observations to the checksummed review payload,
+            # independent of any summary text produced by the model.
+            raw_findings = (
+                {
+                    **raw_findings[0],
+                    "delivery_integrity_inputs_sha256": scoped_request.delivery_integrity_digest(),
+                },
+            )
+        if has_di_blockers and not any(
+            isinstance(item, Mapping)
+            and item.get("category") == "delivery_integrity"
+            and bool(item.get("effective_blocking", item.get("blocking")))
+            for env in raw_findings
+            if isinstance(env, Mapping)
+            for item in (env.get("findings") or ())
+        ):
+            raise ReviewInputError(
+                "delivery integrity blocking findings dropped during finalization",
+                diagnostic="v6_delivery_integrity_findings_dropped",
+            )
         # Reuse the existing checksummed inline/manifest result: no second
         # charge, API write, client-side cache or ledger schema on restart.
         raw_digests = (
@@ -3472,6 +3724,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 guard=guard,
                 prior_hint=prior_hint,
                 findings_tuple=findings_tuple,
+                usage_rows=carried_usage,
                 raw_digests=raw_digests,
                 collected=persisted_collected,
             )

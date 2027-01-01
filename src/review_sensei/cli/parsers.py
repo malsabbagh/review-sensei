@@ -21,14 +21,38 @@ from ..outcomes import (
 from ..presentation import RENDER_FORMATS
 from .inference_config import (
     _add_allow_custom_endpoint_argument,
-    _default_ollama_base_url,
-    _default_ollama_model,
     _positive_float,
 )
 from .replay_and_session import (
     _package_version,
     _ProviderArgumentParser,
 )
+
+
+def _add_reasoning_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--reasoning",
+        choices=("off", "low", "medium", "high"),
+        help="Portable reasoning preference for a supported provider/model",
+    )
+    parser.add_argument(
+        "--max-output-tokens",
+        help="Per-call token allowance or provider_default to omit the wire field",
+    )
+    parser.add_argument(
+        "--context-output-reserve-tokens",
+        help="Output headroom used only for qualified context planning",
+    )
+    parser.add_argument(
+        "--max-calls", help="Per-stage call ceiling within the whole-review budget"
+    )
+    parser.add_argument(
+        "--max-retries", help="Per-stage retry ceiling within the whole-review budget"
+    )
+    parser.add_argument(
+        "--provider-options",
+        help="Provider-scoped JSON of adapter-declared options; not credential settings",
+    )
 
 
 def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
@@ -38,8 +62,9 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
         epilog=(
             "Additional commands use the same first-token dispatch as "
             "prepare-diff, evaluate, github, and promotion: config, doctor, "
-            "plan, learnings, evaluate-convergence, prepare-diff, evaluate, "
-            "github, promotion, resolve-hosted-openrouter."
+            "plan, learnings, evaluate-convergence, assess-delivery, workspace, "
+            "prepare-diff, evaluate, github, promotion, autofix, architecture-audit, "
+            "knowledge-snapshot."
         ),
     )
     parser.add_argument(
@@ -82,12 +107,12 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
             "Canonical inference backend: "
             f"{', '.join(documented_backend_names())}, or "
             f"{', '.join(internal_backend_names())} for a repository test "
-            "seam. Defaults to inference.backend, the REVIEWSENSEI_PROVIDER "
-            "override, or 'local-ollama'"
+            "seam. When omitted, an explicit environment or repository route is required."
         ),
     )
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--model", default=None)
+    _add_reasoning_arguments(parser)
     parser.add_argument("--api-key-env", default=None)
     parser.add_argument(
         "--fixture-response",
@@ -216,6 +241,12 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
         help="Trusted directory containing ordered stage configuration JSON files",
     )
     parser.add_argument(
+        "--stage-overlays-dir",
+        type=Path,
+        default=os.getenv("REVIEWSENSEI_STAGE_OVERLAYS_DIR"),
+        help="Trusted directory containing minimal additive stage overlay JSON files",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="Write the rendered review to a file instead of stdout",
@@ -336,6 +367,20 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
             "and refuse unadmitted rounds."
         ),
     )
+    parser.add_argument(
+        "--sensei-dir",
+        action="append",
+        default=None,
+        help=(
+            "Opt-in private Sensei durable workspace root (overrides SENSEI_DIR "
+            "and workspace.root; conflicting repeated values fail closed)"
+        ),
+    )
+    parser.add_argument(
+        "--workspace-id",
+        default=None,
+        help="Optional expected workspace_id when binding to --sensei-dir",
+    )
     if include_hosted:
         reanalysis = parser.add_mutually_exclusive_group()
         reanalysis.add_argument(
@@ -399,6 +444,50 @@ def _prepare_diff_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _assess_delivery_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="review-sensei assess-delivery",
+        description=(
+            "Run deterministic, read-only delivery-integrity assessment against "
+            "an exact Git diff-tree inventory and explicit receipt bindings."
+        ),
+    )
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--base", required=True)
+    parser.add_argument("--head", required=True)
+    parser.add_argument("--contract", type=Path, required=True)
+    parser.add_argument("--claims", type=Path, default=None)
+    parser.add_argument(
+        "--ci-receipt",
+        dest="ci_receipts",
+        type=Path,
+        action="append",
+        default=[],
+    )
+    parser.add_argument("--qa-export", type=Path, default=None)
+    parser.add_argument("--qa-export-sha256", default=None)
+    parser.add_argument("--qa-report", type=Path, default=None)
+    parser.add_argument("--build-receipt", type=Path, default=None)
+    parser.add_argument("--review-receipt", type=Path, default=None)
+    parser.add_argument(
+        "--pstack-receipt",
+        dest="pstack_receipts",
+        type=Path,
+        action="append",
+        default=[],
+    )
+    parser.add_argument("--include-working-tree", action="store_true")
+    parser.add_argument("--prior-receipt", type=Path, default=None)
+    parser.add_argument("--receipt-output", type=Path, default=None)
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument(
+        "--format",
+        choices=("json", "markdown", "text"),
+        default="json",
+    )
+    return parser
+
+
 def _evaluate_parser() -> argparse.ArgumentParser:
     parser = _ProviderArgumentParser(
         prog="review-sensei evaluate",
@@ -420,17 +509,13 @@ def _evaluate_parser() -> argparse.ArgumentParser:
             "openrouter-sonnet, openrouter-gpt)"
         ),
     )
-    parser.add_argument(
-        "--provider", default=os.getenv("REVIEWSENSEI_PROVIDER", "ollama")
-    )
-    parser.add_argument("--base-url", default=_default_ollama_base_url())
-    parser.add_argument("--model", default=_default_ollama_model())
-    parser.add_argument("--api-key-env", default="OLLAMA_API_KEY")
-    parser.add_argument(
-        "--timeout-seconds",
-        type=_positive_float,
-        default=os.getenv("OLLAMA_TIMEOUT_SECONDS", "900"),
-    )
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--provider")
+    parser.add_argument("--base-url")
+    parser.add_argument("--model")
+    _add_reasoning_arguments(parser)
+    parser.add_argument("--api-key-env")
+    parser.add_argument("--timeout-seconds", type=_positive_float)
     _add_allow_custom_endpoint_argument(parser)
     parser.add_argument(
         "--allow-unqualified-profile",
@@ -489,6 +574,7 @@ def _doctor_parser() -> argparse.ArgumentParser:
         "--config", type=Path, help="Canonical .reviewsensei.yml configuration file"
     )
     parser.add_argument("--stages-dir", type=Path)
+    parser.add_argument("--stage-overlays-dir", type=Path)
     parser.add_argument("--categories-dir", type=Path)
     parser.add_argument("--context-root", type=Path)
     parser.add_argument(
@@ -510,6 +596,17 @@ def _doctor_parser() -> argparse.ArgumentParser:
             "Review-convergence mode: merge-focused (default), advisory, or "
             "strict. Legacy settings must be migrated before execution. "
             "Operator modes apply trusted blocker admission at publication."
+        ),
+    )
+    parser.add_argument(
+        "--session",
+        "--ci",
+        action="store_true",
+        dest="include_session",
+        help=(
+            "Check session-backed PR automation admission "
+            "(also enabled automatically when --session-ledger or "
+            "REVIEWSENSEI_SESSION_LEDGER is set)."
         ),
     )
     parser.add_argument(
@@ -777,6 +874,12 @@ def _config_parser() -> argparse.ArgumentParser:
         subparser.add_argument(
             "--model", default=None, help="Preview an invocation model override"
         )
+        _add_reasoning_arguments(subparser)
+        subparser.add_argument("--timeout-seconds", type=_positive_float)
+        subparser.add_argument("--profile", help="Preview a named review profile")
+        subparser.add_argument("--stages-dir", type=Path)
+        subparser.add_argument("--stage-overlays-dir", type=Path)
+        subparser.add_argument("--categories-dir", type=Path)
         if name == "show":
             subparser.add_argument(
                 "--explain",

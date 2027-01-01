@@ -14,11 +14,7 @@ async function prepared(purpose: "review" | "command" | "reply", role = true) {
   vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     requests.push({ method: init?.method ?? "GET", path: url.pathname });
-    // Exercise actual public Git failure + annotated REST ref/tag: all three
-    // worst-case physical runtime reads, not a mocked GitHubApi method.
-    if (url.hostname === "github.com") return new Response("unavailable", { status: 503 });
-    if (url.pathname.endsWith("/git/ref/tags/v5")) return Response.json({ object: { type: "tag", sha: "f".repeat(40) } });
-    if (url.pathname.endsWith(`/git/tags/${"f".repeat(40)}`)) return Response.json({ object: { type: "commit", sha: SHA } });
+    if (url.hostname === "github.com" || url.pathname.includes("/git/")) throw new Error("unexpected tag resolution");
     if (url.pathname === "/repos/acme/widgets/installation") return state.access ? Response.json({ id: state.installation, repository_selection: state.selection, permissions: { contents: "read", metadata: "read", pull_requests: "write" } }) : new Response(null, { status: 404 });
     if (url.pathname === "/repos/acme/widgets") return Response.json({ id: 987654321, fork: false, full_name: "acme/widgets", owner: { id: state.ownerId, login: "acme" } });
     if (url.pathname.includes("/collaborators/")) return Response.json({ permission: state.permission, role_name: state.role, user: { id: state.actorId, login: state.actorLogin, type: "User" } });
@@ -31,10 +27,10 @@ async function prepared(purpose: "review" | "command" | "reply", role = true) {
 }
 
 describe("source-produced refresh, not effect execution or continuous trust", () => {
-  it.each(["review", "command", "reply"] as const)("refreshes %s under exact full 8/9 request ceiling with immutable original", async purpose => {
+  it.each(["review", "command", "reply"] as const)("refreshes %s under exact full 5/6 request ceiling with immutable original", async purpose => {
     const { fixture, issued, requests } = await prepared(purpose);
     const original = JSON.stringify(issued.session_attestation);
-    const count = purpose === "review" ? 8 : 9;
+    const count = purpose === "review" ? 5 : 6;
     const budget = control(count);
     const result = await fixture.broker.refreshSessionObservation(issued.session_grant, issued.session_attestation, effect, budget);
     expect(requests).toHaveLength(count);
@@ -49,7 +45,7 @@ describe("source-produced refresh, not effect execution or continuous trust", ()
   });
   it.each(["review", "command", "reply"] as const)("refuses one-short %s before any physical read/token issuance", async purpose => {
     const { fixture, issued, requests } = await prepared(purpose);
-    const budget = control(purpose === "review" ? 7 : 8);
+    const budget = control(purpose === "review" ? 4 : 5);
     await expect(fixture.broker.refreshSessionObservation(issued.session_grant, issued.session_attestation, effect, budget)).rejects.toThrow("broker_control_budget_exhausted");
     expect(requests).toEqual([]); expect(budget.receipt().dispatched).toBe(0);
   });
@@ -85,6 +81,6 @@ describe("source-produced refresh, not effect execution or continuous trust", ()
     const forged = structuredClone(issued.session_attestation)!;
     forged.current_observation!.actor.repository_permission = "read";
     await expect(fixture.broker.refreshSessionObservation(issued.session_grant, forged, effect, control(8))).rejects.toThrow("broker_session_grant_invalid");
-    expect(requests).toHaveLength(3); // Runtime only; no role read or token mint.
+    expect(requests).toEqual([]); // Reject the grant before any network request.
   });
 });

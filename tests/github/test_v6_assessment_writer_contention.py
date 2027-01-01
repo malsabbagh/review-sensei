@@ -78,6 +78,7 @@ class AssessmentWriterContentionTests(_Wave2BHarness):
                 r["id"]
                 for r in self.pr.comments
                 if "<!-- reviewsensei:v6:effect " in r["body"]
+                and "<!-- reviewsensei:command-reply op=" not in r["body"]
             ],
         )
 

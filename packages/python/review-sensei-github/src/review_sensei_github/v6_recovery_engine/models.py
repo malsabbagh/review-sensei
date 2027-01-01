@@ -13,6 +13,7 @@ from typing import Any, Literal, TypeAlias
 
 from review_sensei.configuration import default_configuration
 from review_sensei.errors import ReviewInputError
+from review_sensei.models import ReviewResult
 
 from ..v6_credential_matrix import (
     GitHubEventKind,
@@ -25,6 +26,7 @@ from ..v6_fresh_analysis import (
 from ..v6_pagination import (
     PaginatedRecord,
 )
+from ..v6_provider_pricing import ProviderRateTable
 from ..v6_reassessment_parts import (
     PartJournal,
 )
@@ -141,6 +143,7 @@ class RecoveryCompleted:
     detail_resolutions: tuple[Mapping[str, Any], ...] = ()
     operation_model_calls_total: int | None = None
     published_payloads: tuple[Mapping[str, Any], ...] = ()
+    provider_usage: Mapping[str, Any] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.model_calls_started) is not int or self.model_calls_started < 0:
@@ -190,6 +193,7 @@ class RecoveryPaused:
     throttled_credential: str | None = None
     can_checkpoint_with_app: bool = False
     workflow_checkpoint: GitHubThrottleCheckpoint | None = None
+    provider_usage: Mapping[str, Any] | None = field(default=None, compare=False)
 
     @property
     def github_throttled(self) -> bool:
@@ -232,6 +236,7 @@ class RecoveryHold:
     operation_model_calls_total: int | None = None
     operation_model_calls_unknown: bool = False
     non_submission_proof_comment_id: int | None = None
+    provider_usage: Mapping[str, Any] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.model_calls_started is not None and (
@@ -287,6 +292,8 @@ class TakeoverReconciliationResult:
     verified_lost_write_hold_comment_id: int | None = None
     reconciled_zero_call_mention_hold: bool = False
     recovered_publication_hold: str | None = None
+    recovered_inventory_hold: str | None = None
+    provider_usage: Mapping[str, Any] | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if self.reconciliation_outcome not in {
@@ -363,14 +370,22 @@ class RecoveryRequest:
     fresh_analysis_context_loader_no_prior: (
         Callable[[], V6FreshAnalysisContext] | None
     ) = None
+    remaining_disposed_instances: frozenset[str] = frozenset()
     review_remaining: bool = False
     full_rescan: bool = False
     recovered_publication_hold: str | None = None
+    recovered_inventory_hold: str | None = None
     required_throttle_checkpoint: GitHubThrottleCheckpoint | None = None
     requests_changes: (
         Callable[[UnresolvedResultRecord, BatchPlanRecord | None], bool] | None
     ) = None
     review_plan: BatchPlanRecord | None = None
+    post_analysis_transform: Callable[[ReviewResult], ReviewResult] | None = None
+    delivery_integrity_digest: Callable[[], str] | None = None
+    provider_rates: ProviderRateTable | None = None
+    defer_usage_overflow: (
+        Callable[[str, Callable[[], Mapping[str, Any]]], None] | None
+    ) = None
 
 
 @dataclass(frozen=True)
@@ -424,6 +439,10 @@ _COMMAND_OWNER_OPERATION_RE = re.compile(
 )
 _RESCAN_OWNER_OPERATION_RE = re.compile(
     r"^(v6:[1-9][0-9]*:[1-9][0-9]*):rescan:[1-9][0-9]*$"
+)
+_ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE = frozenset({"v6_missing_provider_credential"})
+_INTERRUPTED_FETCH = re.compile(
+    r"failed to fetch git blob [a-f0-9]{40}: GitHub HTTP request failed \(RemoteDisconnected\)"
 )
 _EFFECT_VERIFICATION_EVIDENCE_RE = re.compile(
     r"^effect_verification:(.+):([0-9a-f]{64})$"

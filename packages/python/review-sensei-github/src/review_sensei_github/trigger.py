@@ -14,11 +14,14 @@ from typing import Any, Mapping, TextIO
 _GIT_SHA_FULL = re.compile(r"^[a-f0-9]{40}$")
 _GIT_SHA_PREFIX = re.compile(r"^[a-f0-9]{7,39}$")
 _GIT_REF = re.compile(r"^[A-Za-z0-9._/-]+$")
-_RESCAN_COMMAND = re.compile(
-    r"\A(?:@sensei|(?ai:@reviewsensei))[ \t]+(?i:re(?:[ \t]|-)?scan)(?:[ \t]+(?ai:commit)[ \t]+(?P<commit>[a-fA-F0-9]{7,40}))?\s*\Z"
-)
-_REMAINING_COMMAND = re.compile(
-    r"\A(?:@sensei|(?ai:@reviewsensei))[ \t]+(?ai:review)[ \t]+(?ai:remaining)(?:[ \t]+(?ai:commit)[ \t]+(?P<commit>[a-fA-F0-9]{7,40}))?[ \t\r\n]*\Z"
+_COMMAND_BODY_LIMIT = 4096
+_MAINTAINER_COMMAND_BODY_LIMIT = 16384
+_GITHUB_COMMENT_BODY_LIMIT = 65_536
+# Setup recognizes the explicit start anchor when inspecting local overrides.
+_ANALYSIS_COMMAND = re.compile(
+    r"\A(?:@sensei|(?ai:@reviewsensei))[ \t]+"
+    r"(?ai:review(?:[ \t]+(?P<remaining>remaining))?|(?P<rescan>rescan|re-scan|re[ \t]scan))"
+    r"(?:[ \t]+(?ai:commit)[ \t]+(?P<commit>[a-fA-F0-9]{7,40}))?[ \t\r\n]*\Z"
 )
 _COMMIT_SHA = re.compile(r"\bcommit\s+([a-f0-9]{7,40})\b", re.IGNORECASE)
 _REVIEWSENSEI_MENTION = re.compile(r"(?:^|\s)(?ai:@reviewsensei)(?:$|\s|[.,!?])")
@@ -36,8 +39,8 @@ _MAINTAINER_COMMAND = re.compile(
     r"[ \t]+--reason[ \t]+(?P<reason>\S[^\r\n]*)"
     r"|(?:review[ \t]+)?accept-coverage-uncertainty[ \t]+--reason[ \t]+(?P<coverage_reason>\S[^\r\n]*)"
     r"|i[ \t]+reviewed[ \t]+the[ \t]+media[ \t]+files[ \t]+and[ \t]+i[ \t]+approve"
-    r"|override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}(?:[ \t]+acceptable[ \t]+risk)?(?:[ \t]+--reason[ \t]+(?P<override_reason>[^ \t\r\n][^\r\n]*))?"
-    r"|(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,9}[ \t]+(?:is|are)[ \t]+acceptable[ \t]+risk"
+    r"|override[ \t]+(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,99}(?:[ \t]+acceptable[ \t]+risk)?(?:[ \t]+--reason[ \t]+(?P<override_reason>[^ \t\r\n][^\r\n]*))?"
+    r"|(?:(?:rs-)?[a-f0-9]{6,64})(?:(?:[ \t]*,[ \t]*|[ \t]+)(?:rs-)?[a-f0-9]{6,64}){0,99}[ \t]+(?:is|are)[ \t]+acceptable[ \t]+risk"
     r")\Z",
     re.IGNORECASE,
 )
@@ -78,23 +81,41 @@ def comment_mentions_sensei(body: str) -> bool:
     )
 
 
-def issue_comment_requests_rescan(body: str) -> bool:
-    """Accept only a bounded, standalone rescan command, never quoted prose."""
-
+def _fits_command_body_limit(body: str) -> bool:
     return (
-        isinstance(body, str)
-        and len(body.encode("utf-8")) <= 4096
-        and _RESCAN_COMMAND.fullmatch(body) is not None
+        len(body) <= _COMMAND_BODY_LIMIT
+        and len(body.encode("utf-8")) <= _COMMAND_BODY_LIMIT
     )
+
+
+def _match_analysis_comment(
+    body: str, *, max_bytes: int = _COMMAND_BODY_LIMIT
+) -> re.Match[str] | None:
+    # Analysis syntax is ASCII, where character and UTF-8 byte counts agree.
+    if isinstance(body, str) and len(body) <= max_bytes and body.isascii():
+        return _ANALYSIS_COMMAND.fullmatch(body)
+    return None
+
+
+def issue_comment_requests_full_review(body: str) -> bool:
+    """Recognize a standalone request for full review, including rescan aliases."""
+
+    match = _match_analysis_comment(body)
+    return match is not None and match["remaining"] is None
+
+
+def issue_comment_requests_rescan(body: str) -> bool:
+    """Recognize the standalone rescan spellings of the full-review command."""
+
+    match = _match_analysis_comment(body)
+    return match is not None and match["rescan"] is not None
 
 
 def issue_comment_requests_remaining(body: str) -> bool:
     """Recognize one standalone request to continue authenticated coverage."""
-    return (
-        isinstance(body, str)
-        and len(body.encode("utf-8")) <= 4096
-        and _REMAINING_COMMAND.fullmatch(body) is not None
-    )
+
+    match = _match_analysis_comment(body)
+    return match is not None and match["remaining"] is not None
 
 
 def extract_requested_commit(body: str) -> str | None:
@@ -123,7 +144,10 @@ def _is_maintainer_command(body: object) -> bool:
     authorization remain in ``disposition.py`` for the command workflow.
     """
 
-    if not isinstance(body, str) or len(body.encode("utf-8")) > 4096:
+    if (
+        not isinstance(body, str)
+        or len(body.encode("utf-8")) > _MAINTAINER_COMMAND_BODY_LIMIT
+    ):
         return False
     mention = _SENSEI_COMMAND.match(body)
     if mention is None:
@@ -221,23 +245,40 @@ def _resolution_from_pull(
     )
 
 
+def _reject_oversized_analysis_comment(body: str) -> None:
+    """Keep the size error for standalone commands without matching a large body."""
+
+    # Inspect GitHub-sized bodies solely to report the standalone size error.
+    match = _match_analysis_comment(body, max_bytes=_GITHUB_COMMENT_BODY_LIMIT)
+    if match is not None:
+        action = "rescan" if match["rescan"] or match["remaining"] else "review"
+        raise ValueError(
+            f"explicit {action} comment exceeds {_COMMAND_BODY_LIMIT} UTF-8 bytes"
+        )
+
+
 def resolve_issue_comment(
     body: str,
     pull: Mapping[str, Any],
 ) -> TriggerResolution:
     """Resolve a PR issue comment into review or mention-reply operation inputs."""
 
-    rescan = _RESCAN_COMMAND.fullmatch(body) or _REMAINING_COMMAND.fullmatch(body)
-    if rescan is not None:
-        if len(body.encode("utf-8")) > 4096:
-            raise ValueError("explicit rescan comment exceeds 4096 UTF-8 bytes")
-        requested = rescan.group("commit")
-        return _resolution_from_pull(
-            pull,
-            operation="review",
-            head_sha=choose_head_sha(pull, requested),
-        )
-    if _is_maintainer_command(body):
+    if _fits_command_body_limit(body):
+        match = _match_analysis_comment(body)
+        if match is not None:
+            requested = match["commit"]
+            return _resolution_from_pull(
+                pull,
+                operation="review",
+                head_sha=choose_head_sha(pull, requested),
+            )
+    else:
+        _reject_oversized_analysis_comment(body)
+    if (
+        isinstance(body, str)
+        and len(body.encode("utf-8")) <= _MAINTAINER_COMMAND_BODY_LIMIT
+        and _is_maintainer_command(body)
+    ):
         return _resolution_from_pull(pull, operation="command")
     return _resolution_from_pull(pull, operation="reply")
 

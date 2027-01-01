@@ -68,11 +68,14 @@ from .v6_recovery_ledger import (
 )
 from .v6_remaining_review import (
     compute_plan_content_sha256,
+    decision_pass_has_resumable_rows,
     reconstruct_split_batch_plan,
 )
 from .v6_transport import DualCredentialGitHubClient, DualCredentialResponse
 
 _DEFAULT_APP_SLUG = "reviewsensei[bot]"
+MAX_STATUS_REPLY_BYTES = 48_000
+_MAX_STATUS_DISPOSITION_SUMMARIES = 20
 _LOGGER = logging.getLogger(__name__)
 _SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX_16_64_RE = re.compile(r"^[0-9a-f]{16,64}$")
@@ -408,6 +411,110 @@ def _extract_verified_records(
     return extracted
 
 
+def _accumulate_maintainer_record(
+    record: MaintainerStateRecord,
+    by_key: dict[tuple[str, str], V6MaintainerDisposition],
+    coverage: list[str],
+    media: list[str],
+    reassessed: dict[str, list[str]],
+) -> None:
+    """Merge a legacy snapshot or incremental record into authenticated state."""
+
+    for raw in record.dispositions:
+        disposition = V6MaintainerDisposition.from_mapping(
+            raw,
+            fallback_head_sha=record.pr_head_sha,
+            fallback_actor=record.actor,
+            fallback_recorded_at=record.updated_at,
+        )
+        if disposition is not None:
+            by_key[(disposition.fingerprint, disposition.head_sha)] = disposition
+    for token in record.accepted_coverage_heads:
+        if token not in coverage:
+            coverage.append(token)
+    for token in record.accepted_media_heads:
+        if token not in media:
+            media.append(token)
+    if record.reassessed_human_fingerprints:
+        bucket = reassessed.setdefault(record.pr_head_sha, [])
+        for fingerprint in record.reassessed_human_fingerprints:
+            if fingerprint not in bucket:
+                bucket.append(fingerprint)
+
+
+def _freeze_maintainer_state(
+    *,
+    by_key: Mapping[tuple[str, str], V6MaintainerDisposition],
+    coverage: Sequence[str],
+    media: Sequence[str],
+    reassessed: Mapping[str, Sequence[str]],
+    scope: str | None,
+    paused: bool,
+    latest_record: MaintainerStateRecord,
+    finding_targets_by_head: Mapping[str, tuple[FindingTarget, ...]] | None = None,
+) -> V6MaintainerState:
+    if scope is not None:
+        dispositions = tuple(d for d in by_key.values() if d.head_sha == scope)
+        coverage = tuple(
+            token for token in coverage if _token_belongs_to_head(token, scope)
+        )
+        media = tuple(token for token in media if _token_belongs_to_head(token, scope))
+        active_reassessed = tuple(reassessed.get(scope, ()))
+    else:
+        dispositions = tuple(by_key.values())
+        coverage = tuple(coverage)
+        media = tuple(media)
+        active_reassessed = ()
+    return V6MaintainerState(
+        head_sha=scope,
+        paused=paused,
+        dispositions=dispositions,
+        accepted_coverage=coverage,
+        accepted_media=media,
+        reassessed_human_fingerprints=active_reassessed,
+        reassessed_human_by_head=MappingProxyType(
+            {head: tuple(fingerprints) for head, fingerprints in reassessed.items()}
+        ),
+        latest_record=latest_record,
+        finding_targets_by_head=finding_targets_by_head or MappingProxyType({}),
+    )
+
+
+def _apply_maintainer_state_record(
+    previous: V6MaintainerState, record: MaintainerStateRecord
+) -> V6MaintainerState:
+    """Apply one durable record to an already folded in-memory state."""
+
+    if previous.head_sha is not None and previous.head_sha != record.pr_head_sha:
+        raise ReviewInputError(
+            "maintainer state record belongs to a different head",
+            diagnostic="v6_invalid_head_sha",
+        )
+    by_key = {(d.fingerprint, d.head_sha): d for d in previous.dispositions}
+    coverage = list(previous.accepted_coverage)
+    media = list(previous.accepted_media)
+    reassessed = {
+        head: list(fingerprints)
+        for head, fingerprints in previous.reassessed_human_by_head.items()
+    }
+    if previous.head_sha is not None and previous.reassessed_human_fingerprints:
+        bucket = reassessed.setdefault(previous.head_sha, [])
+        for fingerprint in previous.reassessed_human_fingerprints:
+            if fingerprint not in bucket:
+                bucket.append(fingerprint)
+    _accumulate_maintainer_record(record, by_key, coverage, media, reassessed)
+    return _freeze_maintainer_state(
+        by_key=by_key,
+        coverage=coverage,
+        media=media,
+        reassessed=reassessed,
+        scope=previous.head_sha,
+        paused=record.paused,
+        latest_record=record,
+        finding_targets_by_head=previous.finding_targets_by_head,
+    )
+
+
 def _fold_maintainer_state(
     records_with_meta: Sequence[tuple[int, int | None, V6LedgerRecord]],
     *,
@@ -428,73 +535,22 @@ def _fold_maintainer_state(
         return V6MaintainerState(head_sha=head_sha)
 
     state_entries.sort(key=lambda item: (item[0], item[1], item[2]))
-    paused = False
-    dispositions_by_key: dict[tuple[str, str], V6MaintainerDisposition] = {}
-    accepted_coverage: list[str] = []
-    accepted_coverage_seen: set[str] = set()
-    accepted_media: list[str] = []
-    accepted_media_seen: set[str] = set()
-    reassessed_by_head: dict[str, list[str]] = {}
-    latest_record: MaintainerStateRecord | None = None
-
+    # Fold all authenticated records once. A new delta never stands in for an
+    # absent historical decision. Scan each comment once before freezing state.
+    by_key: dict[tuple[str, str], V6MaintainerDisposition] = {}
+    coverage: list[str] = []
+    media: list[str] = []
+    reassessed: dict[str, list[str]] = {}
     for _, _, _, rec in state_entries:
-        latest_record = rec
-        paused = rec.paused
-        for raw_disp in rec.dispositions:
-            disp = V6MaintainerDisposition.from_mapping(
-                raw_disp,
-                fallback_head_sha=rec.pr_head_sha,
-                fallback_actor=rec.actor,
-                fallback_recorded_at=rec.updated_at,
-            )
-            if disp is None:
-                continue
-            dispositions_by_key[(disp.fingerprint, disp.head_sha)] = disp
-        for token in rec.accepted_coverage_heads:
-            if token not in accepted_coverage_seen:
-                accepted_coverage_seen.add(token)
-                accepted_coverage.append(token)
-        for token in rec.accepted_media_heads:
-            if token not in accepted_media_seen:
-                accepted_media_seen.add(token)
-                accepted_media.append(token)
-        if rec.reassessed_human_fingerprints:
-            bucket = reassessed_by_head.setdefault(rec.pr_head_sha, [])
-            for fp in rec.reassessed_human_fingerprints:
-                if fp not in bucket:
-                    bucket.append(fp)
-
-    all_dispositions = tuple(dispositions_by_key.values())
-    if head_sha is not None:
-        active_dispositions = tuple(
-            d for d in all_dispositions if d.head_sha == head_sha
-        )
-        filtered_coverage = tuple(
-            token
-            for token in accepted_coverage
-            if _token_belongs_to_head(token, head_sha)
-        )
-        filtered_media = tuple(
-            token for token in accepted_media if _token_belongs_to_head(token, head_sha)
-        )
-        active_reassessed = tuple(reassessed_by_head.get(head_sha, ()))
-    else:
-        active_dispositions = all_dispositions
-        filtered_coverage = tuple(accepted_coverage)
-        filtered_media = tuple(accepted_media)
-        active_reassessed = ()
-
-    frozen_reassessed_by_head = MappingProxyType(
-        {h: tuple(fps) for h, fps in reassessed_by_head.items()}
-    )
-    return V6MaintainerState(
-        head_sha=head_sha,
-        paused=paused,
-        dispositions=active_dispositions,
-        accepted_coverage=filtered_coverage,
-        accepted_media=filtered_media,
-        reassessed_human_fingerprints=active_reassessed,
-        reassessed_human_by_head=frozen_reassessed_by_head,
+        _accumulate_maintainer_record(rec, by_key, coverage, media, reassessed)
+    latest_record = state_entries[-1][3]
+    return _freeze_maintainer_state(
+        by_key=by_key,
+        coverage=coverage,
+        media=media,
+        reassessed=reassessed,
+        scope=head_sha,
+        paused=latest_record.paused,
         latest_record=latest_record,
     )
 
@@ -1553,6 +1609,31 @@ def _collect_ledger_snapshot(
     )
 
 
+def collect_workspace_snapshot(
+    records: Sequence[V6LedgerRecord],
+    *,
+    repository: str,
+    pull_request: int,
+    operation_id: str,
+    head_sha: str,
+) -> _LedgerHeadSnapshot:
+    """Resolve one authenticated operation in ledger order, without network reads.
+
+    Pass the projected head, even if the live PR has advanced. Other heads
+    cannot supply current findings. Callers supply PR-bound records, without
+    comment IDs or transport metadata.
+    Use the same manifest, checkpoint and finding rules as the command reader.
+    """
+    owner, repo = repository.split("/", 1)
+    return _collect_ledger_snapshot(
+        [(i, None, r) for i, r in enumerate(records) if r.operation_id == operation_id],
+        head_sha=head_sha,
+        owner=owner,
+        repo=repo,
+        pull_request=pull_request,
+    )
+
+
 def _latest_saved_envelope(
     snapshot: _LedgerHeadSnapshot,
 ) -> Mapping[str, Any] | None:
@@ -1625,6 +1706,76 @@ def _approval_evidence_lines(
     ]
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int, suffix: str = "...") -> str:
+    """Truncate text cleanly on UTF-8 byte boundaries without exceeding max_bytes."""
+
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix_raw = suffix.encode("utf-8")
+    if len(suffix_raw) >= max_bytes:
+        return suffix_raw[:max_bytes].decode("utf-8", errors="ignore")
+    budget = max_bytes - len(suffix_raw)
+    return raw[:budget].decode("utf-8", errors="ignore") + suffix
+
+
+def _format_bounded_remaining_files_line(
+    remaining_files: Sequence[str], max_bytes: int
+) -> str:
+    """Format Remaining files line within max_bytes while keeping backticks balanced."""
+
+    prefix = "- **Remaining files**: "
+    if not remaining_files:
+        line = f"{prefix}none"
+        return line if len(line.encode("utf-8")) <= max_bytes else ""
+    full_text = ", ".join(
+        f"`{escape_markdown_text(p)}`" for p in remaining_files[:10]
+    ) + (f" (+{len(remaining_files) - 10} more)" if len(remaining_files) > 10 else "")
+    full_line = f"{prefix}{full_text}"
+    if len(full_line.encode("utf-8")) <= max_bytes:
+        return full_line
+    prefix_bytes = len(prefix.encode("utf-8"))
+    if max_bytes <= prefix_bytes:
+        return ""
+    parts: list[str] = []
+    used = prefix_bytes
+    omitted_after = 0
+    limit = min(len(remaining_files), 10)
+    for idx in range(limit):
+        escaped = escape_markdown_text(remaining_files[idx])
+        remaining_after = len(remaining_files) - (idx + 1)
+        more_suffix = f" (+{remaining_after} more)" if remaining_after > 0 else ""
+        more_bytes = len(more_suffix.encode("utf-8"))
+        sep = ", " if idx > 0 else ""
+        candidate = f"{sep}`{escaped}`"
+        cand_bytes = len(candidate.encode("utf-8"))
+        if used + cand_bytes + more_bytes <= max_bytes:
+            parts.append(candidate)
+            used += cand_bytes
+            omitted_after = remaining_after
+            continue
+        if idx == 0:
+            path_budget = max_bytes - prefix_bytes - more_bytes - 2
+            if path_budget > 0:
+                bounded_path = _truncate_utf8_bytes(escaped, path_budget)
+                parts.append(f"`{bounded_path}`")
+                used += len(f"`{bounded_path}`".encode("utf-8"))
+                omitted_after = remaining_after
+            else:
+                omitted_after = len(remaining_files)
+        else:
+            omitted_after = len(remaining_files) - idx
+        break
+    line = prefix + "".join(parts)
+    if omitted_after > 0:
+        more_suffix = f" (+{omitted_after} more)"
+        if len((line + more_suffix).encode("utf-8")) <= max_bytes:
+            line += more_suffix
+    return line
+
+
 def _format_status_reply(
     *,
     snapshot: _LedgerHeadSnapshot,
@@ -1692,31 +1843,36 @@ def _format_status_reply(
             remaining_files.append(path)
 
     active_disps = state.dispositions_for_head(snapshot.head_sha)
-    disp_summary = (
-        ", ".join(
+    if active_disps:
+        disp_summary = ", ".join(
             f"{d.finding_reference or d.fingerprint[:12]} ({d.action} by @{d.actor})"
-            for d in active_disps
+            for d in active_disps[:_MAX_STATUS_DISPOSITION_SUMMARIES]
         )
-        if active_disps
-        else "none"
+        if len(active_disps) > _MAX_STATUS_DISPOSITION_SUMMARIES:
+            disp_summary += (
+                f" (+{len(active_disps) - _MAX_STATUS_DISPOSITION_SUMMARIES} more)"
+            )
+    else:
+        disp_summary = "none"
+    disp_summary_escaped = _truncate_utf8_bytes(
+        escape_markdown_text(disp_summary), 2_000
     )
 
     latest_hint = snapshot.progress_hints[-1] if snapshot.progress_hints else None
     phase_text = latest_hint.recovery_phase if latest_hint is not None else "none"
 
-    lines = [
+    core_header_lines = [
         f"### ReviewSensei v6 Status (`{head_short}`)",
         f"- **Head SHA**: `{snapshot.head_sha}`",
         f"- **Paused**: `{'yes' if state.paused else 'no'}`",
         f"- **Open blocking findings**: {len(open_blocking)}",
         f"- **Open human-decision findings**: {len(open_human)}",
-        f"- **Recorded dispositions**: {len(active_disps)} ({escape_markdown_text(disp_summary)})",
+        f"- **Recorded dispositions**: {len(active_disps)} ({disp_summary_escaped})",
         f"- **Coverage accepted**: `{'yes' if coverage_acc else 'no'}` | **Media accepted**: `{'yes' if media_acc else 'no'}`",
     ]
-    if snapshot.manifest_warning:
-        lines.append(f"- {snapshot.manifest_warning}")
+    fixed_warning_lines: list[str] = []
     if snapshot.rename_lookup_failed:
-        lines.append(
+        fixed_warning_lines.append(
             "- **Rename scope warning**: PR rename comparison could not be verified (`rename_lookup_failed`); out-of-scope batch paths remain excluded."
         )
     ambiguous = [
@@ -1726,10 +1882,11 @@ def _format_status_reply(
         and len(targets.by_digest.get(d.fingerprint, ())) > 1
     ]
     if ambiguous:
-        lines.append(
+        fixed_warning_lines.append(
             f"- **Ambiguous historical dispositions**: {len(ambiguous)} (no findings cleared by these decisions)"
         )
     identifiers = targets.identifiers()
+    finding_lines: list[str] = []
     for finding in dict.fromkeys((*open_blocking, *open_human)):
         excerpt = " ".join(finding.body.split())
         location = (
@@ -1743,27 +1900,20 @@ def _format_status_reply(
         preview_bytes = preview.encode("utf-8")
         if len(preview_bytes) > 160:
             preview = preview_bytes[:157].decode("utf-8", errors="ignore") + "..."
-        lines.append(f"- `{identifiers[finding.target.instance]}` {preview}")
+        finding_lines.append(f"- `{identifiers[finding.target.instance]}` {preview}")
+
+    batches_lines: list[str] = []
     if total_batches > 0:
         rem_batches = total_batches - completed_batches
-        lines.append(
+        batches_lines.append(
             f"- **Batches**: {completed_batches}/{total_batches} complete, {rem_batches} remaining"
         )
     else:
-        lines.append("- **Batches**: 0 planned (remaining: 0)")
+        batches_lines.append("- **Batches**: 0 planned (remaining: 0)")
+
+    approval_lines: list[str] = []
     if total_batches or snapshot.non_text_changes:
-        rem_files_text = (
-            ", ".join(f"`{escape_markdown_text(p)}`" for p in remaining_files[:10])
-            + (
-                f" (+{len(remaining_files) - 10} more)"
-                if len(remaining_files) > 10
-                else ""
-            )
-            if remaining_files
-            else "none"
-        )
-        lines.append(f"- **Remaining files**: {rem_files_text}")
-        lines.extend(
+        approval_lines.extend(
             _approval_evidence_lines(
                 snapshot,
                 batches_finished=total_batches > 0
@@ -1772,17 +1922,8 @@ def _format_status_reply(
                 media_accepted=media_acc,
             )
         )
-    elif (
-        snapshot.non_text_changes is None
-        and snapshot.review_statuses
-        and snapshot.review_statuses[-1] == "partial"
-    ):
-        lines.append(
-            "- **Remaining files**: unknown (no verified file inventory for this partial review)"
-        )
-    if not coverage_acc:
-        if guidance := unsupported_hunk_guidance(snapshot.non_text_changes):
-            lines.extend(["", guidance])
+
+    instruction_footer_lines: list[str] = []
     dp = snapshot.latest_decision_pass
     result_decision_incomplete = (
         bool(snapshot.review_statuses)
@@ -1797,24 +1938,143 @@ def _format_status_reply(
             else total_batches > 0 and completed_batches == total_batches
         )
         if primary_complete:
-            lines.append(
+            instruction_footer_lines.append(
                 "- **Decision triage**: incomplete (`primary_complete=true`; primary code review finished)"
             )
         else:
-            lines.append("- **Decision triage**: incomplete")
+            instruction_footer_lines.append("- **Decision triage**: incomplete")
         if not coverage_acc:
-            lines.append(
-                f"- **Next steps**: Comment `@reviewsensei review remaining commit {snapshot.head_sha}` "
-                "to resume remaining decision checks, or resolve/override open findings "
-                '(`@reviewsensei override <id> --reason "..."`) and '
-                '`@reviewsensei accept-coverage-uncertainty --reason "..."`.'
-            )
+            if not result_decision_incomplete or (
+                isinstance(dp, Mapping) and decision_pass_has_resumable_rows(dp)
+            ):
+                instruction_footer_lines.append(
+                    f"- **Next steps**: Comment `@reviewsensei review remaining commit {snapshot.head_sha}` "
+                    "to resume remaining decision checks, or resolve/override open findings "
+                    '(`@reviewsensei override <id> --reason "..."`) and '
+                    '`@reviewsensei accept-coverage-uncertainty --reason "..."`.'
+                )
+            else:
+                instruction_footer_lines.append(
+                    "- **Next steps**: Resolve/override open findings "
+                    '(`@reviewsensei override <id> --reason "..."`) and '
+                    '`@reviewsensei accept-coverage-uncertainty --reason "..."`.'
+                )
     if latest_hint is not None:
-        lines.append(
+        instruction_footer_lines.append(
             f"- **Recovery phase**: `{escape_markdown_text(phase_text)}` "
             f"(stalls={latest_hint.stall_count})"
         )
-    return "\n".join(lines)
+
+    # Reserve UTF-8 budget for core status header and recovery instructions first.
+    reserved_bytes = len(
+        "\n".join(
+            [
+                *core_header_lines,
+                *fixed_warning_lines,
+                *batches_lines,
+                *approval_lines,
+                *instruction_footer_lines,
+            ]
+        ).encode("utf-8")
+    )
+    remaining_budget = max(0, MAX_STATUS_REPLY_BYTES - reserved_bytes)
+
+    manifest_warning_lines: list[str] = []
+    if snapshot.manifest_warning and remaining_budget > 1:
+        max_warn_bytes = min(remaining_budget - 1, 4_000)
+        bounded_warn = _truncate_utf8_bytes(
+            f"- {snapshot.manifest_warning}",
+            max_warn_bytes,
+            suffix="...(truncated)",
+        )
+        if bounded_warn:
+            manifest_warning_lines.append(bounded_warn)
+            remaining_budget = max(
+                0, remaining_budget - (len(bounded_warn.encode("utf-8")) + 1)
+            )
+
+    remaining_files_lines: list[str] = []
+    if (total_batches or snapshot.non_text_changes) and remaining_budget > 1:
+        max_rem_bytes = min(remaining_budget - 1, 4_000)
+        rem_line = _format_bounded_remaining_files_line(remaining_files, max_rem_bytes)
+        if rem_line:
+            remaining_files_lines.append(rem_line)
+            remaining_budget = max(
+                0, remaining_budget - (len(rem_line.encode("utf-8")) + 1)
+            )
+    elif (
+        snapshot.non_text_changes is None
+        and snapshot.review_statuses
+        and snapshot.review_statuses[-1] == "partial"
+        and remaining_budget > 1
+    ):
+        unknown_line = "- **Remaining files**: unknown (no verified file inventory for this partial review)"
+        if len(unknown_line.encode("utf-8")) + 1 <= remaining_budget:
+            remaining_files_lines.append(unknown_line)
+            remaining_budget = max(
+                0, remaining_budget - (len(unknown_line.encode("utf-8")) + 1)
+            )
+
+    guidance_lines: list[str] = []
+    if not coverage_acc and remaining_budget > 2:
+        if guidance := unsupported_hunk_guidance(snapshot.non_text_changes):
+            max_guidance_bytes = min(remaining_budget - 2, 8_000)
+            bounded_guidance = _truncate_utf8_bytes(
+                guidance,
+                max_guidance_bytes,
+                suffix="...(truncated)",
+            )
+            if bounded_guidance:
+                guidance_lines.extend(["", bounded_guidance])
+                remaining_budget = max(
+                    0, remaining_budget - (len(bounded_guidance.encode("utf-8")) + 2)
+                )
+
+    def _omission_notice(omitted: int) -> str:
+        return (
+            f"- ... (+{omitted} more open findings omitted to fit comment size limit)"
+        )
+
+    included_findings: list[str] = []
+    used_finding_bytes = 0
+    for idx, line in enumerate(finding_lines):
+        line_cost = len(line.encode("utf-8")) + 1
+        remaining_after = len(finding_lines) - (idx + 1)
+        reserve = (
+            len(_omission_notice(remaining_after).encode("utf-8")) + 1
+            if remaining_after > 0
+            else 0
+        )
+        if used_finding_bytes + line_cost + reserve > remaining_budget:
+            break
+        included_findings.append(line)
+        used_finding_bytes += line_cost
+    omitted_count = len(finding_lines) - len(included_findings)
+    if omitted_count > 0:
+        notice = _omission_notice(omitted_count)
+        if used_finding_bytes + len(notice.encode("utf-8")) + 1 <= remaining_budget:
+            included_findings.append(notice)
+
+    reply = "\n".join(
+        [
+            *core_header_lines,
+            *manifest_warning_lines,
+            *fixed_warning_lines,
+            *included_findings,
+            *batches_lines,
+            *remaining_files_lines,
+            *approval_lines,
+            *guidance_lines,
+            *instruction_footer_lines,
+        ]
+    )
+    reply_bytes = reply.encode("utf-8")
+    if len(reply_bytes) > MAX_STATUS_REPLY_BYTES:
+        suffix = "\n\n...(truncated)"
+        suffix_bytes = len(suffix.encode("utf-8"))
+        budget = max(0, MAX_STATUS_REPLY_BYTES - suffix_bytes)
+        reply = reply_bytes[:budget].decode("utf-8", errors="ignore") + suffix
+    return reply
 
 
 def _resolve_disposition_targets(
@@ -1897,39 +2157,56 @@ def _build_next_state_record(
     extra_reassessed_fingerprints: Sequence[str] = (),
     actor: str,
     updated_at: str,
-) -> tuple[MaintainerStateRecord, V6MaintainerState]:
-    merged_dispositions: dict[tuple[str, str], V6MaintainerDisposition] = {
-        (d.fingerprint, d.head_sha): d for d in previous_state.dispositions
-    }
+) -> MaintainerStateRecord:
+    # This builder returns only the durable delta. The caller must apply it
+    # through _apply_maintainer_state_record for its cumulative in-memory view.
+    if previous_state.head_sha not in (None, head_sha):
+        raise ReviewInputError(
+            "previous maintainer state belongs to a different head",
+            diagnostic="v6_invalid_head_sha",
+        )
+    new_dispositions: dict[tuple[str, str], V6MaintainerDisposition] = {}
     for disp in extra_dispositions:
-        merged_dispositions[(disp.fingerprint, disp.head_sha)] = disp
+        if disp.head_sha != head_sha:
+            raise ReviewInputError(
+                "maintainer disposition belongs to a different head",
+                diagnostic="v6_invalid_head_sha",
+            )
+        new_dispositions[(disp.fingerprint, disp.head_sha)] = disp
 
-    cov_list = list(previous_state.accepted_coverage)
-    if extra_coverage_token is not None and extra_coverage_token not in cov_list:
-        cov_list.append(extra_coverage_token)
+    new_coverage: tuple[str, ...] = ()
+    if (
+        extra_coverage_token is not None
+        and extra_coverage_token not in previous_state.accepted_coverage
+    ):
+        new_coverage = (extra_coverage_token,)
 
-    media_list = list(previous_state.accepted_media)
-    if extra_media_token is not None and extra_media_token not in media_list:
-        media_list.append(extra_media_token)
+    new_media: tuple[str, ...] = ()
+    if (
+        extra_media_token is not None
+        and extra_media_token not in previous_state.accepted_media
+    ):
+        new_media = (extra_media_token,)
 
-    reassessed_list = list(previous_state.reassessed_fingerprints_for_head(head_sha))
+    reassessed_seen = set(previous_state.reassessed_fingerprints_for_head(head_sha))
+    new_reassessed: list[str] = []
     for fp in extra_reassessed_fingerprints:
         if isinstance(fp, str):
             normalized = fp.strip().lower()
             if (
                 _HEX_16_64_RE.fullmatch(normalized) is not None
-                and normalized not in reassessed_list
+                and normalized not in reassessed_seen
             ):
-                reassessed_list.append(normalized)
-    reassessed_for_head = tuple(reassessed_list)
+                reassessed_seen.add(normalized)
+                new_reassessed.append(normalized)
     record_seed = {
         "operation_id": operation_id,
         "pr_head_sha": head_sha,
         "paused": paused,
-        "dispositions": [d.to_dict() for d in merged_dispositions.values()],
-        "accepted_coverage_heads": cov_list,
-        "accepted_media_heads": media_list,
-        "reassessed_human_fingerprints": list(reassessed_for_head),
+        "dispositions": [d.to_dict() for d in new_dispositions.values()],
+        "accepted_coverage_heads": new_coverage,
+        "accepted_media_heads": new_media,
+        "reassessed_human_fingerprints": new_reassessed,
         "actor": actor,
         "updated_at": updated_at,
     }
@@ -1940,35 +2217,15 @@ def _build_next_state_record(
         operation_id=operation_id,
         pr_head_sha=head_sha,
         paused=paused,
-        dispositions=tuple(d.to_dict() for d in merged_dispositions.values()),
-        accepted_coverage_heads=tuple(cov_list),
-        accepted_media_heads=tuple(media_list),
-        reassessed_human_fingerprints=reassessed_for_head,
+        dispositions=tuple(d.to_dict() for d in new_dispositions.values()),
+        accepted_coverage_heads=new_coverage,
+        accepted_media_heads=new_media,
+        reassessed_human_fingerprints=tuple(new_reassessed),
         actor=actor,
         updated_at=updated_at,
     )
 
-    reassessed_map = dict(previous_state.reassessed_human_by_head)
-    if reassessed_for_head:
-        reassessed_map[head_sha] = reassessed_for_head
-    updated_state = V6MaintainerState(
-        head_sha=head_sha,
-        paused=paused,
-        dispositions=tuple(
-            d for d in merged_dispositions.values() if d.head_sha == head_sha
-        ),
-        accepted_coverage=tuple(
-            t for t in cov_list if _token_belongs_to_head(t, head_sha)
-        ),
-        accepted_media=tuple(
-            t for t in media_list if _token_belongs_to_head(t, head_sha)
-        ),
-        reassessed_human_fingerprints=reassessed_for_head,
-        reassessed_human_by_head=MappingProxyType(reassessed_map),
-        latest_record=record,
-        finding_targets_by_head=previous_state.finding_targets_by_head,
-    )
-    return record, updated_state
+    return record
 
 
 def execute_v6_maintainer_command(
@@ -2162,7 +2419,7 @@ def execute_v6_maintainer_command(
             f"Automated ReviewSensei reviews are now **paused** (head `{head_sha[:12]}`). "
             "Comment `@reviewsensei review continue` to resume."
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2170,6 +2427,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action="pause",
             applied=True,
@@ -2190,7 +2448,7 @@ def execute_v6_maintainer_command(
                 else "the current head already has a complete review."
             )
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2198,6 +2456,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action="continue",
             applied=True,
@@ -2256,7 +2515,7 @@ def execute_v6_maintainer_command(
             f"Re-enrolled `{head_sha[:12]}` cleanly (v6 sessions have no round-count cap)"
             + ("; triggering review." if trigger_review else ".")
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2264,6 +2523,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action="reenroll",
             applied=True,
@@ -2351,7 +2611,7 @@ def execute_v6_maintainer_command(
             f"on head `{head_sha[:12]}` (human decision; not an independently verified fix). "
             "Refreshing check run and approval eligibility."
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2360,6 +2620,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action=command.action,
             applied=True,
@@ -2398,7 +2659,7 @@ def execute_v6_maintainer_command(
             f"Accepted partial coverage uncertainty for head `{head_sha[:12]}`{inv_note}. "
             "Refreshing check run and approval eligibility."
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2408,6 +2669,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action="accept-coverage-uncertainty",
             applied=True,
@@ -2445,7 +2707,7 @@ def execute_v6_maintainer_command(
             f"Recorded media/binary file approval for head `{head_sha[:12]}`{inv_note}. "
             "Refreshing check run and approval eligibility."
         )
-        record, next_state = _build_next_state_record(
+        record = _build_next_state_record(
             previous_state=current_state,
             operation_id=effective_op_id,
             head_sha=head_sha,
@@ -2455,6 +2717,7 @@ def execute_v6_maintainer_command(
             actor=actor,
             updated_at=now_iso,
         )
+        next_state = _apply_maintainer_state_record(current_state, record)
         return V6MaintainerCommandResult(
             action="approve-media",
             applied=True,
@@ -2505,7 +2768,7 @@ def record_reassessed_human_fingerprints(
             new_fps.append(normalized)
     if not new_fps:
         return None, previous_state
-    return _build_next_state_record(
+    record = _build_next_state_record(
         previous_state=previous_state,
         operation_id=operation_id,
         head_sha=head_sha,
@@ -2514,6 +2777,7 @@ def record_reassessed_human_fingerprints(
         actor=actor,
         updated_at=updated_at or _utc_iso(),
     )
+    return record, _apply_maintainer_state_record(previous_state, record)
 
 
 __all__ = [

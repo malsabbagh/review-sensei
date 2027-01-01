@@ -433,3 +433,75 @@ class V6FeedbackSourcesTests(unittest.TestCase):
             github, root_operation, _selector(root, SOURCE, trigger=root)
         )
         self.assertEqual(feedback.sources[0].root_comment_id, root_operation.root_id)
+
+    def test_allow_fork_head_only_permits_issue_trigger_with_valid_head_repo(
+        self,
+    ) -> None:
+        github = _GitHub()
+        github.pr["head"]["repo"] = {
+            "id": 999,
+            "full_name": "external/repo",
+            "fork": True,
+        }
+        github.rows["/collaborators/alice/permission"] = {
+            "permission": "write",
+            "user": dict(ALICE),
+        }
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(
+            os.environ,
+            {
+                "GITHUB_ACTOR": "alice",
+                "GITHUB_ACTOR_ID": str(ALICE["id"]),
+                "GITHUB_TRIGGERING_ACTOR": "alice",
+            },
+        ):
+            op = github.operation(kind="issue", identifier=10)
+        selector = _selector()
+        with self.assertRaises(FeedbackAdmissionError) as exc:
+            github.reader.load(
+                token="synthetic-reader",
+                repository_id=REPOSITORY_ID,
+                operation=op,
+                selector=selector,
+            )
+        self.assertEqual(exc.exception.diagnostic, "feedback_snapshot_invalid")
+        feedback = github.reader.load(
+            token="synthetic-reader",
+            repository_id=REPOSITORY_ID,
+            operation=op,
+            selector=selector,
+            allow_fork_head=True,
+        )
+        self.assertEqual(len(feedback.sources), 2)
+        github.pr["head"]["repo"] = None
+        with self.assertRaises(FeedbackAdmissionError) as exc:
+            github.reader.load(
+                token="synthetic-reader",
+                repository_id=REPOSITORY_ID,
+                operation=op,
+                selector=selector,
+                allow_fork_head=True,
+            )
+        self.assertEqual(exc.exception.diagnostic, "feedback_snapshot_invalid")
+        inline_github = _GitHub()
+        inline_github.rows["/pulls/comments/21"]["body"] = (
+            "@sensei The units are whole cents."
+        )
+        inline_op = inline_github.operation(kind="inline", identifier=21)
+        inline_github.pr["head"]["repo"] = {
+            "id": 999,
+            "full_name": "external/repo",
+            "fork": True,
+        }
+        with self.assertRaises(FeedbackAdmissionError) as exc:
+            inline_github.reader.load(
+                token="synthetic-reader",
+                repository_id=REPOSITORY_ID,
+                operation=inline_op,
+                selector=_selector(INLINE, SOURCE, trigger=INLINE),
+                allow_fork_head=True,
+            )
+        self.assertEqual(exc.exception.diagnostic, "feedback_snapshot_invalid")

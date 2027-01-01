@@ -45,9 +45,9 @@ records its commit, two wheel hashes, entry results and suite counts. These
 hashes identify the wheels built in that lane. Python publication has its own
 immutable tag, release and attestation evidence.
 
-The Worker and the standalone migration CLI check the generated caller and the
-callable workflow before proposing a v6 setup PR. They verify the annotated tag
-object and read the callable at its peeled commit. A change to either artifact's
+The App renders its bundled stable caller without querying GitHub for a tag.
+CI checks the template and reusable workflow together. The standalone migration
+CLI retains its separate checks against the signed release. A change to either artifact's
 bytes requires updating the paired SHA-256 values in the hosted package's
 `fixtures/v6-setup-contract.json` and the migration skill's bundled copy.
 Run `tests.test_v6_setup_contract` against that source. Its fixtures exercise

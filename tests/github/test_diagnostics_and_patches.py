@@ -2,7 +2,7 @@ import json
 import shutil
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from io import StringIO
 from itertools import repeat
 from pathlib import Path
@@ -44,15 +44,31 @@ DIFF = """diff --git a/src/app.py b/src/app.py
 
 class DiagnosticsTests(unittest.TestCase):
     def test_doctor_is_bounded_and_reports_unknown_network(self):
-        report = run_doctor()
-        self.assertEqual(report["schema_version"], "v1")
-        self.assertEqual(report["status"], "action")
-        self.assertTrue(
-            any(
-                check["name"] == "network" and check["status"] == "unknown"
-                for check in report["checks"]
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            chdir(temporary),
+            patch.dict("os.environ", {}, clear=True),
+        ):
+            report = run_doctor(provider="local-ollama", model="qwen3.5:4b")
+            self.assertEqual(report["schema_version"], "v1")
+            self.assertEqual(report["status"], "pass")
+            self.assertTrue(
+                any(
+                    check["name"] == "network" and check["status"] == "unknown"
+                    for check in report["checks"]
+                )
             )
-        )
+            session_report = run_doctor(
+                include_session=True, provider="local-ollama", model="qwen3.5:4b"
+            )
+            self.assertEqual(session_report["status"], "action")
+            self.assertIn(
+                ("automation-admission", "action"),
+                {
+                    (check["name"], check["status"])
+                    for check in session_report["checks"]
+                },
+            )
 
     def test_doctor_reports_the_expected_check_identity_and_producer(self):
         report = with_github_checks(run_doctor())
@@ -185,37 +201,48 @@ class DiagnosticsTests(unittest.TestCase):
                 source_root / "default_stages" / "01-default-review.json",
                 stages_dir / "01-default-review.json",
             )
-            report = run_doctor(
-                stages_dir=stages_dir,
-                categories_dir=categories_dir,
-                context_root=context_dir,
-            )
-            self.assertEqual(report["status"], "action")
-            self.assertTrue(
-                all(
-                    check["status"] == "pass"
-                    for check in report["checks"]
-                    if check["name"] in {"stages", "categories", "context"}
+            with chdir(root), patch.dict("os.environ", {}, clear=True):
+                report = run_doctor(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
+                    stages_dir=stages_dir,
+                    categories_dir=categories_dir,
+                    context_root=context_dir,
                 )
-            )
-            (categories_dir / "broken.json").write_text("{}", encoding="utf-8")
-            broken = run_doctor(categories_dir=categories_dir)
-            category_check = next(
-                check for check in broken["checks"] if check["name"] == "categories"
-            )
-            self.assertEqual(category_check["status"], "action")
-            with patch("review_sensei.diagnostics.load_stages_from_dir") as load_stages:
-                skipped = run_doctor(
-                    stages_dir=stages_dir, categories_dir=categories_dir
+                self.assertEqual(report["status"], "pass")
+                self.assertTrue(
+                    all(
+                        check["status"] == "pass"
+                        for check in report["checks"]
+                        if check["name"] in {"stages", "categories", "context"}
+                    )
                 )
-            self.assertTrue(
-                all(call.args[0] != stages_dir for call in load_stages.call_args_list)
-            )
-            stages_check = next(
-                check for check in skipped["checks"] if check["name"] == "stages"
-            )
-            self.assertEqual(stages_check["status"], "action")
-            self.assertIn("categories configuration failed", stages_check["detail"])
+                (categories_dir / "broken.json").write_text("{}", encoding="utf-8")
+                broken = run_doctor(categories_dir=categories_dir)
+                category_check = next(
+                    check for check in broken["checks"] if check["name"] == "categories"
+                )
+                self.assertEqual(category_check["status"], "action")
+                with patch(
+                    "review_sensei.diagnostics.load_stages_from_dir"
+                ) as load_stages:
+                    skipped = run_doctor(
+                        provider="local-ollama",
+                        model="qwen3.5:4b",
+                        stages_dir=stages_dir,
+                        categories_dir=categories_dir,
+                    )
+                self.assertTrue(
+                    all(
+                        call.args[0] != stages_dir
+                        for call in load_stages.call_args_list
+                    )
+                )
+                stages_check = next(
+                    check for check in skipped["checks"] if check["name"] == "stages"
+                )
+                self.assertEqual(stages_check["status"], "action")
+                self.assertIn("categories configuration failed", stages_check["detail"])
 
     def test_plan_rejects_invalid_identity_and_provider_inputs(self):
         with self.assertRaises(ReviewInputError):
@@ -251,7 +278,7 @@ class DiagnosticsTests(unittest.TestCase):
     def test_resolve_openrouter_profile_reports_remote_inference_without_secret(self):
         with patch.dict("os.environ", {"OPENROUTER_API_KEY": "router-secret"}):
             config = resolve_effective_provider_configuration(
-                profile="openrouter-sonnet"
+                profile="openrouter-sonnet", model="anthropic/claude-3.5-sonnet"
             )
         self.assertEqual(config["provider"], "openrouter")
         self.assertEqual(config["inference_location"], "remote")
@@ -274,7 +301,9 @@ class DiagnosticsTests(unittest.TestCase):
             },
             clear=True,
         ):
-            config = resolve_effective_provider_configuration(provider="openrouter")
+            config = resolve_effective_provider_configuration(
+                provider="openrouter", model="openai/gpt-4o-mini"
+            )
         self.assertEqual(config["provider"], "openrouter")
         self.assertEqual(config["timeout_seconds"], 300.0)
         self.assertEqual(
@@ -286,6 +315,7 @@ class DiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ReviewInputError, "not allowlisted"):
             resolve_effective_provider_configuration(
                 provider="openrouter",
+                model="anthropic/claude-3.5-sonnet",
                 base_url="https://evil.example/api/v1",
             )
 
@@ -293,6 +323,7 @@ class DiagnosticsTests(unittest.TestCase):
         with self.assertRaisesRegex(ReviewInputError, "does not match profile"):
             resolve_effective_provider_configuration(
                 profile="openrouter-sonnet",
+                model="anthropic/claude-3.5-sonnet",
                 provider="ollama",
             )
 
@@ -300,6 +331,7 @@ class DiagnosticsTests(unittest.TestCase):
         doctor = run_doctor(
             include_network=True,
             profile="openrouter-sonnet",
+            model="anthropic/claude-3.5-sonnet",
             provider="openrouter",
             allow_data_egress=False,
         )
@@ -310,7 +342,11 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("data-egress authorization", endpoint["detail"])
 
     def test_doctor_reports_missing_openrouter_credential(self):
-        doctor = run_doctor(profile="openrouter-sonnet", provider="openrouter")
+        doctor = run_doctor(
+            profile="openrouter-sonnet",
+            model="anthropic/claude-3.5-sonnet",
+            provider="openrouter",
+        )
         credential = next(
             check for check in doctor["checks"] if check["name"] == "credential"
         )
@@ -321,7 +357,12 @@ class DiagnosticsTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "fixture-config.yml"
         config.write_text("schema: 1\n", encoding="utf-8")
-        doctor = run_doctor(config=config, profile="local-private", provider="ollama")
+        doctor = run_doctor(
+            config=config,
+            profile="local-private",
+            provider="ollama",
+            model="qwen3.5:4b",
+        )
         self.assertIn("provider_configuration", doctor)
         self.assertEqual(doctor["provider_configuration"]["provider"], "ollama")
         self.assertEqual(
@@ -332,6 +373,7 @@ class DiagnosticsTests(unittest.TestCase):
             config=config,
             diff=DIFF,
             profile="openrouter-sonnet",
+            model="anthropic/claude-3.5-sonnet",
             provider="openrouter",
         )
         self.assertEqual(plan["provider_configuration"]["provider"], "openrouter")
@@ -486,14 +528,20 @@ class DiagnosticProbeTests(unittest.TestCase):
                 ),
             }
         )
-        report = run_doctor(
-            include_network=True,
-            opener=opener,
-            model="qwen3.5:4b",
-            provider_mode="local",
-            base_url="http://127.0.0.1:11434/api",
-        )
-        self.assertEqual(report["status"], "action")
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            chdir(temporary),
+            patch.dict("os.environ", {}, clear=True),
+        ):
+            report = run_doctor(
+                include_network=True,
+                opener=opener,
+                model="qwen3.5:4b",
+                provider_mode="local",
+                provider="local-ollama",
+                base_url="http://127.0.0.1:11434/api",
+            )
+        self.assertEqual(report["status"], "pass")
         names = {check["name"] for check in report["checks"]}
         self.assertIn("endpoint", names)
         self.assertIn("model", names)

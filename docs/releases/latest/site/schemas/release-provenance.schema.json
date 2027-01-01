@@ -16,6 +16,9 @@
     "build_run_attempt": {"type": "integer", "minimum": 1},
     "source_docs": {"type": "string", "pattern": "^https://github.com/malsabbagh/review-sensei/tree/[0-9a-f]{40}/docs$"},
     "source_examples": {"type": "string", "pattern": "^https://github.com/malsabbagh/review-sensei/tree/[0-9a-f]{40}/examples$"},
-    "workflow_channel": {"const": "v5"}
+    "workflow_channel": {
+      "description": "Published workflow channel documented at build time. Historical artifacts use v5. Promotion is independent of documentation publication.",
+      "enum": ["v5", "v6-stable"]
+    }
   }
 }

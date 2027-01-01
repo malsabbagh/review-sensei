@@ -20,6 +20,8 @@ from review_sensei_github.trigger import (
     choose_head_sha,
     comment_mentions_sensei,
     extract_requested_commit,
+    issue_comment_requests_full_review,
+    issue_comment_requests_remaining,
     issue_comment_requests_rescan,
     resolve_issue_comment,
     resolve_pull_request_event,
@@ -74,13 +76,21 @@ def inline_resolver_script(text: str) -> str:
 
 
 INLINE_COMMAND_PREFILTER_START = (
+    'len(comment_body.encode("utf-8")) <= 16384 and re.search(r"'
+)
+
+
+LEGACY_INLINE_COMMAND_PREFILTER_START = (
     'len(comment_body.encode("utf-8")) <= 4096 and re.search(r"'
 )
 
 
 def inline_command_prefilter_paths(root: Path) -> set[str]:
     """Inventory source copies without traversing concurrent build output."""
-    marker = INLINE_COMMAND_PREFILTER_START.encode("utf-8")
+    markers = (
+        INLINE_COMMAND_PREFILTER_START.encode("utf-8"),
+        LEGACY_INLINE_COMMAND_PREFILTER_START.encode("utf-8"),
+    )
     pruned = {
         ".claude",
         ".git",
@@ -102,7 +112,8 @@ def inline_command_prefilter_paths(root: Path) -> set[str]:
             ]
         for name in files:
             path = Path(directory) / name
-            if marker in path.read_bytes():
+            data = path.read_bytes()
+            if any(marker in data for marker in markers):
                 found.add(path.relative_to(root).as_posix())
     return found
 
@@ -285,7 +296,7 @@ class GitHubTriggerTests(unittest.TestCase):
         at_limit = command + " " * (4096 - len(command.encode("utf-8")))
         self.assertTrue(issue_comment_requests_rescan(at_limit))
         self.assertEqual(resolve_issue_comment(at_limit, _pull()).operation, "review")
-        for body in (at_limit + " ", command + "\u3000" * 1400):
+        for body in (at_limit + " ", at_limit + "\r\n"):
             with self.subTest(size=len(body.encode("utf-8"))):
                 self.assertFalse(issue_comment_requests_rescan(body))
                 with self.assertRaisesRegex(ValueError, "exceeds 4096 UTF-8 bytes"):
@@ -366,7 +377,7 @@ class GitHubTriggerTests(unittest.TestCase):
 
     def test_oversized_maintainer_command_does_not_reach_command_execution(self):
         resolution = resolve_issue_comment(
-            "@sensei review pause " + ("x" * 4096), _pull()
+            "@sensei review pause " + ("x" * 16384), _pull()
         )
         self.assertEqual(resolution.operation, "reply")
 
@@ -374,11 +385,11 @@ class GitHubTriggerTests(unittest.TestCase):
         self,
     ):
         # Ideographic spaces are whitespace to str.strip() at three bytes each,
-        # so this body stays command-shaped while passing 4096 bytes. A
+        # so this body stays command-shaped while passing 16384 bytes. A
         # character bound would route it to command instead of reply.
-        body = "@sensei" + "\N{IDEOGRAPHIC SPACE}" * 2000 + "review pause"
-        self.assertEqual(len(body), 2019)
-        self.assertEqual(len(body.encode("utf-8")), 6019)
+        body = "@sensei" + "\N{IDEOGRAPHIC SPACE}" * 6000 + "review pause"
+        self.assertEqual(len(body), 6019)
+        self.assertEqual(len(body.encode("utf-8")), 18019)
         self.assertEqual(resolve_issue_comment(body, _pull()).operation, "reply")
 
     def test_multibyte_command_reason_is_bounded_in_bytes(self):
@@ -390,19 +401,36 @@ class GitHubTriggerTests(unittest.TestCase):
         )
         self.assertEqual(resolution.operation, "reply")
 
-    def test_command_body_byte_boundary_is_inclusive_at_4096(self):
-        # 4077 ASCII spaces between @sensei and review pause keep the command
-        # standalone and ASCII-separated, putting the body on the 4096-byte ceiling.
-        padding = " " * 4077
+    def test_command_body_byte_boundary_is_inclusive_at_16384(self):
+        # 16365 ASCII spaces between @sensei and review pause keep the command
+        # standalone and ASCII-separated, putting the body on the 16384-byte ceiling.
+        padding = " " * 16365
         at_bound = "@sensei" + padding + "review pause"
-        self.assertEqual(len(at_bound.encode("utf-8")), 4096)
+        self.assertEqual(len(at_bound.encode("utf-8")), 16384)
         self.assertEqual(resolve_issue_comment(at_bound, _pull()).operation, "command")
 
-        # One extra ASCII space pushes the body to 4097 bytes, so the byte ceiling
+        # One extra ASCII space pushes the body to 16385 bytes, so the byte ceiling
         # routes it to reply.
         over_bound = "@sensei" + padding + " " + "review pause"
-        self.assertEqual(len(over_bound.encode("utf-8")), 4097)
+        self.assertEqual(len(over_bound.encode("utf-8")), 16385)
         self.assertEqual(resolve_issue_comment(over_bound, _pull()).operation, "reply")
+
+    def test_override_accepts_100_ids_and_rejects_101(self):
+        ids_100 = [f"RS-{i:06x}" for i in range(100)]
+        body_100 = (
+            "@reviewsensei override " + " ".join(ids_100) + ' --reason "batch verified"'
+        )
+        self.assertEqual(resolve_issue_comment(body_100, _pull()).operation, "command")
+        cmd = parse_maintainer_command(body_100, actor="alice")
+        self.assertIsNotNone(cmd)
+        self.assertEqual(len(cmd.finding_references), 100)
+
+        ids_101 = [f"RS-{i:06x}" for i in range(101)]
+        body_101 = (
+            "@reviewsensei override " + " ".join(ids_101) + ' --reason "too many"'
+        )
+        self.assertEqual(resolve_issue_comment(body_101, _pull()).operation, "reply")
+        self.assertIsNone(parse_maintainer_command(body_101, actor="alice"))
 
     def test_comment_mentions_sensei_matches_workflow_gate(self):
         self.assertTrue(comment_mentions_sensei("@sensei please re-scan"))
@@ -428,6 +456,12 @@ class GitHubTriggerTests(unittest.TestCase):
         )
         self.assertIsNone(extract_requested_commit(f"@sensei re-scan {('c' * 40)}"))
         self.assertIsNone(extract_requested_commit(None))  # type: ignore[arg-type]
+        for command in ("review", "rescan", "review remaining"):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    extract_requested_commit(f"@reviewsensei {command} commit ABCDEF0"),
+                    "abcdef0",
+                )
 
     def test_choose_head_sha_accepts_prefix_or_exact_match(self):
         pull = _pull()
@@ -461,6 +495,83 @@ class GitHubTriggerTests(unittest.TestCase):
         )
         self.assertEqual(resolution.operation, "review")
         self.assertEqual(resolution.head_sha, "016017b" + ("0" * 33))
+
+    def test_issue_review_command_parity_with_worker(self):
+        fixture = ROOT / "tests" / "fixtures" / "issue-review-command-parity.json"
+        fixture_data = json.loads(fixture.read_text(encoding="utf-8"))
+        head = fixture_data["head_sha"]
+        pull = _pull(head_sha=head)
+        for case in [*fixture_data["cases"], *fixture_data["padded_cases"]]:
+            body = case["body"]
+            if "characters" in case:
+                suffix = case.get("suffix", "")
+                body = (
+                    body.ljust(case["characters"] - len(suffix), case["fill"]) + suffix
+                )
+            action = case["trigger"]
+            with self.subTest(body=body[:80], action=action):
+                self.assertEqual(
+                    issue_comment_requests_full_review(body), case["full_review"]
+                )
+                self.assertEqual(
+                    issue_comment_requests_rescan(body), action == "rescan"
+                )
+                self.assertEqual(
+                    issue_comment_requests_remaining(body), action == "remaining"
+                )
+                if action == "size_error":
+                    with self.assertRaisesRegex(ValueError, "exceeds 4096 UTF-8 bytes"):
+                        resolve_issue_comment(body, pull)
+                    continue
+                operation = "review" if action in {"rescan", "remaining"} else action
+                resolution = resolve_issue_comment(body, pull)
+                self.assertEqual(
+                    (resolution.operation, resolution.head_sha), (operation, head)
+                )
+
+    def test_oversized_analysis_comment_classification(self):
+        for oversized in (
+            "@reviewsensei" + "\t" * 4096 + "review",
+            "@reviewsensei review remaining".ljust(4097),
+            "@reviewsensei review".ljust(65_536),
+        ):
+            with self.subTest(size=len(oversized)):
+                self.assertFalse(issue_comment_requests_full_review(oversized))
+                self.assertFalse(issue_comment_requests_remaining(oversized))
+                with self.assertRaisesRegex(ValueError, "exceeds 4096 UTF-8 bytes"):
+                    resolve_issue_comment(oversized, _pull())
+
+        for discussion in (
+            "@reviewsensei review".ljust(16384) + " status",
+            "Discussion ".ljust(4096, "x") + " @reviewsensei review",
+            "@reviewsensei re  scan".ljust(4097),
+            "@reviewsensei review".ljust(65_537),
+        ):
+            with self.subTest(size=len(discussion.encode("utf-8"))):
+                self.assertFalse(issue_comment_requests_full_review(discussion))
+                self.assertEqual(
+                    resolve_issue_comment(discussion, _pull()).operation, "reply"
+                )
+
+    def test_review_comment_rejects_moved_head(self):
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            resolve_issue_comment(
+                f"@reviewsensei review commit {'c' * 40}",
+                _pull(),
+            )
+
+    def test_full_review_excludes_maintainer_commands(self):
+        for body in (
+            "@reviewsensei review pause",
+            "@reviewsensei review continue",
+            "@reviewsensei review reenroll",
+            "@reviewsensei review accept-coverage-uncertainty --reason verified",
+        ):
+            with self.subTest(body=body):
+                self.assertFalse(issue_comment_requests_full_review(body))
+                self.assertEqual(
+                    resolve_issue_comment(body, _pull()).operation, "command"
+                )
 
     def test_resolve_issue_comment_mention_routes_to_reply(self):
         resolution = resolve_issue_comment(
@@ -868,6 +979,7 @@ class InlineCallerResolverTests(unittest.TestCase):
             {
                 "deploy/cloudflare/fixtures/merge-focused-v4-caller.yml",
                 "deploy/cloudflare/fixtures/released-v5-keyword-rescan-caller.yml",
+                "deploy/cloudflare/fixtures/released-v5-pre-batch-100-caller.yml",
                 "deploy/cloudflare/fixtures/released-v5-pre-override-reason-caller.yml",
                 "deploy/cloudflare/fixtures/released-v5-pre-recovery-caller.yml",
                 "deploy/cloudflare/fixtures/sensei-only-v5-caller.yml",
@@ -876,6 +988,7 @@ class InlineCallerResolverTests(unittest.TestCase):
                 "examples/github-actions/review-sensei-review.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/merge-focused-v4-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-keyword-rescan-caller.yml",
+                "packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-pre-batch-100-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-pre-override-reason-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/released-v5-pre-recovery-caller.yml",
                 "packages/python/review-sensei-github/src/review_sensei_github/fixtures/sensei-only-v5-caller.yml",

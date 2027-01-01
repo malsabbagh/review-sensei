@@ -1,7 +1,7 @@
 # Architecture Decision Records
 
 Project: ReviewSensei
-Last updated: 2026-12-21
+Last updated: 2026-12-31
 
 ADRs capture durable architecture decisions for this repository. Active and foundational ADRs live directly under `docs/adr/NNNN-short-title.md`; superseded and historical single-PR ADRs are archived under `docs/adr/archive/`.
 
@@ -11,9 +11,35 @@ Process: `docs/process/adr-process.md`
 
 | ADR | Status | Decision | Related issue | Notes |
 | --- | --- | --- | --- | --- |
+| [0179](0179-opt-in-native-transport-intents.md) | Proposed | One-use native transport intents | [#941](https://github.com/malsabbagh/review-sensei/issues/941) | Explicit route admission and redacted usage |
+| [0178](0178-opt-in-outbound-privacy.md) | Proposed | Verify final outbound data with an optional local privacy adapter | [#940](https://github.com/malsabbagh/review-sensei/issues/940) | HTTP transport and independently screened exports |
+| [0177](0177-offline-knowledge-snapshots.md) | Proposed | Offline knowledge snapshot admission | [#938](https://github.com/malsabbagh/review-sensei/issues/938) | Separate caller grant and pinned source verification |
+| [0176](0176-stable-setup-and-oidc.md) | Proposed | Stable App setup and signed run identity | [#64](https://github.com/malsabbagh/review-sensei/issues/64) | Replaces live tag checks in the Worker |
+| [0175](0175-standalone-native-cli-review.md) | Proposed | Bounded standalone native CLI review transport | [#930](https://github.com/malsabbagh/review-sensei/issues/930) | Preserve review validation, receipts and unsupported hosted boundaries |
+| [0172](0172-v6-provider-usage.md) | Proposed | Retain per-dispatch usage in the V6 PR ledger | [#927](https://github.com/malsabbagh/review-sensei/issues/927) | Exact-head reporting and optional offline prices. |
+| [0174](0174-configurable-ollama-cli-routing.md) | Proposed | Configurable Ollama CLI review and native decisions | [#931](https://github.com/malsabbagh/review-sensei/issues/931) | Independent review and Decision model selection. |
+| [0173](0173-pinned-deepseek-categorical-decision.md) | Superseded | Pinned standalone DeepSeek categorical Decision | #931 | Replaced by ADR 0174. |
+| [0171](0171-explicit-stage-budgets.md) | Proposed | Separate generation allowances from review work budgets | [#42](https://github.com/malsabbagh/review-sensei/issues/42) (background) | Per-stage generation, response space, evidence coverage and accounting. |
+| [0170](0170-v6-source-compatibility-and-drain.md) | Superseded | Prove compatibility before automatic bare v6 promotion | [#146](https://github.com/malsabbagh/review-sensei/issues/146) | Superseded 2026-12-28; bare `v6` always auto-promotes on exact green protected-`main` CI while `v6-stable` keeps the PyPI release gate. |
+| [0169](0169-explicit-inference-routes.md) | Proposed | Resolve explicit inference routes before dispatch | [#42](https://github.com/malsabbagh/review-sensei/issues/42) (background) | Stage selection, precedence and adapter capability evidence. |
+| [0168](0168-advisory-architecture-audit.md) | Proposed | Pinned advisory architecture audits | [#879](https://github.com/malsabbagh/review-sensei/issues/879) | Independent repository and boundary coverage. |
+| [0167](0167-bounded-maintainer-state-records.md) | Proposed | Persist v6 maintainer commands as bounded incremental records | [#872](https://github.com/malsabbagh/review-sensei/issues/872) | Fold legacy snapshots and new deltas without dropping full reasons. |
+| [0166](0166-delivery-integrity-assessment.md) | Proposed | Explicit delivery-integrity assessment | [#864](https://github.com/malsabbagh/review-sensei/issues/864) | Closed `IntegrityInput/v1` -> `DeliveryAssessment/v1`, exact Git diff-tree inventory, `stage-receipt/1.0`, offline CLI, and opt-in hosted v6 seam. |
+| [0165](0165-local-model-bound-sanitization.md) | Proposed | Sanitize all model-bound payloads locally before admission and transport | [#866](https://github.com/malsabbagh/review-sensei/issues/866) | Pure-stdlib task-scoped pseudonymizer, whole-field fallback, fail-closed chokepoints, and Daybreak hook. |
+| [0164](0164-generated-mirror-isolation.md) | Proposed | Isolate deterministic generated-mirror verification | [#852](https://github.com/malsabbagh/review-sensei/issues/852) | Pin executable inputs to a trusted commit and verify outputs in a local container. |
+| [0163](0163-interrupted-inventory-recovery.md) | Proposed | Reconcile an interrupted blob fetch or rejected service setup before a new-head review | [#818](https://github.com/malsabbagh/review-sensei/issues/818) | Require authenticated owner history, complete charges and a verified action-required check. |
+| [0162](0162-autofix-delegation.md) | Proposed | Bind a delegated repair to one human request and verified proposal | [#824](https://github.com/malsabbagh/review-sensei/issues/824) | Independent owner opt-in and prior explicit qualification. Synthetic hosted fixtures only. |
+| [0161](0161-explicit-autofix-publication.md) | Proposed | Bind explicit publication to one verified preview | [#822](https://github.com/malsabbagh/review-sensei/issues/822) | One independently provisioned publisher and read-only recovery |
+| [0160](0160-autofix-status-observer.md) | Proposed | Observe a corrective commit through independent GitHub reads | [#823](https://github.com/malsabbagh/review-sensei/issues/823) | No trigger, write or merge authority |
+| [0159](0159-hosted-autofix-preview.md) | Proposed | Reserve the autofix namespace before v6 dispatch | [#820](https://github.com/malsabbagh/review-sensei/issues/820) | Trusted synthetic controller, private inspection and no new grants |
+| [0158](0158-installed-autofix-preview.md) | Proposed | Recover one private preview through installed CLIs | [#819](https://github.com/malsabbagh/review-sensei/issues/819) | Record intent before each effect and revalidate before inspection |
+| [0157](0157-hosted-decision-role-isolation.md) | Proposed | Inspect independent hosted Decision bindings offline | [#821](https://github.com/malsabbagh/review-sensei/issues/821) | Mixed-origin execution remains held |
+| [0156](0156-code-role-routing.md) | Proposed | Authorize the selected coding profile independently | [#818](https://github.com/malsabbagh/review-sensei/issues/818) | Named roles, operator qualification and no fallback |
+| [0155](0155-pr-autofix-exchange.md) | Proposed | Bind a private repair preview to one independently verified finding | [#815](https://github.com/malsabbagh/review-sensei/issues/815) | Direct CodeSensei CLI exchange, disabled by default, separate publication authority |
+| [0154](0154-maintainer-triggered-fork-pr-reviews.md) | Proposed | Permit maintainer-triggered v6 fork PR reviews on the default branch | Hosted v6 fork PRs | No `pull_request_target`, no head execution, live maintainer auth, fork base/deleted forks rejected |
 | [0153](0153-recover-verified-publication.md) | Proposed | Recover a demonstrably identical staged review under a newly fenced continuation | Hosted v6 publication | No funding, duplicate native write, or transfer of approval |
 | [0152](0152-review-protocol.md) | Proposed | Bind Review projections to original native evidence | [#681](https://github.com/malsabbagh/review-sensei/issues/681) | Offline catalog and trust boundaries; no live settlement |
-| [0151](0151-approval-only-review-retry.md) | Proposed | Retry one failed review after exact-head App approval | [#747](https://github.com/malsabbagh/review-sensei/pull/747) | Source repository only; no inference on the automated retry |
+| [0151](0151-approval-only-review-retry.md) | Proposed | Retry one failed review after exact-head App approval | [#747](https://github.com/malsabbagh/review-sensei/pull/747) | Source-only auto-retry; downstream read-only recovery uses the existing caller |
 | [0150](0150-hosted-provider-call-reserve.md) | Proposed | Allow a bounded, opt-in reserve for hosted primary calls | [#727](https://github.com/malsabbagh/review-sensei/pull/727) | Preserve retry, byte, deadline and Decision limits across recovery |
 | [0149](0149-remove-unqualified-48k-prompt-ceiling.md) | Proposed | Remove the 48 KiB prompt ceiling and set 256 KiB built-in limits | PR #692 review hold | Amends 0061/0067/0076/0137/0147; configured targets may still go lower; no provider qualification |
 | [0148](0148-v6-stable-release-channel.md) | Proposed | Separate published-only stable releases from source-built V6 | V6 stable channel | Qualified wheel pair and public canary; no existing caller migration |

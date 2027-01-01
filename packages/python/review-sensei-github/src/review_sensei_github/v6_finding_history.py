@@ -36,6 +36,7 @@ from review_sensei.presentation import (
     finding_identifier,
     humanize_lens,
 )
+from review_sensei.review_decision_receipt import LEGACY_COMPLETENESS_SCHEMA
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS, validate_repository_path
 
 from .errors import GitHubHTTPError, GitHubResponseTooLargeError
@@ -320,6 +321,7 @@ class PriorFindingHistory:
 
     prior_head_sha: str | None = None
     prior_findings: tuple[PriorFinding, ...] = ()
+    resolved_prior_findings: tuple[PriorFinding, ...] = ()
     incremental_changed_paths: tuple[str, ...] = ()
     incremental_changed_lines: Mapping[str, frozenset[int]] = field(
         default_factory=lambda: MappingProxyType({})
@@ -466,6 +468,14 @@ def exact_prior_thread_key(prior: PriorFinding, head_sha: str) -> str | None:
     )
 
 
+def _is_valid_legacy_completeness(decision: Mapping[str, Any], head_sha: str) -> bool:
+    return (
+        decision.get("schema_version") == LEGACY_COMPLETENESS_SCHEMA
+        and decision.get("primary_complete") is True
+        and decision.get("head_sha") == head_sha
+    )
+
+
 def exact_fixed_prior_threads(
     envelope: Mapping[str, Any], head_sha: str
 ) -> dict[str, Mapping[str, Any]]:
@@ -474,8 +484,29 @@ def exact_fixed_prior_threads(
     decision = envelope.get("decision_pass")
     inventory = envelope.get("file_inventory")
     coverage = envelope.get("coverage")
+    status = envelope.get("review_status")
+    is_complete = status == "complete" and (
+        decision is None
+        or (
+            isinstance(decision, Mapping)
+            and (
+                decision.get("schema_version") in ("1.0", "1.1", "2.0")
+                or _is_valid_legacy_completeness(decision, head_sha)
+            )
+            and decision.get("status") == "complete"
+        )
+    )
+    is_exact_partial = (
+        status == "partial"
+        and isinstance(decision, Mapping)
+        and (
+            decision.get("schema_version") in ("1.0", "1.1")
+            or _is_valid_legacy_completeness(decision, head_sha)
+        )
+        and decision.get("status") == "incomplete"
+    )
     if (
-        envelope.get("review_status") != "partial"
+        not (is_complete or is_exact_partial)
         or envelope.get("persistence_status") is not None
         or envelope.get("coverage_only_partial", False) is not False
         or (
@@ -486,9 +517,6 @@ def exact_fixed_prior_threads(
                 or coverage.get("enumeration_complete") is not True
             )
         )
-        or not isinstance(decision, Mapping)
-        or decision.get("schema_version") not in ("1.0", "1.1")
-        or decision.get("status") != "incomplete"
         or not _is_40_hex(head_sha)
         or not isinstance(inventory, (list, tuple))
         or not inventory
@@ -525,6 +553,30 @@ def exact_fixed_prior_threads(
             envelope.get("carried_forward_findings")
         )
     }
+    disp_rows = envelope.get("prior_finding_dispositions")
+    if is_complete and not isinstance(disp_rows, (list, tuple)):
+        return {}
+    disp_keys: set[tuple[str, str, str, str]] = (
+        {
+            (
+                r["thread_id"],
+                r["instance"],
+                r["fingerprint"],
+                r["prior_head_sha"],
+            )
+            for r in disp_rows
+            if isinstance(r, Mapping)
+            and r.get("head_sha") == head_sha
+            and r.get("status") == "fixed"
+            and r.get("new_finding_id") is None
+            and isinstance(r.get("thread_id"), str)
+            and isinstance(r.get("instance"), str)
+            and isinstance(r.get("fingerprint"), str)
+            and isinstance(r.get("prior_head_sha"), str)
+        }
+        if is_complete and isinstance(disp_rows, (list, tuple))
+        else set()
+    )
     paths = {row["path"] for row in inventory}
     result: dict[str, Mapping[str, Any]] = {}
     seen_instances: set[str] = set()
@@ -543,7 +595,15 @@ def exact_fixed_prior_threads(
             or not _HEX_64_RE.fullmatch(fingerprint)
             or row.get("head_sha") != head_sha
             or not _is_40_hex(row.get("prior_head_sha"))
-            or row["prior_head_sha"] != envelope.get("prior_head_sha")
+            or (
+                is_exact_partial
+                and row["prior_head_sha"] != envelope.get("prior_head_sha")
+            )
+            or (
+                is_complete
+                and (thread, instance, fingerprint, row["prior_head_sha"])
+                not in disp_keys
+            )
             or row["prior_head_sha"] == head_sha
             or row.get("status") != "fixed"
             or row.get("new_finding_id") is not None
@@ -1058,6 +1118,72 @@ def _bound_incremental_diff_text(
     return bounded
 
 
+def _bound_prior_finding_diff(
+    diff_text: str, finding_paths: Collection[str]
+) -> tuple[str, tuple[str, ...]]:
+    """Prefer complete changed files named by carried findings within the existing cap."""
+    prefix, covered = _bound_incremental_diff_with_paths(diff_text)
+    requested = set(finding_paths)
+    if not requested or prefix == diff_text:
+        return prefix, covered
+
+    analysis = _parse_bounded_diff_analysis(diff_text)
+    if (
+        analysis is None
+        or not analysis.enumeration_complete
+        or not _is_clean_complete_analysis(diff_text, analysis)
+    ):
+        # The omitted portion may contain another record for any prefix path.
+        return prefix, ()
+
+    occurrences = Counter(
+        path for record in analysis.file_records for path in record.coverage_paths
+    )
+    unique_records = [
+        record
+        for record in analysis.file_records
+        if all(occurrences[path] == 1 for path in record.coverage_paths)
+    ]
+    unique_paths = {path for record in unique_records for path in record.coverage_paths}
+    # A file boundary can end the prefix before a later record claims the same path.
+    covered = tuple(path for path in covered if path in unique_paths)
+    previously_covered = set(covered)
+    missing = requested - previously_covered
+    if not missing:
+        return prefix, covered
+
+    files = [
+        record
+        for record in unique_records
+        if not record.binary
+        and record.hunks
+        and (
+            (
+                record.new_path is not None
+                and not requested.isdisjoint(record.coverage_paths)
+            )
+            or not previously_covered.isdisjoint(record.coverage_paths)
+        )
+    ]
+    files.sort(
+        key=lambda record: (
+            record.new_path is None or requested.isdisjoint(record.coverage_paths)
+        )
+    )
+    remaining = MAX_PRIOR_VERIFICATION_DIFF_BYTES
+    selected: list[str] = []
+    for record in files:
+        size = len(record.text.encode("utf-8"))
+        if size <= remaining:
+            selected.append(record.text)
+            remaining -= size
+
+    evidence, paths = _bound_incremental_diff_with_paths("".join(selected))
+    if missing.intersection(paths):
+        return evidence, paths
+    return prefix, covered
+
+
 def _format_fallback_unified_diff(path: str, diff_lines: Sequence[str]) -> str:
     """Format ``difflib.unified_diff`` lines as a complete newline-terminated file chunk."""
 
@@ -1079,6 +1205,7 @@ def _fetch_incremental_diff_changes(
     visibility: RepositoryVisibility,
     granted_scopes: Collection[str],
     clock: Callable[[], float],
+    finding_paths: Collection[str] = (),
 ) -> tuple[
     tuple[str, ...],
     Mapping[str, frozenset[int]],
@@ -1172,8 +1299,8 @@ def _fetch_incremental_diff_changes(
                                 removed_paths=removed_paths,
                                 renames=renames,
                             )
-                        bounded_diff, covered_paths = (
-                            _bound_incremental_diff_with_paths(raw_diff_text)
+                        bounded_diff, covered_paths = _bound_prior_finding_diff(
+                            raw_diff_text, finding_paths
                         )
                         return (
                             tuple(changed_paths),
@@ -1211,8 +1338,8 @@ def _fetch_incremental_diff_changes(
                             removed_paths=removed_paths,
                             renames=renames,
                         )
-                        bounded_diff, covered_paths = (
-                            _bound_incremental_diff_with_paths(diff_resp.body)
+                        bounded_diff, covered_paths = _bound_prior_finding_diff(
+                            diff_resp.body, finding_paths
                         )
                         return (
                             tuple(changed_paths),
@@ -1405,8 +1532,8 @@ def _fetch_incremental_diff_changes(
                 renames=renames,
             )
 
-    bounded_diff, covered_paths = _bound_incremental_diff_with_paths(
-        "".join(fallback_diff_chunks)
+    bounded_diff, covered_paths = _bound_prior_finding_diff(
+        "".join(fallback_diff_chunks), finding_paths
     )
     return (
         tuple(changed_paths),
@@ -1589,6 +1716,7 @@ def load_prior_finding_history(
             )
         ]
 
+    resolved_prior_findings: list[PriorFinding] = []
     prior_head_sha, prior_findings = published_prior_findings(
         owner=owner,
         repo=repo,
@@ -1604,6 +1732,7 @@ def load_prior_finding_history(
         app_id=expected_app_id,
         bot_login=expected_bot_login,
         bot_user_id=expected_bot_user_id,
+        resolved_out=resolved_prior_findings,
     )
     if prior_head_sha is None:
         return PriorFindingHistory()
@@ -1626,11 +1755,13 @@ def load_prior_finding_history(
         visibility=visibility,
         granted_scopes=granted_scopes,
         clock=clock,
+        finding_paths={finding.path for finding in prior_findings},
     )
 
     return PriorFindingHistory(
         prior_head_sha=prior_head_sha,
         prior_findings=prior_findings,
+        resolved_prior_findings=tuple(resolved_prior_findings),
         incremental_changed_paths=inc_paths,
         incremental_changed_lines=inc_changed_lines,
         incremental_deleted_lines=inc_deleted_lines,
@@ -1699,9 +1830,12 @@ def reconcile_prior_findings(
             replace(prior, path=target_path) if target_path != prior.path else prior
         )
         assessment = (assessments or {}).get(fp)
+        is_exact_partial = (
+            exact_partial_thread_fixes and merged_result.review_status == "partial"
+        )
         key = (
             exact_prior_thread_key(prior, head_sha)
-            if exact_partial_thread_fixes and merged_result.review_status == "partial"
+            if is_exact_partial or merged_result.review_status == "complete"
             else None
         )
         exact = (assessments or {}).get(key) if key is not None else None
@@ -1709,8 +1843,13 @@ def reconcile_prior_findings(
             exact is not None
             and prior.thread_id is not None
             and prior_threads[prior.thread_id] == 1
-            and prior.prior_head_sha == prior_head_sha
+            and (
+                prior.prior_head_sha == prior_head_sha
+                if is_exact_partial
+                else prior.prior_head_sha != head_sha
+            )
             and prior.instance not in current_instances
+            and not prior.needs_human
             and exact.fingerprint == fp
             and exact.head_sha == head_sha
             and exact.status == "fixed"

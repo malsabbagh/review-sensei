@@ -193,18 +193,20 @@ V6_RESPONSE_INSTRUCTIONS = """\
 > [!TIP]
 > **How to respond**
 >
-> - **Discuss or point to a fix:** reply in a finding's thread with `@reviewsensei` (for body-only findings, post a PR comment naming its `RS-` ID).
-> - **Check status or recheck approval (no new AI run):** `@reviewsensei review status` · `@reviewsensei verify`
-> - **Request fresh AI analysis (incomplete reviews):** `@reviewsensei rescan` *(optional `commit <sha>`; uses existing budgets)*
-> - **Maintainer actions (maintainer/admin, current commit only):**
->   - Override finding(s) (up to 10 IDs): `@reviewsensei override RS-ABCDEF --reason "<why>"` or `@reviewsensei override RS-ABCDEF acceptable risk`
->   - Approve media/binary files: `@reviewsensei I reviewed the media files and I approve`
->   - Accept coverage gap: `@reviewsensei accept-coverage-uncertainty --reason "<why>"`
+> 1. **Fix in code** for genuine bugs, regressions, or worthwhile improvements, then push and wait for the fresh review before posting overrides.
+> 2. **Override a false positive with evidence** or **accept risk with rationale** (maintainer/admin, current commit only, up to 100 IDs per single-line comment):
+>    - `@reviewsensei override RS-ABCDEF --reason "<code evidence or accepted-risk rationale>"` *(shorthand: `@reviewsensei override RS-ABCDEF acceptable risk`)*
+>    - Approve media/binary files: `@reviewsensei I reviewed the media files and I approve`
+>    - Accept coverage gap: `@reviewsensei accept-coverage-uncertainty --reason "<summary>"`
+> 3. **Discuss, check status, or re-run:**
+>    - Discuss or point to a fix: reply in a finding's thread with `@reviewsensei` (for body-only findings, post a PR comment naming its `RS-` ID).
+>    - Check status or recheck approval (no new AI run): `@reviewsensei review status` · `@reviewsensei verify`
+>    - Request fresh AI analysis (incomplete reviews): `@reviewsensei rescan` *(optional `commit <sha>`; uses existing budgets)*
 
 <details>
 <summary>Command rules</summary>
 
-Post each command as a new standalone PR comment (at most 4,096 UTF-8 bytes). Editing an existing comment does not re-trigger ReviewSensei. An engineering reply alone is not approval, and overrides or media approvals apply to the current commit only.
+Post each command as a new, unedited **single-line standalone PR comment** (one command per comment): up to 16,384 UTF-8 bytes for maintainer commands (`override`, `accept-coverage-uncertainty`, media approval) and up to 4,096 UTF-8 bytes for `rescan`. Editing an existing comment does not re-trigger ReviewSensei. Optional findings do not block approval. An engineering reply alone is not approval, and overrides or media approvals apply to the current commit only.
 
 </details>\
 """

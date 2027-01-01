@@ -1241,9 +1241,10 @@ class V6ReassessmentContinuationQualificationTests(_ReassessmentQualificationHar
                 )
             )
             config_file = self.tmp / ".reviewsensei.yml"
+            previous_config = config_file.read_text(encoding="utf-8")
+            self.assertIn("model: qwen3.5:4b", previous_config)
             config_file.write_text(
-                config_file.read_text(encoding="utf-8")
-                + "inference:\n  model: drifted-model\n",
+                previous_config.replace("model: qwen3.5:4b", "model: drifted-model", 1),
                 encoding="utf-8",
             )
             rc_cfg, out_cfg = self._invoke_in_runner(

@@ -41,16 +41,20 @@ When `REVIEWSENSEI_REVIEW_SHADOW` is set to an operator mode, doctor reports
 an observation-only `review-shadow` check; publication stays on the resolved
 review mode. `legacy` is not a valid shadow target.
 
-The default `merge-focused` policy requires trusted session state for round
-admission. With no configured session ledger, `doctor` reports `status=action`
-and exits 2, even when its package/provider checks pass. `plan` includes
-`session-ledger-required` in `skip_reasons`. Its `status=ready` means it
-could analyze the diff. A one-shot `review-sensei --diff pr.patch` can run
-without a ledger. The v5 Actions workflow supplies its broker-attested
-`--github-session-ledger` (so a missing-ledger `status=action` means you are
-running the bare local CLI without that flag, not that a hosted v5 install is
-broken; see [first-review instructions](installation.md#first-review-on-github)).
-The v6 read-only runner asks the coordinator for admission for the PR head.
+By default, `review-sensei doctor` checks **local workstation readiness**:
+package metadata, packaged assets, provider configuration and credential
+presence, configured directories, and optional network probes. It exits `0`
+when those checks pass and does not require a session ledger for one-shot
+local reviews.
+
+Pass `--session` or `--ci` (or supply `--session-ledger` /
+`REVIEWSENSEI_SESSION_LEDGER`) to include session-backed PR automation
+admission (`automation-admission`). With `--session` / `--ci` and no ready
+session ledger, `doctor` reports `status=action` and exits `2`. `plan`
+includes `session-ledger-required` in `skip_reasons`; its `status=ready`
+means it could analyze the diff. A one-shot `review-sensei --diff pr.patch`
+runs without a ledger. Hosted v6 runs obtain admission from the per-PR
+coordinator; legacy v5 workflows supply `--github-session-ledger`.
 
 For a persistent local review, run the following from a feature branch with
 a prepared `pr.patch`. This example writes session state into a disposable
@@ -124,6 +128,25 @@ operational`: it exits `1` only for the failure statuses
 (`provider_failed`, `budget_exhausted`, `publication_failed`,
 `action_required`) and `0` otherwise, including a completed review with
 required fixes.
+
+## Scope request validation
+
+An `invalid_provider_output` log with reason `scope_request_out_of_scope` can
+include a `scope_denial` code.
+
+- `reference_out_of_batch` identifies a reference outside the active batch.
+  For discovery, `reference` names an exact path in the current diff.
+  A changed path listed only in a sibling batch belongs in `required_paths`.
+  For reassessment, `reference` remains the assigned finding fingerprint.
+- `invalid_required_path` identifies a path that failed repository path validation.
+- `required_path_ineligible` identifies a canonical path outside the eligible
+  evidence set.
+
+When a targeted repair stops, its `targeted_repair_stopped` log can include
+`scope_denials` aligned with `validation_reasons`. A null entry means that
+failure has no scope detail. Range denials retain their separate
+`scope_request_head_range_out_of_scope` reason. The optional codes contain no
+paths, selectors, or provider text.
 
 ## A valid session remains paused after a failed analysis
 

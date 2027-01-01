@@ -87,6 +87,11 @@ class InstalledRecoveryTests(_MatrixHarnessMixin):
             self.assertEqual(rc, 0, result)
             self.assertEqual(result["published_review_verdict"], 0)
             self.assertEqual(result["model_calls_started"], 0)
+            usage = result["provider_usage"]
+            self.assertTrue(usage["dispatch_inventory_complete"], usage)
+            self.assertEqual(usage["dispatched_attempts"], 1)
+            self.assertEqual(usage["tokens"]["completion_tokens"]["complete_total"], 1)
+            self.assertIsNone(usage["tokens"]["prompt_tokens"]["complete_total"])
             self.assertEqual(requests, [])
             self.assertTrue(result["lease_released"])
             self.assertEqual(h.store.state, "IDLE")

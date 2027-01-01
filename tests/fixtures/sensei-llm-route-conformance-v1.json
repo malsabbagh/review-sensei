@@ -1,0 +1,297 @@
+{
+  "schema": "sensei.llm-route-conformance/1",
+  "notes": [
+    "Normalized logical input, not a replacement for each native config schema. Replace TOOL with the product uppercase tool name and STAGE with a registered canonical existing stage suffix; map each apply case into its existing native schema. These are mock model IDs; no network or provider call is permitted.",
+    "Explicit invocation, stage env, tool env, global env, .sensei.yml stage/tool/global, native config stage/tool, then missing route error. Provider/model must resolve as explicit compatible pair. Generic route resolution result precedes product capability validation; an unsupported executable route must still refuse before dispatch."
+  ],
+  "vectors": [
+    {
+      "id": "missing_live_route",
+      "env": {},
+      "shared": {},
+      "native": {},
+      "live": true,
+      "expect": {
+        "error": "llm_route_unconfigured",
+        "calls": 0
+      }
+    },
+    {
+      "id": "deterministic_no_route",
+      "env": {},
+      "shared": {},
+      "native": {},
+      "live": false,
+      "expect": {
+        "status": "not_applicable",
+        "calls": 0
+      }
+    },
+    {
+      "id": "native_route_only",
+      "env": {},
+      "shared": {},
+      "native": {
+        "stage": {
+          "provider": "cloud-ollama",
+          "model": "deepseek-v4.1-flash:cloud"
+        }
+      },
+      "expect": {
+        "provider": "cloud-ollama",
+        "model": "deepseek-v4.1-flash:cloud",
+        "source": "native.stage"
+      }
+    },
+    {
+      "id": "shared_global_beats_native_stage",
+      "env": {},
+      "shared": {
+        "global": {
+          "provider": "openai-compatible",
+          "model": "gpt-4o-mini"
+        }
+      },
+      "native": {
+        "stage": {
+          "provider": "cloud-ollama",
+          "model": "deepseek-v4.1-flash:cloud"
+        }
+      },
+      "expect": {
+        "provider": "openai-compatible",
+        "model": "gpt-4o-mini",
+        "source": "shared.global"
+      }
+    },
+    {
+      "id": "shared_tool_beats_shared_global",
+      "env": {},
+      "shared": {
+        "global": {
+          "provider": "cloud-ollama",
+          "model": "deepseek-v4.1-flash:cloud"
+        },
+        "tool": {
+          "provider": "openai-compatible",
+          "model": "gpt-4o-mini"
+        }
+      },
+      "native": {},
+      "expect": {
+        "provider": "openai-compatible",
+        "model": "gpt-4o-mini",
+        "source": "shared.tool"
+      }
+    },
+    {
+      "id": "shared_stage_beats_tool",
+      "env": {},
+      "shared": {
+        "tool": {
+          "provider": "openai-compatible",
+          "model": "gpt-4o-mini"
+        },
+        "stage": {
+          "provider": "openai-compatible",
+          "model": "gpt-4.1-mini"
+        }
+      },
+      "native": {},
+      "expect": {
+        "provider": "openai-compatible",
+        "model": "gpt-4.1-mini",
+        "source": "shared.stage"
+      }
+    },
+    {
+      "id": "global_env_beats_shared_stage",
+      "env": {
+        "SENSEI_PROVIDER": "openai-compatible",
+        "SENSEI_MODEL": "gpt-4o-mini"
+      },
+      "shared": {
+        "stage": {
+          "provider": "cloud-ollama",
+          "model": "deepseek-v4.1-flash:cloud"
+        }
+      },
+      "native": {},
+      "expect": {
+        "provider": "openai-compatible",
+        "model": "gpt-4o-mini",
+        "source": "env.global"
+      }
+    },
+    {
+      "id": "tool_env_beats_global_env",
+      "env": {
+        "SENSEI_PROVIDER": "cloud-ollama",
+        "SENSEI_MODEL": "deepseek-v4.1-flash:cloud",
+        "SENSEI_TOOL_PROVIDER": "openai-compatible",
+        "SENSEI_TOOL_MODEL": "gpt-4o-mini"
+      },
+      "shared": {},
+      "native": {},
+      "expect": {
+        "provider": "openai-compatible",
+        "model": "gpt-4o-mini",
+        "source": "env.tool"
+      }
+    },
+    {
+      "id": "stage_env_beats_tool_env",
+      "env": {
+        "SENSEI_TOOL_PROVIDER": "openai-compatible",
+        "SENSEI_TOOL_MODEL": "gpt-4o-mini",
+        "SENSEI_TOOL_STAGE_MODEL": "gpt-4.1-mini"
+      },
+      "shared": {},
+      "native": {},
+      "expect": {
+        "provider": "openai-compatible",
+        "model": "gpt-4.1-mini",
+        "provider_source": "env.tool",
+        "model_source": "env.stage"
+      }
+    },
+    {
+      "id": "blank_env_leaves_yaml",
+      "env": {
+        "SENSEI_PROVIDER": " ",
+        "SENSEI_TOOL_STAGE_MODEL": ""
+      },
+      "shared": {
+        "global": {
+          "provider": "openai-compatible",
+          "model": "gpt-4o-mini"
+        }
+      },
+      "native": {},
+      "expect": {
+        "provider": "openai-compatible",
+        "model": "gpt-4o-mini",
+        "source": "shared.global"
+      }
+    },
+    {
+      "id": "explicit_invocation_beats_env",
+      "invocation": {
+        "provider": "openai-compatible",
+        "model": "gpt-4.1-mini"
+      },
+      "env": {
+        "SENSEI_PROVIDER": "cloud-ollama",
+        "SENSEI_MODEL": "deepseek-v4.1-flash:cloud"
+      },
+      "shared": {},
+      "native": {},
+      "expect": {
+        "provider": "openai-compatible",
+        "model": "gpt-4.1-mini",
+        "source": "invocation"
+      }
+    },
+    {
+      "id": "provider_only_incompatible_lower_model",
+      "env": {
+        "SENSEI_PROVIDER": "openai-compatible"
+      },
+      "shared": {
+        "global": {
+          "provider": "cloud-ollama",
+          "model": "deepseek-v4.1-flash:cloud"
+        }
+      },
+      "native": {},
+      "expect": {
+        "error": "missing_or_incompatible_model",
+        "calls": 0
+      }
+    },
+    {
+      "id": "model_only_without_provider",
+      "env": {
+        "SENSEI_MODEL": "gpt-4o-mini"
+      },
+      "shared": {},
+      "native": {},
+      "expect": {
+        "error": "missing_provider",
+        "calls": 0
+      }
+    },
+    {
+      "id": "provider_only_no_model",
+      "env": {
+        "SENSEI_PROVIDER": "openai-compatible"
+      },
+      "shared": {},
+      "native": {},
+      "expect": {
+        "error": "missing_model",
+        "calls": 0
+      }
+    },
+    {
+      "id": "stage_model_cannot_mix_with_incompatible_provider",
+      "env": {
+        "SENSEI_PROVIDER": "cloud-ollama",
+        "SENSEI_MODEL": "deepseek-v4.1-flash:cloud",
+        "SENSEI_TOOL_STAGE_MODEL": "gpt-4o-mini"
+      },
+      "shared": {},
+      "native": {},
+      "expect": {
+        "error": "incompatible_model",
+        "calls": 0
+      }
+    },
+    {
+      "id": "dynamic_id_collision",
+      "registeredStageIds": [
+        "edge-cases",
+        "edge_cases"
+      ],
+      "env": {
+        "SENSEI_TOOL_ADVICE_EDGE_CASES_PROVIDER": "openai-compatible",
+        "SENSEI_TOOL_ADVICE_EDGE_CASES_MODEL": "gpt-4o-mini"
+      },
+      "expect": {
+        "error": "stage_id_collision",
+        "calls": 0
+      }
+    },
+    {
+      "id": "sibling_override_does_not_leak",
+      "env": {
+        "SENSEI_PROVIDER": "openai-compatible",
+        "SENSEI_MODEL": "gpt-4o-mini",
+        "SENSEI_TOOL_OTHER_STAGE_MODEL": "gpt-4.1-mini"
+      },
+      "shared": {},
+      "native": {},
+      "expect": {
+        "provider": "openai-compatible",
+        "model": "gpt-4o-mini",
+        "source": "env.global"
+      }
+    },
+    {
+      "id": "replay_retains_original_identity",
+      "admitted": {
+        "provider": "openai-compatible",
+        "model": "gpt-4o-mini"
+      },
+      "env_after_admission": {
+        "SENSEI_PROVIDER": "cloud-ollama",
+        "SENSEI_MODEL": "deepseek-v4.1-flash:cloud"
+      },
+      "expect": {
+        "provider": "openai-compatible",
+        "model": "gpt-4o-mini",
+        "replay_calls": 0
+      }
+    }
+  ]
+}

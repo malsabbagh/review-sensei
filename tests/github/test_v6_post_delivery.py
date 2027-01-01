@@ -31,7 +31,9 @@ from review_sensei_github.v6_maintainer_commands import (
 )
 from review_sensei_github.v6_post_delivery import (
     V6ApprovalWriter,
+    V6PostDeliveryOutcome,
     _receipted_review_proof,
+    _scan_existing_reviews,
     run_v6_post_delivery,
 )
 from review_sensei_github.v6_recovery_engine import (
@@ -55,10 +57,12 @@ from review_sensei_github.v6_workflow_event import WorkflowOperation, analyze_me
 
 from review_sensei.configuration import (
     GitHubSection,
+    InferenceSection,
     ProductConfiguration,
     default_configuration,
 )
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.coverage import CoverageManifest, FileCoverage, HunkCoverage
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import (
     ConversationReply,
@@ -625,6 +629,55 @@ class V6PostDeliveryTests(unittest.TestCase):
             ),
         ]
 
+        # A completed operation can still contain an older "complete" label
+        # alongside more precise coverage. Check the actual App write on replay.
+        path = "src/runner.py"
+        full = CoverageManifest(
+            files=(FileCoverage(path, "reviewed"),),
+            hunks=(HunkCoverage(1, path, "reviewed"),),
+            enumerated_paths=(path,),
+        )
+        missing_file = replace(
+            full,
+            files=(FileCoverage(path, "budget-exhausted", "provider-call-budget"),),
+            hunks=(),
+        )
+        missing_hunk = replace(
+            full,
+            hunks=(HunkCoverage(1, path, "budget-exhausted", "provider-call-budget"),),
+        )
+        for label, mode, coverage, conclusion in (
+            ("full_replay", "auto-approve", full, "success"),
+            ("file_gap", "auto-approve", missing_file, "action_required"),
+            (
+                "media_gap",
+                "auto-approve",
+                replace(
+                    missing_file, files=(FileCoverage(path, "unsupported", "binary"),)
+                ),
+                "action_required",
+            ),
+            ("hunk_gap", "blocking", missing_hunk, "action_required"),
+            (
+                "unlisted",
+                "auto-approve",
+                replace(full, enumeration_complete=False),
+                "action_required",
+            ),
+            ("advisory_gap", "advisory", missing_file, "neutral"),
+        ):
+            replay = replace(
+                clean_completed,
+                reconciled_from_existing_effect=True,
+                used_pr_resident_result=True,
+                published_payloads=(
+                    {**_review_envelope(), "coverage": coverage.to_dict()},
+                ),
+            )
+            cases.append(
+                (label, _config_with_reviews(mode), "completed", replay, conclusion)
+            )
+
         for label, cfg, status, rec_out, expected_conclusion in cases:
             with self.subTest(label=label):
                 gh = _FakeGitHub()
@@ -658,6 +711,21 @@ class V6PostDeliveryTests(unittest.TestCase):
                 self.assertEqual(cr["name"], REVIEW_CHECK_NAME)
                 self.assertEqual(cr["external_id"], REVIEW_CHECK_EXTERNAL_ID)
                 self.assertEqual(cr["conclusion"], expected_conclusion)
+                if label == "full_replay":
+                    self.assertEqual([r["state"] for r in gh.reviews], ["APPROVED"])
+                if label in {
+                    "file_gap",
+                    "hunk_gap",
+                    "unlisted",
+                    "advisory_gap",
+                    "media_gap",
+                }:
+                    self.assertIsNone(out.approval_review_id)
+                    self.assertEqual(gh.reviews, [])
+                    self.assertIn("rescan", cr["output"]["summary"])
+                    self.assertNotIn(
+                        "confirm human file review", cr["output"]["summary"]
+                    )
                 if label.startswith("paused"):
                     self.assertIn("paused-rate-limited", cr["output"]["summary"])
                     self.assertIn("@reviewsensei verify", cr["output"]["summary"])
@@ -768,6 +836,564 @@ class V6PostDeliveryTests(unittest.TestCase):
                     gh.comments, [check_intent, check_receipt, prior_intent]
                 )
                 self.assertEqual(gh.reviews, [])
+
+    def test_review_pagination_requires_the_next_page_of_the_same_pull_request(
+        self,
+    ) -> None:
+        named = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        numeric = f"/repositories/{REPO_ID}/pulls/{PR_NUMBER}/reviews"
+
+        def scan(
+            links: list[str], transport: type[_RecordingTransport] = _RecordingTransport
+        ) -> tuple[list[int] | None, list[str]]:
+            def page(call: dict[str, Any]) -> tuple[int, Mapping[str, str], Any]:
+                self.assertEqual(call["method"], "GET")
+                n = len(workflow.calls)
+                headers = (
+                    {"Link": f'<{links[n - 1]}>; rel="next"'} if n <= len(links) else {}
+                )
+                return 200, headers, [{"id": n}]
+
+            workflow = transport(page)
+            client = DualCredentialGitHubClient(
+                workflow_token_transport=workflow,
+                broker_app_transport=_RecordingTransport(
+                    lambda _: self.fail("unexpected App call")
+                ),
+            )
+            rows = _scan_existing_reviews(
+                client,
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                visibility=RepositoryVisibility.PRIVATE,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                now_epoch=None,
+            )
+            return (
+                None if rows is None else [row["id"] for row in rows],
+                [call["path"] for call in workflow.calls],
+            )
+
+        first = f"{named}?per_page=100"
+        for path in (named, numeric):
+            for origin in ("", "https://api.github.com"):
+                with self.subTest(origin=origin, path=path):
+                    links = [f"{origin}{path}?page={n}&per_page=100" for n in (2, 3)]
+                    self.assertEqual(
+                        scan(links),
+                        ([1, 2, 3], [first, first + "&page=2", first + "&page=3"]),
+                    )
+
+        # Missing per_page retains the original page size, even with a query-only link.
+        for target in (named, f"https://api.github.com{numeric}", ""):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    scan([f"{target}?page=2"]), ([1, 2], [first, first + "&page=2"])
+                )
+
+        with mock.patch("review_sensei_github.v6_post_delivery._REVIEW_PAGE_SIZE", 50):
+            smaller = f"{named}?per_page=50"
+            self.assertEqual(
+                scan(["?page=2", f"{numeric}?per_page=50&page=3"]),
+                ([1, 2, 3], [smaller, smaller + "&page=2", smaller + "&page=3"]),
+            )
+            self.assertEqual(scan(["?page=2&per_page=100"]), (None, [smaller]))
+
+        class EnterpriseTransport(_RecordingTransport):
+            api_url = "https://ghe.example.invalid/api/v3/"
+
+        enterprise = "https://ghe.example.invalid/api/v3"
+        self.assertEqual(
+            scan(
+                [f"{enterprise}{numeric}?page=2", f"{enterprise}{named}?page=3"],
+                EnterpriseTransport,
+            ),
+            ([1, 2, 3], [first, first + "&page=2", first + "&page=3"]),
+        )
+        self.assertEqual(
+            scan([f"https://api.github.com{numeric}?page=2"], EnterpriseTransport),
+            (None, [first]),
+        )
+
+        for link in (
+            f"/repositories/{REPO_ID + 1}/pulls/{PR_NUMBER}/reviews?page=2",
+            f"/repos/{OWNER}/other/pulls/{PR_NUMBER}/reviews?page=2",
+            f"/repositories/{REPO_ID}/pulls/{PR_NUMBER + 1}/reviews?page=2",
+            f"{named}/comments?page=2",
+            f"https://other.invalid{named}?page=2",
+            f"{named}?per_page=100",
+            f"{named}?page=1",
+            f"{named}?page=3",
+            f"{named}?page=2&page=3",
+            f"{named}?page=2&per_page=50",
+            "?page=2&per_page=",
+            "?page=2&per_page=100&per_page=100",
+            "?page=2&unexpected=1",
+            "?page=3",
+        ):
+            with self.subTest(link=link):
+                self.assertEqual(scan([link]), (None, [first]))
+        repeated = f"{numeric}?page=2"
+        self.assertEqual(scan([repeated, repeated]), (None, [first, first + "&page=2"]))
+        # The last allowed page must terminate the scan.
+        ten_pages = [f"{numeric}?page={n}" for n in range(2, 11)]
+        self.assertEqual(scan(ten_pages)[0], list(range(1, 11)))
+        pages, paths = scan([*ten_pages, f"{numeric}?page=11"])
+        self.assertIsNone(pages)
+        self.assertEqual(len(paths), 10)
+
+    def test_lost_approval_response_reconciles_on_repository_id_page_two(self) -> None:
+        review_path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        first_page = f"{review_path}?per_page=100"
+        second_page = f"{first_page}&page=2"
+        next_link = (
+            f"<https://api.github.com/repositories/{REPO_ID}/pulls/{PR_NUMBER}"
+            '/reviews?per_page=100&page=2>; rel="next"'
+        )
+        earlier_reviews = [
+            {"id": i, "state": "COMMENTED", "user": _human_user()}
+            for i in range(1, 101)
+        ]
+
+        class PaginatedGitHub(_FakeGitHub):
+            def handle_wf(
+                self, call: dict[str, Any]
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if call["method"] == "GET" and call["path"] == first_page:
+                    headers = {"Link": next_link} if self.reviews else {}
+                    return 200, headers, earlier_reviews
+                return super().handle_wf(call)
+
+            def handle_app(
+                self, call: dict[str, Any]
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if (
+                    call["method"] == "GET"
+                    and self.reviews
+                    and call["path"] == f"{review_path}/{self.reviews[0]['id']}"
+                ):
+                    return 200, {}, dict(self.reviews[0])
+                response = super().handle_app(call)
+                if call["method"] == "POST" and call["path"] == review_path:
+                    raise TimeoutError("Lost response after GitHub saved the approval")
+                return response
+
+        gh = PaginatedGitHub()
+        client, workflow, app = gh.client()
+
+        def deliver() -> V6PostDeliveryOutcome:
+            return run_v6_post_delivery(
+                approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                dual_client=client,
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                capabilities=("review_publish", "check_publish"),
+                outcome_status="completed",
+                recovery_outcome=RecoveryCompleted(
+                    operation_id="op-approve",
+                    pr_head_sha=HEAD_A,
+                    receipt=_receipt("op-approve"),
+                    github_effect_id=7001,
+                    reconciled_from_existing_effect=False,
+                    used_pr_resident_result=False,
+                    published_payloads=(_review_envelope(),),
+                ),
+                configuration=_config_with_reviews("auto-approve"),
+                expected_app_id=APP_ID,
+                expected_bot_login=BOT_LOGIN,
+                expected_bot_user_id=BOT_USER_ID,
+            )
+
+        recovered = deliver()
+        (approval,) = gh.reviews
+        self.assertEqual(
+            recovered.approval_review_id, approval["id"], recovered.diagnostics
+        )
+        self.assertEqual(approval["state"], "APPROVED")
+        self.assertEqual(approval["commit_id"], HEAD_A)
+        self.assertIn(second_page, [call["path"] for call in workflow.calls])
+        self.assertIn(
+            ("GET", f"{review_path}/{approval['id']}"),
+            [(call["method"], call["path"]) for call in app.calls],
+        )
+
+        before_retry = len(workflow.calls)
+        replay = deliver()
+        self.assertEqual(replay.approval_review_id, approval["id"], replay.diagnostics)
+        self.assertIn("approval_already_submitted", replay.diagnostics)
+        self.assertIn(
+            second_page, [call["path"] for call in workflow.calls[before_retry:]]
+        )
+        self.assertEqual(
+            [call["method"] for call in app.calls if call["path"] == review_path],
+            ["POST"],
+        )
+
+    def test_retargeted_approval_does_not_consume_current_head_publication(
+        self,
+    ) -> None:
+        def approval_body(
+            head: str, pr: int = PR_NUMBER, *, legacy: bool = False
+        ) -> str:
+            text = (
+                f"ReviewSensei approved `{head[:12]}`: review complete with no "
+                "blocking findings or unresolved blocking threads."
+                if legacy
+                else f"✅ **ReviewSensei approved** commit `{head[:12]}`."
+            )
+            digest = canonical_sha256(
+                {"event": "APPROVE", "commit_id": head, "body": text}
+            )
+            return (
+                f"{text}\n\n{_effect_tag(f'v6:{REPO_ID}:{pr}:{head}:approval', digest)}"
+            )
+
+        class InterleavedNativeVerdict(_FakeGitHub):
+            def __init__(self, change: str) -> None:
+                super().__init__()
+                self.change = change
+
+            def handle_wf(
+                self, call: dict[str, Any]
+            ) -> tuple[int, Mapping[str, str], Any]:
+                response = super().handle_wf(call)
+                if (
+                    call["method"] == "GET"
+                    and call["path"].startswith(
+                        f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews?"
+                    )
+                    and len(self.reviews) == 1
+                ):
+                    if self.change == "body_changed_on_duplicate_row":
+                        # A changing paginated inventory can expose conflicting
+                        # snapshots of one native row. The exact body and REST
+                        # head must be checked on the same latest App verdict.
+                        self.reviews.append(
+                            {**self.reviews[0], "body": "Changed approval body"}
+                        )
+                    elif self.change == "retargeted_during_reuse":
+                        self.reviews[0]["commit_id"] = "c" * 40
+                    else:
+                        self.reviews.append(
+                            {
+                                "id": 481,
+                                "state": "CHANGES_REQUESTED",
+                                "commit_id": HEAD_A,
+                                "body": "Newer App verdict after the first inventory.",
+                                **_app_meta(),
+                            }
+                        )
+                return response
+
+        previous_head = "c" * 40
+        original_body = approval_body(previous_head)
+        prior_reviews = {
+            "retargeted": (HEAD_A, original_body),
+            "retargeted_legacy": (HEAD_A, approval_body(previous_head, legacy=True)),
+            "edited": (HEAD_A, "Edited\n" + original_body),
+            "wrong_pr": (HEAD_A, approval_body(previous_head, PR_NUMBER + 1)),
+            "reverse_retarget": (previous_head, approval_body(HEAD_A)),
+            "unparseable_same_head": (HEAD_A, "Older unbound App approval"),
+            "unparseable_other_head": (previous_head, "Older unbound App approval"),
+            "human_approval": (HEAD_A, "Human reviewer approved."),
+            "blocking": (HEAD_A, original_body),
+            "already_superseded": (HEAD_A, approval_body(HEAD_A)),
+            "superseded_during_reuse": (HEAD_A, approval_body(HEAD_A)),
+            "retargeted_during_reuse": (HEAD_A, approval_body(HEAD_A)),
+            "body_changed_on_duplicate_row": (HEAD_A, approval_body(HEAD_A)),
+            "superseded_after_publication": (HEAD_A, original_body),
+        }
+        for scenario, (rest_head, body) in prior_reviews.items():
+            with self.subTest(scenario=scenario):
+                interleaved = scenario in (
+                    "superseded_during_reuse",
+                    "retargeted_during_reuse",
+                    "body_changed_on_duplicate_row",
+                )
+                gh = (
+                    InterleavedNativeVerdict(scenario) if interleaved else _FakeGitHub()
+                )
+                gh.reviews.append(
+                    {
+                        "id": 480,
+                        "state": "APPROVED",
+                        # GitHub can replace the REST commit while retaining
+                        # the prior head in the original App-authored body.
+                        "commit_id": rest_head,
+                        "body": body,
+                        "submitted_at": "2026-12-26T21:13:40Z",
+                        **(
+                            {"user": _human_user()}
+                            if scenario == "human_approval"
+                            else _app_meta()
+                        ),
+                    }
+                )
+                if not interleaved:
+                    gh.reviews.append(
+                        {
+                            "id": 481,
+                            "state": "CHANGES_REQUESTED",
+                            "commit_id": HEAD_A,
+                            "body": "Current native review requested changes.",
+                            "submitted_at": "2026-12-26T23:22:28Z",
+                            **_app_meta(),
+                        }
+                    )
+                client, _, app = gh.client()
+                envelope = _review_envelope(
+                    findings=[
+                        {
+                            "path": "src/a.py",
+                            "line": 5,
+                            "body": "A genuine required fix",
+                            "blocking": True,
+                            "effective_blocking": True,
+                        }
+                    ]
+                    if scenario == "blocking"
+                    else None
+                )
+
+                def deliver() -> V6PostDeliveryOutcome:
+                    return run_v6_post_delivery(
+                        approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+                        dual_client=client,
+                        owner=OWNER,
+                        repo=REPO,
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                        head_sha=HEAD_A,
+                        event=GitHubEventKind.PULL_REQUEST,
+                        visibility=RepositoryVisibility.PUBLIC,
+                        granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                        capabilities=("review_publish", "check_publish"),
+                        outcome_status="completed",
+                        recovery_outcome=RecoveryCompleted(
+                            operation_id="op-current-review",
+                            pr_head_sha=HEAD_A,
+                            receipt=_receipt("op-current-review"),
+                            github_effect_id=7001,
+                            reconciled_from_existing_effect=False,
+                            used_pr_resident_result=False,
+                            published_payloads=(envelope,),
+                        ),
+                        configuration=_config_with_reviews("auto-approve"),
+                        expected_app_id=APP_ID,
+                        expected_bot_login=BOT_LOGIN,
+                        expected_bot_user_id=BOT_USER_ID,
+                    )
+
+                first = deliver()
+                should_publish = scenario in (
+                    "retargeted",
+                    "retargeted_legacy",
+                    "human_approval",
+                    "superseded_after_publication",
+                )
+                if not should_publish:
+                    self.assertIsNone(first.approval_review_id, first.diagnostics)
+                    self.assertEqual(
+                        len(gh.reviews),
+                        1 if scenario == "retargeted_during_reuse" else 2,
+                    )
+                    if interleaved or scenario == "already_superseded":
+                        self.assertIn(
+                            "v6_native_verdict_unconfirmed", first.diagnostics
+                        )
+                    elif scenario != "blocking":
+                        self.assertIn("approval_receipt_ambiguous", first.diagnostics)
+                else:
+                    self.assertEqual(len(gh.reviews), 3, first.diagnostics)
+                    new_review = gh.reviews[-1]
+                    self.assertEqual(first.approval_review_id, new_review["id"])
+                    self.assertEqual(new_review["state"], "APPROVED")
+                    self.assertEqual(new_review["commit_id"], HEAD_A)
+                    self.assertEqual(new_review["body"], approval_body(HEAD_A))
+                    self.assertEqual(gh.reviews[0]["body"], body)
+                    self.assertEqual(gh.reviews[1]["state"], "CHANGES_REQUESTED")
+                    if scenario == "superseded_after_publication":
+                        gh.reviews.append(
+                            {
+                                "id": 999,
+                                "state": "CHANGES_REQUESTED",
+                                "commit_id": HEAD_A,
+                                "body": "Newer App verdict.",
+                                **_app_meta(),
+                            }
+                        )
+                    replay = deliver()
+                    if scenario == "superseded_after_publication":
+                        self.assertIsNone(replay.approval_review_id, replay.diagnostics)
+                        self.assertIn(
+                            "v6_native_verdict_unconfirmed", replay.diagnostics
+                        )
+                    else:
+                        self.assertEqual(replay.approval_review_id, new_review["id"])
+                        self.assertIn("approval_already_submitted", replay.diagnostics)
+                approval_posts = [
+                    call
+                    for call in app.calls
+                    if call["method"] == "POST"
+                    and (call.get("body") or {}).get("event") == "APPROVE"
+                ]
+                self.assertEqual(len(approval_posts), int(should_publish))
+
+    def test_reconciled_approval_receipt_does_not_report_a_newer_block_as_approved(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_coordinator_client import build_v6_slot_key
+        from review_sensei_github.v6_recovery_ledger import OwnerMarkerRecord
+
+        approval_id = 480
+        review_path = f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews"
+        operation = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
+        body = f"✅ **ReviewSensei approved** commit `{HEAD_A[:12]}`."
+        payload = {"commit_id": HEAD_A, "event": "APPROVE", "body": body}
+        digest = canonical_sha256(payload)
+        payload["body"] += f"\n\n{_effect_tag(operation, digest)}"
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=1,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        prior_intent = WriteIntentRecord(
+            record_id=f"intent:{operation}:1",
+            operation_id=operation,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_approval_publish",
+            payload_sha256=digest,
+            target_digest=canonical_sha256(payload),
+            target_location=review_path,
+            generation=1,
+        )
+        owner_marker = OwnerMarkerRecord(
+            record_id=f"owner:{operation}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            reservation_id="res-1",
+            operation_id=operation,
+            run_id="5001",
+            run_attempt=1,
+            pr_head_sha=HEAD_A,
+            workflow_sha="c" * 40,
+            acquired_at="2026-01-01T00:00:00Z",
+            expires_at="2026-01-01T01:00:00Z",
+            coordinator_attestation_mac="d" * 64,
+        )
+
+        class ConcurrentNativeVerdict(_FakeGitHub):
+            def handle_app(
+                self, call: dict[str, Any]
+            ) -> tuple[int, Mapping[str, str], Any]:
+                if (
+                    call["method"] == "GET"
+                    and call["path"] == f"{review_path}/{approval_id}"
+                ):
+                    return 200, {}, dict(self.reviews[0])
+                response = super().handle_app(call)
+                text = (call.get("body") or {}).get("body") or ""
+                if (
+                    isinstance(text, str)
+                    and response[0] == 201
+                    and any(
+                        isinstance(record, CompletionReceiptRecord)
+                        and record.github_effect_id == approval_id
+                        for record in extract_v6_record_markers(text, strict=False)
+                    )
+                ):
+                    self.reviews.append(
+                        {
+                            "id": 499,
+                            "state": "CHANGES_REQUESTED",
+                            "commit_id": HEAD_A,
+                            "body": "Newer App verdict during receipt recovery.",
+                            **_app_meta(),
+                        }
+                    )
+                return response
+
+        gh = ConcurrentNativeVerdict()
+        gh.reviews.append(
+            {
+                "id": approval_id,
+                "state": "APPROVED",
+                "commit_id": HEAD_A,
+                "body": payload["body"],
+                **_app_meta(),
+            }
+        )
+        for record in (prior_intent, owner_marker):
+            gh.comments.append(
+                {
+                    "id": len(gh.comments) + 1,
+                    "body": format_v6_record_marker(record),
+                    **_app_meta(),
+                }
+            )
+        client, _, app = gh.client()
+        writer = V6ApprovalWriter(2, 2, lambda *_: None, slot_key=slot_key)
+        recovered = run_v6_post_delivery(
+            approval_writer=writer,
+            dual_client=client,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-current-review",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-current-review"),
+                github_effect_id=7001,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(_review_envelope(),),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        (receipt,) = [
+            record
+            for row in gh.comments
+            for record in extract_v6_record_markers(row["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == approval_id
+        ]
+        self.assertEqual(receipt.writer_epoch, prior_intent.writer_epoch)
+        self.assertFalse(writer.unresolved_intent)
+        self.assertEqual(recovered.check_conclusion, "success")
+        self.assertIsNone(recovered.approval_review_id, recovered.diagnostics)
+        self.assertIn("v6_native_verdict_unconfirmed", recovered.diagnostics)
+        self.assertEqual(
+            [r["state"] for r in gh.reviews], ["APPROVED", "CHANGES_REQUESTED"]
+        )
+        self.assertFalse(
+            any(
+                call["method"] == "POST" and call["path"] == review_path
+                for call in app.calls
+            )
+        )
 
     def test_auto_approve_eligible_vs_withheld_and_idempotency(self) -> None:
         clean_completed = RecoveryCompleted(
@@ -1429,7 +2055,10 @@ class V6PostDeliveryTests(unittest.TestCase):
                 body="Looks fixed now.", resolve=True
             )
             with tempfile.TemporaryDirectory() as tmpdir:
-                cfg = _config_with_reviews("auto-approve")
+                cfg = replace(
+                    _config_with_reviews("auto-approve"),
+                    inference=InferenceSection(backend="local-ollama", model="fixture"),
+                )
                 payloads, digests = analyze_mention(
                     op,
                     cfg,
@@ -4654,6 +5283,242 @@ class V6PostDeliveryTests(unittest.TestCase):
                 ),
             ):
                 graphql_app_author(bad_author, "reviewsensei[bot]")
+
+    def test_partial_decision_coverage_acceptance_and_non_resumable_hint(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import FindingTargets
+        from review_sensei_github.v6_post_delivery import (
+            _effective_coverage_flags,
+            _PreparedReview,
+            _publish_check_run,
+        )
+
+        from review_sensei.decision_provider import digest as decision_digest
+
+        captured_checks: list[dict[str, Any]] = []
+
+        class _NativeCheckStub:
+            def reconcile(
+                self, payload: dict[str, Any]
+            ) -> tuple[int, str, tuple[str, ...]]:
+                captured_checks.append(payload)
+                return 9201, str(payload["conclusion"]), ()
+
+        inv_sha = decision_digest([])
+
+        def _dp(*, primary_complete: bool | None) -> dict[str, Any]:
+            base: dict[str, Any] = {
+                "schema_version": "1.2" if primary_complete is not None else "1.0",
+                "status": "incomplete",
+                "candidates": [
+                    {
+                        "candidate_id": "c0000",
+                        "fingerprint": "a" * 64,
+                        "status": "assessed",
+                        "action": "human_review",
+                        "verification": "not_requested",
+                        "suspected_duplicate": False,
+                        "assessments": {
+                            "duplicate": "different_concern",
+                            "evidence": "supported",
+                            "kind": "behavioral_defect",
+                            "next": "human_review",
+                        },
+                    }
+                ],
+                "calls": 1,
+                "input_bytes": 100,
+                "output_bytes": 50,
+                "output_reserved": 0,
+                "elapsed_ms": 10,
+                "verification_called": False,
+                "models": [],
+                "provider": "cloud-ollama",
+                "model": "clef",
+                "policy_digest": "a" * 64,
+                "input_sha256": decision_digest(
+                    {"summary": "Reviewed code.", "comments": []}
+                ),
+                "inventory_sha256": inv_sha,
+            }
+            if primary_complete is not None:
+                base.update(
+                    head_sha=HEAD_A,
+                    primary_complete=primary_complete,
+                    candidate_inventory_changed=False,
+                    partial_reasons=(
+                        ["human_review_required"]
+                        if primary_complete
+                        else ["human_review_required", "primary_analysis_not_proven"]
+                    ),
+                    unprocessed_reasons={},
+                )
+            return base
+
+        # 1. Non-resumable incomplete Decision (all candidates assessed, none unavailable):
+        #    summary omits `review remaining` and recommends override + accept-coverage-uncertainty.
+        partial_complete_primary = ReviewResult(
+            summary="Reviewed code.",
+            comments=(),
+            provider="openai-compatible",
+            model="gpt-4o-mini",
+            review_status="partial",
+            decision_pass=_dp(primary_complete=True),
+        )
+        prepared_non_resumable = _PreparedReview(
+            result=partial_complete_primary,
+            targets=FindingTargets(()),
+            has_envelope=True,
+            inventory_sha256=inv_sha,
+        )
+        _, conclusion, _ = _publish_check_run(
+            native=_NativeCheckStub(),  # type: ignore[arg-type]
+            head_sha=HEAD_A,
+            outcome_status="completed",
+            recovery_outcome=None,
+            configuration=_config_with_reviews("auto-approve"),
+            review=prepared_non_resumable,
+            maintainer_state=None,
+        )
+        self.assertEqual(conclusion, "action_required")
+        summary = captured_checks[-1]["output"]["summary"]
+        self.assertNotIn("@reviewsensei review remaining", summary)
+        self.assertIn("@reviewsensei override <id> --reason", summary)
+        self.assertIn("@reviewsensei accept-coverage-uncertainty --reason", summary)
+
+        # 2. accept-coverage-uncertainty unlocks primary_complete=True incomplete Decision
+        #    when zero blocking findings remain, while accept-media-uncertainty alone does not.
+        cov_state = V6MaintainerState(
+            head_sha=HEAD_A,
+            accepted_coverage=(f"{HEAD_A}:{inv_sha}",),
+        )
+        media_state = V6MaintainerState(
+            head_sha=HEAD_A,
+            accepted_media=(f"{HEAD_A}:{inv_sha}",),
+        )
+        self.assertEqual(
+            _effective_coverage_flags(
+                partial_complete_primary,
+                head_sha=HEAD_A,
+                maintainer_state=cov_state,
+                inventory_sha256=inv_sha,
+            ),
+            (True, False),
+        )
+        self.assertEqual(
+            _effective_coverage_flags(
+                partial_complete_primary,
+                head_sha=HEAD_A,
+                maintainer_state=media_state,
+                inventory_sha256=inv_sha,
+            ),
+            (False, False),
+        )
+        gh_ok = _FakeGitHub()
+        c_ok, _, _ = gh_ok.client()
+        out_ok = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_ok,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-partial-dp-accepted",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-partial-dp-accepted"),
+                github_effect_id=7200,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(
+                    {
+                        **_review_envelope(review_status="partial"),
+                        "decision_pass": _dp(primary_complete=True),
+                    },
+                ),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            maintainer_state=cov_state,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIsNotNone(out_ok.approval_review_id)
+
+        # 3. Blocking finding still blocks approval even with accept-coverage-uncertainty.
+        blocking_comment = ReviewComment(
+            path="src/app.py", line=1, side="RIGHT", body="Real bug.", blocking=True
+        )
+        gh_blk = _FakeGitHub()
+        c_blk, _, _ = gh_blk.client()
+        blk_inv = decision_digest([blocking_comment.to_dict()])
+        out_blk = run_v6_post_delivery(
+            approval_writer=V6ApprovalWriter(1, 1, lambda *_: None),
+            dual_client=c_blk,
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.PULL_REQUEST,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            capabilities=("review_publish", "check_publish"),
+            outcome_status="completed",
+            recovery_outcome=RecoveryCompleted(
+                operation_id="op-partial-dp-blocking",
+                pr_head_sha=HEAD_A,
+                receipt=_receipt("op-partial-dp-blocking"),
+                github_effect_id=7201,
+                reconciled_from_existing_effect=False,
+                used_pr_resident_result=False,
+                published_payloads=(
+                    {
+                        **_review_envelope(
+                            review_status="partial",
+                            findings=[blocking_comment.to_dict()],
+                        ),
+                        "decision_pass": _dp(primary_complete=True),
+                    },
+                ),
+            ),
+            configuration=_config_with_reviews("auto-approve"),
+            maintainer_state=V6MaintainerState(
+                head_sha=HEAD_A, accepted_coverage=(f"{HEAD_A}:{blk_inv}",)
+            ),
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertIsNone(out_blk.approval_review_id)
+
+        # 4. primary_complete=False and legacy receipt without primary_complete remain blocked.
+        for pc in (False, None):
+            with self.subTest(primary_complete=pc):
+                unproven = ReviewResult(
+                    summary="Reviewed code.",
+                    comments=(),
+                    provider="openai-compatible",
+                    model="gpt-4o-mini",
+                    review_status="partial",
+                    decision_pass=_dp(primary_complete=pc),
+                )
+                self.assertEqual(
+                    _effective_coverage_flags(
+                        unproven,
+                        head_sha=HEAD_A,
+                        maintainer_state=cov_state,
+                        inventory_sha256=inv_sha,
+                    ),
+                    (False, False),
+                )
 
 
 if __name__ == "__main__":

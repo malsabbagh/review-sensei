@@ -1,0 +1,57 @@
+{
+  "analyzer_version": "1.0.0",
+  "baseline_digest": "f3c6f20ff65f2ec8042285b18f4dfb0d50510ec58d7774c688ece48eae1f6a9f",
+  "baseline_revision": "r2",
+  "conclusion": "incomplete",
+  "coverage": [
+    {
+      "evidence": [
+        {
+          "blob": "65664bf42dfc319bed893923732d980af38e3a0f",
+          "end_line": 1,
+          "line": 1,
+          "path": "core/service.py",
+          "repo_id": "app"
+        }
+      ],
+      "kind": "module",
+      "reason": "",
+      "repo_id": "app",
+      "rule_id": "core",
+      "scope": "core/service.py",
+      "status": "assessed"
+    },
+    {
+      "evidence": [],
+      "kind": "boundary",
+      "reason": "missing_peer",
+      "repo_id": "app",
+      "rule_id": "wire",
+      "scope": "api.txt",
+      "status": "unknown"
+    }
+  ],
+  "evaluated_at": "2026-01-01T00:00:00Z",
+  "execution": "partial",
+  "findings": [],
+  "inventory_digest": "dacfced9aeba924256553a7ba3ca5804a24a85f30183393d7c5992d638ea4046",
+  "mode": "full",
+  "profile": "static-v1",
+  "project_id": "demo",
+  "repo_id": "app",
+  "report_digest": "68be53337d636e60ac52782a4b8baefeed2da86c272354aeb6dab4b3c4df496a",
+  "request_digest": "30182b49262360b03f3d89dc91f97c92487d8b0790146c92b6e200f3b685934f",
+  "schema": "architecture-report/v1",
+  "snapshot": [
+    {
+      "commit": "692413aea6678bddafb0c8cde89234cc2587c002",
+      "repo_id": "app",
+      "tree": "5bdac3ba4fea670877de3d72d45b19dd7477458b"
+    },
+    {
+      "commit": "36f0662d830f98e343fe75e05f03d407c11d1f3b",
+      "repo_id": "peer",
+      "tree": "6bfd770b8ec7d0e03c696df9837e680185526248"
+    }
+  ]
+}

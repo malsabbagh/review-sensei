@@ -39,6 +39,23 @@ from .v6_transport import DualCredentialGitHubClient, DualCredentialResponse
 if TYPE_CHECKING:
     from .v6_post_delivery import V6ApprovalWriter
 
+_INCOMPLETE_CHECK_STATUSES = frozenset(
+    {"queued", "in_progress", "waiting", "requested", "pending"}
+)
+_VALID_CHECK_CONCLUSIONS = frozenset(
+    {
+        "success",
+        "failure",
+        "neutral",
+        "cancelled",
+        "skipped",
+        "timed_out",
+        "action_required",
+        "stale",
+        "startup_failure",
+    }
+)
+
 
 class _Unverified(ReviewInputError):
     pass
@@ -217,6 +234,204 @@ class NativeCheck:
         if len(matches) > 1:
             raise _Unverified("duplicate authenticated check identities")
         return matches[0] if matches else None
+
+    def _scan_strict_collection(
+        self,
+        *,
+        base: str,
+        alt_base: str,
+        filters: Mapping[str, str],
+        key: str,
+        phase_name: str,
+        validate_item: Callable[[Mapping[str, Any]], bool],
+        max_total_count: int | None = None,
+        execute_fn: Callable[..., DualCredentialResponse] | None = None,
+    ) -> tuple[Mapping[str, Any], ...]:
+        totals: set[int] = set()
+        caller = self.client.execute if execute_fn is None else execute_fn
+        allowed_query_keys = set(filters) | {"page", "per_page"}
+
+        def page(endpoint: str, **kwargs: Any) -> DualCredentialResponse:
+            parts = urlsplit(kwargs["path"])
+            query = parse_qs(parts.query, keep_blank_values=True)
+            if (
+                parts.path not in {base, alt_base}
+                or set(query) - allowed_query_keys
+                or any(len(vals) != 1 for vals in query.values())
+                or any(query.get(k) != [v] for k, v in filters.items())
+            ):
+                raise _Unverified(f"{key} pagination left bound scope")
+            response = caller(endpoint, **kwargs)
+            body = response.body
+            items = body.get(key) if isinstance(body, Mapping) else None
+            total = body.get("total_count") if isinstance(body, Mapping) else None
+            if (
+                response.status != 200
+                or not isinstance(body, Mapping)
+                or type(total) is not int
+                or total < 0
+                or (max_total_count is not None and total >= max_total_count)
+                or not isinstance(items, list)
+                or not all(
+                    isinstance(item, Mapping) and validate_item(item) for item in items
+                )
+            ):
+                raise _Unverified(f"incomplete or malformed {key} response")
+            totals.add(total)
+            return replace(response, body=items)
+
+        result = StabilityVerifiedPaginator(self.client).scan_rest(
+            endpoint_id="check_runs_and_suites",
+            path=base + "?" + urlencode({**filters, "per_page": 100}),
+            event=self.event,
+            visibility=self.visibility,
+            granted_scopes=self.scopes,
+            progress_guard=NoProgressGuard(operation_id=self.op),
+            phase_name=phase_name,
+            now_epoch=self.now,
+            execute_fn=page,
+        )
+        if totals != {len(result.records)}:
+            raise _Unverified(f"incomplete or changing {key} list")
+        return tuple(record.payload for record in result.records)
+
+    def scan_all_via_suites(
+        self,
+        *,
+        execute_fn: Callable[..., DualCredentialResponse] | None = None,
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Scan all check runs for this App on ``self.head`` via check suites.
+
+        Avoids the 1,000-suite ceiling on ``/commits/{ref}/check-runs`` and
+        fails closed on any malformed payload, changing ``total_count``,
+        or suite count reaching the 1,000-suite bound.
+        """
+        if type(self.app_id) is not int or self.app_id <= 0:
+            raise _Unverified("missing expected check App identity")
+        app_id = self.app_id
+
+        def _valid_suite(item: Mapping[str, Any]) -> bool:
+            app = item.get("app")
+            return (
+                type(item.get("id")) is int
+                and item["id"] > 0
+                and isinstance(app, Mapping)
+                and type(app.get("id")) is int
+                and app["id"] == app_id
+                and item.get("head_sha") == self.head
+            )
+
+        def _valid_run(item: Mapping[str, Any], *, suite_id: int) -> bool:
+            app = item.get("app")
+            check_suite = item.get("check_suite")
+            output = item.get("output")
+            name = item.get("name")
+            status = item.get("status")
+            conclusion = item.get("conclusion")
+            external_id = item.get("external_id")
+            output_ok = (
+                "output" in item
+                and isinstance(output, Mapping)
+                and all(
+                    k in output and (output[k] is None or isinstance(output[k], str))
+                    for k in ("title", "summary", "text")
+                )
+            )
+            status_ok = (
+                status == "completed"
+                and isinstance(conclusion, str)
+                and conclusion in _VALID_CHECK_CONCLUSIONS
+            ) or (status in _INCOMPLETE_CHECK_STATUSES and conclusion is None)
+            return (
+                type(item.get("id")) is int
+                and item["id"] > 0
+                and isinstance(name, str)
+                and bool(name.strip())
+                and status_ok
+                and "conclusion" in item
+                and "external_id" in item
+                and (external_id is None or isinstance(external_id, str))
+                and isinstance(app, Mapping)
+                and type(app.get("id")) is int
+                and app["id"] == app_id
+                and item.get("head_sha") == self.head
+                and isinstance(check_suite, Mapping)
+                and type(check_suite.get("id")) is int
+                and check_suite["id"] == suite_id
+                and output_ok
+            )
+
+        def _run_fingerprint(run: Mapping[str, Any]) -> dict[str, Any]:
+            return {
+                "app_id": int(run["app"]["id"]),
+                "head_sha": run["head_sha"],
+                "check_suite_id": int(run["check_suite"]["id"]),
+                "projection": _check_create_projection(run),
+            }
+
+        def _read_all_runs(
+            target_suites: tuple[Mapping[str, Any], ...], *, phase_suffix: str
+        ) -> dict[int, Mapping[str, Any]]:
+            by_id: dict[int, Mapping[str, Any]] = {}
+            for suite in target_suites:
+                suite_id = int(suite["id"])
+
+                def _valid_suite_run(
+                    item: Mapping[str, Any], _sid: int = suite_id
+                ) -> bool:
+                    return _valid_run(item, suite_id=_sid)
+
+                suite_runs = self._scan_strict_collection(
+                    base=f"/repos/{self.repository}/check-suites/{suite_id}/check-runs",
+                    alt_base=(
+                        f"/repositories/{self.repository_id}"
+                        f"/check-suites/{suite_id}/check-runs"
+                    ),
+                    filters={"filter": "all"},
+                    key="check_runs",
+                    phase_name=f"native_check_suite_runs:{suite_id}{phase_suffix}",
+                    validate_item=_valid_suite_run,
+                    execute_fn=execute_fn,
+                )
+                for run in suite_runs:
+                    run_id = int(run["id"])
+                    existing = by_id.get(run_id)
+                    if existing is not None and _run_fingerprint(
+                        existing
+                    ) != _run_fingerprint(run):
+                        raise _Unverified("conflicting check run across suites")
+                    by_id[run_id] = run
+            return by_id
+
+        suites = self._scan_strict_collection(
+            base=f"/repos/{self.repository}/commits/{self.head}/check-suites",
+            alt_base=f"/repositories/{self.repository_id}/commits/{self.head}/check-suites",
+            filters={"app_id": str(app_id)},
+            key="check_suites",
+            phase_name="native_check_suites_readback",
+            validate_item=_valid_suite,
+            max_total_count=1000,
+            execute_fn=execute_fn,
+        )
+        opening_runs = _read_all_runs(suites, phase_suffix="")
+        closing_suites = self._scan_strict_collection(
+            base=f"/repos/{self.repository}/commits/{self.head}/check-suites",
+            alt_base=f"/repositories/{self.repository_id}/commits/{self.head}/check-suites",
+            filters={"app_id": str(app_id)},
+            key="check_suites",
+            phase_name="native_check_suites_readback_close",
+            validate_item=_valid_suite,
+            max_total_count=1000,
+            execute_fn=execute_fn,
+        )
+        if {int(s["id"]) for s in closing_suites} != {int(s["id"]) for s in suites}:
+            raise _Unverified("check suites changed during readback")
+        closing_runs = _read_all_runs(closing_suites, phase_suffix=":close")
+        if {rid: _run_fingerprint(r) for rid, r in closing_runs.items()} != {
+            rid: _run_fingerprint(r) for rid, r in opening_runs.items()
+        }:
+            raise _Unverified("check runs changed during readback")
+        return tuple(opening_runs.values())
 
     def persist(
         self,

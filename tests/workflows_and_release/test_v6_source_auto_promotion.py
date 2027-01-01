@@ -54,6 +54,13 @@ def hashes(files: dict[str, bytes]) -> dict[str, str]:
 
 BASELINE = fixture_files("0.9.4", "0.3.39")
 BUMPED = fixture_files("0.9.5", "0.3.40")
+CALLER = source.CALLER
+CALLABLE = source.CALLABLE
+OPTIONAL_SECRET = b"      OPENAI_COMPATIBLE_API_KEY:\n        required: false\n"
+
+
+def workflows() -> dict[str, bytes]:
+    return {name: (ROOT / name).read_bytes() for name in source.WORKFLOW_SURFACE}
 
 
 def run_payload() -> dict:
@@ -357,27 +364,53 @@ class AdmissionTests(unittest.TestCase):
         }
         self.assertIs(source.admit(RUN, self.directory)["eligible"], True)
 
-    def test_only_project_version_and_hosted_pin_can_change(self):
-        core = source.CORE_MANIFEST
-        # Unrelated keys bearing the same value remain ordinary data, NOT
-        # version or dependency fields eligible for replacement.
-        unrelated = (
-            b'\n[tool.example]\nversion = "0.9.4"\n'
-            b'build_hint = "review-sensei==0.9.4"\ncount = 1\n'
+    def test_workflow_and_non_version_manifest_changes_are_admitted(self):
+        prior = workflows()
+        self.files[BEFORE] = {**BASELINE, **prior}
+        cases = (
+            (
+                "workflow_secret_env",
+                {
+                    **BUMPED,
+                    CALLABLE: prior[CALLABLE].replace(
+                        b"    secrets:\n",
+                        b"    secrets:\n" + OPTIONAL_SECRET,
+                        1,
+                    ),
+                },
+            ),
+            (
+                "workflow_defaults_and_caller",
+                {
+                    **BUMPED,
+                    CALLER: b"# Updated caller\n" + prior[CALLER],
+                    CALLABLE: prior[CALLABLE].replace(
+                        b"        default: pull_request",
+                        b"        default: issue_comment",
+                        1,
+                    ),
+                },
+            ),
+            (
+                "manifest_dependency_and_build_system",
+                {
+                    **BUMPED,
+                    source.CORE_MANIFEST: BUMPED[source.CORE_MANIFEST].replace(
+                        b"certifi>=", b"certifi=="
+                    ),
+                    source.HOSTED_MANIFEST: BUMPED[source.HOSTED_MANIFEST]
+                    + b'\n[build-system]\nbuild-backend = "changed"\n',
+                },
+            ),
         )
-        self.files[BEFORE] = {**BASELINE, core: BASELINE[core] + unrelated}
-        self.set_candidate_files({**BUMPED, core: BUMPED[core] + unrelated})
-        self.assertIs(source.admit(RUN, self.directory)["eligible"], True)
-        for changed in (
-            unrelated.replace(b'version = "0.9.4"', b'version = "0.9.5"'),
-            unrelated.replace(b"review-sensei==0.9.4", b"review-sensei==0.9.5"),
-            unrelated.replace(b"count = 1", b"count = true"),
-            unrelated.replace(b"count = 1", b"count = 1.0"),
-        ):
-            with self.subTest(changed=changed):
-                self.set_candidate_files({**BUMPED, core: BUMPED[core] + changed})
-                with self.assertRaisesRegex(source.Refused, "manual cutover"):
-                    source.admit(RUN, self.directory)
+        for label, files in cases:
+            with self.subTest(label=label):
+                self.set_candidate_files(files)
+                result = source.admit(RUN, self.directory)
+                self.assertIs(result["eligible"], True)
+                self.assertEqual(result["status"], "qualified")
+                self.assertNotIn("workflow_compatibility", result)
+        self.assertEqual(self.candidate.call_count, len(cases))
 
     def test_candidate_cannot_add_a_second_hosted_engine_pin(self):
         hosted = source.HOSTED_MANIFEST
@@ -394,25 +427,6 @@ class AdmissionTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     source.Refused, "valid matched Python package pair"
                 ):
-                    source.admit(RUN, self.directory)
-
-    def test_changed_workflows_and_non_version_manifest_bytes_require_cutover(self):
-        cases = (
-            *((name, b"workflow changed") for name in source.WORKFLOW_SURFACE),
-            (
-                source.CORE_MANIFEST,
-                BUMPED[source.CORE_MANIFEST].replace(b"certifi>=", b"certifi=="),
-            ),
-            (
-                source.HOSTED_MANIFEST,
-                BUMPED[source.HOSTED_MANIFEST]
-                + b'\n[build-system]\nbuild-backend = "changed"\n',
-            ),
-        )
-        for name, raw in cases:
-            with self.subTest(name=name):
-                self.set_candidate_files({**BUMPED, name: raw})
-                with self.assertRaisesRegex(source.Refused, "manual cutover"):
                     source.admit(RUN, self.directory)
 
     def test_inconsistent_pin_and_wrong_candidate_surface_receipt_are_refused(self):
@@ -480,7 +494,10 @@ class PromotionTests(unittest.TestCase):
             self.events.append("tag")
             return next(self.tags)
 
-        self.enterContext(patch.object(source.gate, "signed_major", side_effect=tag))
+        self.read = self.enterContext(
+            patch.object(source.gate, "signed_major", side_effect=tag)
+        )
+        self.sleep = self.enterContext(patch("time.sleep"))
         self.enterContext(patch.object(source, "verify_forward"))
         self.smoke = self.enterContext(
             patch.object(source.qualify_v6_candidate, "installed_entry_smoke")
@@ -511,6 +528,7 @@ class PromotionTests(unittest.TestCase):
             self.assertEqual(tags, [("v6", f"ReviewSensei v6 source {CANDIDATE}")])
             self.events.append("sign")
             yield {"GH_TOKEN": "fixture-token"}, self.generated
+            self.events.append("cleanup")
 
         self.sign = self.enterContext(
             patch.object(source.signer, "local_signed_tags", side_effect=signing)
@@ -532,8 +550,20 @@ class PromotionTests(unittest.TestCase):
         self.assertEqual(result["status"], "promoted")
         self.assertEqual(
             self.events,
-            ["CI", "tag", "main", "sign", "CI", "tag", "main", "push", "tag"],
+            [
+                "CI",
+                "tag",
+                "main",
+                "sign",
+                "CI",
+                "tag",
+                "main",
+                "push",
+                "tag",
+                "cleanup",
+            ],
         )
+        self.sleep.assert_not_called()
         self.assertEqual(self.app.call_count, 2)
         self.assertEqual(self.registered.call_count, 2)
         self.push.assert_called_once_with(
@@ -549,9 +579,10 @@ class PromotionTests(unittest.TestCase):
         self.sign.assert_not_called()
         self.push.assert_not_called()
 
-    def test_write_job_independently_refuses_workflow_and_build_changes(self):
+    def test_write_job_promotes_workflow_and_non_version_manifest_changes(self):
         cases = (
-            (".github/workflows/review-sensei-v6.yml", b"different workflow"),
+            (CALLABLE, b"different workflow"),
+            (CALLER, b"# Updated caller workflow\ndifferent caller"),
             (
                 source.CORE_MANIFEST,
                 BUMPED[source.CORE_MANIFEST]
@@ -562,8 +593,41 @@ class PromotionTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.files[CANDIDATE] = {**BUMPED, name: raw}
                 self.git.side_effect = [CANDIDATE, source.REPOSITORY_URL]
+                self.tags = iter(
+                    [(OLD_TAG, BEFORE), (OLD_TAG, BEFORE), (NEW_TAG, CANDIDATE)]
+                )
+                self.sign.reset_mock()
+                self.push.reset_mock()
+                result = self.invoke()
+                self.assertEqual(result["status"], "promoted")
+                self.assertEqual(result["tag_object"], NEW_TAG)
+                self.assertNotIn("workflow_compatibility", result)
+                self.sign.assert_called_once()
+                self.push.assert_called_once()
+
+    def test_write_job_independently_refuses_mismatched_package_pair(self):
+        cases = (
+            (
+                source.HOSTED_MANIFEST,
+                BUMPED[source.HOSTED_MANIFEST].replace(
+                    b"review-sensei==0.9.5", b"review-sensei==0.9.4"
+                ),
+            ),
+            (
+                source.CORE_MANIFEST,
+                BUMPED[source.CORE_MANIFEST].replace(
+                    b'name = "review-sensei"', b'name = "other-package"'
+                ),
+            ),
+        )
+        for name, raw in cases:
+            with self.subTest(name=name):
+                self.files[CANDIDATE] = {**BUMPED, name: raw}
+                self.git.side_effect = [CANDIDATE, source.REPOSITORY_URL]
                 self.tags = iter([(OLD_TAG, BEFORE)])
-                with self.assertRaisesRegex(source.Refused, "manual cutover"):
+                with self.assertRaisesRegex(
+                    source.Refused, "valid matched Python package pair"
+                ):
                     self.invoke()
         self.identity.assert_not_called()
         self.sign.assert_not_called()
@@ -606,6 +670,63 @@ class PromotionTests(unittest.TestCase):
         self.tags = iter([(OLD_TAG, BEFORE), (OLD_TAG, BEFORE), (OTHER, CANDIDATE)])
         with self.assertRaisesRegex(source.Refused, "exact signed promoted object"):
             self.invoke()
+        self.sleep.assert_not_called()
+        self.push.assert_called_once()
+
+    def test_old_signed_readback_converges_without_repeating_the_write(self):
+        self.tags = iter([(OLD_TAG, BEFORE)] * 3 + [(NEW_TAG, CANDIDATE)])
+        self.sleep.side_effect = lambda _: self.events.append("wait")
+        result = self.invoke()
+        self.assertEqual(result["status"], "promoted")
+        self.assertEqual(result["tag_object"], NEW_TAG)
+        self.assertEqual(result["source"], CANDIDATE)
+        self.sleep.assert_called_once_with(15)
+        self.main.assert_called_with(CANDIDATE)
+        self.assertEqual(
+            self.events[-6:], ["push", "tag", "cleanup", "wait", "main", "tag"]
+        )
+        self.sign.assert_called_once()
+        self.push.assert_called_once_with(
+            self.directory, NEW_TAG, OLD_TAG, {"GH_TOKEN": "fixture-token"}
+        )
+
+    def test_old_signed_readback_is_bounded_even_if_a_later_read_would_match(self):
+        self.tags = iter([(OLD_TAG, BEFORE)] * 5 + [(NEW_TAG, CANDIDATE)])
+        with self.assertRaisesRegex(source.Refused, "previous signed object"):
+            self.invoke()
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertEqual(next(self.tags), (NEW_TAG, CANDIDATE))
+        self.sign.assert_called_once()
+        self.push.assert_called_once()
+
+    def test_delayed_readback_stops_at_a_different_object_source_or_error(self):
+        for observation, error in (
+            ((OTHER, CANDIDATE), "exact signed promoted object"),
+            ((NEW_TAG, OTHER), "exact signed promoted object"),
+            ((OLD_TAG, OTHER), "exact signed promoted object"),
+            (ValueError("signature not verified"), "signature not verified"),
+        ):
+            with self.subTest(observation=observation):
+                self.git.side_effect = [CANDIDATE, source.REPOSITORY_URL]
+                self.read.side_effect = [(OLD_TAG, BEFORE)] * 3 + [
+                    observation,
+                    (NEW_TAG, CANDIDATE),
+                ]
+                for mock in (self.read, self.sleep, self.sign, self.push):
+                    mock.reset_mock()
+                with self.assertRaisesRegex(ValueError, error):
+                    self.invoke()
+                self.assertEqual(self.read.call_count, 4)
+                self.sleep.assert_called_once_with(15)
+                self.sign.assert_called_once()
+                self.push.assert_called_once()
+
+    def test_main_advance_during_readback_holds_without_another_write(self):
+        self.tags = iter([(OLD_TAG, BEFORE)] * 3 + [(NEW_TAG, CANDIDATE)])
+        self.main.side_effect = [None, None, source.Refused("protected main advanced")]
+        with self.assertRaisesRegex(source.Refused, "protected main advanced"):
+            self.invoke()
+        self.assertEqual(next(self.tags), (NEW_TAG, CANDIDATE))
         self.push.assert_called_once()
 
     def test_wrong_signer_result_does_not_write_any_other_tag(self):
@@ -646,7 +767,7 @@ class TransportAndWorkflowTests(unittest.TestCase):
                 source.leased_push(Path("fixture"), new, old, {})
             run.assert_not_called()
 
-    def test_uncertain_push_returns_to_caller_for_one_signed_readback(self):
+    def test_uncertain_push_returns_to_caller_without_a_second_write(self):
         for error in (subprocess.TimeoutExpired("git", 60), OSError()):
             with (
                 self.subTest(error=error),

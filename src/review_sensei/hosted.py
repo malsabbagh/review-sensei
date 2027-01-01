@@ -20,6 +20,7 @@ explicitly by the workflow, which owns ``$GITHUB_OUTPUT``.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -27,6 +28,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .configuration import (
+    BACKEND_DEFAULTS,
     ConfigurationError,
     ProductConfiguration,
     Provenance,
@@ -36,7 +38,14 @@ from .configuration import (
     resolve_inference,
 )
 from .decision_configuration import REMOTE_DECISION_ROUTES, DecisionConfiguration
+from .providers.native_cli import NATIVE_CLI_BACKENDS
+from .providers.openai_compatible import (
+    ALLOWLISTED_OPENAI_HOSTNAME,
+    supports_first_party_chat_endpoint,
+    validate_openai_compatible_endpoint,
+)
 
+HOSTED_GATEWAY_KEY = "OPENAI_COMPATIBLE_API_KEY"
 RUNNER_KINDS = ("hosted", "local")
 _OUTPUT_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -132,6 +141,31 @@ def plan_hosted_execution(
     another.
     """
 
+    plan, resolved = resolve_hosted_execution(
+        configuration, cli_provider=cli_provider, cli_model=cli_model, environ=environ
+    )
+    # The older plan renderer cannot represent a qualified reasoning request.
+    if resolved.reasoning_effort is not None:
+        raise ConfigurationError(
+            "llm_route_incompatible: hosted admission does not support reasoning route options",
+            source=plan.source,
+            diagnostic="llm_route_incompatible",
+        )
+    environment = os.environ if environ is None else environ
+    key = plan.credential_env if plan.credential_required else None
+    return replace(
+        plan, credential_present=bool(key and environment.get(key, "").strip())
+    )
+
+
+def resolve_hosted_execution(
+    configuration: ProductConfiguration | None = None,
+    *,
+    cli_provider: str | None = None,
+    cli_model: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[HostedPlan, ResolvedInference]:
+    """Validate the route and return its wire options before probing credentials."""
     configuration = (
         configuration if configuration is not None else default_configuration()
     )
@@ -140,6 +174,7 @@ def plan_hosted_execution(
         cli_provider=cli_provider,
         cli_model=cli_model,
         environ=environ,
+        defer_credentials=True,
     )
     if resolved.backend == "gemini" or (
         configuration.decision.enabled and configuration.decision.provider == "gemini"
@@ -148,13 +183,24 @@ def plan_hosted_execution(
             "Gemini is available in the core CLI; the hosted workflow has no Gemini credential route",
             source=configuration.source,
         )
+    if resolved.backend in NATIVE_CLI_BACKENDS:
+        raise ConfigurationError(
+            "native external CLI review transports are standalone only",
+            diagnostic="llm_route_incompatible",
+        )
     if resolved.backend == "fixture":
         raise ConfigurationError(
             "backend 'fixture' is a local test backend and cannot be selected "
             f"for hosted execution; set inference.backend in "
             f"{configuration.source or '.reviewsensei.yml'} to one of "
-            "local-ollama, cloud-ollama, openrouter, or openai-compatible",
+            "local-ollama, cloud-ollama, openrouter, openai, or openai-compatible",
             source=configuration.source,
+        )
+    if resolved.backend == "ollama-cli":
+        raise ConfigurationError(
+            "Ollama CLI review is available only in standalone ReviewSensei",
+            source=configuration.source,
+            diagnostic="llm_route_incompatible",
         )
     policy = _hosted_policy(configuration)
     decision = configuration.decision
@@ -169,9 +215,35 @@ def plan_hosted_execution(
             base_url=resolved.base_url,
             credential_env=resolved.credential_env,
         )
-    return replace(
-        _plan_from(resolved, policy, source=configuration.source), decision=decision
-    )
+    key = resolved.credential_env if resolved.credential_required else None
+    # Preview and workflow execution must agree before either probes a key.
+    expected_key = BACKEND_DEFAULTS[resolved.backend].credential_env
+    if (
+        resolved.backend == "openai-compatible"
+        and not supports_first_party_chat_endpoint(resolved.base_url)
+    ):
+        # The validator returns the case-folded IDNA ASCII name. Ignore
+        # the DNS root dot as well before selecting a gateway credential.
+        ascii_host = validate_openai_compatible_endpoint(
+            resolved.base_url, allow_custom_endpoint=resolved.allow_custom_endpoint
+        )
+        if (
+            not resolved.allow_custom_endpoint
+            or ascii_host.rstrip(".") == ALLOWLISTED_OPENAI_HOSTNAME
+        ):
+            raise ConfigurationError(
+                "Hosted gateways require a distinct, explicitly trusted HTTPS endpoint",
+                diagnostic="v6_invalid_provider_endpoint",
+            )
+        expected_key = HOSTED_GATEWAY_KEY
+    if resolved.credential_required and key != expected_key:
+        raise ConfigurationError(
+            "Hosted credentials must match the selected endpoint's declared key",
+            diagnostic="v6_undeclared_provider_credential",
+        )
+    configuration.validate_role_credentials(resolved.base_url, key)
+    plan = _plan_from(resolved, policy, source=configuration.source)
+    return replace(plan, decision=decision), resolved
 
 
 def validate_hosted_decision_credential(
@@ -182,13 +254,21 @@ def validate_hosted_decision_credential(
     credential_env: str | None,
 ) -> None:
     """Hosted review and remote decisions may reuse only the same origin's credential."""
+    if decision.enabled and decision.provider == "ollama-cli":
+        raise ConfigurationError(
+            "Ollama CLI Decision is available only in standalone ReviewSensei",
+            diagnostic="llm_route_incompatible",
+        )
     route = REMOTE_DECISION_ROUTES.get(decision.provider or "")
     if not decision.enabled or route is None:
         return
     try:
         origin = urlsplit(base_url)
         valid = (
-            backend == route.review_backend
+            (
+                backend == route.review_backend
+                or (decision.provider == "openai" and backend == "openai")
+            )
             and decision.api_key_env == credential_env
             and origin.scheme == "https"
             and origin.hostname == route.hostname

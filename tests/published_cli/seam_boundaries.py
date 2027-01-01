@@ -19,6 +19,9 @@ def main():
     p.add_argument("--report", type=Path, required=True)
     a = p.parse_args()
     resources = contracts["require_installed_review_resources"](p, a)
+    # The launcher selects an independent, provenance-bound contract. Published
+    # historical wheels still have the legacy output and packing ceilings.
+    stage_budgets = resources == contracts["_CURRENT_SOURCE"]
 
     from review_sensei.budgets import ProviderCapabilities, ReviewWorkBudgets
     from review_sensei.human_assessment import (
@@ -122,7 +125,7 @@ def main():
     }
     for field, maximum in [
         ("context_tokens", 4194304),
-        ("max_output_tokens", 16384),
+        ("max_output_tokens", 4194304 - 256 - 1 if stage_budgets else 16384),
         ("framing_tokens", 16384),
     ]:
         for value in [0, 1, maximum - 1, maximum, maximum + 1, -1, True, "1", 1.5]:
@@ -163,7 +166,13 @@ def main():
             mode="reassessment",
             output_tokens=output,
         )
-        expected = min(4, max(0, (output - 256) // 512))
+        # Preserve per-decision planning space up to the assessment protocol bound.
+        expected = min(20 if stage_budgets else 4, max(0, (output - 256) // 512))
+        check(
+            "reassessment-wire-allowance-" + str(output),
+            "provider-capacity",
+            lambda e=effective, x=output: assert_value(e.max_output_tokens, x),
+        )
         check(
             "reassessment-output-packing-" + str(output),
             "provider-capacity",

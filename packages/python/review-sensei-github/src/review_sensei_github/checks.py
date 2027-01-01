@@ -218,6 +218,8 @@ def _coverage_recovery_guidance(result: ReviewResult) -> str:
         return ""
     uncovered = [entry for entry in coverage.files if entry.outcome != "reviewed"]
     if not uncovered and coverage.enumeration_complete:
+        if not coverage.fully_reviewed:
+            return " Unreviewed hunks remain. Recovery: rescan to complete coverage."
         return ""
     if uncovered:
         from review_sensei.human_file_review import is_human_confirmable_file
@@ -227,7 +229,9 @@ def _coverage_recovery_guidance(result: ReviewResult) -> str:
             reason = entry.reason or entry.outcome
             action = (
                 "confirm human file review"
-                if is_human_confirmable_file(entry)
+                if result.review_status == "partial"
+                and coverage.enumeration_complete
+                and is_human_confirmable_file(entry)
                 else "rescan to complete coverage"
             )
             entries.append(f"{entry.path} ({reason}: {action})")
@@ -253,9 +257,18 @@ def check_outcome_for_result(
 
     if not isinstance(result, ReviewResult):
         raise ReviewInputError("check outcome requires a validated review result")
+    status = result.review_status
+    if (
+        status == "complete"
+        and result.coverage is not None
+        and not result.coverage.fully_reviewed
+    ):
+        # Recovered coverage can contradict a saved completion label. Do not
+        # turn that conflict into a partial result eligible for a media exception.
+        status = "incomplete"
     outcome = review_check_outcome(
         policy=policy,
-        review_status=result.review_status,
+        review_status=status,
         required_fixes=(
             has_blocking_findings(result) if required_fixes is None else required_fixes
         ),
@@ -318,8 +331,8 @@ def check_outcome_for_result(
             summary=detail,
         )
     if (
-        result.review_status != "complete"
-        and not (result.review_status == "partial" and mixed_coverage_satisfied is True)
+        status != "complete"
+        and not (status == "partial" and mixed_coverage_satisfied is True)
         and result.coverage is not None
     ):
         guidance = _coverage_recovery_guidance(result)

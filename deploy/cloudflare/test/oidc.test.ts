@@ -106,6 +106,7 @@ describe("GitHub Actions OIDC validation", () => {
   });
 
   it.each([
+    ["reusable workflow SHA", { job_workflow_sha: "v6-stable" }, "oidc_workflow_sha_invalid"],
     ["issuer", { iss: "https://attacker.invalid" }, "oidc_identity_invalid"],
     ["audience", { aud: "another-service" }, "oidc_audience_invalid"],
     ["expiration", { exp: NOW - 31 }, "oidc_time_invalid"],

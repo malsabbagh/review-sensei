@@ -2,57 +2,82 @@
 
 ## First review on GitHub
 
-1. Select the repository when installing the [ReviewSensei GitHub App](https://github.com/apps/reviewsensei).
-   In its setup PR, inspect `.github/workflows/review-sensei-review.yml`, the
-   uninstall workflow, and the root `.reviewsensei.yml`. The caller's
-   `uses:` line identifies the [workflow channel](review-channel-references.md).
-2. Provision inference. The generated local configuration uses
-   `qwen3.5:4b`. Start Ollama and run `ollama pull qwen3.5:4b` on an online
-   runner labelled `self-hosted`, `linux`, `x64`, and `ollama`. For a
-   GitHub-hosted runner, select a hosted backend in `inference.backend`.
-   Remove the generated local `inference.model` to use the selected backend's
-   default, or set a compatible model. Set its Actions secret
-   (`OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`).
-   The repository owner supplies runner capacity and pays for inference.
-3. Inspect the **App-generated caller** before merging the setup PR:
-   - **Production V6:** `review-sensei-v6.yml@v6-stable` is the published-only
-     channel after the operator activates it. An existing bare `@v6`
-     caller is the source-built channel and stays unchanged. Neither standard
-     caller needs an enrollment receipt. No per-repository receipt or
-     one-hour wait is required on that route. Keep writes off for a read-only
-     first review. Do not add a receipt or edit a caller to switch routes.
-   - **Receipt-gated v6:** If the generated caller contains a
-     `# ReviewSensei v6 enrollment receipt:` header, have the App operator
-     verify the receipt, v5 writer fence, and full one-hour drain after
-     `fenced_at` **before** merging. See the
-     [operator rollout procedure](v6-new-install-onboarding.md#rollout-sequence).
-   - **v5:** Use the advisory publication settings below. An existing v5
-     caller is not a v6 install.
-4. Merge the setup PR after reviewing its policy, then open a **new, non-draft
-   PR from a branch in the same repository** with a small text change.
+ReviewSensei separates **analysis** from **publication**. By default,
+installing the GitHub App runs in **read-only mode**: reviews appear solely in
+your GitHub Actions job summary so you can evaluate signal quality and runner
+latency before posting comments on teammate pull requests.
 
-| Reusable workflow in the caller | Settings for a first review | Where to look |
+### Step 1: Install the GitHub App (Zero PR Noise)
+
+1. Select your repository in the
+   [ReviewSensei GitHub App](https://github.com/apps/reviewsensei) to open an
+   automated setup pull request.
+2. Verify the generated caller (`.github/workflows/review-sensei-review.yml`)
+   uses `review-sensei-v6.yml@v6-stable` (use the moving `@v6` dev/source
+   channel only if you specifically need unreleased fixes from `main` or are
+   keeping an existing bare-`@v6` caller; see
+   [workflow channel references](review-channel-references.md)) and commits a
+   zero-write root `.reviewsensei.yml`:
+
+```yaml
+# .reviewsensei.yml — Safe read-only default
+schema: 1
+inference:
+  backend: local-ollama
+github:
+  automatic_reviews: true
+  writes: false
+```
+
+3. **Provision your model endpoint:**
+   - **Self-hosted local Ollama (default):** Attach a runner labeled
+     `self-hosted`, `linux`, `x64`, `ollama` with `ollama pull qwen3.5:4b`. No
+     API keys required.
+   - **Hosted provider:** Set `inference.backend` in `.reviewsensei.yml` and
+     add the matching repository Actions secret (`OLLAMA_API_KEY`,
+     `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`). The repository owner supplies
+     runner capacity and pays for inference.
+4. Merge the setup PR and open a small **non-draft PR from the same
+   repository**. Open the **ReviewSensei review** Actions run summary to inspect
+   your first **ReviewSensei read-only review** tied to the exact PR head SHA.
+
+> **Migrations & legacy setups:** Standard `@v6-stable` installs need no
+> enrollment receipt or waiting period. For receipt-gated V6 callers, the
+> opt-in `@v6` dev channel, manual `@v5` Actions setup, or fast failure triage,
+> see the [Operator Runbook](operations-and-migration.md).
+
+### Step 2: Enable PR Comments & Choose Your Merge Policy
+
+Once you are satisfied with read-only output in Actions summaries, enable PR
+publication in `.reviewsensei.yml` using the policy level that matches your
+team's workflow:
+
+```yaml
+schema: 1
+inference:
+  backend: local-ollama
+github:
+  automatic_reviews: true
+  writes: true
+  reviews: advisory # Options: advisory | blocking | auto-approve
+```
+
+| Policy Mode (`github.reviews`) | Inline Comments & Summary | Merge Gate Behavior | Best For |
+| --- | --- | --- | --- |
+| `advisory` | Published | Neutral check run; never blocks or auto-approves | Initial team rollout and signal tuning |
+| `blocking` | Published | Enforces via the `ReviewSensei` check run; never auto-approves | Teams requiring human approval alongside automated defect gating |
+| `auto-approve` (default) | Published | Enforces via the `ReviewSensei` check run; approves clean, fully covered heads and withholds approval on partial coverage or unresolved findings | High-velocity repos with strict deterministic coverage rules |
+
+### Step 3: Advanced Capabilities (Opt-In)
+
+Keep your root `.reviewsensei.yml` minimal; enable additional surfaces only when
+needed:
+
+| Setting | Default | Behavior When Enabled |
 | --- | --- | --- |
-| `review-sensei-v6.yml@v6-stable` (or existing `@v6`) | Keep the generated `github.automatic_reviews: true` and `github.writes: false` (v6-specific read-only analysis; v5 requires `github.writes: true`). The coordinator admits read-only analysis for the PR head. | Open the **ReviewSensei review** Actions run. Its job summary shows **ReviewSensei read-only review** with the head SHA and review text. The PR receives no review or check in this mode. |
-| `review-sensei-run.yml@v5` | The public v5 workflow gates its review jobs on `github.writes: true`. Choose `github.reviews: advisory` for a first App-authored review without automatic approval. Keep automatic reviews on. | Look for the review on the PR. The caller handles OIDC and the broker-attested PR session ledger. With writes off, bootstrap can finish while the review jobs are skipped. |
-
-For manual Actions setup on v5, take the **complete caller** from
-[this workflow revision](https://github.com/malsabbagh/review-sensei/blob/40b4f52face3402fc3a9cd51387bde7cf53c3951/examples/github-actions/review-sensei-review.yml).
-It supplies the event filters, required inputs, token permissions and named
-secrets. The caller follows the managed `@v5` tag. Publication requires the
-App installation and its broker. A receipt-gated v6 proposal carries a
-repository-specific enrollment receipt. Only that rollout follows the
-[v6 onboarding procedure](v6-new-install-onboarding.md#rollout-sequence).
-
-If the run waits for a runner, check its labels and online status. If the
-planner skips the review, check the caller channel, event, and policy on the
-default branch. If the coordinator holds admission (for example,
-`v6_lease_unauthorized_tuple` in the Actions run summary), ask the App operator
-to match the installed repository and signed workflow tag to the Actions run.
-Check for a rollback hold or a restricted rollout. On a receipt-gated install also match
-the receipt and the repository to `V6_NEW_INSTALL_ONBOARDING.activations` and
-verify the fence and drain. Compare the Actions run’s head SHA with the current
-PR head on GitHub, not with the installation activation.
+| `github.mentions` | `true` | Enables bounded thread replies to authorized `@reviewsensei` questions when `github.writes: true`. Maintainer operational commands (`@reviewsensei review status\|pause\|continue\|reenroll`, `@reviewsensei verify`, `@reviewsensei dismiss\|defer\|accept-risk`) stay active whenever writes are enabled, re-authorized against the broker-attested actor. |
+| `github.learning` | `disabled` | `proposals` emits candidate learnings in `review.json`; `pull-requests` opens or updates a maintainer-reviewed draft learning PR on the default branch. |
+| `github.artifacts` | `none` | `diagnostics` uploads `review.json` as a retained GitHub Actions workflow artifact. |
 
 ## Copy agent skills into another repository
 
@@ -82,7 +107,10 @@ repository, obtain the [official V6 example](https://github.com/malsabbagh/revie
 directly from reviewed upstream ReviewSensei source, not from the copied skill
 folder. The pinned link is a reviewed example; compare it with the contract at
 the target's exact qualified workflow commit and use the matching upstream
-template. Prepare the caller in a normal setup PR. Keep the reusable call,
+template. Replace its bare `@v6` workflow ref with
+`review-sensei-v6.yml@v6-stable` for production setups; keep `@v6` only if you
+intentionally want the moving `main` dev/source-built channel for unreleased
+fixes. Prepare the caller in a normal setup PR. Keep the reusable call,
 trusted policy, same-repository
 non-draft guard, named secrets, and OIDC permissions. A manual caller does
 not install the App or bypass coordinator admission. Use only declared
@@ -102,8 +130,8 @@ install lifecycle hook. An external `git` executable is also required for
 
 <!-- release-installation:package-npm-1:start -->
 ```bash
-npx --yes @reviewsensei/cli@0.9.6 --version
-npx --yes @reviewsensei/cli@0.9.6 prepare-diff \
+npx --yes @reviewsensei/cli@0.9.12 --version
+npx --yes @reviewsensei/cli@0.9.12 prepare-diff \
   --repository . --base-ref main --head-ref feature --output pr.patch
 ```
 <!-- release-installation:package-npm-1:end -->
@@ -141,34 +169,17 @@ Repair actions:
 | `repository-metadata` action | Use a read-only `GITHUB_TOKEN` you already have; doctor never mints a broker token. |
 | `compatibility` action | Supply a validated compatibility manifest path. |
 
-Optional `--network` probes are read-only GETs. In a bare directory
-`package` and `packaged-assets` can pass while `automation-admission`
-reports `action` and doctor exits `2`. A one-shot local review can still
-run. The following historical output is from core 0.6.16.
-
-```text
-status: action
-version: 0.6.16
-pass: package — 0.6.16
-pass: packaged-assets — default stages and categories available
-pass: provider-mode — local (offline check)
-pass: review-convergence — mode=merge-focused enforcement=publication compatibility=explicit-opt-in rounds=uncapped failed_attempts=6
-action: automation-admission — operator mode cannot report automated-review admission without a session ledger
-pass: verification-scope — status=baseline-required round=initial late_admission=False reason=missing-baseline
-pass: stages — packaged default stages selected
-pass: categories — packaged default categories selected
-pass: context — no supplemental context configured
-pass: symbol-context — opt-in trusted-base symbol context is disabled by default
-pass: review-gate — the merge gate is the check 'ReviewSensei' produced by App 'reviewsensei[bot]'; 'ReviewSensei' must be marked required by a repository administrator (ReviewSensei requests no Administration permission and never changes branch protection), the App needs Checks: write to publish the gate (eligible auto-approval may still proceed without it), and GitHub never runs required checks on App-authored pull requests
-unknown: network — not checked (offline mode)
-```
-
-`status: pass` (exit `0`) appears only when every configured check passes —
-including `automation-admission`, which reports `pass` when the session ledger
-for the configured repository and pull request admits the round. `review-gate`
-reports `pass` as guidance that the gate contract is understood, not as proof
-that branch protection is configured. See
-[`docs/diagnostics.md`](diagnostics.md) for the exit-code contract.
+Optional `--network` probes are read-only GETs. By default,
+`review-sensei doctor --json` checks **local workstation readiness** and exits
+`0` when package, packaged assets, provider configuration, credential presence,
+and configured directory checks pass. Pass `--session` or `--ci` (or supply
+`--session-ledger` / `REVIEWSENSEI_SESSION_LEDGER`) to also evaluate
+session-backed PR automation admission (`automation-admission`), which exits
+`2` if no ready session ledger exists. `review-gate` reports `pass` as
+guidance that the gate contract is understood, not as proof that branch
+protection is configured. See [`docs/diagnostics.md`](diagnostics.md) for the
+exit-code contract and [`docs/operations-and-migration.md`](operations-and-migration.md)
+for failure triage.
 
 Preview a review without provider or GitHub writes:
 
@@ -178,6 +189,14 @@ review-sensei plan --diff pr.patch --json
 
 The plan always reports `provider_calls=0` and `github_writes=0`. See
 [`docs/diagnostics.md`](diagnostics.md) for exit codes.
+
+## Optional PR autofix preview
+
+The [private preview commands](autofix-preview.md) require separate,
+pinned ReviewSensei, GitHub adapter and CodeSensei installations.
+Run `review-sensei autofix doctor --enrollment "$CONTROL" --json` to
+check one enrolled coding route without submitting an implementation.
+An ordinary review installation needs no CodeSensei or ManagerSensei.
 
 ## From source
 
@@ -265,14 +284,15 @@ is operator-gated and is not a required CI job.
 
 ## Configuration
 
-A repository selects its backend and policy in `.reviewsensei.yml` at the
-repository root; `--config` selects another path, and a repository without the
-file uses the packaged defaults:
+A repository records review policy in root `.reviewsensei.yml`; `--config`
+selects another path. Local builds also read root `.sensei.yml` for shared
+routing. Without an explicit provider and model in the supported sources,
+live inference fails before calling a provider. Unrelated policy defaults remain:
 
 | Field | Default | Purpose |
 | --- | --- | --- |
-| `inference.backend` | `local-ollama` | `local-ollama`, `cloud-ollama`, `openrouter`, `openai-compatible`, or [`gemini` in the core CLI](gemini.md) |
-| `inference.model` | backend default | Model slug; a slug of the wrong shape for the selected backend fails closed |
+| `inference.backend` | none | `local-ollama`, `cloud-ollama`, `openrouter`, `openai`, `openai-compatible`, or [`gemini` in the core CLI](gemini.md) |
+| `inference.model` | none | Model slug; a slug of the wrong shape for the selected backend fails closed |
 | `github.automatic_reviews` | `true` | Automatic review of eligible pull requests |
 | `github.writes` | `false` | Publication of the validated result to GitHub |
 | `github.reviews` | `auto-approve` | Review policy: `auto-approve`, `blocking`, or `advisory` |
@@ -282,28 +302,32 @@ file uses the packaged defaults:
 | `github.publication_inventory` | `legacy` | `legacy` emits at most 64 findings; `complete` permits up to 250 within existing byte/path limits after every reader has been upgraded. See [rollout and recovery](validation/default-publication-recovery.md). |
 | `github.operation_entry` | `enabled` | Shared operation routing and receipts. `disabled` does not disable mandatory result retention for identity-bound GitHub session-ledger publications. The measured P1 profile does not fit 60 ordinary dispatches (#267). Caps stay 60/64 and 60 seconds. |
 
-The packaged model for the selected backend applies unless `inference.model`
-names another one. `REVIEWSENSEI_PROVIDER` and `REVIEWSENSEI_MODEL` are the
-only supported environment overrides: they map to `inference.backend` and
-`inference.model`, an explicit `--provider` or `--model` wins over them, and
-`.reviewsensei.yml` is the source of record. The retired
-`REVIEWSENSEI_PROVIDER_MODE`, `OLLAMA_MODEL`, `REVIEWSENSEI_LOCAL_MODEL`, and
-`REVIEWSENSEI_CLOUD_MODEL` settings have no effect; `review-sensei config`
-reports each one with its replacement instead of reading it.
+Local resolution checks explicit flags, stage environment variables, Review
+tool variables, global variables, `.sensei.yml`, then native routing in
+`.reviewsensei.yml`. See the [routing matrix](explicit-llm-routing.md).
+`REVIEWSENSEI_PROVIDER` and `REVIEWSENSEI_MODEL` are primary-stage aliases
+locally and remain the two overrides handled by the existing signed workflow.
+The older provider-mode and backend-specific model variables do not select routes.
 `review-sensei config validate` checks the file and the effective
 provider/model combination, and `review-sensei config show [--explain]` prints
 the effective configuration with optional provenance.
 
-The packaged backend defaults are:
+Common adapter choices and example model IDs (not fallback models):
 
-| `inference.backend` | Where it runs | Credential | Default model |
+| `inference.backend` | Where it runs | Credential | Example model |
 | --- | --- | --- | --- |
-| `local-ollama` (default) | Self-hosted runner labelled `ollama`, loopback API | none required | `qwen3.5:4b` |
+| `local-ollama` | Self-hosted runner labelled `ollama`, loopback API | none required | `qwen3.5:4b` |
 | `cloud-ollama` | `ubuntu-latest` + Ollama Cloud | `OLLAMA_API_KEY` | `deepseek-v4.1-flash:cloud` |
 | `openrouter` | `ubuntu-latest` + OpenRouter | `OPENROUTER_API_KEY` | `deepseek/deepseek-v4.1-flash` |
-| `openai-compatible` | `ubuntu-latest` + a gateway you select | `OPENAI_API_KEY`, or `advanced.endpoint.credential_env` | `gpt-4o-mini` |
+| `openai` | First-party OpenAI Chat Completions | `OPENAI_API_KEY` | `gpt-5.4-mini-2026-03-17` |
+| `openai-compatible` | First-party by default or an approved gateway | `OPENAI_API_KEY` for first-party, `OPENAI_COMPATIBLE_API_KEY` for a hosted gateway | `gpt-5.4-mini-2026-03-17` on the first-party endpoint |
 
-The default configuration is local-first and leaves `OLLAMA_API_KEY` empty.
+Both first-party examples use a [published Chat snapshot](https://developers.openai.com/api/docs/models/gpt-5.4-mini)
+with no reasoning override. Hosted reviews require the returned model ID
+to match the requested ID exactly. An alias can resolve to a different ID
+and leave a review on hold. For a gateway, use its own exact model ID.
+
+An explicit `local-ollama` route does not require `OLLAMA_API_KEY`.
 Cloud egress is explicit opt-in: select `cloud-ollama` and provide
 `OLLAMA_API_KEY`. A custom gateway is declared in `.reviewsensei.yml` under
 `advanced.endpoint` with `allow_custom_endpoint: true`, the gateway `base_url`,
@@ -311,16 +335,16 @@ and the name of the environment variable that holds its credential. YAML-only
 permission reaches the adapter for that endpoint. A different CLI `--base-url`
 requires `--allow-custom-endpoint`; named profiles retain their fixed endpoints.
 Hosted review and reply resolve permission from the frozen trusted default-branch
-policy commit. Hosted credential references remain restricted to the workflow
-secrets `OLLAMA_API_KEY`, `OPENROUTER_API_KEY`, and `OPENAI_API_KEY`; use
-`OPENAI_API_KEY` for a hosted OpenAI-compatible gateway. The model
+policy commit. For the v6 source candidate, a custom gateway requires its
+own key and an [operator-managed caller mapping](explicit-llm-routing.md#choosing-a-chat-endpoint).
+Keep `OPENAI_API_KEY` on the first-party origin. The model
 slug must match the selected backend shape (Ollama slugs for local/cloud,
 `vendor/model` slugs for OpenRouter); a cross-backend value fails closed before
 any provider call.
 
-Both local and hosted execution resolve `inference.backend` and
-`inference.model` from canonical YAML, with `REVIEWSENSEI_PROVIDER` and
-`REVIEWSENSEI_MODEL` overrides. Explicit local CLI flags take precedence.
+The signed GitHub workflow still uses its current trusted
+`.reviewsensei.yml` policy snapshot and existing environment bridge. New
+local resolution settings do not expand hosted provider or credential authority.
 `REVIEWSENSEI_PROVIDER_MODE` is retired and cannot select a backend.
 
 Endpoint, timeout, and credential selection come from the selected canonical
@@ -348,15 +372,15 @@ registration and secrets guidance.
 
 Optional CLI `--profile` selects a named preset (`local-private`,
 `fast-triage`, `deep-verification`, `openrouter-sonnet`, `openrouter-gpt`)
-without changing the configuration file. A preset is a complete selection:
-`--provider`, `--model`, `--base-url`, `--api-key-env`, and `--timeout-seconds`
-are optional, and a value that disagrees with the preset fails closed. Installed
+without changing the configuration file. A profile fixes the destination,
+credentials policy, and allowed model membership. You must explicitly select
+a model through the normal routing hierarchy. Any value that disagrees with the
+qualified profile fails closed. Installed
 GitHub workflows never pass `--profile`. `fast-triage` is an explicit CLI/OpenAI
 path and requires `OPENAI_API_KEY`; it is not enabled by the reusable workflow.
 Hosted OpenRouter accepts only the published allowlist in
-`provider_config.HOSTED_OPENROUTER_DEFAULTS` (default
-`deepseek/deepseek-v4.1-flash`, plus `anthropic/claude-3.5-sonnet` and
-`openai/gpt-4o-mini`).
+`provider_config.HOSTED_OPENROUTER_DEFAULTS` (`deepseek/deepseek-v4.1-flash`, `anthropic/claude-3.5-sonnet`, and
+`openai/gpt-4o-mini`; none is selected automatically).
 
 OpenRouter credentials and routing (used with `--provider openrouter`, the
 `openrouter-sonnet` / `openrouter-gpt` profiles, and hosted workflow lanes):
@@ -365,7 +389,7 @@ OpenRouter credentials and routing (used with `--provider openrouter`, the
 | --- | --- | --- |
 | `OPENROUTER_API_KEY` | empty | Required bearer credential for OpenRouter modes |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Allowlisted OpenRouter API root |
-| `OPENROUTER_MODEL` | `deepseek/deepseek-v4.1-flash` | Default model for unprofiled OpenRouter CLI runs |
+| `OPENROUTER_MODEL` | retired | Use an explicit route or `--model` |
 | `OPENROUTER_TIMEOUT_SECONDS` | `120` | Request timeout |
 | `REVIEWSENSEI_OPENROUTER_TIMEOUT_SECONDS` | unset | Overrides `OPENROUTER_TIMEOUT_SECONDS` when set |
 
@@ -398,10 +422,8 @@ is no longer needed.
 
 The setup-v5 caller example in
 [`examples/github-actions/review-sensei-review.yml`](../examples/github-actions/review-sensei-review.yml)
-uses the operator-managed `v5` git tag directly. The Worker validates that tag
-during installation/reconciliation, and the broker resolves the same tag when
-authorizing a run (using the public Git ref advertisement before a bounded REST
-fallback on GitHub.com). That workflow
+is a legacy `@v5` caller. The broker checks the workflow ref and SHA signed
+by GitHub for each run. New App setups use `@v6-stable`. The legacy workflow
 installs the exact release its workflow commit belongs to (the version its
 `pyproject.toml` declares) from PyPI in a separate `RUNNER_TEMP` environment;
 no repository variable selects it. The published hosted 0.3.13 workflow uses
@@ -540,12 +562,14 @@ publication job of one run resolve the same broker-attested comment ledger, so
 rounds, baselines, and dispositions recorded by one job are visible to the next
 instead of living on a runner filesystem no later job can read; the first job
 of a fresh installation enrolls the marker when the broker reports no prior
-session. The ledger requirement is
-operator-visible only on the local CLI path: `review-sensei github review`
-without `--session-ledger` or `--github-session-ledger` reports `doctor`
-`status=action` (exit 2) and `plan` lists `session-ledger-required`, and an
-unadmitted round is skipped with zero provider calls rather than silently
-downgraded. See [`docs/diagnostics.md`](diagnostics.md) and
+session. The ledger requirement applies to session-backed PR automation: running
+`review-sensei doctor --session` (or `--ci`) or `review-sensei github review`
+without `--session-ledger` / `--github-session-ledger` reports
+`automation-admission: action` (exit `2`), and `plan` lists
+`session-ledger-required`. An unadmitted round is skipped with zero provider
+calls rather than silently downgraded. Default `review-sensei doctor` checks
+local workstation readiness only. See [`docs/diagnostics.md`](diagnostics.md)
+and
 [ADR 0055](adr/archive/0055-merge-focused-default-and-legacy-retirement.md).
 
 To enable automatic same-repository analysis, set
@@ -578,9 +602,15 @@ and requires the customer-owned `OLLAMA_API_KEY` under Repository Settings →
 Secrets and variables → Actions. `inference.backend: local-ollama` runs the
 same review path on the labelled self-hosted runner.
 `inference.backend: openrouter` runs on `ubuntu-latest` with
-`OPENROUTER_API_KEY` and the resolved model. All backends reject fork heads
-before provider or broker access and can publish one exact-head App review with
-valid inline comments and a validated summary.
+`OPENROUTER_API_KEY` and the resolved model. All backends reject automatic
+and inline fork heads before provider or broker access and can publish one
+exact-head App review with valid inline comments and a validated summary. In v6,
+maintainers with `admin`, `maintain`, or `write` permission may explicitly
+trigger a review on an open, non-draft fork PR via `issue_comment`
+(`@reviewsensei review`, `@reviewsensei review commit <sha>`,
+`@reviewsensei rescan commit <sha>`) or `workflow_dispatch` from the default
+branch (ADR 0154); PR-head code is never executed and the repository's
+configured `github.reviews` policy applies.
 
 With automatic review and GitHub writes enabled, `github.reviews: auto-approve`
 submits Changes requested when required fixes remain and approves a clean
@@ -605,8 +635,8 @@ idempotent finalizer may then emit `APPROVE` once no unresolved ReviewSensei
 root is classified blocking.
 Non-blocking ReviewSensei follow-ups and human threads may remain open. An
 unclassified ReviewSensei root, partial/incomplete/summary-only result,
-incomplete/error thread response, or stale/fork/closed/App-authored target
-withholds approval or fails closed before writing, with a bounded diagnostic.
+incomplete/error thread response, or stale/closed/App-authored/unverified-fork
+target withholds approval or fails closed before writing, with a bounded diagnostic.
 Missing check permission leaves the merge gate unpublished and reports
 `check_capability_unavailable`, while otherwise eligible reviews can still be approved.
 Publication reserves space for a concise gate warning within the complete-body
@@ -638,14 +668,11 @@ keeps that context on the configured local service.
 **Remove ReviewSensei setup** workflow opens a cleanup PR and leaves learnings
 and repository secrets for explicit operator review.
 
-If the GitHub App was already installed before a setup version change, do not
-remove the generated files manually. Deploy the updated Worker, then accept a
-pending App permission update or remove and re-add the repository to generate a
-fresh setup delivery. The bootstrap identifies older generated files, including
-a byte-exact managed v3 workflow (including its older SHA pin), and opens a
-migration PR that updates only those files to setup-v5. It also migrates a
-managed v4/v5 caller that follows an older tag. It skips custom or future
-versions for manual review, preserves learnings and repository secrets, and
+Ordinary GitHub App setup leaves existing callers in place, including on
+reinstall. Even a byte-exact read-only starter does not prove that prior
+writers have drained. Use verified enrollment for an eligible managed v5
+caller or perform a manual cutover. Fence v5 writers, settle pending writes and drain outstanding
+tokens before enabling stable. The App preserves learnings and repository secrets and
 never creates, reads, or rewrites a repository variable.
 
 ## Session state: upgrade, rollback, and in-flight runs
@@ -726,16 +753,29 @@ installs the version its own workflow commit declares and proves that identity
 against the compatibility manifest, so moving a channel tag does not
 retroactively change an in-flight or rerun job. A job whose broker or identity
 check cannot be satisfied fails closed - retrying the same stale event does not
-pass, and a fresh triggering event is the supported recovery. When a
-write-channel tag moves during a run, the default is fail-closed retry; bounded
-grace exists only as an explicit in-memory authorized record for that run.
+pass, and a fresh triggering event is the supported recovery. The Worker checks
+the run's signed identity, so a channel promotion alone does not interrupt
+a valid run or revoke a grant.
+
+- Use `V6_ROLLBACK_REPOSITORIES` to block new v6 lease acquisitions for
+  affected repositories while letting active writers settle, or
+  `BROKER_ADMISSION_MODE` for a global Worker admission hold.
+- REVOKED_LEGACY_WORKFLOW_SHAS blocks fresh legacy exchanges and verification
+  of issued session grants for the listed workflow revisions.
+  REVOKED_V6_WORKFLOW_SHAS blocks the listed revisions across v6 admission,
+  including source, stable, enrolled and qualification runs.
+- None of these changes revokes a GitHub installation token already issued.
+  For a planned cutover, stop acquisitions and settle active writers before
+  applying a hold that blocks settlement. Revoke issued tokens or wait for
+  expiry, then reconcile pending writes before declaring the writers stopped.
+  See the [Worker operator procedure](../deploy/cloudflare/README.md).
+
 Because the ledger lives in the broker-attested comment, a job that dies
 mid-transaction leaves the transaction record behind: the next run resumes from
 the record instead of starting clean, a completed analysis continues from
 `publication_pending`, publication failures stay retryable, and a suppressed
-transaction hands off terminally as above. A Worker deploy during in-flight
-runs is safe by the same rule: the broker accepts both channel targets across a
-migration, and an existing run's accepted identity state is preserved.
+transaction hands off terminally as above. Before deploying a Worker, confirm
+that it still accepts the workflow refs used by active runs.
 
 Package publication, public channel movement, App permission acceptance,
 Worker deployment, production settings changes, and paid live inference remain
@@ -847,14 +887,11 @@ informative, and no merge waits on it.
 
 ## Setup-v5 and tag-based reusable workflow
 
-The current generated setup is version 5. The caller is a thin bootstrap: it
-resolves the pull-request trigger from the trusted default branch, passes only
-bounded event inputs to the public `malsabbagh/review-sensei` reusable workflow
-at the operator-managed `v5` git tag, and reads no repository variables. It
-requests `contents: read`, `pull-requests: read`, `issues: read`, and
-`id-token: write`; whether anything is published is `github.writes` in
-`.reviewsensei.yml`, and each write is authorized by the broker for that
-operation rather than by a permission the caller grants.
+The setup marker remains version 5. The GitHub App generates a thin caller for
+`review-sensei-v6.yml@v6-stable` using its bundled template. The caller passes
+bounded event inputs and requests read access to contents, pull requests, issues,
+checks and actions plus `id-token: write`. Enable publication with `github.writes`
+in `.reviewsensei.yml`. The broker authorizes each write operation.
 The reusable workflow resolves the trusted configuration plan once and derives
 the backend, endpoint, model, and credential name from it. Cloud review and
 reply operations run on `ubuntu-latest`; local review and reply operations run
@@ -879,50 +916,49 @@ mappings: they do not read secret values during setup, and the App never
 creates, retrieves, logs, persists, or interpolates a secret value into
 generated output. Add the customer-owned secret for the backend you select
 (`OLLAMA_API_KEY` for `cloud-ollama`, `OPENROUTER_API_KEY` for `openrouter`,
-`OPENAI_API_KEY` for `openai-compatible`) and leave the others unset. A backend
+`OPENAI_API_KEY` for first-party Chat) and leave the others unset. A backend
 whose credential is required fails closed before any provider call when its
 secret is not available to the workflow.
+
+The v6 planning step resolves the selected credential name without reading
+the provider key. Remote Decision uses that same name and provider origin.
+The [offline inspection for independent Decision routing](validation/hosted-decision-roles.md)
+requires no secrets and grants no access. Adding another repository secret
+cannot enable mixed-origin execution.
 
 Setup reconciliation is PR-only and changes only the three generated paths.
 `installation.created` (including reinstall),
 `installation.new_permissions_accepted`, and
-`installation_repositories.added` inspect absent, legacy, and v2 clients.
-They reuse an existing open setup PR and produce at most one deterministic
-`review-sensei/setup-v5-<base12>-<tag>` PR for the exact base and update
-channel. Open setup PRs from an earlier setup version are not recognized,
-because lookup matches the current v5 branch name; a delivery after a version
-change therefore opens the v5 migration PR alongside an unresolved
-`review-sensei/setup-v4-...` PR, and operators should close the superseded
-one. Current tag-following setup-v5 is a no-op. A byte-exact
-managed v3/v4 workflow or a managed v5 workflow following another valid tag is
-stale and is migrated; custom,
-malformed, and future versions are skipped without writes. A deployment alone
-does not replay old events.
+`installation_repositories.added` inspect the selected repositories.
+Ordinary setup proposes stable only when the caller, cleanup workflow and
+root config are all absent and no imported write preference needs cutover.
+Every installed caller stays in place, including legacy and custom callers.
+Setup checks for prior proposals before creating a branch. Only verified
+enrollment can propose replacing an eligible managed v5 caller. Deployment
+alone does not replay old events.
 
+Historical byte matching identifies clients for explicit migration.
 Released pre-marker and setup-v2 clients are recognized from exact historical
 generated bytes. Present setup-v3 files must exactly match generated files; a
 review workflow that exactly matches its own older valid public workflow SHA is
 recognized as managed stale content, while retained markers do not make edited
 content migratable. The current setup-v5 workflow contains exactly one valid
 tagged reusable-workflow reference; the byte-exact previously released two-job
-v4 caller remains recognizable only for managed migration. Setup branches are
-create-only and bind the base
-and update channel in their names. Existing branches are reused only after App-author, exact-parent,
-canonical-content, and generated-path checks. A pre-existing or concurrent
-collision reports `skipped_branch_conflict`; the App never force-moves a ref.
-The broker resolves the configured tag at capability exchange time and requires
-the runtime workflow SHA to match that resolution; a caller using another ref
-is rejected.
-
-The release order is: merge the implementation; publish the audited public
-snapshot; set Worker `PUBLIC_WORKFLOW_TAG` only; deploy the Worker; move the
-public `v5` tag to that same snapshot; update and accept
-App permissions or reinstall/re-add the App;
-verify setup PR reconciliation; merge desired setup PRs; enable repository
-opt-ins; and only then run hosted acceptance. Rollback is a code-only
-revert/redeploy that preserves delivery and broker ledger migrations; close or
-revert unmerged setup PRs rather than writing the default branch directly.
-
+v4 caller remains recognizable for manual migration. Ordinary setup and
+stable enrollment share one create-only branch per repository and installation
+(`review-sensei/setup-v6-<installation>-stable`) across base changes. Only the
+delivery that creates the ref can open a PR in either ordinary setup or
+verified enrollment.
+Redelivery recognizes an existing proposal and respects a closed one
+across setup modes. A ref without a proposal requires operator recovery,
+even when the author, parent and generated files all match. See the
+[orphan recovery procedure](../deploy/cloudflare/README.md) for interrupted
+setup. The App never force-moves a ref.
+The Worker never resolves release tags during setup or capability exchange.
+It verifies the workflow ref and SHA in the GitHub Actions OIDC assertion.
+The signed run identity remains valid across tag movement subject to normal
+expiry, scope and policy checks. See [ADR 0176](adr/0176-stable-setup-and-oidc.md)
+for rollout and rollback.
 
 ## Replying to human-review findings (0.6.14)
 
@@ -968,15 +1004,16 @@ Choose the action that matches the work:
 | Discuss a finding or explain a fix | Reply in the finding thread with `@reviewsensei` and your question or exact fix commit; name the RS-id in a PR comment for a body-only finding | May generate an AI reply and verify the claim against the current head; does not request fresh review analysis or grant approval |
 | Inspect the saved review | A new standalone PR comment: `@reviewsensei review status` | Reports the saved review state without starting analysis. |
 | Recheck approval | A new standalone PR comment: `@reviewsensei verify` | Rechecks an authenticated, complete current review without new inference. If the saved review is partial or no complete current result exists, v6 can start a fresh review within the existing budgets. A failed authentication still withholds approval. For retained media confirmations, use the original media command's supported replay to evaluate mixed coverage. |
-| Request fresh analysis of an incomplete review | A new standalone PR comment: `@reviewsensei rescan` | Requests a new AI review within existing budgets and authority checks; does not replace required human decisions |
+| Request a full review or fresh analysis (default) | A new standalone PR comment: `@reviewsensei review` (or alias `@reviewsensei rescan`) | Requests a new AI review within existing budgets and authority checks; does not replace required human decisions |
 | Record a maintainer assessment | Use the exact media-approval or finding-override command printed on the review | Records the authorized person's assessment for the current commit; an engineering explanation alone is not that assessment |
 
 An explicit analysis command may optionally name the current head:
-`@reviewsensei rescan commit <sha>`, using its full SHA or a prefix of 7-40
-hexadecimal characters. The legacy lowercase `@sensei` alias and standalone
-`re-scan` / `re scan` spellings remain supported. The command mention must start
-at index 0, with no leading whitespace. Trailing whitespace, including CR/LF,
-is accepted. Prefixes such as “please,” trailing prose, quotes, code fences and
+`@reviewsensei review commit <sha>` (or `@reviewsensei rescan commit <sha>`),
+using its full SHA or a prefix of 7-40 hexadecimal characters. The legacy
+lowercase `@sensei` alias and standalone `rescan` / `re-scan` / `re scan`
+spellings remain supported. The command mention must start
+at index 0, with no leading whitespace. Trailing ASCII spaces, tabs, CR and LF
+are accepted. Prefixes such as “please,” trailing prose, quotes, code fences and
 malformed commit selectors do not request fresh analysis. Tokens within the
 command must be separated by ASCII spaces or tabs, without CR or LF.
 
@@ -989,7 +1026,7 @@ separately. Mentioning an earlier rescan in prose remains discussion.
 
 Rollout requires the updated caller as well as the relevant package release.
 The setup service recognizes the exact previously released keyword-matching v5
-caller and proposes its replacement; operator edits remain operator-owned.
+caller for explicit migration. Ordinary deliveries leave it unchanged.
 Updating the reusable-workflow tag alone cannot replace another repository's
 installed caller. No package publication, tag promotion or Worker deployment is
 performed by this parser change itself.

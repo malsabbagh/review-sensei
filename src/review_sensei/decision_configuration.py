@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from .decision_provider import digest
 from .errors import ReviewInputError
+from .ollama_model import is_ollama_cloud_tag
 
 if TYPE_CHECKING:
     from .outcomes import ResourceBudget
@@ -151,6 +152,22 @@ class DecisionConfiguration:
             raise ReviewInputError("decision requires an explicit provider and model")
         if self.base_url is not None and not isinstance(self.base_url, str):
             raise ReviewInputError("decision endpoint is invalid")
+        if self.provider == "ollama-cli":
+            if (
+                self.base_url is not None
+                or self.api_key_env is not None
+                or self.upstream_provider is not None
+                or self.verdict_mode == "shadow"
+            ):
+                raise ReviewInputError(
+                    "Ollama CLI Decision uses daemon authentication and does not "
+                    "accept an endpoint, credential variable, upstream, or shadow mode"
+                )
+            if is_ollama_cloud_tag(self.model) and not self.allow_remote:
+                raise ReviewInputError(
+                    "Ollama CLI Decision with a cloud model requires allow_remote: true"
+                )
+            return
         endpoint = self.endpoint
         try:
             parsed = urlsplit(endpoint)
@@ -247,6 +264,8 @@ class DecisionConfiguration:
             return self.base_url
         if self.provider == "ollama":
             return "http://127.0.0.1:11434/api"
+        if self.provider == "ollama-cli":
+            return ""
         # The default object is disabled. Keep its historical inert endpoint.
         route = REMOTE_DECISION_ROUTES.get(
             self.provider or "", REMOTE_DECISION_ROUTES["openrouter"]

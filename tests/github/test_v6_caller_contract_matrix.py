@@ -45,6 +45,7 @@ from review_sensei_github.v6_fresh_analysis import (
     V6PlannedBatch,
     filtered_hosted_environ,
 )
+from review_sensei_github.v6_hosted_routing import ROUTE_INPUTS
 from review_sensei_github.v6_pilot_runner import (
     V6PilotRunConfig,
     V6PilotRunner,
@@ -542,17 +543,68 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             "HEAD_REPOSITORY": "forker/widgets",
             "EVENT_KIND": "workflow_dispatch",
         }
+
+        def fork_dispatch_get(method, path, *, token, _pull=_p):
+            if path.endswith("/collaborators/maintainer/permission"):
+                return 200, {"permission": "write", "user": actor}
+            if path.endswith(f"/pulls/{pr_number}"):
+                return 200, _pull
+            raise AssertionError(f"unexpected path: {method} {path}")
+
         with (
             patch.dict(os.environ, fork_env, clear=True),
             patch.object(
                 GitHubHttp,
                 "request",
-                return_value=(200, {"permission": "write", "user": actor}),
+                side_effect=fork_dispatch_get,
             ),
             self.assertRaises(ReviewInputError) as exc,
         ):
             run_planner()
         self.assertEqual(exc.exception.diagnostic, "v6_dispatch_binding_invalid")
+
+        real_fork_pull = {
+            **_p,
+            "head": {
+                **_p["head"],
+                "repo": {"id": 99, "full_name": "forker/widgets", "fork": True},
+            },
+        }
+
+        def real_fork_get(method, path, *, token, _pull=real_fork_pull):
+            if path.endswith("/collaborators/maintainer/permission"):
+                return 200, {"permission": "write", "user": actor}
+            if path.endswith(f"/pulls/{pr_number}"):
+                return 200, _pull
+            raise AssertionError(f"unexpected path: {method} {path}")
+
+        with (
+            patch.dict(os.environ, fork_env, clear=True),
+            patch.object(GitHubHttp, "request", side_effect=real_fork_get),
+        ):
+            run_planner()
+        fork_outputs = dict(
+            line.split("=", 1)
+            for line in (self.repo / "fork.out")
+            .read_text(encoding="utf-8")
+            .splitlines()
+        )
+        self.assertEqual(fork_outputs["enabled"], "true")
+        self.assertEqual(fork_outputs["head_sha"], head_sha)
+
+        fork_payload["inputs"]["head_repository"] = "other/widgets"
+        fork_file.write_text(json.dumps(fork_payload), encoding="utf-8", newline="\n")
+        with (
+            patch.dict(
+                os.environ, {**fork_env, "HEAD_REPOSITORY": "other/widgets"}, clear=True
+            ),
+            patch.object(GitHubHttp, "request", side_effect=real_fork_get),
+            self.assertRaises(ReviewInputError) as bad_fork_exc,
+        ):
+            run_planner()
+        self.assertEqual(
+            bad_fork_exc.exception.diagnostic, "v6_dispatch_binding_invalid"
+        )
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires Bash")
     def test_v6_workflow_bash_identity_and_fork_gates_reject_malformed_inputs(self):
@@ -592,6 +644,22 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                 "refuses fork/untrusted head repository",
             ),
             (
+                "fork-head-repo-inline",
+                {
+                    "EVENT_KIND": "pull_request_review_comment",
+                    "HEAD_REPOSITORY": "forker/widgets",
+                },
+                "refuses fork/untrusted head repository",
+            ),
+            (
+                "malformed-fork-head-repo-dispatch",
+                {
+                    "EVENT_KIND": "workflow_dispatch",
+                    "HEAD_REPOSITORY": "bad repo slug!",
+                },
+                "head_repository input is invalid",
+            ),
+            (
                 "zero-repo-id",
                 {"REPOSITORY_ID": "0"},
                 "repository_id must be a positive decimal integer",
@@ -625,6 +693,21 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                 )
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn(expected_err, res.stderr)
+
+        for event_kind in ("workflow_dispatch", "issue_comment"):
+            with self.subTest(maintainer_fork_event=event_kind):
+                ok_fork = subprocess.run(
+                    [bash, "-c", validate_step["run"]],
+                    env={
+                        **valid_env,
+                        "EVENT_KIND": event_kind,
+                        "HEAD_REPOSITORY": "forker/widgets",
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(ok_fork.returncode, 0, ok_fork.stderr)
 
     def test_runner_read_scopes_and_app_write_auth_contract_reject_widening(self):
         caller = surface.workflow_data((ROOT / CALLER_PATH).read_text(encoding="utf-8"))
@@ -749,21 +832,46 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             if step.get("name") == "Run ReviewSensei v6 review"
         )["env"]
 
-        # Only REVIEWSENSEI_PROVIDER and REVIEWSENSEI_MODEL are read from vars.*.
+        # Both jobs must enumerate the same closed set of non-secret fields.
+        expected_inputs = {
+            f"{prefix}_{field}"
+            for prefix in (
+                "SENSEI",
+                "SENSEI_REVIEW",
+                "SENSEI_REVIEW_PRIMARY",
+                "SENSEI_REVIEW_REPLY",
+                "SENSEI_REVIEW_REASSESSMENT",
+                "SENSEI_REVIEW_PRIOR_VERIFICATION",
+                "SENSEI_REVIEW_EVIDENCE_VERIFICATION",
+                "SENSEI_REVIEW_DECISION",
+                "SENSEI_REVIEW_FINDING_EQUIVALENCE",
+                "SENSEI_REVIEW_DECISION_SHADOW",
+            )
+            for field in (
+                "PROVIDER",
+                "MODEL",
+                "REASONING",
+                "MAX_OUTPUT_TOKENS",
+                "TIMEOUT_SECONDS",
+                "MAX_CALLS",
+                "MAX_RETRIES",
+                "CONTEXT_OUTPUT_RESERVE_TOKENS",
+            )
+        } | {"SENSEI_STAGE_ROUTES", "REVIEWSENSEI_PROVIDER", "REVIEWSENSEI_MODEL"}
+        self.assertEqual(ROUTE_INPUTS, expected_inputs)
+        self.assertNotIn("tojson(vars)", callee_text.lower())
+        self.assertIn('export V6_EXPECTED_POLICY_COMMIT="$policy"', callee_text)
         for env_map in (plan_entry_env, v6_run_env):
             vars_refs = {
                 k: v for k, v in env_map.items() if isinstance(v, str) and "vars." in v
             }
             self.assertEqual(
                 vars_refs,
-                {
-                    "REVIEWSENSEI_PROVIDER": "${{ vars.REVIEWSENSEI_PROVIDER }}",
-                    "REVIEWSENSEI_MODEL": "${{ vars.REVIEWSENSEI_MODEL }}",
-                },
+                {key: "${{ vars." + key + " }}" for key in expected_inputs},
             )
         # Plan job never receives secrets; v6 job binds each secret conditionally by name only.
         self.assertFalse(any("secrets." in str(v) for v in plan_entry_env.values()))
-        for secret_name in EXPECTED_SECRETS:
+        for secret_name in (*EXPECTED_SECRETS, "OPENAI_COMPATIBLE_API_KEY"):
             self.assertEqual(
                 v6_run_env[secret_name],
                 f"${{{{ needs.plan.outputs.credential == '{secret_name}' && secrets.{secret_name} || '' }}}}",
@@ -819,7 +927,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                             f"label={expected_label}\n",
                         )
 
-        # filtered_hosted_environ retains only the 5 documented keys.
+        # Only declared inputs and credential names survive this filter.
         filtered = filtered_hosted_environ(
             {
                 "REVIEWSENSEI_PROVIDER": "cloud-ollama",
@@ -827,6 +935,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                 "OLLAMA_API_KEY": "secret-ollama",
                 "OPENROUTER_API_KEY": "secret-openrouter",
                 "OPENAI_API_KEY": "secret-openai",
+                "OPENAI_COMPATIBLE_API_KEY": "synthetic-gateway",
                 "REVIEWSENSEI_PROVIDER_MODE": "cloud",
                 "REVIEWSENSEI_LOCAL_MODEL": "stale-local",
                 "REVIEWSENSEI_CLOUD_MODEL": "stale-cloud",
@@ -841,6 +950,7 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
                 "OLLAMA_API_KEY",
                 "OPENROUTER_API_KEY",
                 "OPENAI_API_KEY",
+                "OPENAI_COMPATIBLE_API_KEY",
             },
         )
 
@@ -875,7 +985,13 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             "EVENT_KIND": "pull_request",
         }
         backend_cases = (
-            ("default-local", "schema: 1\n", {}, "local", ""),
+            (
+                "declared-local",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
+                {},
+                "local",
+                "",
+            ),
             (
                 "cloud-ollama-override",
                 "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
@@ -895,7 +1011,14 @@ class V6CanonicalCallerAndWorkflowMatrixTests(_MatrixTestBase):
             ),
             (
                 "openai-compatible",
-                "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4.1\nadvanced:\n  endpoint:\n    base_url: https://gateway.example.invalid/v1\n    allow_custom_endpoint: true\n    credential_env: OPENAI_API_KEY\n",
+                "schema: 1\ninference:\n  backend: openai-compatible\n  model: gpt-4.1\nadvanced:\n  endpoint:\n    base_url: https://gateway.example.invalid/v1\n    allow_custom_endpoint: true\n    credential_env: OPENAI_COMPATIBLE_API_KEY\n",
+                {},
+                "hosted",
+                "OPENAI_COMPATIBLE_API_KEY",
+            ),
+            (
+                "openai",
+                "schema: 1\ninference:\n  backend: openai\n  model: gpt-4.1\n",
                 {},
                 "hosted",
                 "OPENAI_API_KEY",
@@ -1061,17 +1184,35 @@ class V6WorkerCompatibilityAndManagedUpgradeTests(_MatrixTestBase):
 
         github_app_ts = (WORKER_DIR / "src/github-app.ts").read_text(encoding="utf-8")
         self.assertIn("review-sensei/setup-v6-", github_app_ts)
-        self.assertIn(
-            "# ReviewSensei v6 installation ID: [1-9][0-9]*\\n"
-            "# ReviewSensei v6 repository ID: [1-9][0-9]*\\n"
-            "# ReviewSensei v6 enrollment receipt: [A-Za-z0-9_-]{43}\\n",
-            github_app_ts,
-        )
-        self.assertIn("v6_setup_caller_contract_mismatch", github_app_ts)
-        self.assertIn("v6_setup_runner_contract_mismatch", github_app_ts)
+        self.assertNotIn("V6_STABLE_ENABLED", wrangler["vars"])
+        self.assertIs(wrangler["keep_vars"], True)
+        self.assertIn("buildV6SetupFiles(V6_STABLE_TAG)", github_app_ts)
+        for module in (
+            "github-app",
+            "token-broker",
+            "v6-pr-coordinator",
+            "v6-onboarding",
+        ):
+            source = (WORKER_DIR / f"src/{module}.ts").read_text(encoding="utf-8")
+            for resolver in (
+                "publicWorkflowRuntimeShas(",
+                "publicWorkflowSha(",
+                "workflowRuntimeShas(",
+            ):
+                self.assertNotIn(resolver, source, module)
         self.assertEqual(
             (WORKER_FIXTURES / "v6-new-install-caller.yml").read_bytes(),
             (PACKAGE_FIXTURES / "v6-caller.yml").read_bytes(),
+        )
+
+    def test_bundled_caller_matches_independent_stable_release(self):
+        # Signed v6-stable v0.9.11, commit 59cf44a6f81f4acc7562854a38fc4ac82219684d.
+        # Use the caller_sha256 from that release's v6-setup-contract.json,
+        # independent of the rolling caller and contract in this checkout.
+        caller = (WORKER_FIXTURES / "v6-new-install-caller.yml").read_bytes()
+        self.assertEqual(
+            hashlib.sha256(caller).hexdigest(),
+            "5a998a6413429999db474ef2c390a26ffbe6dc888d8ab93a20a8c081c3cda499",
         )
 
     def test_idempotent_managed_upgrades_across_predecessors_and_receipt_callers(self):
@@ -1284,7 +1425,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
 
         # 1. github.writes: false + automatic_reviews: true -> read-only summary, zero App calls.
         (policy_root / ".reviewsensei.yml").write_text(
-            "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: true\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -1357,7 +1498,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
         cases = (
             (
                 "auto-reviews-disabled",
-                "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: false\n",
                 "pull_request",
                 "@reviewsensei explain",
                 "false",
@@ -1365,7 +1506,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
             ),
             (
                 "mentions-disabled",
-                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
                 "issue_comment",
                 "@reviewsensei explain",
                 "false",
@@ -1373,7 +1514,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
             ),
             (
                 "mentions-disabled-allows-rescan",
-                "schema: 1\ngithub:\n  writes: true\n  mentions: false\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  mentions: false\n",
                 "issue_comment",
                 "@sensei rescan",
                 "true",
@@ -1381,7 +1522,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
             ),
             (
                 "operation-entry-disabled-pr",
-                "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n  automatic_reviews: true\n  mentions: true\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: true\n  automatic_reviews: true\n  mentions: true\n",
                 "pull_request",
                 "@reviewsensei explain",
                 "false",
@@ -1389,7 +1530,7 @@ class V6DisabledControlsPreservationTests(_MatrixTestBase):
             ),
             (
                 "operation-entry-disabled-dispatch",
-                "schema: 1\ngithub:\n  operation_entry: disabled\n  writes: true\n  automatic_reviews: true\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  operation_entry: disabled\n  writes: true\n  automatic_reviews: true\n",
                 "workflow_dispatch",
                 "@reviewsensei explain",
                 "false",
@@ -2209,12 +2350,19 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
                 text = (ROOT / wf_path).read_text(encoding="utf-8")
                 self.assertEqual(surface.check_workflow_text(text, source=wf_path), [])
 
-        # 1. promote-v6-stable.yml: manual dispatch only, read-only top level, leased sign.
+        # 1. promote-v6-stable.yml: automated release workflow_run or owner dispatch,
+        # read-only top level, isolated canary driver App, and leased review-sensei signer.
         promote_stable_text = (ROOT / self.PROMOTE_STABLE_PATH).read_text(
             encoding="utf-8"
         )
         promote_stable = surface.workflow_data(promote_stable_text)
-        self.assertEqual(set(promote_stable["on"]), {"workflow_dispatch"})
+        self.assertEqual(
+            set(promote_stable["on"]), {"workflow_run", "workflow_dispatch"}
+        )
+        self.assertEqual(
+            promote_stable["on"]["workflow_run"]["workflows"],
+            ["Release", "Release review-sensei-github"],
+        )
         self.assertIs(
             promote_stable["on"]["workflow_dispatch"]["inputs"]["promote"]["default"],
             False,
@@ -2223,7 +2371,7 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
             promote_stable["permissions"], {"contents": "read", "actions": "read"}
         )
         self.assertEqual(promote_stable["cache-mode"], "none")
-        for job_name in ("preflight", "sign"):
+        for job_name in ("resolve", "sign"):
             cond = promote_stable["jobs"][job_name]["if"]
             for needle in (
                 "github.repository == 'malsabbagh/review-sensei'",
@@ -2232,11 +2380,36 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
                 "github.run_attempt == '1'",
                 "github.actor == 'malsabbagh'",
                 "github.triggering_actor == 'malsabbagh'",
+                "workflow_dispatch",
+                "workflow_run",
             ):
                 self.assertIn(needle, cond)
+        for canary_job_name in ("canary-pre", "canary-post"):
+            canary_job = promote_stable["jobs"][canary_job_name]
+            self.assertEqual(canary_job["environment"], "stable-canary-driver")
+            self.assertNotIn("RELEASE_DOCS_", json.dumps(canary_job))
+            self.assertNotIn("RELEASE_SIGNING_", json.dumps(canary_job))
+            canary_token_step = next(
+                s for s in canary_job["steps"] if s.get("id") == "canary-token"
+            )
+            self.assertEqual(canary_token_step["with"]["owner"], "malsabbagh")
+            self.assertEqual(
+                canary_token_step["with"]["repositories"],
+                "review-sensei-stable-canary",
+            )
+            self.assertEqual(canary_token_step["with"]["permission-contents"], "write")
+            self.assertEqual(canary_token_step["with"]["permission-workflows"], "write")
+            self.assertEqual(
+                canary_token_step["with"]["permission-pull-requests"], "write"
+            )
+            self.assertIs(canary_token_step["with"]["skip-token-revoke"], False)
+            self.assertIn("STABLE_CANARY_PAT", json.dumps(canary_job))
+            self.assertIn("STABLE_CANARY_AUTH_MODE", json.dumps(canary_job))
         sign_job = promote_stable["jobs"]["sign"]
         self.assertEqual(sign_job["environment"], "release-docs-main")
+        self.assertNotIn("STABLE_CANARY_", json.dumps(sign_job))
         self.assertIn("inputs.promote", sign_job["if"])
+        self.assertIn("vars.V6_STABLE_AUTO_PROMOTION == 'true'", sign_job["if"])
         self.assertIn("needs.preflight.result == 'success'", sign_job["if"])
         token_step = next(
             s for s in sign_job["steps"] if s.get("id") == "release-token"
@@ -2249,10 +2422,11 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
             for step in job["steps"]:
                 if step.get("uses", "").startswith("actions/checkout@"):
                     self.assertIs(step["with"]["persist-credentials"], False)
-            if job_name in ("preflight", "smoke"):
+            if job_name in ("resolve", "preflight", "smoke"):
                 self.assertNotIn("secrets.", json.dumps(job))
         self.assertEqual(
-            promote_stable["jobs"]["smoke"]["needs"], ["preflight", "sign"]
+            promote_stable["jobs"]["smoke"]["needs"],
+            ["resolve", "canary-pre", "preflight", "sign", "canary-post"],
         )
 
         # 2. v6-stable-qualification.yml: read-only, zero secrets, verified signed tag.
@@ -2427,7 +2601,7 @@ class V6TwoChannelContractMatrixTests(_MatrixTestBase):
         )
         self.assertIn('env.V6_WORKFLOW_TAG?.trim() === "v6"', onboarding_ts)
         self.assertIn(
-            'claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + V6_ONBOARDING_TAG',
+            'claims.job_workflow_ref !== PUBLIC_REPOSITORY + "/" + V6_ONBOARDING_WORKFLOW + "@refs/tags/" + channel',
             onboarding_ts,
         )
 

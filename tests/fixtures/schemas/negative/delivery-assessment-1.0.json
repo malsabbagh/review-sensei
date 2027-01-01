@@ -1,0 +1,32 @@
+{
+  "schema": "sensei.review.delivery-assessment/1.0",
+  "subject": {
+    "repository": "acme/titles",
+    "base_sha": "1111111111111111111111111111111111111111",
+    "merge_base_sha": "1111111111111111111111111111111111111111",
+    "head_sha": "2222222222222222222222222222222222222222",
+    "head_tree_sha": "3333333333333333333333333333333333333333",
+    "diff_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "inventory_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "contract_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "assessment_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "native_review": null,
+  "ci_receipts": [],
+  "qa_receipts": [],
+  "pstack_receipts": [],
+  "requirements": [],
+  "claims": [],
+  "mandatory_checks": [],
+  "scope": {
+    "status": "supported",
+    "in_scope_paths": [],
+    "out_of_scope_entries": [],
+    "non_goal_violations": [],
+    "uncommitted_entries": []
+  },
+  "findings": [],
+  "verdict": "supported",
+  "approval_eligible": false,
+  "limitations": []
+}

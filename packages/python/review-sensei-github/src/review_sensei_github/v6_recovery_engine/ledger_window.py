@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -41,12 +41,14 @@ from ..v6_recovery_ledger import (
     BatchPlanRecord,
     CompletionReceiptRecord,
     DurableHoldRecord,
+    MaintainerStateRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ReassessmentPartRecord,
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
+    V6LedgerRecord,
     WriteIntentRecord,
     batch_output_has_complete_analysis_coverage,
     canonical_sha256,
@@ -164,27 +166,56 @@ class _CollectedLedger:
     batch_dispatches: tuple[BatchDispatchRecord, ...] = ()
     batch_attempts: tuple[BatchAttemptRecord, ...] = ()
     batch_outputs: tuple[BatchOutputRecord, ...] = ()
+    maintainer_states: tuple[MaintainerStateRecord, ...] = ()
     malformed_app_markers: tuple[tuple[int | None, str], ...] = ()
+    usage_comments: tuple[tuple[int | None, str], ...] = ()
+    usage_comment_ids_by_digest: Mapping[str, int] = field(default_factory=dict)
+    issue_comment_count: int = 0
 
     def verified_plan_and_prompts(
-        self, *, operation_id: str, pr_head_sha: str
+        self,
+        *,
+        operation_id: str,
+        pr_head_sha: str,
+        before_comment_id: int | None = None,
+        comment_position: Callable[[V6LedgerRecord], int] | None = None,
     ) -> tuple[BatchPlanRecord, str, dict[str, str]] | None:
         """Return the unique verified batch plan, digest, and prompt digests or ``None``."""
+
+        def recorded_before(
+            record: BatchPlanRecord | BatchPlanPartRecord | BatchPlanManifestRecord,
+        ) -> bool:
+            if before_comment_id is None:
+                return True
+            position = (
+                comment_position(record)
+                if comment_position is not None
+                else self.comment_ids_by_record_id.get(record.record_id, 0)
+            )
+            return 0 < position < before_comment_id
 
         plans = [
             p
             for p in self.batch_plans
-            if p.operation_id == operation_id and p.pr_head_sha == pr_head_sha
+            if p.operation_id == operation_id
+            and p.pr_head_sha == pr_head_sha
+            and recorded_before(p)
         ]
+        plan_parts = (
+            self.batch_plan_parts
+            if before_comment_id is None
+            else tuple(p for p in self.batch_plan_parts if recorded_before(p))
+        )
         for manifest in self.batch_plan_manifests:
             if (
                 manifest.operation_id == operation_id
                 and manifest.pr_head_sha == pr_head_sha
+                and recorded_before(manifest)
             ):
                 try:
                     plans.append(
                         reconstruct_split_batch_plan(
-                            manifest_rec=manifest, plan_parts=self.batch_plan_parts
+                            manifest_rec=manifest, plan_parts=plan_parts
                         )
                     )
                 except ReviewInputError:
@@ -356,6 +387,111 @@ class _CollectedLedger:
             return None
         return adopted_by_batch
 
+    def _receipted_zero_call_successor_gap(
+        self,
+        hold: DurableHoldRecord,
+        successors: tuple[OwnerMarkerRecord, ...],
+        *,
+        native_reviews: Sequence[PaginatedRecord],
+        expected_app_id: int | None,
+        expected_bot_login: str | None,
+        expected_bot_user_id: int | None,
+    ) -> bool:
+        """Prove one internal ownerless generation was followed by a native review."""
+
+        if expected_app_id is None:
+            return False
+
+        ordered = sorted(successors, key=lambda owner: owner.generation)
+        previous = hold.generation
+        gaps: list[tuple[int, OwnerMarkerRecord]] = []
+        for owner in ordered:
+            distance = owner.generation - previous
+            if distance == 2:
+                gaps.append((previous + 1, owner))
+            elif distance != 1:
+                return False
+            previous = owner.generation
+        if len(gaps) != 1:
+            return False
+
+        missing_generation, reentry = gaps[0]
+        if (
+            any(
+                intent.generation == missing_generation
+                or intent.writer_epoch == missing_generation
+                for intent in self.intents
+            )
+            or any(
+                receipt.writer_epoch == missing_generation for receipt in self.receipts
+            )
+            or any(
+                proof.generation == missing_generation for proof in self.non_submissions
+            )
+            or any(item.generation == missing_generation for item in self.holds)
+            or any(
+                item.generation == missing_generation for item in self.batch_dispatches
+            )
+        ):
+            return False
+
+        from .effects_and_fencing import _match_native_effects_for_intent
+
+        owner_id = self.comment_ids_by_record_id.get(reentry.record_id, 0)
+        for intent in self.intents:
+            intent_id = self.comment_ids_by_record_id.get(intent.record_id, 0)
+            if not (
+                intent.operation_id == reentry.operation_id
+                and intent.generation == reentry.generation
+                and intent.writer_epoch == reentry.lease_epoch
+                and intent.pr_head_sha == reentry.pr_head_sha
+                and intent.effect_kind == "pr_review_publish"
+                and 0 < owner_id < intent_id
+            ):
+                continue
+            # The installed v6 caller does not configure a bot user ID or login.
+            # Bind both to the immutable GitHub actor on this exact App-authored
+            # write intent, as verified while collecting the ledger. A configured
+            # identity must still agree with that actor.
+            review_writer = self.review_writers.get(intent)
+            if (
+                review_writer is None
+                or review_writer.app_id != expected_app_id
+                or (
+                    expected_bot_login is not None
+                    and review_writer.login != expected_bot_login
+                )
+                or (
+                    expected_bot_user_id is not None
+                    and review_writer.user_id != expected_bot_user_id
+                )
+            ):
+                continue
+            matched_ids, contradictory = _match_native_effects_for_intent(
+                intent,
+                expected_app_id=expected_app_id,
+                expected_bot_login=review_writer.login,
+                expected_bot_user_id=review_writer.user_id,
+                review_writer=review_writer,
+                reviews=native_reviews,
+                issue_comments=(),
+                review_comments=(),
+                check_runs=(),
+                review_threads=(),
+            )
+            if contradictory or len(matched_ids) != 1:
+                continue
+            if any(
+                receipt.operation_id == intent.operation_id
+                and receipt.writer_epoch == intent.writer_epoch
+                and receipt.payload_sha256 == intent.payload_sha256
+                and receipt.github_effect_id == matched_ids[0]
+                and intent_id < self.comment_ids_by_record_id.get(receipt.record_id, 0)
+                for receipt in self.receipts
+            ):
+                return True
+        return False
+
     def prior_analysis_hold(
         self,
         hold: DurableHoldRecord,
@@ -367,8 +503,12 @@ class _CollectedLedger:
         fresh_pull_request_review: bool,
         allow_same_head_rescan: bool = False,
         allow_same_head_review_remaining: bool = False,
+        native_reviews: Sequence[PaginatedRecord] = (),
+        expected_app_id: int | None = None,
+        expected_bot_login: str | None = None,
+        expected_bot_user_id: int | None = None,
     ) -> bool:
-        """Scope an old analysis stop to its own plan. Native writes reconcile separately.
+        """Scope an old analysis stop to its own plan and bound native proof.
 
         ``generation`` must be bounded strictly below any newly admitted generation
         (for example ``effective_old_gen`` during takeover or ``request.generation - 1``
@@ -396,18 +536,47 @@ class _CollectedLedger:
             and owner.operation_id not in {hold.operation_id, operation_id}
             for owner in self.owners
         )
-        # A historical zero-call mention hold is safe to clear only when the
-        # immediately-preceding generation ``generation`` already wrote an
-        # attested owner marker on the same slot (proving takeover progressed
-        # cleanly past the hold) and the hold itself had zero calls/intents.
+        # Every generation through the latest successor normally has one owner.
+        # A single internal ownerless generation can also be passed when the
+        # immediately following owner has an ordered, receipted native review.
+        # That later write proves re-entry; the old zero-call mention still has
+        # no analysis or native effect of its own. Other gap evidence stays held.
+        successor_owners = tuple(
+            owner
+            for owner in self.owners
+            if hold.generation < owner.generation <= generation
+        )
+        latest_successor_generation = max(
+            (owner.generation for owner in successor_owners),
+            default=hold.generation,
+        )
+        successor_generations = {owner.generation for owner in successor_owners}
+        continuous_successors = (
+            len(successor_owners) == len(successor_generations)
+            and len(successor_generations)
+            == latest_successor_generation - hold.generation
+        )
+        receipted_gap = (
+            hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
+            and not continuous_successors
+            and self._receipted_zero_call_successor_gap(
+                hold,
+                successor_owners,
+                native_reviews=native_reviews,
+                expected_app_id=expected_app_id,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
+            )
+        )
         superseded_zero_call_mention_hold = (
             hold.reason_code in ZERO_CALL_MENTION_HOLD_REASON_CODES
-            and hold.generation < generation
-            and any(
+            and bool(successor_owners)
+            and len(successor_owners) == len(successor_generations)
+            and (continuous_successors or receipted_gap)
+            and all(
                 owner.slot_key == slot_key
-                and owner.generation == generation
                 and owner.operation_id not in {hold.operation_id, operation_id}
-                for owner in self.owners
+                for owner in successor_owners
             )
             and self._zero_call_mention_binding_hold(hold)
         )
@@ -663,6 +832,7 @@ class _CollectedLedger:
         generation: int,
         *,
         allow_check_run_intents: bool = False,
+        allow_command_reply_intents: bool = False,
     ) -> bool:
         """Return True when ``op_id`` / ``generation`` left zero analysis writes or intents."""
 
@@ -671,16 +841,27 @@ class _CollectedLedger:
         if any(
             (i.operation_id == op_id or i.operation_id.startswith(op_prefix))
             and not (allow_check_run_intents and i.effect_kind == "check_run")
+            and not (
+                allow_command_reply_intents
+                and i.operation_id == op_id
+                and i.effect_kind in {"inline_reply", "issue_reply"}
+            )
             for i in self.intents
         ) or any(
             i.generation is not None
             and i.generation == generation
             and not (allow_check_run_intents and i.effect_kind == "check_run")
+            and not (
+                allow_command_reply_intents
+                and i.operation_id == op_id
+                and i.effect_kind in {"inline_reply", "issue_reply"}
+            )
             for i in self.intents
         ):
             return False
         if any(
-            r.operation_id == op_id or r.operation_id.startswith(op_prefix)
+            (r.operation_id == op_id and not allow_command_reply_intents)
+            or r.operation_id.startswith(op_prefix)
             for r in self.receipts
         ) or any(
             ns.operation_id == op_id or ns.operation_id.startswith(op_prefix)

@@ -60,6 +60,7 @@ from review_sensei.review_verification import (
     execute_verification,
     plan_verification_batches,
 )
+from review_sensei.sanitization import sanitization_scope
 from review_sensei.scale_profile import resolve_scale_policy
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS
 
@@ -70,6 +71,7 @@ from .v6_decision_evidence import (
 )
 from .v6_recovery_ledger import (
     BatchOutputRecord,
+    BatchPlanRecord,
     ReassessmentPartRecord,
     canonical_sha256,
     record_to_dict,
@@ -221,27 +223,55 @@ def _batch_has_complete_coverage(result: ReviewResult) -> bool:
     return False
 
 
+def originating_output_digest(
+    output: BatchOutputRecord, decision_pass: Mapping[str, Any] | None
+) -> str:
+    return canonical_sha256(
+        {
+            "output_record": record_to_dict(output),
+            "decision_pass": dict(decision_pass) if decision_pass is not None else {},
+        }
+    )
+
+
 def _originating_output_proof(
     batch_id: str,
     res: ReviewResult,
     outputs_by_id: Mapping[str, BatchOutputRecord] | None,
 ) -> tuple[str, str]:
     out_rec = outputs_by_id.get(batch_id) if outputs_by_id else None
-    dp = dict(res.decision_pass) if res.decision_pass is not None else {}
     if out_rec is not None:
-        return (
-            out_rec.record_id,
-            canonical_sha256(
-                {
-                    "output_record": record_to_dict(out_rec),
-                    "decision_pass": dp,
-                }
-            ),
-        )
+        return out_rec.record_id, originating_output_digest(out_rec, res.decision_pass)
+    dp = dict(res.decision_pass) if res.decision_pass is not None else {}
     return (
         f"local-output:{batch_id}",
         canonical_sha256({"batch_id": batch_id, "decision_pass": dp}),
     )
+
+
+def _deferred_binding_scope(
+    *,
+    plan_sha256: str,
+    context: V6FreshAnalysisContext | BatchPlanRecord,
+    decision_policy_digest: str,
+    batch_id: str,
+    orig_output_record_id: str,
+    orig_output_sha256: str,
+) -> dict[str, str]:
+    return {
+        "plan_sha256": plan_sha256,
+        "base_sha": context.base_sha,
+        "merge_base_sha": context.merge_base_sha,
+        "head_sha": context.pr_head_sha
+        if isinstance(context, BatchPlanRecord)
+        else context.head_sha,
+        "policy_digest": context.policy_digest,
+        "configuration_digest": context.configuration_digest,
+        "decision_policy_digest": decision_policy_digest,
+        "originating_batch_id": batch_id,
+        "originating_output_record_id": orig_output_record_id,
+        "originating_output_sha256": orig_output_sha256,
+    }
 
 
 def _batch_checkpoint_binding(
@@ -262,16 +292,14 @@ def _batch_checkpoint_binding(
     return canonical_sha256(
         {
             "kind": kind,
-            "plan_sha256": plan_sha256,
-            "base_sha": context.base_sha,
-            "merge_base_sha": context.merge_base_sha,
-            "head_sha": context.head_sha,
-            "policy_digest": context.policy_digest,
-            "configuration_digest": context.configuration_digest,
-            "decision_policy_digest": settings.digest(),
-            "originating_batch_id": batch_id,
-            "originating_output_record_id": orig_output_record_id,
-            "originating_output_sha256": orig_output_sha256,
+            **_deferred_binding_scope(
+                plan_sha256=plan_sha256,
+                context=context,
+                decision_policy_digest=settings.digest(),
+                batch_id=batch_id,
+                orig_output_record_id=orig_output_record_id,
+                orig_output_sha256=orig_output_sha256,
+            ),
         }
     )
 
@@ -335,16 +363,14 @@ def _request_binding(
     return canonical_sha256(
         {
             "kind": "deferred-decision-request-v1",
-            "plan_sha256": plan_sha256,
-            "base_sha": context.base_sha,
-            "merge_base_sha": context.merge_base_sha,
-            "head_sha": context.head_sha,
-            "policy_digest": context.policy_digest,
-            "configuration_digest": context.configuration_digest,
-            "decision_policy_digest": settings.digest(),
-            "originating_batch_id": batch_id,
-            "originating_output_record_id": orig_output_record_id,
-            "originating_output_sha256": orig_output_sha256,
+            **_deferred_binding_scope(
+                plan_sha256=plan_sha256,
+                context=context,
+                decision_policy_digest=settings.digest(),
+                batch_id=batch_id,
+                orig_output_record_id=orig_output_record_id,
+                orig_output_sha256=orig_output_sha256,
+            ),
             "request_kind": request_kind,
             "request_seq": request_seq,
             "candidate_ids": list(candidate_ids),
@@ -354,6 +380,59 @@ def _request_binding(
             "request_digest": request_digest,
             "wire_sha256": wire_sha256,
             "wire_bytes": wire_bytes,
+        }
+    )
+
+
+def deferred_usage_bindings_match(
+    decision_policy_digest: str | None,
+    *,
+    plan: BatchPlanRecord,
+    plan_sha256: str,
+    window: ReassessmentPartRecord,
+    intent: ReassessmentPartRecord,
+    adoption_checkpoint: ReassessmentPartRecord | None = None,
+    originating_receipt: Mapping[str, Any] | None = None,
+) -> bool:
+    """Check the window and packet bindings against the same verified plan."""
+    if decision_policy_digest is None:
+        return False
+    payload = intent.part_payload
+    request_fields = (
+        "request_kind",
+        "request_seq",
+        "candidate_ids",
+        "evidence_digests",
+        "request_digest",
+        "wire_sha256",
+        "wire_bytes",
+    )
+    if not all(key in payload for key in request_fields):
+        return False
+    scope = _deferred_binding_scope(
+        plan_sha256=plan_sha256,
+        context=plan,
+        decision_policy_digest=decision_policy_digest,
+        batch_id=payload["originating_batch_id"],
+        orig_output_record_id=payload["originating_output_record_id"],
+        orig_output_sha256=payload["originating_output_sha256"],
+    )
+    if adoption_checkpoint is not None and (
+        adoption_checkpoint.binding
+        != canonical_sha256({"kind": "deferred-decision-origin-v1", **scope})
+        or _validate_origin_provenance(
+            originating_receipt, adoption_checkpoint.part_payload
+        )
+        is None
+    ):
+        return False
+    return window.binding == canonical_sha256(
+        {"kind": "deferred-decision-window-v1", **scope}
+    ) and intent.binding == canonical_sha256(
+        {
+            "kind": "deferred-decision-request-v1",
+            **scope,
+            **{key: payload[key] for key in request_fields},
         }
     )
 
@@ -727,7 +806,13 @@ def run_deferred_decision_pass(
         if scale_policy.enable_scoped_request_cache and not replay_only
         else nullcontext()
     )
-    with cache_cm:
+    with (
+        cache_cm,
+        sanitization_scope(
+            task_id=f"v6-deferred-decision:{operation_id}",
+            surface="decision",
+        ),
+    ):
         return _run_deferred_decision_pass_impl(
             context=context,
             plan_sha256=plan_sha256,
@@ -780,7 +865,15 @@ def _run_deferred_decision_pass_impl(
     decision_provider: ReviewDecisionProvider | None = getattr(
         context.service, "decision_provider", None
     )
-    review_provider = getattr(context.service, "provider", None)
+    verification_provider = getattr(context.service, "verification_provider", None)
+    review_provider = verification_provider or getattr(
+        context.service, "provider", None
+    )
+    verification_model = (
+        verification_provider.model
+        if verification_provider is not None
+        else context.model_name
+    )
 
     if not (
         isinstance(settings, DecisionConfiguration)
@@ -2057,7 +2150,7 @@ def _run_deferred_decision_pass_impl(
                         repository=f"{context.owner}/{context.repo}",
                         base_sha=context.merge_base_sha,
                         head_sha=context.head_sha,
-                        model=context.model_name,
+                        model=verification_model,
                     ),
                     provider=decision_provider,
                     review_provider=review_provider,
@@ -2193,7 +2286,7 @@ def _run_deferred_decision_pass_impl(
                 prompt_cap,
                 work,
                 provider=review_provider,
-                model=context.model_name,
+                model=verification_model,
                 limits=DEFAULT_REVIEW_LIMITS,
                 require_wire=True,
             ):
@@ -2377,6 +2470,15 @@ def _run_deferred_decision_pass_impl(
         combined_reasons = Counter(locked_reasons.values())
         combined_reasons.update(replay_reasons)
         combined_reasons.update(new_reasons)
+        if replay_only:
+            for cid in eligible_cids:
+                if (
+                    cid not in attempted_decision_cids
+                    and records_by_id.get(cid, {}).get("status") == "unprocessed"
+                ):
+                    origin_reason = origin_cand_map[cid][1]
+                    if origin_reason is not None:
+                        combined_reasons[str(origin_reason)] += 1
         decisions_complete = all(
             c.get("status") == "assessed"
             and c.get("action") in {"continue", "optional_suggestion"}

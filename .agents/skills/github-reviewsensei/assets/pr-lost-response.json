@@ -1,0 +1,21 @@
+{
+  "pull_request": {
+    "number": 42,
+    "draft": false,
+    "head": {"sha": "6666666666666666666666666666666666666666", "ref": "feature/lost-write"},
+    "base": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "main"}
+  },
+  "caller": {
+    "path": ".github/workflows/review-sensei-review.yml",
+    "uses": "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable",
+    "resolved_workflow_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "check_runs": [],
+  "reviews": [],
+  "workflow_runs": [
+    {"id": 8006, "status": "completed", "conclusion": "failure", "head_sha": "6666666666666666666666666666666666666666"}
+  ],
+  "open_blocking": [],
+  "pending_text_files": [],
+  "hold": "ambiguous_write_outcome:result_persistence"
+}

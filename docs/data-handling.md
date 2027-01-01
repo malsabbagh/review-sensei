@@ -18,6 +18,130 @@ The prompt tells the model to treat source code, comments, learnings, and lens
 documents as untrusted data. The engine does not execute code from the diff or
 from context documents.
 
+## Local sanitize-and-continue before model calls
+
+Before wire encoding, cache-key derivation, or provider dispatch, ReviewSensei
+runs local, offline, pure-stdlib sanitization (`review_sensei.sanitization`,
+[ADR 0165](adr/0165-local-model-bound-sanitization.md)) across every
+model-bound surface:
+
+- Primary review batches, structural retries/repairs, repository learnings,
+  reviewer instructions, and supplemental lens documents.
+- Decision passes (`review_decision`, deferred Decision, finding equivalence).
+- Evidence follow-up verification (`verify_primary`, prior-finding
+  verification).
+- Targeted human-review reassessment (`human_assessment`,
+  `v6_reply_reassessment`).
+- Mention conversations (`conversation`).
+- Autofix request envelopes (`autofix.admission`), preserving immutable local
+  repository/PR/commit/diff/policy/finding identities.
+- Hosted v6 runners (`v6_pilot_runner` and companion v6 modules).
+
+Detected categories include PEM private key blocks (replaced line-by-line in
+unified diffs to preserve line counts and `+`/`-`/` ` hunk prefixes), known
+tokens/API keys/cloud keys/JWTs/bearer headers/credential URLs, structured JSON
+and key-value sensitive fields (replaced as whole field values), and conservative
+personal-data patterns (emails excluding decorators/mentions/SCP git URLs, US
+SSNs, Luhn-valid payment cards, and formatted phone numbers). Anti-false-positive
+guards preserve 40-hex Git SHAs, 64-hex SHA-256 digests, UUIDs, RFC-3339
+timestamps, version strings, loopback addresses (`127.0.0.1`, `::1`),
+repository slugs, and already-issued `<RS_...>` placeholders.
+
+Repeated values inside one task scope map consistently to the same opaque
+placeholder (`<RS_KEY_001>`, `<RS_TOKEN_001>`, `<RS_EMAIL_001>`,
+`<RS_FIELD_001>`, etc.); distinct tasks do not share mappings. The
+placeholder-to-original map remains strictly in memory and is never serialized
+into model payloads, logs, `RunOutcome`, decision receipts, or
+`sensei.review.stage-receipt/1.0` stage receipts.
+
+Non-sensitive `SanitizationProvenance` records track `sanitizer_version`,
+`policy_id`, `surface`, `outcome` (`clean`, `sanitized`, or `field_replaced`),
+`categories_detected`, replacement counts, separate `original_context_sha256`
+and `sanitized_context_sha256` digests, and a static limitations notice. Clean
+inputs stay byte-identical. If sanitization fails or cannot preserve required
+byte bounds, the call fails closed (`sanitization_unavailable` /
+`SanitizationUnavailableError` / `DecisionUnavailable`) and never transmits
+raw text.
+
+Heuristic pattern-based sanitization is **not** a claim of perfect secret or
+PII detection: novel secret formats, encoded or fragmented payloads, and
+free-form personal identifiers may produce false negatives, and structured text
+resembling sensitive patterns may produce false positives. Host integrations
+such as Daybreak can compose an additional qualified `LocalTextSanitizer` via
+`sanitization_scope(..., sanitizer=..., extra_sanitizers=...)` without inner
+scopes bypassing outer restrictions. External offline engines (for example
+Presidio, `detect-secrets`, or Gitleaks) remain future qualification
+candidates rather than runtime dependencies; see
+[the local detector evaluation](privacy-library-evaluation.md). Both the
+`review-sensei` and `review-sensei-github` CLI `main()` entrypoints open a
+fresh per-invocation `sanitization_scope` (without overriding inner stage
+surfaces) so placeholder mappings stay isolated per invocation while composing
+any outer Daybreak sanitizer.
+
+## Optional final outbound verification
+
+An embedding host can open a fresh, context-managed privacy session around one
+invocation of `review_sensei.cli.main` or the corresponding in-process analysis
+API. There is no shell flag, package discovery or implicit activation.
+
+```python
+from review_sensei.cli import main
+from review_sensei.outbound_privacy import outbound_privacy_scope
+
+# The host supplies all four bindings before admitting this job.
+with outbound_privacy_scope(
+    new_local_session(),
+    require_clean=local_require_clean,
+    policy=approved_immutable_policy,
+    destinations={"http://127.0.0.1:11434/api/generate"},
+    grant_is_current=check_host_grant,
+):
+    exit_code = main(["--diff", "review.patch", "--output", "review.json", "--format", "json"])
+```
+
+Use a separate session per job and clear its pseudonyms on exit.
+`sanitize(packet, *, native_action="continue")` returns sanitized JSON or
+raises. `require_clean(packet, *, policy=None, native_action="continue")`
+returns `None` without changing a clean packet and raises on refusal.
+`grant_is_current(endpoint)` must return `True` for the exact destination.
+Omit the scope for new standalone jobs. Existing jobs keep their policy
+until completion or grant revocation.
+
+For a one-use native HTTP grant, also pass
+`combined_send_is_current(endpoint, dispatch_grant)` to the scope.
+ReviewSensei checks the individual grants at admission. At the final send,
+the host callback must return `True` for both grants in one decision for
+this job and endpoint. If the callback is missing, ReviewSensei stops
+before claiming the grant. A denied or unavailable decision prevents the POST.
+The host must also synchronously revoke the
+[grant's local fence](native-cli-review.md#embed-one-explicitly-granted-primary-call)
+when withdrawing the one-use grant. ReviewSensei rechecks that fence after
+the final callback.
+
+| Surface | Verification point |
+| --- | --- |
+| Ollama HTTP, OpenAI-compatible, OpenRouter and Gemini text review | Assembled POST and non-authentication headers before the opener. Includes original review passes, PR metadata, diff hunks, summaries, conversations, follow-ups and corrections using these adapters. |
+| Ollama, Ollama Cloud, OpenRouter, OpenAI and Gemini HTTP Decision | Assembled POST after nested state expansion for inspection. Projected bytes count against the Decision allowance. |
+| Local reports and run outcomes | Validated result, rendered review and Actions summary screened before their respective writes. |
+| Hosted fresh and mention analysis | The same checks on model calls, plus separate verification before returning in-memory findings or reply handoffs. |
+| Autofix admission | Verify the final validated proposal request before handing it back to the caller. |
+| Native CLI providers, opaque callbacks, tool and attachment requests | Refuse before a provider process or request. The HTTP contract admits inline text and structured Decision state. |
+| One-use native HTTP dispatch | The local `DispatchJournal` persists the claim and its accounting state even when the privacy scope is active. Preserve it and its continuity record for reconciliation. |
+| Hosted publication and its persisted review journals, workspace and transactional CLI paths | Refuse early when selected under the opt-in scope. |
+
+Only the built-in HTTP opener is supported. ReviewSensei rechecks the
+exact bytes and destination after verification. Changed grants or bytes,
+unsupported fields, recognizer errors and budget overruns stop the attempt.
+The native transport handles authentication. Responses and exports each
+require screening. The scope bypasses provider-response caches.
+ReviewSensei validates findings against the original source and retains
+coverage, disposition and approval decisions. The host controls any other
+outputs or subprocesses.
+
+## Architecture audit
+
+[Architecture audits](architecture-audit.md) read local Git objects without checking out source. Planning and static checks are offline. Only explicit semantic routing sends sanitized scoped source, paths, module identity and approved context to the selected provider. Reports and optional private caches contain path, rule, dependency and evidence identifiers. Keep them private and delete caches when no longer needed. Never publish source, prompts or raw responses as receipts.
+
 ## Storage and logging
 
 The v6 Actions runner streams workflow-token reads in chunks. While paginating,
@@ -114,6 +238,11 @@ and emergency revocation.
   not attached to requests unless `--api-key-env` names it.
 - `https://ollama.com/api` is explicit cloud opt-in and sends source data to
   Ollama Cloud.
+- `ollama-cli` sends the sanitized review prompt or Decision state to the
+  selected local executable through stdin. The executable uses a loopback
+  daemon. A Cloud-tagged model forwards data to Ollama Cloud using the daemon's
+  existing sign-in. ReviewSensei does not attach an HTTP credential to the
+  CLI invocation.
 - Any other private service URL sends source data to that configured service
   instead.
 
@@ -202,12 +331,29 @@ sensitive data, so enable diagnostic uploads only when that content is suitable
 for GitHub artifact retention and access. With
 `artifacts: none`, no recovery bundle is uploaded and the ledger alone cannot
 reconstruct those bytes. Artifact retention is controlled by the workflow, not
-by ReviewSensei. Fork pull request heads are rejected by the selected metered
-review lifecycle's live PR validation before any provider call. The reusable
+by ReviewSensei. Automatic `pull_request` and inline `pull_request_review_comment`
+fork pull request heads are rejected before any provider call. The reusable
 workflow's earlier `authoritative-preflight` job checks routing input syntax only;
-it does not authenticate live PR state. Enabling fork-triggered automation would
-require a separate security review of secrets, untrusted head behavior, and
-provider data egress.
+it does not authenticate live PR state. Per ADR 0154, a repository maintainer
+(`admin`, `maintain`, or `write`) may explicitly trigger a v6 review, command,
+or top-level mention reply on an open, non-draft fork PR via `issue_comment` or
+`workflow_dispatch` from the trusted default branch; PR-head code is never checked
+out or executed, and repository secrets are never exposed to fork workflows.
+Enabling automatic fork-triggered review would require a separate security review
+of secrets, untrusted head behavior, and provider data egress.
+
+## Hosted routing inputs
+
+In the [v6 source candidate](explicit-llm-routing.md#hosted-v6-candidate),
+treat caller repository variables and shared route files as public settings.
+Keep keys, tokens, private URLs and prompts out of them. The workflow passes
+only named route variables and a bounded stage map. The planner emits a plan
+digest and a symbolic credential name. Only the admitted credential is
+available to the provider factory. Decision cannot request a second key or
+another origin. Recovery compares route identities without storing key values.
+The [optional gateway mapping](explicit-llm-routing.md#choosing-a-chat-endpoint)
+belongs to an operator-managed caller. Neither the generated caller nor the
+planning job receives an additional credential by default.
 
 ## Optional review decisions
 
@@ -257,7 +403,8 @@ before sending private or regulated code.
 
 ## OpenAI-compatible adapter
 
-The `openai-compatible` adapter and `fast-triage` profile send the same
+The `openai` selector, the default `openai-compatible` route and the
+`fast-triage` profile send the same
 provider-facing review payload to `https://api.openai.com/v1` using a bearer
 token from the caller-supplied `OPENAI_API_KEY` value. The adapter rejects
 redirects, requires HTTPS, and does not fall back to Ollama. Custom hosts
@@ -267,6 +414,25 @@ YAML permission bound to the declared endpoint. Hosted review and reply consume
 only the frozen trusted policy commit, so PR head configuration cannot redirect
 the provider credential. Review the current OpenAI retention, training,
 residency, and deletion terms before selecting this profile.
+
+Hosted gateways require a dedicated `OPENAI_COMPATIBLE_API_KEY` and an
+explicit trusted HTTPS endpoint. Chat failure warnings contain only a
+category, an optional HTTP status, recognized finish and error codes and
+bounded token counters. They exclude headers, URLs, prompts, model text,
+credential values and raw error bodies. The adapter leaves rejected HTTP
+bodies unread. Either hosted Chat endpoint can return HTTP 5xx after a
+submission. A custom gateway can also return an error such as HTTP 429
+after forwarding the request. ReviewSensei keeps the reservation for all
+hosted 5xx responses and all custom gateway errors, with no automatic
+retry. First-party rate-limit retries require a complete status line and
+headers from the active request. Malformed or truncated headers keep the
+reservation. Reported usage cannot release a reservation for uncertain output.
+
+For a journaled dispatch, Ollama, Gemini and OpenRouter treat redirects and
+HTTP 5xx responses as uncertain. The journal keeps the attempt pending until
+reconciliation. Outside journaled dispatch, a direct HTTP 503 before the body
+opens permits a metered retry. An HTTP 504 may follow upstream acceptance and
+never authorizes an automatic retry.
 
 ## Google Gemini Developer API
 
@@ -372,3 +538,15 @@ metadata: it is added only after mention authorization and removed after the
 reply or another terminal outcome. Review results and replies are reconstructed
 and validated,
 including exact diff locations and reply bounds, before any App-authored write.
+
+## Optional autofix evidence
+
+The [proposed exchange](autofix-exchange.md) includes source-derived
+behavior, file identities, actor and PR identifiers, candidate bytes and
+independent observations. Keep them in a private host store outside the
+checkout. Restrict access to authorized operators and the selected,
+approved runtime's minimum inputs. Never send the seal key, a publisher
+credential, private logs or unrelated context to that runtime. Never log
+raw source, private file locations, tokens or provider transcripts. An
+expired or revoked preview cannot authorize a write. Preserve minimal
+reconciliation evidence for pending effects when purging private data.

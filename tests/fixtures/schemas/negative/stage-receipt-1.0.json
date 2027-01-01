@@ -1,0 +1,19 @@
+{
+  "schema": "sensei.review.stage-receipt/1.0",
+  "stage": "delivery_integrity",
+  "operation_id": "op-864-1",
+  "attempt_id": "attempt-1",
+  "requested_route": "deterministic-local",
+  "observed_route": "deterministic-local",
+  "method_version": "delivery-integrity-v1",
+  "prompt_version": null,
+  "input_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "output_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "predecessor_digests": [],
+  "sanitizer": null,
+  "calls": -1,
+  "usage": null,
+  "cost": null,
+  "status": "supported",
+  "limitations": []
+}

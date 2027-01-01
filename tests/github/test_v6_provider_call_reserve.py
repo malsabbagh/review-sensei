@@ -85,6 +85,10 @@ class HostedProviderCallReserveTests(unittest.TestCase):
         result = self.runner.run_pilot(config)
         self.assertEqual(result.status, "completed", result.diagnostic)
         self.assertEqual(provider.primary_paths, ["src/f00.py"] * 2)
+        usage = result.to_dict()["provider_usage"]
+        self.assertTrue(usage["dispatch_inventory_complete"], usage)
+        self.assertEqual(usage["by_retry"]["structural"]["dispatched_attempts"], 1)
+        self.assertEqual(usage["by_retry"]["initial"]["dispatched_attempts"], 1)
         ((plan, _),) = self.runner.checkpoints(BatchPlanRecord)
         self.assertEqual((plan.max_provider_calls, plan.provider_call_reserve), (1, 1))
         (warning,) = self._warnings()
@@ -92,6 +96,7 @@ class HostedProviderCallReserveTests(unittest.TestCase):
         replay = self.runner.run_pilot(replace(config, run_attempt=2))
         self.assertEqual((replay.status, replay.model_calls_started), ("completed", 0))
         self.assertEqual(self._warnings(), [warning])
+        self.assertEqual(replay.to_dict()["provider_usage"], usage)
 
     def test_reserve_warning_failure_preserves_publication_and_budget_hold(self):
         def fail_warning(markdown):
@@ -209,6 +214,26 @@ class HostedProviderCallReserveTests(unittest.TestCase):
                     (1 + verifiers, api_calls),
                 )
                 self.assertEqual(len(self._warnings()), verifiers)
+                provider_usage = result.to_dict()["provider_usage"]
+                self.assertTrue(
+                    provider_usage["dispatch_inventory_complete"], provider_usage
+                )
+                self.assertEqual(
+                    provider_usage["dispatched_attempts"], 1 + api_calls + verifiers
+                )
+                self.assertEqual(
+                    provider_usage["by_stage"]["decision"]["tokens"]["prompt_tokens"][
+                        "complete_total"
+                    ],
+                    80 * api_calls,
+                )
+                if verifiers:
+                    self.assertEqual(
+                        provider_usage["by_stage"]["verification"][
+                            "dispatched_attempts"
+                        ],
+                        verifiers,
+                    )
 
     def test_cold_resume_retains_paid_base_and_only_spends_one_extra_call(self):
         config, provider, clef = self._prepare([1, 1, 0])

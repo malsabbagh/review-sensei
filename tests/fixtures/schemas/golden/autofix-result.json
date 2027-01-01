@@ -1,0 +1,25 @@
+{
+  "schema": "sensei.autofix-result/1",
+  "request_sha256": "ec5cf37b64ae06173f2e35636a59909c06bbe4846b1f846e5a190bc8aa4d9a1b",
+  "operation_key": "a0b03dddf4e6111f950fad0d3ee55bda1ebd32d9b77463ce5979299afceb5777",
+  "run_id": "af1887a6-6142-4c6e-9f75-e2584b52f111",
+  "patch_sha256": "522082ee85713e7d5e8488a752626c22ee34f08762c11ce712531c64b043fbbd",
+  "state": "proposal_ready",
+  "configuration_sha256": "0e57ae90f420d845c9bc973dea8fcbab9baa3809be286830eaca40dc94266a2c",
+  "plan_sha256": "dbf9868785714c2519824d5a01bea297a3ef16fa141bec86a4caff8320cdbc4c",
+  "proposal_sha256": "4333d880d7e2f1bfe343268c0e1f99165f38b5fd1bc812aed41cec0477f8246e",
+  "reason": null,
+  "provenance": {
+    "version": "0.1.0a1",
+    "provider": "codex",
+    "backend": "native-chatgpt",
+    "model": "synthetic-model",
+    "effort": "high",
+    "reported_model": null,
+    "effective_effort": null,
+    "input_tokens": null,
+    "output_tokens": null,
+    "controller_submissions": 1,
+    "owned_descendant_cessation": "unknown"
+  }
+}

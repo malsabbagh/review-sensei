@@ -40,6 +40,8 @@ from review_sensei.request_packing import (
     dispatch_primary,
     pack_primary,
 )
+from review_sensei.sanitization import sanitization_scope, sanitization_surface
+from review_sensei.stage_limits import provider_stage_limits
 from review_sensei.validation import (
     DEFAULT_REVIEW_LIMITS,
     utf8_size,
@@ -1854,54 +1856,61 @@ def reassess_v6_human_reply(
 
     joint = any(len(f.evidence_paths) > 1 for f in context.pending_findings)
     simple_plan = None
-    if not joint:
-        try:
-            prompt = _render_reassessment_prompt(
-                head_sha=context.head_sha,
-                base_sha=context.base_sha,
-                pending=context.pending_findings,
-                human_reply=reply_text,
-                file_diffs=file_diffs,
-                max_prompt_bytes=max_prompt_bytes,
+    with sanitization_scope(
+        task_id=f"v6-reassessment:{context.head_sha}",
+        surface="reassessment",
+    ):
+        if not joint:
+            try:
+                prompt = _render_reassessment_prompt(
+                    head_sha=context.head_sha,
+                    base_sha=context.base_sha,
+                    pending=context.pending_findings,
+                    human_reply=reply_text,
+                    file_diffs=file_diffs,
+                    max_prompt_bytes=max_prompt_bytes,
+                )
+                simple_plan = pack_request(prompt)
+            except ReviewInputError as exc:
+                if exc.diagnostic not in {
+                    "v6_reassessment_diff_does_not_fit",
+                    "prompt_budget",
+                }:
+                    raise
+                joint = True
+        if joint:
+            if not context.immutable_evidence:
+                raise ReviewInputError(
+                    "An oversized or joint reassessment needs exact immutable Git evidence.",
+                    diagnostic="v6_reassessment_diff_does_not_fit"
+                    if not any(
+                        len(f.evidence_paths) > 1 for f in context.pending_findings
+                    )
+                    else "v6_reassessment_diff_unverified",
+                )
+            parsed = assess_group(
+                head=context.head_sha,
+                base=context.base_sha,
+                findings=[
+                    {**f.to_dict(), "required_paths": list(f.evidence_paths)}
+                    for f in context.pending_findings
+                ],
+                reply=reply_text,
+                patches=file_diffs,
+                limit=max_prompt_bytes,
+                journal=journal,
+                tracker=tracker,
+                dispatch=dispatch,
+                available_calls=tracker.budget.max_provider_calls
+                - tracker.provider_calls,
+                available_bytes=tracker.budget.max_prompt_bytes
+                - tracker.charged_input_bytes,
+                pack_request=pack_request,
             )
-            simple_plan = pack_request(prompt)
-        except ReviewInputError as exc:
-            if exc.diagnostic not in {
-                "v6_reassessment_diff_does_not_fit",
-                "prompt_budget",
-            }:
-                raise
-            joint = True
-    if joint:
-        if not context.immutable_evidence:
-            raise ReviewInputError(
-                "An oversized or joint reassessment needs exact immutable Git evidence.",
-                diagnostic="v6_reassessment_diff_does_not_fit"
-                if not any(len(f.evidence_paths) > 1 for f in context.pending_findings)
-                else "v6_reassessment_diff_unverified",
-            )
-        parsed = assess_group(
-            head=context.head_sha,
-            base=context.base_sha,
-            findings=[
-                {**f.to_dict(), "required_paths": list(f.evidence_paths)}
-                for f in context.pending_findings
-            ],
-            reply=reply_text,
-            patches=file_diffs,
-            limit=max_prompt_bytes,
-            journal=journal,
-            tracker=tracker,
-            dispatch=dispatch,
-            available_calls=tracker.budget.max_provider_calls - tracker.provider_calls,
-            available_bytes=tracker.budget.max_prompt_bytes
-            - tracker.charged_input_bytes,
-            pack_request=pack_request,
-        )
-    else:
-        if journal is not None and journal.restoring:
-            raise refused()
-        parsed = dispatch(prompt, "assessments", simple_plan)
+        else:
+            if journal is not None and journal.restoring:
+                raise refused()
+            parsed = dispatch(prompt, "assessments", simple_plan)
     outcome = _validate_provider_reassessment(
         parsed,
         head_sha=context.head_sha,
@@ -1964,14 +1973,16 @@ def _complete_reassessment_json(
             timeout_seconds=remaining,
         )
         try:
-            response = dispatch_primary(
-                provider,
-                bounded,
-                tracker,
-                max_total_input_bytes=tracker.budget.max_prompt_bytes,
-                max_total_output_bytes=tracker.budget.max_output_bytes,
-                plan=plan,
-            )
+            with sanitization_surface("reassessment"):
+                response = dispatch_primary(
+                    provider,
+                    bounded,
+                    tracker,
+                    structural_retry=attempt > 0,
+                    max_total_input_bytes=tracker.budget.max_prompt_bytes,
+                    max_total_output_bytes=tracker.budget.max_output_bytes,
+                    plan=plan,
+                )
         except RequestHeld:
             raise
         except ProviderError as exc:
@@ -2013,6 +2024,8 @@ def _complete_reassessment_json(
                 attempt == 0
                 and field != "piece_sha256"
                 and tracker.structural_retries < tracker.budget.max_retry_attempts
+                and tracker.admit_stage(provider_stage_limits(provider), retry=True)
+                is None
             ):
                 corrected_prompt = original_request.prompt + "\n\n" + correction
                 if (
@@ -2028,7 +2041,6 @@ def _complete_reassessment_json(
                             - tracker.charged_input_bytes
                         ),
                     )
-                    tracker.structural_retries += 1
                     continue
             raise ReviewFormatError(
                 "v6 reassessment response was not valid JSON"
@@ -2051,6 +2063,8 @@ def _complete_reassessment_json(
                 attempt == 0
                 and field != "piece_sha256"
                 and tracker.structural_retries < tracker.budget.max_retry_attempts
+                and tracker.admit_stage(provider_stage_limits(provider), retry=True)
+                is None
             ):
                 corrected_prompt = original_request.prompt + "\n\n" + correction
                 if (
@@ -2066,7 +2080,6 @@ def _complete_reassessment_json(
                             - tracker.charged_input_bytes
                         ),
                     )
-                    tracker.structural_retries += 1
                     continue
             raise ReviewFormatError("v6 reassessment response fields are invalid")
 

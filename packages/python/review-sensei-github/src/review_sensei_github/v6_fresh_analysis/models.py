@@ -6,8 +6,9 @@ import logging
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
+from review_sensei.decision_configuration import DecisionConfiguration
 from review_sensei.errors import ReviewInputError
 from review_sensei.evidence import (
     HunkFragment,
@@ -27,7 +28,9 @@ from review_sensei.primary_diff_planner import (
     PlannedDiffBatch,
     PrimaryDiffUnit,
 )
+from review_sensei.providers.base import ReviewProvider
 from review_sensei.request_packing import PACKING_POLICY
+from review_sensei.review_decision_contract import ReviewDecisionProvider
 from review_sensei.service import (
     ReviewService,
 )
@@ -41,6 +44,7 @@ from ..v6_decision_evidence import (
 from ..v6_finding_history import (
     PriorFinding,
 )
+from ..v6_hosted_routing import ROUTE_INPUTS, WORKFLOW_CREDENTIALS
 
 V6ReadOnlyAnalysisStage = Literal[
     "event_verification",
@@ -68,15 +72,10 @@ _BACKEND_ADAPTERS: Mapping[str, str] = {
     "local-ollama": "ollama",
     "cloud-ollama": "ollama",
     "openrouter": "openrouter",
+    "openai": "openai",
     "openai-compatible": "openai-compatible",
 }
-_ALLOWED_ENV_KEYS = (
-    "REVIEWSENSEI_PROVIDER",
-    "REVIEWSENSEI_MODEL",
-    "OLLAMA_API_KEY",
-    "OPENROUTER_API_KEY",
-    "OPENAI_API_KEY",
-)
+_ALLOWED_ENV_KEYS = (*ROUTE_INPUTS, *WORKFLOW_CREDENTIALS)
 _COMPARE_MAX_FILES_THRESHOLD = 300
 DEFAULT_BATCH_MAX_BYTES = DEFAULT_PRIMARY_BATCH_MAX_BYTES
 DEFAULT_BATCH_MAX_FILES = DEFAULT_PRIMARY_BATCH_MAX_FILES
@@ -223,6 +222,18 @@ class V6PlannedBatch:
         }
 
 
+class MeasureRetainedPriors(Protocol):
+    """Pure local measurement of planned batches against historical priors."""
+
+    def __call__(
+        self,
+        selected: tuple[PriorFinding, ...],
+        partition: tuple[V6PlannedBatch, ...],
+        *,
+        prior_head_sha: str | None = None,
+    ) -> tuple[V6PlannedBatch, ...]: ...
+
+
 @dataclass(frozen=True)
 class V6FreshAnalysisContext:
     """Complete immutable PR diff context and restartable batch execution plan."""
@@ -264,6 +275,7 @@ class V6FreshAnalysisContext:
     deleted_lines: Mapping[str, frozenset[int]] | None = None
     prior_head_sha: str | None = None
     prior_findings: tuple[PriorFinding, ...] = ()
+    resolved_prior_findings: tuple[PriorFinding, ...] = ()
     incremental_changed_paths: tuple[str, ...] = ()
     incremental_changed_lines: Mapping[str, frozenset[int]] | None = None
     incremental_deleted_lines: Mapping[str, frozenset[int]] | None = None
@@ -292,11 +304,24 @@ class V6FreshAnalysisContext:
         default=None, repr=False
     )
 
+    # Pure local measurement of this exact partition; never executes a provider.
+    measure_retained_priors: MeasureRetainedPriors | None = field(
+        default=None, compare=False, repr=False
+    )
+
     # Legacy dispatch has a byte ceiling without a unified recovery ledger.
     legacy_prompt_ceiling_bytes: int | None = None
 
     # Optional headroom for a packed, authenticated hosted review only.
     provider_call_reserve: int = 0
+    # Runtime handles are never serialized. The configuration digest holds the
+    # corresponding non-secret role identities across checkpoints.
+    prior_verification: tuple[ReviewProvider, str] | None = field(
+        default=None, compare=False, repr=False
+    )
+    equivalence: tuple[DecisionConfiguration, ReviewDecisionProvider] | None = field(
+        default=None, compare=False, repr=False
+    )
 
     @property
     def primary_input_window_bytes(self) -> int | None:

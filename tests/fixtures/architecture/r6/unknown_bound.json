@@ -1,0 +1,127 @@
+{
+  "analyzer_version": "1.0.0",
+  "baseline_digest": "f249243d8e4daaa3678119e1eec6c53dc6cb0351534752d76f60a1f5ee638a64",
+  "baseline_revision": "r6-v1",
+  "conclusion": "incomplete",
+  "coverage": [
+    {
+      "evidence": [],
+      "kind": "boundary",
+      "reason": "unknown_sdk_default:service",
+      "repo_id": "gateway",
+      "rule_id": "RESILIENCE-001",
+      "scope": "gateway/handler.py",
+      "status": "unknown"
+    }
+  ],
+  "evaluated_at": "2026-12-26T00:00:00Z",
+  "execution": "partial",
+  "findings": [],
+  "inventory_digest": "a05415b559ac7107022dd4c7738e63e36fa5ddd40bd5e2e67024d64f6039f292",
+  "mode": "full",
+  "profile": "static-v1",
+  "project_id": "payments",
+  "repo_id": "gateway",
+  "report_digest": "39abf107507b68987d7f5d729fd26e71f7ec8b8106d215acb15e53fdc665de92",
+  "request_digest": "a994ae7651e4e92bd64d7246dcefb9d751c24162ae9f572b256075b985e07fd2",
+  "retry_assessments": [
+    {
+      "active_retry_layers": null,
+      "basis": "static_worst_case_bound",
+      "bound_status": "unknown",
+      "comparison": {
+        "current_bound": null,
+        "delta_percent": null,
+        "introducing_layers": [
+          "service"
+        ],
+        "previous_bound": 3,
+        "reason": "unknown_bound",
+        "status": "unknown_delta"
+      },
+      "dependency": "ledger-api",
+      "limit": 3,
+      "max_retry_layers": 1,
+      "obligations": {
+        "backoff": "unknown",
+        "budget": "unknown",
+        "jitter": "unknown",
+        "owner": "unknown",
+        "retry_layers": "unknown"
+      },
+      "operation": "POST /v1/payments",
+      "ordered_factors": [
+        {
+          "backoff": "enabled",
+          "budget_scope": "local",
+          "file": "gateway/handler.py",
+          "is_owner": true,
+          "jitter": "enabled",
+          "layer": "gateway",
+          "line": 10,
+          "normalized_attempts": 3,
+          "raw_unit": "retries",
+          "raw_value": 2,
+          "repo": "gateway",
+          "retryable_predicate": "5xx_timeout"
+        },
+        {
+          "backoff": "unknown",
+          "budget_scope": "unknown",
+          "file": "service/billing.py",
+          "is_owner": false,
+          "jitter": "unknown",
+          "layer": "service",
+          "line": 14,
+          "normalized_attempts": null,
+          "raw_unit": "unknown",
+          "raw_value": null,
+          "repo": "service",
+          "retryable_predicate": "5xx_timeout"
+        },
+        {
+          "backoff": "not_applicable",
+          "budget_scope": "none",
+          "file": "client/ledger.py",
+          "is_owner": false,
+          "jitter": "not_applicable",
+          "layer": "client",
+          "line": 18,
+          "normalized_attempts": 1,
+          "raw_unit": "retries",
+          "raw_value": 0,
+          "repo": "client",
+          "retryable_predicate": "5xx_timeout"
+        }
+      ],
+      "proven_bound": null,
+      "repo_id": "gateway",
+      "retry_owner": "gateway",
+      "rule_id": "RESILIENCE-001",
+      "unit": "attempts_per_request",
+      "unknown_reasons": [
+        "unknown_sdk_default:service",
+        "missing_backoff_evidence:service",
+        "missing_jitter_evidence:service"
+      ]
+    }
+  ],
+  "schema": "architecture-report/v1",
+  "snapshot": [
+    {
+      "commit": "ed71c48c4745ed1f4188bbfc9e05aa0339365df4",
+      "repo_id": "client",
+      "tree": "31a68fb3738a70337b7443df44da05776d9771a5"
+    },
+    {
+      "commit": "49eaa95814046298d1596f573466927397ef3184",
+      "repo_id": "gateway",
+      "tree": "11263f8d9983765f3673c8fc3f08b130bd12a8f0"
+    },
+    {
+      "commit": "142287fe4b05929195cede0219e2816e3ab14891",
+      "repo_id": "service",
+      "tree": "5360bec47fd21dd089b85e8287b35f1852caab9f"
+    }
+  ]
+}

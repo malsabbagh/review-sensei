@@ -3,7 +3,6 @@ from __future__ import annotations
 import io
 import json
 import unittest
-from dataclasses import replace
 
 from review_sensei.budgets import (
     MIN_PROMPT_BYTES,
@@ -137,9 +136,13 @@ class OllamaCompletionGuardTests(unittest.TestCase):
 
     def test_strict_configuration_and_runtime_mutations_refuse_before_transport(self):
         with self.assertRaises(ValueError):
-            OllamaProvider(require_completion_metadata="yes")
+            OllamaProvider(model="qwen3.5:4b", require_completion_metadata="yes")
         with self.assertRaises(ValueError):
-            OllamaProvider(require_completion_metadata=True, allow_model_override=True)
+            OllamaProvider(
+                model="qwen3.5:4b",
+                require_completion_metadata=True,
+                allow_model_override=True,
+            )
         for attribute, value in [
             ("base_url", "https://other.example/api"),
             ("model", "other"),
@@ -155,9 +158,9 @@ class OllamaCompletionGuardTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             instance.complete(ProviderRequest(prompt="synthetic"))
         self.assertEqual(calls, [])
-        for cap in (True, 1.5, 0, -1, 16385):
+        for cap in (True, 1.5, 0, -1, 2**53):
             with self.subTest(cap=cap), self.assertRaises(ValueError):
-                OllamaProvider(max_output_tokens=cap)
+                OllamaProvider(model="qwen3.5:4b", max_output_tokens=cap)
 
     def test_strict_response_failures_are_sanitized_and_nontransient(self):
         instance, calls = provider(
@@ -170,7 +173,7 @@ class OllamaCompletionGuardTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_mutated_constructor_output_caps_refuse_before_transport(self):
-        for cap in (-1, 0, True, 1.5, 16385, "128"):
+        for cap in (-1, 0, True, 1.5, 2**53, "128"):
             instance, calls = provider(complete_document(), strict=True)
             instance.max_output_tokens = cap
             with self.subTest(cap=cap), self.assertRaises(ProviderError):
@@ -411,11 +414,24 @@ class QualifiedEndpointGuardTests(unittest.TestCase):
         self.assertNotEqual(
             provider_work_identity(instance), provider_work_identity(legacy)
         )
+
+        class QualifiedAdapter:
+            name = "ollama"
+            model = MODEL
+            completion_contract = CONTRACT
+            allow_model_override = False
+
+            def __init__(self, endpoint):
+                self.endpoint = endpoint
+
+            def complete(self, request):
+                raise AssertionError("work identity must not invoke the provider")
+
         self.assertNotEqual(
-            capability().endpoint,
-            replace(
-                capability(), endpoint="https://other.example/api/generate"
-            ).endpoint,
+            provider_work_identity(QualifiedAdapter(ENDPOINT)),
+            provider_work_identity(
+                QualifiedAdapter("https://other.example/api/generate")
+            ),
         )
 
     def test_false_candidate_keeps_configured_target_and_does_not_adopt(self):

@@ -1,65 +1,82 @@
 # ReviewSensei
 
-ReviewSensei reviews pull-request diffs and produces a validated summary and
-inline findings. Run it in your repository's GitHub Actions or on your
-workstation. Local Ollama is the default. You can also select Ollama Cloud,
-OpenRouter or an OpenAI-compatible endpoint.
+**Deterministic guardrails for AI code review. Your models. Your runners. Your merge gates.**
 
-For GitHub reviews, install the [ReviewSensei App](https://github.com/apps/reviewsensei)
-on the repository and inspect the caller in its setup PR. V6 uses two
-independent channels: `@v6` moves with the latest qualified `main` commit, and
-`@v6-stable` moves with signed library releases. Legacy `@v5` is being sunset
-and has different first-review steps. A standard v6 install has no enrollment
-receipt. If the setup PR includes one, follow the operator-gated rollout instead.
-See [First review on GitHub](docs/installation.md#first-review-on-github) and
-[Review Sensei workflow channels](docs/review-channel-references.md).
+ReviewSensei is an open-source, provider-neutral PR review engine that runs
+locally or inside your own GitHub Actions runners. Instead of piping a raw
+`git diff` into a single opaque prompt, ReviewSensei decomposes review into
+focused specialist stages — **Correctness, Architecture, Security, and
+Performance** — and validates every output against versioned JSON schemas,
+diff-line bounds, and explicit per-file coverage contracts before anything
+touches your pull request.
 
-For source-linked sequence diagrams, limits, lens behavior, and valid
-configuration examples, see [Review pipelines and customization](docs/review-pipelines.md).
-For merge-conflict behavior and the automatic-run boundary, see
-[Reviewing a branch with merge conflicts](docs/review-merge-conflicts.md).
+## Why Platform & Security Teams Choose ReviewSensei
 
-## What it does
+- **Execution and inference stay under your control:** Run completely offline
+  with local [Ollama](https://ollama.com) (`qwen3.5:4b`), or explicitly select
+  Ollama Cloud, OpenRouter (Zero Data Retention, upstream pinned, silent
+  fallbacks disabled), Google Gemini (core CLI), or OpenAI-compatible
+  endpoints. The core engine never persists raw prompts or raw provider
+  responses.
+- **No silent partial approvals:** Large diffs and token-budget limits produce
+  explicit per-file coverage states (`reviewed`, `partially-reviewed`,
+  `excluded-by-policy`, `unsupported`, `budget-exhausted`). Incomplete coverage
+  automatically withholds PR approval rather than emitting a fabricated
+  confidence score.
+- **Stateful finding lifecycles:** Stable finding fingerprints track defects
+  across commits (`new`, `still-present`, `fixed`, `outdated`, `uncertain`).
+  Clicking "Resolve conversation" on GitHub or getting an omission from a later
+  LLM call never silently marks an unpatched bug as fixed.
+- **Git-native team memory:** Approved review learnings live as versioned files
+  in your repository via maintainer-reviewed draft PRs — never locked inside a
+  third-party SaaS database.
+- **Zero-write previews:** Inspect execution plans, active stages, and budgets
+  offline via `review-sensei plan` before enabling a single provider call or
+  GitHub write.
 
-- Keeps review business logic independent of GitHub and model vendors.
-- Sends a structured prompt to a replaceable provider adapter.
-- Requires provider output to be valid JSON.
-- Filters inline comments that target files or lines outside the supplied diff
-  while preserving independently valid findings, including deletions and
-  file-level concerns, and reports an explicit coverage outcome for every
-  changed file.
-- Supports local Ollama servers and Ollama Cloud through the same adapter.
-- Loads approved repository-local learnings and returns validated learning proposals.
-- Supports ordered review stages with structured categories and explicit focus
-  items.
-- Selects lenses by changed path and can attach bounded, lens-specific
-  learnings and architecture documents from a trusted target checkout.
-- Exposes a host-independent concurrency plan with latest-wins pull-request
-  runs and one provider slot per pull request.
-- Publishes versioned JSON Schemas for review results, learnings, categories,
-  stages, and concurrency plans.
-- Adds optional blocking, severity, fix-effort, and lens labels with
-  deterministic summary counts and visual cues for fast triage.
-- Provides a narrow GitHub App JWT and installation-token auth adapter for
-  optional App-identity comments or reviews.
-- Avoids retaining raw prompts and provider responses in the engine.
-- Provides `review-sensei doctor` and a zero-write `review-sensei plan`
-  preview so skipped or failed setup is diagnosable without forking workflows.
+## 60-Second Local Quickstart (Zero Writes, Zero API Keys)
 
-## Quick start
+Prerequisite: Local [Ollama](https://ollama.com) running with
+`ollama pull qwen3.5:4b`, plus Node.js 22+ (or Python 3.11–3.14) and `git`.
 
-For coding agents: use the [local CLI skill](.agents/skills/local-reviewsensei/SKILL.md)
-for a pre-PR review, or the
-[GitHub skill](.agents/skills/github-reviewsensei/SKILL.md) for App setup,
-a custom caller, PR commands, and approval recovery. To use either skill in
-another repository, [copy just that skill folder](docs/installation.md#copy-agent-skills-into-another-repository).
+<!-- release-installation:package-npm-1:start -->
+```bash
+npx --yes @reviewsensei/cli@0.9.12 --version
+npx --yes @reviewsensei/cli@0.9.12 --help
+npx --yes @reviewsensei/cli@0.9.12 prepare-diff \
+  --repository . \
+  --base-ref main \
+  --head-ref HEAD \
+  --output pr.patch
+npx --yes @reviewsensei/cli@0.9.12 plan --diff pr.patch --json
+npx --yes @reviewsensei/cli@0.9.12 --diff pr.patch --format json --output review.json
+```
+<!-- release-installation:package-npm-1:end -->
+
+Exit codes follow strict automation semantics: `0` (clean / no required fixes
+or decisions), `1` (required fixes remain), `2` (incomplete coverage, invalid
+input, or human decision required).
+
+The `@reviewsensei/cli` launcher selects one of the five native packages
+(macOS arm64/x64, glibc Linux arm64/x64, or Windows x64), forwards arguments
+unchanged, and contains no JavaScript review engine or install/download hook.
+The package version matches the Python project and release tag. See
+[`docs/installation.md`](docs/installation.md),
+[`docs/releasing.md`](docs/releasing.md), and
+[ADR 0031](docs/adr/0031-npm-launcher-and-standalone-platform-packages.md).
 
 ### Review a local branch
+
+For coding agents: see [Agent skills](docs/skills.md) for the standalone
+[local CLI skill](.agents/skills/local-reviewsensei/SKILL.md),
+[GitHub skill](.agents/skills/github-reviewsensei/SKILL.md), and
+[V6 migration skill](.agents/skills/migrate-reviewsensei-v6/SKILL.md), including
+single-folder installation from a reviewed commit.
 
 Use Python 3.11 through 3.14 and Git. To install the published CLI, use the
 [versioned pip or npm commands](https://reviewsensei.dev/getting-started/#panel-cli).
 To install the core CLI from source, run these commands at the root of a
-ReviewSensei checkout.
+ReviewSensei checkout:
 
 ```bash
 python3 -m venv .venv
@@ -68,102 +85,86 @@ python -m pip install .
 review-sensei --version
 ```
 
-Start Ollama on your workstation and run `ollama pull qwen3.5:4b` once.
-In the repository you want to review, check out a branch with a committed
-change relative to `main`. Use your base branch name if it differs.
+In a repository with a committed branch against `main` (and local Ollama
+running `qwen3.5:4b`):
 
 ```bash
 review-sensei prepare-diff --repository . --base-ref main --head-ref HEAD --output pr.patch
-review-sensei plan --diff pr.patch --json
-review-sensei --diff pr.patch --format json --output review.json
+review-sensei plan --diff pr.patch --provider local-ollama --model qwen3.5:4b --json
+review-sensei --diff pr.patch --provider local-ollama --model qwen3.5:4b --format json --output review.json
 ```
 
-Open `review.json` for the summary and findings. Exit `0` means the review
-completed with no required fixes or required decisions, `1` means it completed
-with required fixes remaining, and `2` means it could not complete or requires
-a human decision (see the [CLI exit contract](docs/public-contracts.md#cli-contract),
-verified in `tests/test_local_cli_contract.py` and
-`tests/test_phase0_lifecycle_contract.py`). This one-shot review uses the
-local model and needs no GitHub identity or session ledger. Before creating a
-session ledger, `review-sensei doctor --json` is expected to report
-`package: pass` and exit `2` for `automation-admission` because that check
-inspects session-backed PR automation rather than one-shot local reviews.
+Verify local workstation readiness offline with `review-sensei doctor --json`
+(exits `0` when package, packaged assets, and configured provider checks pass;
+pass `--session` or `--ci` to inspect session-backed PR automation admission).
+See [`docs/public-contracts.md#cli-contract`](docs/public-contracts.md#cli-contract)
+and [`docs/diagnostics.md`](docs/diagnostics.md).
 
-A repository can select its backend in a root `.reviewsensei.yml` file.
+## GitHub Quickstart (Read-Only First)
+
+Install the [ReviewSensei GitHub App](https://github.com/apps/reviewsensei) on
+your repository and follow the default **read-only-first `@v6-stable` path** in
+[`docs/installation.md#first-review-on-github`](docs/installation.md#first-review-on-github):
+reviews appear only in the GitHub Actions job summary until you opt into PR
+writes in `.reviewsensei.yml`.
+
+- **Migrations, legacy `@v5`, receipt-gated rollouts & failure triage:**
+  [`docs/operations-and-migration.md`](docs/operations-and-migration.md)
+- **Verification layers & trust boundaries:**
+  [`docs/security-and-guarantees.md`](docs/security-and-guarantees.md)
+- **Workflow channels (`@v6-stable` production, `@v6` dev/source, legacy `@v5`):**
+  [`docs/review-channel-references.md`](docs/review-channel-references.md)
+- **Pipelines, limits & merge-conflict behavior:**
+  [`docs/review-pipelines.md`](docs/review-pipelines.md),
+  [`docs/review-merge-conflicts.md`](docs/review-merge-conflicts.md)
+
+## Quick configuration
+
+A repository can select its backend and read-only default in a root
+`.reviewsensei.yml` file:
 
 ```yaml
 schema: 1
 
 inference:
   backend: local-ollama
+
+github:
+  automatic_reviews: true
+  writes: false
 ```
 
 Hosted `v6` runs use GitHub-governed, PR-resident recovery
 ([ADR 0144](docs/adr/0144-github-governed-recovery.md)) and per-invocation
 `advanced.resources` limits (`max_provider_calls`, `review_deadline_seconds`,
 `timeout_seconds`) rather than a fixed caller HTTP allowance. Legacy `@v5`
-(being sunset; `caller-requests-v2`) callers still honor `api_request_limit`
-(default `512`; see
+callers still honor `api_request_limit` (default `512`; see
 [the accounting decision](docs/adr/archive/0111-caller-api-work-allowance.md)).
 
 Select a backend on the command line when one run needs a different one:
 
 ```bash
-review-sensei --diff pr.patch --provider local-ollama
+review-sensei --diff pr.patch --provider local-ollama --model qwen3.5:4b
 review-sensei --diff pr.patch --provider local-ollama --model qwen3.5:8b
 ```
 
-The hosted backends are explicit, and each one requires its own credential:
+Hosted backends are explicit, and each one requires its own credential:
 
 ```bash
-OLLAMA_API_KEY="your-key" review-sensei --diff pr.patch --provider cloud-ollama
-OPENROUTER_API_KEY="your-key" review-sensei --diff pr.patch --provider openrouter
-OPENAI_API_KEY="your-key" review-sensei --diff pr.patch --provider openai-compatible
-```
-
-Ollama Cloud is explicit opt-in and requires `OLLAMA_API_KEY`:
-
-```yaml
-schema: 1
-
-inference:
-  backend: cloud-ollama
+OLLAMA_API_KEY="your-key" review-sensei --diff pr.patch --provider cloud-ollama --model deepseek-v4.1-flash:cloud
+OPENROUTER_API_KEY="your-key" review-sensei --diff pr.patch --provider openrouter --model deepseek/deepseek-v4.1-flash
+OPENAI_API_KEY="your-key" review-sensei --diff pr.patch --provider openai-compatible --model gpt-4o-mini
 ```
 
 A backend that needs no credential never receives one implicitly: a key
 exported for another backend does not travel to `local-ollama`.
 
-The packaged model for the selected backend applies unless `inference.model`
-names another one. `REVIEWSENSEI_PROVIDER` and `REVIEWSENSEI_MODEL` remain the
-only supported environment overrides; the retired
-`REVIEWSENSEI_PROVIDER_MODE`, `REVIEWSENSEI_LOCAL_MODEL`, and
-`REVIEWSENSEI_CLOUD_MODEL` variables have no effect and are reported with their
-replacements by `review-sensei config`.
-
-### Run through npx
-
-Node.js 22 or newer can invoke the same Python review engine through the
-provider-neutral `@reviewsensei/cli` launcher:
-
-<!-- release-installation:package-npm-1:start -->
-```bash
-npx --yes @reviewsensei/cli@0.9.6 --version
-npx --yes @reviewsensei/cli@0.9.6 --help
-```
-<!-- release-installation:package-npm-1:end -->
-
-The launcher selects one of the five native packages (macOS arm64/x64,
-glibc Linux arm64/x64, or Windows x64), forwards arguments unchanged, and
-does not contain a JavaScript review engine. It has no install/download hook;
-`prepare-diff` still requires an external `git` executable. Provider and
-configuration flags are identical to the Python CLI above. Linux musl and
-other architectures receive a bounded unsupported-target error.
-
-The package version is intentionally identical to the Python project and
-release tag. See [`docs/installation.md`](docs/installation.md),
-[`docs/releasing.md`](docs/releasing.md), and [ADR 0031](docs/adr/0031-npm-launcher-and-standalone-platform-packages.md)
-for prerequisites, release ordering, provenance, and version-forward rollback
-guidance.
+Live review requires an explicitly configured provider and model. Local
+ReviewSensei supports shared repo routing in `.sensei.yml`, with higher priority
+than native inference fields when both files exist. Explicit CLI options and
+stage, tool, or global environment variables take precedence over both files.
+See the [routing matrix](docs/explicit-llm-routing.md) for local stage support
+and the separate GitHub Actions contract.
 
 Repository context, learnings, and an explicit change identity are optional.
 
@@ -200,6 +201,11 @@ record](docs/protocol/review/v1/typed-cli.md) for a trusted local runner.
 It distinguishes an explicit empty typed finding list from a missing list.
 Ordinary reviews and GitHub approval do not use this route.
 
+Python hosts can opt one review job into
+[final outbound privacy verification](docs/data-handling.md#optional-final-outbound-verification)
+before invoking the local CLI entry point. Ordinary shell invocations use
+the built-in local sanitizer.
+
 The local `review-sensei` CLI uses these exit codes for scripts.
 
 | Code | Meaning |
@@ -213,17 +219,26 @@ and the exit codes are unchanged by the selected output format. Hosts and
 launchers that select a lane from the historical 0/1 contract pass
 `--exit-semantics operational`.
 
-The v6 GitHub Actions review job succeeds for either completed verdict once
-ReviewSensei verifies publication for the current PR head. A clean review
-records the policy's check and, in auto-approve mode, its eligible native
-approval. Required fixes produce one native `REQUEST_CHANGES` review with the
-summary and inline findings. The job then succeeds while the required
-`ReviewSensei` check reports `failure`. Incomplete coverage, human decisions,
-a changed head, or an unconfirmed write leave the job unsuccessful. An
-ordinary runner or provider error also fails the job regardless of its
-process exit code. A replay verifies the recorded review and check on GitHub.
-If a previous workflow already posted a comment-only review for required
-fixes, an authorized `@reviewsensei rescan` starts a fresh review operation.
+The v6 GitHub Actions review job exits `0` once ReviewSensei verifies
+exact-head publication for any reportable review outcome. Its recorded
+`published_review_verdict` is `0` for clean, `1` for `auto-approve` required
+fixes with a submitted native `REQUEST_CHANGES` review and failing
+`ReviewSensei` check, and `2` for verified reportable comment-bearing outcomes
+(all three verified verdicts exit `0`). Verdict `2` covers both outcomes paired
+with a non-success gate check (`action_required` or `failure`, or `neutral` in
+`advisory` mode) — such as human decisions including open inline human-decision
+threads (`approval_human_thread_open`), `blocking`/`advisory` required fixes,
+and published partial coverage — and outcomes that can legitimately accompany a
+`success` check: policy-withheld approvals (`app_authored`,
+`qualification_unverified`, `auto_approval_disabled`) or partial coverage with
+accepted uncertainty / mixed coverage. Open human-decision threads paired with a
+`success` check do not qualify and fail closed. Operational, publication, or
+verification errors (such as provider or credential errors, denied writes, a
+changed head, or an unconfirmed write/readback) leave `published_review_verdict`
+unset and fail the Actions job so fixing the cause and restarting the job can
+succeed. A replay verifies the recorded review and check on GitHub. If a
+previous workflow already posted a comment-only review for required fixes, an
+authorized `@reviewsensei rescan` starts a fresh review operation.
 
 A local review is a bounded one-shot and needs no GitHub identity, OIDC token,
 broker, or hosted state. `--local-session` is the one explicit
@@ -245,6 +260,10 @@ The package also includes the repository contract schemas
 and [`learning-entry.schema.json`](src/review_sensei/schemas/learning-entry.schema.json)
 used by the repository contract validator. Runtime loaders remain the semantic
 authority after structural validation.
+
+## Standalone architecture audit
+
+Use [review-sensei architecture-audit](docs/architecture-audit.md) to inspect a pinned Git tree, plan module coverage and compare approved boundaries without opening a pull request. The default is local and advisory.
 
 ## Offline evaluation
 
@@ -585,15 +604,15 @@ See [ADR 0036](docs/adr/archive/0036-learning-lifecycle-diagnostics-and-feedback
 
 ## Local Ollama
 
-A local review defaults to the `local-ollama` backend and needs no credential.
-State it explicitly in `.reviewsensei.yml` when the repository should not rely
-on the packaged default:
+The `local-ollama` backend needs no credential. Configure both the backend and
+model in `.reviewsensei.yml` if you do not use a shared or environment route:
 
 ```yaml
 schema: 1
 
 inference:
   backend: local-ollama
+  model: qwen3.5:4b
 ```
 
 ```bash
@@ -608,7 +627,7 @@ requests unless `--api-key-env` names it.
 
 ## Providers
 
-Local Ollama (`qwen3.5:4b`) is the default CLI primary reviewer. The core
+Local Ollama (`qwen3.5:4b`) is one selectable CLI primary reviewer. The core
 registry adapters are `ollama`, `openai-compatible`, `openrouter`, `gemini`,
 and the `fixture` test seam. Canonical backends — `local-ollama`,
 `cloud-ollama`, `openai-compatible`, `openrouter`, `gemini`, and `fixture` — are
@@ -665,7 +684,10 @@ V6 uses two independently promoted channels (see
   smoke verification, `@v6-stable` can temporarily trail the latest published
   library release tag.
 - **`@v6`** (`malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6`)
-  moves with the latest qualified `main` commit and runs source-built wheels.
+  is the opt-in dev/source-built channel that moves with each qualified `main`
+  merge and runs source-built wheels. Use `@v6-stable` for normal production
+  setups; use `@v6` only when you specifically need unreleased fixes from
+  `main` (or are keeping an existing bare-`@v6` setup).
 
 Check the live GitHub `v6` and `v6-stable` tags to see the exact commit each
 channel currently serves.
@@ -690,7 +712,7 @@ which installs the exact core package from PyPI and falls back to its own source
 only on package-not-found) is being sunset; its workflows and runtime have been
 removed from `main`. Unmigrated `setup-v5` callers and receipt-gated migrations
 continue referencing the operator-managed `v5` git tag only until they move to
-v6. New setups should use v6. See [`docs/installation.md`](docs/installation.md)
+v6. New setups should use `@v6-stable`. See [`docs/installation.md`](docs/installation.md)
 and [`docs/github-app-registration.md`](docs/github-app-registration.md) for v6
 first-review, migration, and broker details.
 
@@ -744,7 +766,7 @@ this input can opt into Ubicloud with their existing repository variable:
 
 Do not add this argument to a caller of an older reusable workflow that does
 not declare it: GitHub rejects unknown workflow inputs. Updating `main` alone
-does not activate tag-pinned callers; new installations should migrate to v6
+does not activate tag-pinned callers; new installations should migrate to `@v6-stable`
 rather than targeting `@v5`. No setup variable or credential is created by this
 feature.
 
@@ -768,11 +790,16 @@ ReviewSensei publishes one exact-head finding review with its summary and
 valid inline comments. The v6 workflow uses `REQUEST_CHANGES` in auto-approve
 mode for a complete verdict with required fixes and `COMMENT` for other
 finding reviews. Blocking and advisory policies select comment publication.
-Required fixes under either policy leave the review job unsuccessful because
-the native change request is unavailable. ReviewSensei enforces through one stable `ReviewSensei` check run
+Verified reportable comment-bearing outcomes (including `blocking`/`advisory`
+required fixes, human decisions including open inline human threads, withheld
+approvals, and published partial coverage) record `published_review_verdict: 2`
+and let the v6 Actions job exit `0`; non-zero exit is reserved for operational,
+publication, or verification errors. ReviewSensei enforces through one stable `ReviewSensei` check run
 bound to that head and to the App that produced it: `success` for a complete
-review with no required fixes, `failure` when required fixes remain, and
-`action_required` for a partial, incomplete, or unpublished review. An earlier
+review with no required fixes or unresolved required human decisions,
+`failure` when required fixes remain, and `action_required` for a complete
+review with unresolved required human decisions or for a partial, incomplete,
+or unpublished review. An earlier
 conclusion on the same head is superseded by a pending `in_progress` write, so
 a finished review cannot stand in for one that is still running. A repository administrator must
 mark `ReviewSensei` required for it to gate merges; `review-sensei doctor`

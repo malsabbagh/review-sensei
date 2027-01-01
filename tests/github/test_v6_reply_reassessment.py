@@ -6,10 +6,13 @@ import io
 import json
 import os
 import unittest
+from contextlib import nullcontext
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from review_sensei_github.conversation import PreparedConversation
 from review_sensei_github.http import GitHubHttp
 from review_sensei_github.v6_credential_matrix import GitHubEventKind
 from review_sensei_github.v6_finding_markers import (
@@ -33,6 +36,7 @@ from review_sensei_github.v6_reply_reassessment import (
     V6PendingFinding,
     V6ReassessmentContext,
     V6ReassessmentOutcome,
+    V6TargetedInventory,
     load_v6_reassessment_context,
     reassess_v6_human_reply,
 )
@@ -45,13 +49,16 @@ from review_sensei_github.v6_workflow_event import (
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.context import finding_lifecycle_for_comment
+from review_sensei.feedback import FeedbackReference, FeedbackSelection, FeedbackSource
 from review_sensei.human_assessment import finding_instance_fingerprint
 from review_sensei.models import (
+    ConversationContext,
     ConversationReply,
     ProviderResponse,
     ReviewComment,
     ReviewResult,
 )
+from review_sensei.outbound_privacy import outbound_privacy_scope
 from review_sensei.providers.ollama import OllamaProvider
 from tests.support.provider_common_flow_contract import ollama_recording_opener
 
@@ -365,6 +372,217 @@ class _FakeProvider:
 
 
 class V6ReplyReassessmentTests(unittest.TestCase):
+    def test_privacy_refused_mention_handoffs_retain_completed_calls(self) -> None:
+        fingerprint = "e" * 64
+        reply_text = "The current code now rejects empty values."
+        added_line = "+    return len(value) > 0"
+        file_diff = "@@ -1 +1 @@\n-    return True\n" + added_line + "\n"
+        finding = V6PendingFinding(fingerprint, "src/checks.py", "Check empty values.")
+        context = V6ReassessmentContext(
+            head_sha=HEAD_SHA,
+            base_sha=BASE_SHA,
+            pending_findings=(finding,),
+            file_diffs={finding.path: file_diff},
+            human_reply=reply_text,
+        )
+        reference = FeedbackReference("issue", 18, "2026-11-29T00:00:00Z")
+        feedback = FeedbackSelection(
+            REPOSITORY,
+            PR_NUMBER,
+            BASE_SHA,
+            HEAD_SHA,
+            reference,
+            (
+                FeedbackSource(
+                    reference,
+                    MAINTAINER_LOGIN,
+                    MAINTAINER_ID,
+                    "MEMBER",
+                    f"@sensei reassess finding RS-eeeeee commit {HEAD_SHA}\n{reply_text}",
+                ),
+            ),
+            target_ids=(fingerprint,),
+        )
+        targeted = replace(
+            context,
+            targeted_inventory=V6TargetedInventory(
+                fingerprint, "b" * 64, (fingerprint,)
+            ),
+        )
+        conversation = PreparedConversation(
+            ConversationContext(pull_request_number=PR_NUMBER, head_sha=HEAD_SHA),
+            "issue",
+            reference.comment_id,
+            reference.updated_at,
+            HEAD_SHA,
+            reference.comment_id,
+        )
+        operation = WorkflowOperation(
+            head_sha=HEAD_SHA,
+            operation="issue_reply",
+            verify=lambda: None,
+            source_id=reference.comment_id,
+            root_id=reference.comment_id,
+            source_digest="d" * 64,
+            conversation=lambda: conversation,
+        )
+        targeted_operation = replace(
+            operation,
+            targeted_reassessment=True,
+            reassessment_context=lambda: targeted,
+            targeted_feedback=lambda _instance, _tracker: (feedback, lambda: None),
+        )
+        reassessment_response = {
+            "reply_body": "The issue has been addressed.",
+            "assessments": [
+                {
+                    "fingerprint": fingerprint,
+                    "disposition": "addressed",
+                    "rationale": "The new check rejects empty values.",
+                    "reply_excerpt": reply_text,
+                    "diff_excerpt": added_line,
+                }
+            ],
+        }
+        configuration = _config_with_mentions()
+        configuration = replace(
+            configuration,
+            inference=replace(
+                configuration.inference, backend="local-ollama", model="fixture:1"
+            ),
+        )
+        for name, selected, reassessment_ctx, answer, expected_reply in (
+            (
+                "reply",
+                operation,
+                None,
+                {"body": "The warning describes an empty input.", "resolve": False},
+                "The warning describes an empty input.",
+            ),
+            (
+                "reassessment",
+                operation,
+                context,
+                reassessment_response,
+                "The issue has been addressed.",
+            ),
+            (
+                "targeted",
+                targeted_operation,
+                None,
+                reassessment_response,
+                f"Reassessed `RS-EEEEEE` on `{HEAD_SHA[:12]}`: cleared. "
+                "0 human finding(s) remain pending on this commit. "
+                "The other findings were not reassessed. All approval requirements still apply.",
+            ),
+        ):
+            expected_handoff = None
+            for deny in (False, True):
+                with self.subTest(handoff=name, deny=deny):
+                    provider = OllamaProvider(model="fixture:1")
+                    response = _FakeHTTPResponse(
+                        200,
+                        {
+                            "response": json.dumps(answer),
+                            "model": provider.model,
+                            "done": True,
+                            "done_reason": "stop",
+                            "eval_count": 1,
+                        },
+                    )
+                    handoff = mock.Mock()
+
+                    def require_clean(packet, *, policy, native_action):
+                        if packet["surface"] == "hosted_mention_handoff":
+                            handoff(packet["body"])
+                            if deny and packet["body"] == expected_handoff:
+                                raise ValueError("synthetic refusal")
+
+                    with (
+                        mock.patch.dict(os.environ, {}, clear=True),
+                        mock.patch.object(
+                            provider._safe_opener, "open", return_value=response
+                        ) as opener,
+                        mock.patch(
+                            "review_sensei_github.v6_workflow_event.default_registry"
+                        ) as registry,
+                        outbound_privacy_scope(
+                            nullcontext(
+                                SimpleNamespace(sanitize=lambda packet, **_: packet)
+                            ),
+                            require_clean=require_clean,
+                            policy=("synthetic",),
+                            destinations={provider.endpoint},
+                            grant_is_current=lambda _: True,
+                        ),
+                    ):
+                        registry.return_value.create.return_value = provider
+                        arguments = {
+                            "expected_plan_sha": "",
+                            "reassessment_context": reassessment_ctx,
+                        }
+                        if deny:
+                            with self.assertRaises(V6FreshAnalysisError) as refused:
+                                analyze_mention(selected, configuration, **arguments)
+                            self.assertEqual(
+                                refused.exception.diagnostic, "sanitization_unavailable"
+                            )
+                            self.assertEqual(refused.exception.provider_calls, 1)
+                            self.assertNotIn(
+                                "synthetic refusal", str(refused.exception)
+                            )
+                        else:
+                            payloads, digests = analyze_mention(
+                                selected, configuration, **arguments
+                            )
+                            (payload,) = payloads
+                            self.assertEqual(digests, (selected.source_digest,))
+                            self.assertEqual(payload["provider_calls"], 1)
+                            self.assertEqual(payload["body"], expected_reply)
+                            self.assertIs(payload["resolve"], False)
+                            if name == "reply":
+                                self.assertNotIn("reassessment", payload)
+                            else:
+                                assessment = payload["reassessment"]
+                                self.assertEqual(assessment["head_sha"], HEAD_SHA)
+                                self.assertEqual(
+                                    assessment["cleared_fingerprints"], [fingerprint]
+                                )
+                                self.assertEqual(
+                                    assessment["remaining_pending_fingerprints"], []
+                                )
+                                self.assertIs(assessment["all_pending_cleared"], True)
+                                self.assertEqual(
+                                    assessment["assessments"],
+                                    [
+                                        {
+                                            **reassessment_response["assessments"][0],
+                                            "path": finding.path,
+                                        }
+                                    ],
+                                )
+                                if name == "targeted":
+                                    self.assertEqual(
+                                        assessment["target"],
+                                        {
+                                            "instance": fingerprint,
+                                            "base_sha": BASE_SHA,
+                                            "authority_sha256": "b" * 64,
+                                            "selection_sha256": feedback.digest,
+                                            "file_evidence_sha256": canonical_sha256(
+                                                [finding.path, file_diff]
+                                            ),
+                                        },
+                                    )
+                                else:
+                                    self.assertNotIn("target", assessment)
+                            # The verifier receives JSON. Targeted replies are
+                            # screened as a batch, ordinary replies individually.
+                            returned = payloads if name == "targeted" else payload
+                            expected_handoff = json.loads(json.dumps(returned))
+                    opener.assert_called_once()
+                    handoff.assert_called_once_with(expected_handoff)
+
     def test_dataclass_defaults_are_isolated_across_instances(self) -> None:
         c1 = V6ReassessmentContext(head_sha=HEAD_SHA)
         c2 = V6ReassessmentContext(head_sha=HEAD_SHA)

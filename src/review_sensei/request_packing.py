@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from _thread import LockType
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from hashlib import sha256
 from threading import Lock
 from time import monotonic
-from typing import TYPE_CHECKING, TypeVar
+from types import MethodType
+from typing import TYPE_CHECKING, TypeGuard, TypeVar
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from .errors import (
     ProviderError,
@@ -18,11 +22,32 @@ from .errors import (
     ReviewFormatError,
     ReviewInputError,
 )
-from .validation import utf8_size
+from .outbound_privacy import (
+    Path,
+    model_packet,
+    privacy_run,
+    project_model_body,
+    require_model_response_clean,
+    require_outbound_clean,
+)
+from .provider_usage import (
+    UsageCapture,
+    admit_provider_usage,
+    mark_opaque_dispatch,
+    new_usage_route,
+    normalize_usage,
+    observe_usage_route,
+    report_primary_response,
+    report_provider_usage,
+    require_provider_send_authorized,
+)
+from .stage_limits import provider_stage_limits
+from .validation import utf8_size, validate_bounded_text
 
 if TYPE_CHECKING:
     from .decision_execution import DecisionExecution
     from .models import ProviderRequest, ProviderResponse
+    from .outbound_privacy import _PrivacyRun
     from .outcomes import ResourceBudgetTracker
     from .providers.base import ReviewProvider
     from .review_decision_contract import (
@@ -30,13 +55,20 @@ if TYPE_CHECKING:
         ReviewDecisionRequest,
         ReviewDecisionResponse,
     )
+    from .transport_intent import AdaptedDispatch, DispatchGrantFence
 
 from .request_gateway import (
     DEFAULT_REQUEST_GATEWAY,
     ChannelLimits,
 )
+from .sanitization import (
+    SanitizationUnavailableError,
+    sanitize_decision_request,
+    sanitize_primary_request,
+)
 
 PRIMARY_WIRE_ADMISSION_POLICY = "primary-wire-admission-v1"
+_REAL_MONOTONIC = monotonic
 PACKING_POLICY = "serialized-review-request-v1"
 T = TypeVar("T")
 ReviewAdapter = TypeVar("ReviewAdapter", bound="ReviewProvider")
@@ -110,6 +142,24 @@ def primary_wire_adapter(complete: _Completion) -> _Completion:
     return complete
 
 
+def observes_provider_transport(adapter: _Completion) -> _Completion:
+    """Declare that this implementation witnesses its own provider transport."""
+    setattr(adapter, "observes_provider_transport", True)
+    return adapter
+
+
+def bind_primary_model(
+    provider: ReviewProvider, request: ProviderRequest
+) -> ProviderRequest:
+    """Apply a frozen stage model before sizing and dispatch."""
+    if (
+        getattr(provider, "allow_model_override", True)
+        or request.model == provider.model
+    ):
+        return request
+    return replace(request, model=provider.model)
+
+
 def has_primary_wire_encoder(provider: ReviewProvider) -> bool:
     """An extension can measure bodies without adopting the dispatch contract."""
     return getattr(
@@ -131,7 +181,7 @@ def probe_primary_wire(
         return encoded
 
     try:
-        pack(
+        plan = pack(
             render,
             source_bytes=utf8_size(request.prompt, label="review prompt"),
             window=route_input_ceiling(provider, min(window, request.max_prompt_bytes)),
@@ -139,7 +189,7 @@ def probe_primary_wire(
         )
     except RequestHeld as exc:
         return False, encoded if exc.diagnostic == "prompt_budget" else None
-    return True, encoded
+    return True, plan.wire
 
 
 class RequestHeld(ReviewInputError):
@@ -161,6 +211,8 @@ class EncodedRequest:
     body: bytes = field(repr=False)
     output_tokens: int | None = None
     decision_execution_boundary: bool = False
+    privacy_paths: tuple[Path, ...] | None = None
+    privacy_json_strings: tuple[Path, ...] = ()
 
     @property
     def digest(self) -> str:
@@ -177,6 +229,31 @@ class _DispatchUse:
     claimed: bool = False
     lock: LockType = field(default_factory=Lock)
 
+    def claim(self) -> None:
+        with self.lock:
+            if self.claimed:
+                raise RequestHeld("request_admission_mismatch")
+            self.claimed = True
+
+    @contextmanager
+    def reserve_for_journal(self) -> Iterator[None]:
+        self.claim()
+        try:
+            yield
+        except BaseException:
+            # No transport can run inside the durable claim. Return the plan
+            # to the caller if the claim raises, preserving journal holds.
+            with self.lock:
+                self.claimed = False
+            raise
+
+
+@dataclass(frozen=True)
+class _PrivacyAdmission:
+    scope_identity: object = field(repr=False)
+    original_sha256: str
+    projected_sha256: str
+
 
 @dataclass(frozen=True)
 class PlannedRequest:
@@ -186,6 +263,7 @@ class PlannedRequest:
     source_bytes: int
     window: int
     evidence_ids: tuple[str, ...] = ()
+    _privacy: _PrivacyAdmission | None = field(default=None, compare=False, repr=False)
     _use: _DispatchUse = field(default_factory=_DispatchUse, compare=False, repr=False)
 
     @property
@@ -202,9 +280,17 @@ def pack(
     require_wire: bool = False,
     preserve_provider_error: bool = False,
 ) -> PlannedRequest:
-    """Measure one indivisible group with the bound adapter's encoder."""
+    """Admit the native wire body, then independently bound any projection.
+
+    Both representations must fit the route window. Budget accounting uses
+    the admitted outbound bytes.
+    """
     try:
         wire = render()
+    except SanitizationUnavailableError:
+        if preserve_provider_error:
+            raise
+        raise RequestHeld("sanitization_unavailable") from None
     except ProviderError:
         if preserve_provider_error:
             raise
@@ -216,7 +302,34 @@ def pack(
             raise RequestHeld("request_encoding_unavailable")
     elif not isinstance(wire, EncodedRequest) or type(wire.body) is not bytes:
         raise RequestHeld("request_encoding_unavailable")
-    plan = PlannedRequest(wire, source_bytes, window, evidence_ids)
+    if wire is not None and len(wire.body) > window:
+        raise RequestHeld("prompt_budget")
+    privacy = None
+    if (run := privacy_run()) is not None:
+        if (
+            wire is None
+            or wire.privacy_paths is None
+            or wire.decision_execution_boundary
+        ):
+            raise RequestHeld("sanitization_unavailable")
+        try:
+            body = project_model_body(
+                run,
+                provider=wire.provider,
+                model=wire.model,
+                endpoint=wire.endpoint,
+                body=wire.body,
+                editable=wire.privacy_paths,
+                embedded=wire.privacy_json_strings,
+            )
+        except SanitizationUnavailableError:
+            if preserve_provider_error:
+                raise
+            raise RequestHeld("sanitization_unavailable") from None
+        original_sha256 = wire.digest
+        wire = replace(wire, body=body)
+        privacy = _PrivacyAdmission(run.identity, original_sha256, wire.digest)
+    plan = PlannedRequest(wire, source_bytes, window, evidence_ids, _privacy=privacy)
     if plan.input_bytes > window:
         raise RequestHeld("prompt_budget")
     return plan
@@ -232,14 +345,22 @@ def route_input_ceiling(provider: object, application_ceiling: int) -> int:
     return min(application_ceiling, ceiling)
 
 
-def encode_primary(
+def _encode_primary_sanitized(
     provider: ReviewProvider, request: ProviderRequest
 ) -> EncodedRequest | None:
     encoder = getattr(provider, "encode_request", None)
     return encoder(request) if callable(encoder) else None
 
 
-def pack_primary(
+def encode_primary(
+    provider: ReviewProvider, request: ProviderRequest
+) -> EncodedRequest | None:
+    _require_privacy_http_provider(provider, "complete")
+    sanitized, _ = sanitize_primary_request(request)
+    return _encode_primary_sanitized(provider, sanitized)
+
+
+def _pack_primary_sanitized(
     provider: ReviewProvider,
     request: ProviderRequest,
     *,
@@ -247,9 +368,15 @@ def pack_primary(
     evidence_ids: tuple[str, ...] = (),
     require_wire: bool = False,
     preserve_provider_error: bool = False,
+    encode_native: Callable[[ProviderRequest], EncodedRequest] | None = None,
 ) -> PlannedRequest:
+    _require_privacy_http_provider(provider, "complete")
     return pack(
-        lambda: encode_primary(provider, request),
+        lambda: (
+            _encode_primary_sanitized(provider, request)
+            if encode_native is None
+            else encode_native(request)
+        ),
         source_bytes=utf8_size(request.prompt, label="review prompt"),
         window=route_input_ceiling(
             provider,
@@ -263,11 +390,39 @@ def pack_primary(
     )
 
 
+def pack_primary(
+    provider: ReviewProvider,
+    request: ProviderRequest,
+    *,
+    window: int | None = None,
+    evidence_ids: tuple[str, ...] = (),
+    require_wire: bool = False,
+    preserve_provider_error: bool = False,
+) -> PlannedRequest:
+    try:
+        sanitized, _ = sanitize_primary_request(request)
+    except SanitizationUnavailableError:
+        if preserve_provider_error:
+            raise
+        raise RequestHeld("sanitization_unavailable") from None
+    return _pack_primary_sanitized(
+        provider,
+        sanitized,
+        window=window,
+        evidence_ids=evidence_ids,
+        require_wire=require_wire,
+        preserve_provider_error=preserve_provider_error,
+    )
+
+
 @dataclass
 class _Attempt:
     plan: PlannedRequest
     remaining_seconds: Callable[[], float]
+    dispatch_fence: DispatchGrantFence | None = None
+    clock: Callable[[], float] | None = None
     consumed: bool = False
+    http_verified: bool = False
     lock: LockType = field(default_factory=Lock)
 
 
@@ -277,65 +432,527 @@ _attempt: ContextVar[_Attempt | None] = ContextVar(
 
 
 def consume_transport(actual: EncodedRequest, timeout: float) -> tuple[bytes, float]:
-    """Check the body at the final adapter boundary and forward the admitted bytes."""
+    """Check the source body and forward only the admitted projection."""
     attempt = _attempt.get()
     if attempt is None:
         raise RequestHeld("request_admission_missing")
     with attempt.lock:
-        if attempt.consumed or actual != attempt.plan.wire:
+        plan = attempt.plan
+        wire = plan.wire
+        if attempt.consumed or wire is None:
+            raise RequestHeld("request_admission_mismatch")
+        privacy = plan._privacy
+        comparison = actual
+        if privacy is not None:
+            if actual.digest != privacy.original_sha256:
+                raise RequestHeld("request_admission_mismatch")
+            comparison = replace(actual, body=wire.body)
+        if comparison != wire:
             raise RequestHeld("request_admission_mismatch")
         remaining = attempt.remaining_seconds()
         if remaining <= 0:
             raise RequestHeld("deadline_exceeded")
         attempt.consumed = True
-        assert attempt.plan.wire is not None
-        return attempt.plan.wire.body, min(timeout, remaining)
+        return wire.body, min(timeout, remaining)
 
 
-def check_decision_body(payload: str) -> None:
-    """Keep decision accounting tied to the exact payload reserved for the attempt."""
+@dataclass(frozen=True, repr=False)
+class _VerifiedHTTP:
+    request: Request
+    endpoint: str
+    state: tuple[object, ...]
+    timeout: float
+    deadline: float
+    privacy: _PrivacyRun | None
+    attempt: _Attempt | None
+    clock: Callable[[], float]
+
+    @property
+    def has_dispatch_fence(self) -> bool:
+        return self.attempt is not None and self.attempt.dispatch_fence is not None
+
+    def direct_rejection(self, status: int, *, opened: bool) -> bool:
+        """Classify direct provider errors independently of durable accounting."""
+        if opened:
+            return False
+        if status == 503:
+            # The standalone direct adapters have a metered 503 retry contract.
+            # A journaled submission needs positive evidence before settlement.
+            return self.attempt is None or self.attempt.dispatch_fence is None
+        return 400 <= status < 500
+
+
+def _is_durable_http_rejection(
+    provider: ReviewProvider, wire: EncodedRequest, error: ProviderHTTPRejected
+) -> bool:
+    """Require a native rate-limit refusal before settling a sent claim at zero."""
+    # Native adapters retain the HTTP failure as a cause or suppressed context.
+    http_error = error.__cause__ or error.__context__
+    if not isinstance(http_error, HTTPError) or http_error.code != 429:
+        return False
+    from .providers.gemini import GeminiProvider
+    from .providers.openai_compatible import (
+        OpenAICompatibleProvider,
+        supports_first_party_chat_endpoint,
+    )
+
+    if type(provider) is OpenAICompatibleProvider:
+        return supports_first_party_chat_endpoint(wire.endpoint)
+    # Gemini fixes its API destination. A configurable Ollama endpoint,
+    # including loopback, can forward requests to an upstream service.
+    return type(provider) is GeminiProvider
+
+
+def _http_request_state(request: Request) -> tuple[object, ...]:
+    return (
+        request.full_url,
+        request.type,
+        request.host,
+        request.selector,
+        request.get_method(),
+        getattr(request, "_tunnel_host", None),
+        request.origin_req_host,
+        request.unverifiable,
+        type(request.data),
+        request.data,
+        tuple(request.headers.items()),
+        tuple(request.unredirected_hdrs.items()),
+    )
+
+
+def _require_http_integrity(outbound: _VerifiedHTTP) -> None:
+    try:
+        changed = _http_request_state(outbound.request) != outbound.state
+    except (AttributeError, TypeError, ValueError):
+        changed = True
+    if changed:
+        raise RequestHeld("request_admission_mismatch")
+
+
+def verify_http_outbound(request: Request, timeout: float) -> _VerifiedHTTP:
+    """Screen the assembled POST under the deadline used at final send."""
+    run, attempt = privacy_run(), _attempt.get()
+    clock = (
+        attempt.clock
+        if attempt is not None and attempt.clock is not None
+        else monotonic
+    )
+    deadline = clock() + timeout
+    outbound = _VerifiedHTTP(
+        request,
+        request.full_url,
+        _http_request_state(request),
+        timeout,
+        deadline,
+        run,
+        attempt,
+        clock,
+    )
+    if run is None:
+        if attempt is not None and attempt.plan._privacy is not None:
+            raise RequestHeld("sanitization_unavailable")
+        return outbound
+    if attempt is None or not attempt.consumed or attempt.http_verified:
+        raise RequestHeld("request_admission_mismatch")
+    plan = attempt.plan
+    wire, proof = plan.wire, plan._privacy
+    if (
+        wire is None
+        or proof is None
+        or proof.scope_identity is not run.identity
+        or wire.digest != proof.projected_sha256
+        or len(wire.body) > plan.window
+        or request.data != wire.body
+        or type(request.data) is not bytes
+        or request.full_url != wire.endpoint
+        or request.get_method() != "POST"
+    ):
+        raise RequestHeld("request_admission_mismatch")
+    expected = Request(wire.endpoint)
+    route = (expected.type, expected.host, expected.selector)
+    if (request.type, request.host, request.selector) != route or getattr(
+        request, "_tunnel_host", None
+    ) is not None:
+        raise RequestHeld("request_admission_mismatch")
+    headers = request.header_items()
+    # Authentication remains in the product's native credential path. All
+    # other caller-visible headers must be recognized and screened.
+    auth_header = "x-goog-api-key" if wire.provider == "gemini" else "authorization"
+    metadata = {
+        key.lower(): value for key, value in headers if key.lower() != auth_header
+    }
+    if (
+        request.unredirected_hdrs
+        or metadata.keys() - {"content-type", "referer", "x-openrouter-title"}
+        or metadata.get("content-type") != "application/json"
+    ):
+        raise RequestHeld("sanitization_unavailable")
+    try:
+        packet = model_packet(
+            wire.provider,
+            wire.model,
+            wire.endpoint,
+            wire.body,
+            wire.privacy_json_strings,
+        )
+        packet["headers"] = metadata
+        run.check(packet)
+    except (SanitizationUnavailableError, ValueError, TypeError, KeyError, IndexError):
+        raise RequestHeld("sanitization_unavailable") from None
+    if privacy_run() is not run or not run.active:
+        raise RequestHeld("sanitization_unavailable")
+    _require_http_integrity(outbound)
+    bound_send_timeout(min(timeout, deadline - clock()))
+    return outbound
+
+
+def bound_send_timeout(timeout: float) -> float:
+    """Intersect the remaining transport timeout with the review deadline."""
+    if (attempt := _attempt.get()) is not None:
+        timeout = min(timeout, attempt.remaining_seconds())
+    if timeout <= 0:
+        raise RequestHeld("deadline_exceeded")
+    return timeout
+
+
+def _remaining_outbound_timeout(outbound: _VerifiedHTTP) -> float:
+    return min(outbound.timeout, outbound.deadline - outbound.clock())
+
+
+def authorize_http_send(outbound: _VerifiedHTTP) -> float:
+    """Check live grants, revalidate the POST, and return its remaining timeout."""
+    run, attempt = outbound.privacy, outbound.attempt
+    fence = attempt.dispatch_fence if attempt is not None else None
+    if fence is not None:
+        bound_send_timeout(_remaining_outbound_timeout(outbound))
+        fence._require_current()
+    if run is None:
+        if not require_provider_send_authorized():
+            if fence is not None:
+                raise RequestHeld("request_admission_mismatch")
+            if attempt is None:
+                return outbound.timeout
+            return bound_send_timeout(_remaining_outbound_timeout(outbound))
+        _require_http_integrity(outbound)
+        remaining = bound_send_timeout(_remaining_outbound_timeout(outbound))
+        if fence is not None:
+            fence._require_current()
+        return remaining
+
+    if attempt is None:
+        raise RequestHeld("request_admission_mismatch")
+    try:
+        run.check_destination(
+            outbound.endpoint, dispatch_grant=fence.grant if fence else None
+        )
+    except SanitizationUnavailableError:
+        raise RequestHeld("sanitization_unavailable") from None
+    if privacy_run() is not run or not run.active:
+        raise RequestHeld("sanitization_unavailable")
+    _require_http_integrity(outbound)
+    if _attempt.get() is not attempt:
+        raise RequestHeld("request_admission_mismatch")
+    with attempt.lock:
+        if attempt.http_verified:
+            raise RequestHeld("request_admission_mismatch")
+        remaining = bound_send_timeout(_remaining_outbound_timeout(outbound))
+        if fence is not None:
+            fence._require_current()
+        if privacy_run() is not run or not run.active:
+            raise RequestHeld("sanitization_unavailable")
+        attempt.http_verified = True
+    return remaining
+
+
+def check_decision_body(payload: str) -> str:
+    """Keep decision accounting tied to the projected bytes for this attempt."""
     attempt = _attempt.get()
     if attempt is None:
-        return
+        return payload
     with attempt.lock:
+        wire = attempt.plan.wire
+        proof = attempt.plan._privacy
+        actual = payload.encode("utf-8")
         if (
             attempt.consumed
-            or attempt.plan.wire is None
-            or payload.encode("utf-8") != attempt.plan.wire.body
+            or wire is None
+            or (
+                actual != wire.body
+                and (
+                    proof is None or sha256(actual).hexdigest() != proof.original_sha256
+                )
+            )
         ):
             raise RequestHeld("request_admission_mismatch")
-        if attempt.plan.wire.decision_execution_boundary:
+        if wire.decision_execution_boundary:
             attempt.consumed = True
+        return wire.body.decode("utf-8")
+
+
+def _require_privacy_http_provider(provider: object, operation: str) -> None:
+    if privacy_run() is not None:
+        _require_privacy_http_adapter(
+            getattr(provider, operation, None), owner=provider
+        )
+
+
+def _primary_http_completions() -> tuple[tuple[type, object], ...]:
+    # The adapters import the request packer, so resolve them at runtime.
+    from .providers.gemini import GeminiProvider
+    from .providers.ollama import OllamaProvider
+    from .providers.openai_compatible import OpenAICompatibleProvider
+    from .providers.openrouter import OpenRouterProvider
+
+    return (
+        (GeminiProvider, GeminiProvider.complete),
+        (OllamaProvider, OllamaProvider.complete),
+        (OpenAICompatibleProvider, OpenAICompatibleProvider.complete),
+        (OpenRouterProvider, OpenRouterProvider.complete),
+    )
+
+
+def _is_bound_native_adapter(
+    adapter: object,
+    supported: tuple[tuple[type, object], ...],
+    *,
+    owner: object | None,
+) -> TypeGuard[MethodType]:
+    return (
+        isinstance(adapter, MethodType)
+        and (owner is None or adapter.__self__ is owner)
+        and any(
+            type(adapter.__self__) is provider_type and adapter.__func__ is method
+            for provider_type, method in supported
+        )
+    )
+
+
+def _require_adapted_primary_adapter(adapter: object, *, owner: object) -> None:
+    from .providers.native_cli import NativeCLIProvider
+    from .providers.ollama import OllamaProvider
+    from .providers.openai_compatible import OpenAICompatibleProvider
+    from .providers.openrouter import OpenRouterProvider
+
+    supported = (
+        *_primary_http_completions(),
+        (NativeCLIProvider, NativeCLIProvider.complete),
+    )
+    if not _is_bound_native_adapter(adapter, supported, owner=owner):
+        raise RequestHeld("transport_route_denied")
+    provider = adapter.__self__
+    if (
+        isinstance(provider, (OllamaProvider, OpenAICompatibleProvider))
+        and provider._opener is not urlopen
+    ) or (
+        isinstance(provider, OpenRouterProvider) and provider._test_opener is not None
+    ):
+        raise ReviewInputError(
+            "transport_route_denied", diagnostic="transport_route_denied"
+        )
+
+
+def _require_privacy_http_adapter(
+    adapter: object, *, owner: object | None = None
+) -> None:
+    """Admit only native HTTP implementations with a final outbound check."""
+    if privacy_run() is None:
+        return
+
+    # Resolve concrete implementations after provider construction, avoiding
+    # their import-time dependency on the request packer.
+    from .providers.decision import (
+        OllamaCloudDecisionProvider,
+        OllamaDecisionProvider,
+        OpenAIDecisionProvider,
+        OpenRouterDecisionProvider,
+        _DecisionHTTP,
+    )
+    from .providers.gemini_decision import GeminiDecisionProvider
+    from .providers.ollama import OllamaProvider
+    from .providers.openai_compatible import OpenAICompatibleProvider
+    from .providers.openrouter import OpenRouterProvider
+
+    supported = (
+        *_primary_http_completions(),
+        (GeminiDecisionProvider, GeminiDecisionProvider.evaluate),
+        (OllamaCloudDecisionProvider, OllamaCloudDecisionProvider.evaluate),
+        (OllamaDecisionProvider, OllamaDecisionProvider.evaluate),
+        (OpenAIDecisionProvider, OpenAIDecisionProvider.evaluate),
+        (OpenRouterDecisionProvider, OpenRouterDecisionProvider.evaluate),
+    )
+    if not _is_bound_native_adapter(adapter, supported, owner=owner):
+        raise RequestHeld("sanitization_unavailable")
+    provider = adapter.__self__
+    encoder = getattr(provider, "encode_request", None)
+    if (
+        not isinstance(encoder, MethodType)
+        or encoder.__self__ is not provider
+        or encoder.__func__ is not getattr(type(provider), "encode_request", None)
+        or (
+            isinstance(provider, (OllamaProvider, OpenAICompatibleProvider))
+            and provider._opener is not urlopen
+        )
+        or (
+            isinstance(provider, OpenRouterProvider)
+            and provider._test_opener is not None
+        )
+        or (isinstance(provider, _DecisionHTTP) and provider._opener is not None)
+    ):
+        raise RequestHeld("sanitization_unavailable")
+
+
+def _require_current_privacy_proof(plan: PlannedRequest) -> _PrivacyRun | None:
+    run, proof = privacy_run(), plan._privacy
+    if (run is not None and not run.active) or (
+        proof.scope_identity if proof else None
+    ) is not (run.identity if run else None):
+        raise RequestHeld("sanitization_unavailable")
+    return run
 
 
 def dispatch(
     plan: PlannedRequest,
     remaining_seconds: Callable[[], float],
     send: Callable[[float], T],
+    *,
+    adapter: object = None,
+    dispatch_fence: DispatchGrantFence | None = None,
 ) -> T:
-    """Arm one transport admission after the original caller's budget debit."""
+    """Arm one unscoped transport admission after the caller's budget debit."""
+
+    if privacy_run() is not None:
+        raise RequestHeld("sanitization_unavailable")
+    return _dispatch(
+        plan, remaining_seconds, send, adapter=adapter, dispatch_fence=dispatch_fence
+    )
+
+
+def _dispatch(
+    plan: PlannedRequest,
+    remaining_seconds: Callable[[], float],
+    send: Callable[[float], T],
+    *,
+    adapter: object,
+    dispatch_fence: DispatchGrantFence | None = None,
+    plan_reserved: bool = False,
+    clock: Callable[[], float] | None = None,
+) -> T:
+    # Scoped callers build the sender here in the request packer around the native adapter.
+    _require_privacy_http_adapter(adapter)
     if plan.input_bytes > plan.window:
         raise RequestHeld("prompt_budget")
+    run = _require_current_privacy_proof(plan)
     remaining = remaining_seconds()
     if remaining <= 0:
         raise RequestHeld("deadline_exceeded")
     if _attempt.get() is not None:
         raise RequestHeld("request_admission_mismatch")
-    with plan._use.lock:
-        if plan._use.claimed:
-            raise RequestHeld("request_admission_mismatch")
-        plan._use.claimed = True
+    if not plan_reserved:
+        plan._use.claim()
     if plan.wire is None:
         return send(remaining)
-    attempt = _Attempt(plan, remaining_seconds)
+    attempt_clock = (
+        clock if (clock is not None and clock is not _REAL_MONOTONIC) else None
+    )
+    attempt = _Attempt(
+        plan,
+        remaining_seconds,
+        dispatch_fence=dispatch_fence,
+        clock=attempt_clock,
+    )
     token = _attempt.set(attempt)
     try:
         result = send(remaining)
-        if not attempt.consumed:
+        if not attempt.consumed or (run is not None and not attempt.http_verified):
             raise RequestHeld("request_admission_mismatch")
         return result
     finally:
         _attempt.reset(token)
+
+
+@dataclass(frozen=True)
+class _PrimaryCompletion:
+    response: ProviderResponse
+    refusal: SanitizationUnavailableError | None = None
+
+    def release(self) -> ProviderResponse:
+        if self.refusal is not None:
+            raise self.refusal
+        return self.response
+
+
+def _dispatch_primary_completion(
+    provider: ReviewProvider,
+    request: ProviderRequest,
+    plan: PlannedRequest,
+    remaining_seconds: Callable[[], float],
+    *,
+    dispatch_fence: DispatchGrantFence | None = None,
+    bound_complete: Callable[[ProviderRequest], ProviderResponse] | None = None,
+    plan_reserved: bool = False,
+    clock: Callable[[], float] | None = None,
+) -> _PrimaryCompletion:
+    if plan.input_bytes > route_input_ceiling(provider, plan.window):
+        raise RequestHeld("prompt_budget")
+    complete = provider.complete if bound_complete is None else bound_complete
+
+    def send(remaining: float) -> _PrimaryCompletion:
+        bounded = replace(
+            request,
+            timeout_seconds=min(remaining, request.timeout_seconds or remaining),
+        )
+        # An adapted completion observes its own native transport.
+        if dispatch_fence is None:
+            mark_opaque_dispatch()
+        try:
+            response = complete(bounded)
+        except RequestHeld:
+            if dispatch_fence is None:
+                mark_opaque_dispatch(preflight_refused=True)
+            raise
+        try:
+            _screen_primary_response(response)
+        except SanitizationUnavailableError as exc:
+            if dispatch_fence is None:
+                if plan.wire is None:
+                    raise
+                try:
+                    validate_bounded_text(
+                        response.text,
+                        bounded.max_response_bytes,
+                        label="provider response",
+                        allow_empty=False,
+                    )
+                except ReviewInputError:
+                    raise exc from None
+            # The adapter returned a complete result. Finish admission checks
+            # and allow bounded accounting before releasing the refusal.
+            return _PrimaryCompletion(response, exc)
+        report_primary_response(response)
+        return _PrimaryCompletion(response)
+
+    return _dispatch(
+        plan,
+        remaining_seconds,
+        send,
+        adapter=complete,
+        dispatch_fence=dispatch_fence,
+        plan_reserved=plan_reserved,
+        clock=clock,
+    )
+
+
+def _complete_primary_sanitized(
+    provider: ReviewProvider,
+    request: ProviderRequest,
+    plan: PlannedRequest,
+    remaining_seconds: Callable[[], float],
+    *,
+    clock: Callable[[], float] | None = None,
+) -> ProviderResponse:
+    return _dispatch_primary_completion(
+        provider, request, plan, remaining_seconds, clock=clock
+    ).release()
 
 
 def complete_primary(
@@ -343,19 +960,32 @@ def complete_primary(
     request: ProviderRequest,
     plan: PlannedRequest,
     remaining_seconds: Callable[[], float],
+    *,
+    clock: Callable[[], float] | None = None,
 ) -> ProviderResponse:
-    if plan.input_bytes > route_input_ceiling(provider, plan.window):
-        raise RequestHeld("prompt_budget")
-    return dispatch(
-        plan,
-        remaining_seconds,
-        lambda remaining: provider.complete(
-            replace(
-                request,
-                timeout_seconds=min(remaining, request.timeout_seconds or remaining),
-            )
-        ),
+    try:
+        sanitized, _ = sanitize_primary_request(request)
+    except SanitizationUnavailableError:
+        raise RequestHeld("sanitization_unavailable") from None
+    return _complete_primary_sanitized(
+        provider, sanitized, plan, remaining_seconds, clock=clock
     )
+
+
+def _screen_primary_response(response: ProviderResponse) -> ProviderResponse:
+    if privacy_run() is not None:
+        require_model_response_clean(response.text, surface="review_response")
+        require_outbound_clean(
+            {
+                "provider": response.provider,
+                "model": response.model,
+                "revision": response.revision,
+                "observed_model": response.observed_model,
+                "observed_upstream": response.observed_upstream,
+            },
+            surface="review_response_metadata",
+        )
+    return response
 
 
 def primary_adapter(
@@ -369,33 +999,70 @@ def primary_adapter(
             return complete(provider, request)
         # Direct callers retain the adapter error contract; orchestration uses
         # the shared, sanitized hold diagnosis.
-        plan = pack_primary(
-            provider, request, require_wire=True, preserve_provider_error=True
+        sanitized, _ = sanitize_primary_request(request)
+        plan = _pack_primary_sanitized(
+            provider, sanitized, require_wire=True, preserve_provider_error=True
         )
         # Direct adapter callers supply their own request timeout. The network
         # adapter still validates and intersects its configured transport cap.
-        deadline = monotonic() + (request.timeout_seconds or 3600)
-        return dispatch(
-            plan, lambda: deadline - monotonic(), lambda _: complete(provider, request)
+        deadline = monotonic() + (sanitized.timeout_seconds or 3600)
+        return _dispatch(
+            plan,
+            lambda: deadline - monotonic(),
+            lambda _: _screen_primary_response(complete(provider, sanitized)),
+            adapter=MethodType(guarded, provider),
         )
 
     return primary_wire_adapter(guarded)
 
 
-def _primary_payload_digest(request: ProviderRequest, plan: PlannedRequest) -> str:
+def _primary_payload_digest(
+    request: ProviderRequest,
+    plan: PlannedRequest,
+    *,
+    provider: ReviewProvider | None = None,
+    bind_original: bool = False,
+) -> str:
     """Bind exact wire bytes or the full callback request, including its limits."""
     import json
 
-    if plan.wire is not None:
-        return plan.wire.digest
+    # Exact wire bytes already contain the effective model, effort and token
+    # field. Bind the non-wire constraints and completion contract separately.
+    limits = provider_stage_limits(provider)
+    identity: dict[str, object] = (
+        {"wire_sha256": plan.wire.digest}
+        if plan.wire is not None
+        else {"callback": asdict(request)}
+    )
+    # A privacy projection can map distinct originals to the same wire body.
+    if bind_original and plan._privacy is not None:
+        identity["original_wire_sha256"] = plan._privacy.original_sha256
     raw = json.dumps(
-        asdict(request),
+        {
+            **identity,
+            "stage": limits.identity(),
+            "response_bytes": request.max_response_bytes,
+            "minimum_response_bytes": request.minimum_response_bytes,
+            "completion_policy": "completed-text-v2",
+        },
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
         allow_nan=False,
     ).encode("utf-8")
     return sha256(raw).hexdigest()
+
+
+def primary_intent_digest(
+    provider: ReviewProvider, request: ProviderRequest, plan: PlannedRequest
+) -> str:
+    """Return the native identity of an already packed primary request."""
+    if plan.wire is None:
+        raise RequestHeld("request_encoding_unavailable")
+    sanitized, _ = sanitize_primary_request(request)
+    return _primary_payload_digest(
+        sanitized, plan, provider=provider, bind_original=True
+    )
 
 
 def _serialize_primary_response(
@@ -408,12 +1075,15 @@ def _serialize_primary_response(
     ):
         raise ReviewInputError("provider response is not cacheable")
     text_bytes = utf8_size(response.text, label="provider response")
-    usage_dict: dict[str, int | None] | None = None
+    usage_dict: dict[str, int | bool | None] | None = None
     if response.token_usage is not None:
         usage_dict = {
             "prompt_tokens": response.token_usage.prompt_tokens,
             "completion_tokens": response.token_usage.completion_tokens,
             "total_tokens": response.token_usage.total_tokens,
+            "cached_prompt_tokens": response.token_usage.cached_prompt_tokens,
+            "reasoning_tokens": response.token_usage.reasoning_tokens,
+            "reasoning_in_completion": response.token_usage.reasoning_in_completion,
         }
     return (
         {
@@ -424,6 +1094,7 @@ def _serialize_primary_response(
             "observed_model": response.observed_model,
             "observed_upstream": response.observed_upstream,
             "revision_source": response.revision_source,
+            "finish_reason": response.finish_reason,
             "token_usage": usage_dict,
         },
         text_bytes,
@@ -461,6 +1132,9 @@ def _validate_cached_primary_response(
             prompt_tokens=raw_usage.get("prompt_tokens"),
             completion_tokens=raw_usage.get("completion_tokens"),
             total_tokens=raw_usage.get("total_tokens"),
+            cached_prompt_tokens=raw_usage.get("cached_prompt_tokens"),
+            reasoning_tokens=raw_usage.get("reasoning_tokens"),
+            reasoning_in_completion=raw_usage.get("reasoning_in_completion"),
         )
     return _ProviderResponse(
         text=text,
@@ -471,6 +1145,7 @@ def _validate_cached_primary_response(
         observed_model=payload.get("observed_model"),
         observed_upstream=payload.get("observed_upstream"),
         revision_source=payload.get("revision_source"),
+        finish_reason=payload.get("finish_reason"),
         token_usage=token_usage,
     )
 
@@ -582,21 +1257,44 @@ def dispatch_primary(
     plan: PlannedRequest | None = None,
     legacy_callback: bool = False,
     structural_retry: bool = False,
+    transport_retry: bool = False,
+    adapted: AdaptedDispatch | None = None,
 ) -> ProviderResponse:
     """Meter a completed inline response or conservatively retain unknown usage."""
+    complete = provider.complete
+    _require_privacy_http_adapter(complete, owner=provider)
+    if adapted is not None:
+        run = privacy_run()
+        if run is not None and run.combined_send_is_current is None:
+            raise RequestHeld("sanitization_unavailable")
+        if (
+            legacy_callback
+            or plan is None
+            or plan.wire is None
+            or not getattr(complete, "observes_provider_transport", False)
+            or (adapted.grant.attempt > 1) != (structural_retry or transport_retry)
+        ):
+            raise RequestHeld("transport_route_denied")
+        _require_adapted_primary_adapter(complete, owner=provider)
+        require_wire = True
     window = tracker.input_window(request.max_prompt_bytes)
-    plan = plan or pack_primary(
+    try:
+        sanitized, _ = sanitize_primary_request(request)
+    except SanitizationUnavailableError:
+        raise RequestHeld("sanitization_unavailable") from None
+    plan = plan or _pack_primary_sanitized(
         provider,
-        request,
+        sanitized,
         window=window,
         require_wire=require_wire,
     )
     if require_wire and plan.wire is None:
         raise RequestHeld("request_encoding_unavailable")
+    _require_current_privacy_proof(plan)
     route_ceiling = route_input_ceiling(provider, window)
     if plan.input_bytes > route_ceiling:
         raise RequestHeld("prompt_budget")
-    if plan.source_bytes != utf8_size(request.prompt, label="review prompt"):
+    if plan.source_bytes != utf8_size(sanitized.prompt, label="review prompt"):
         raise RequestHeld("request_admission_mismatch")
 
     provider_name = (
@@ -607,26 +1305,67 @@ def dispatch_primary(
     model_name = (
         plan.wire.model
         if plan.wire is not None
-        else (request.model or getattr(provider, "model", None) or "")
+        else (sanitized.model or getattr(provider, "model", None) or "")
     )
     endpoint = (
         plan.wire.endpoint
         if plan.wire is not None
         else (getattr(provider, "endpoint", "") or "")
     )
-    payload_sha = _primary_payload_digest(request, plan)
+    payload_sha = _primary_payload_digest(
+        sanitized, plan, provider=provider, bind_original=adapted is not None
+    )
     channel_limits = ChannelLimits(
         channel="primary_llm",
         max_input_bytes=max(1, route_ceiling),
         max_output_bytes=max(
-            1, min(tracker.budget.max_output_bytes, request.max_response_bytes)
+            1, min(tracker.budget.max_output_bytes, sanitized.max_response_bytes)
         ),
-        timeout_seconds=request.timeout_seconds,
+        timeout_seconds=sanitized.timeout_seconds,
     )
 
     def _admit_and_send() -> ProviderResponse:
+        # Host callbacks can reenter while the outer native send is still armed.
+        if _attempt.get() is not None:
+            raise RequestHeld("request_admission_mismatch")
+
+        def remaining_for_claim() -> float:
+            _require_current_privacy_proof(plan)
+            return tracker.remaining_seconds()
+
+        route_digest = (
+            adapted._preflight(remaining_for_claim) if adapted is not None else None
+        )
+        encode_native = (
+            adapted._bind_native_encoder(provider) if adapted is not None else None
+        )
+        if (
+            adapted is not None
+            and (run := _require_current_privacy_proof(plan)) is not None
+        ):
+            wire = plan.wire
+            assert wire is not None
+            # Sample the individual destination grant before taking native
+            # locks. The final HTTP send still requires joint authorization.
+            try:
+                run.check_destination(wire.endpoint)
+            except SanitizationUnavailableError:
+                raise RequestHeld("sanitization_unavailable") from None
+            adapted._require_local(remaining_for_claim)
+        sender_token = None
+        if adapted is not None:
+            # Recovery must never release our claim while authorization or
+            # dispatch can still resume. Keep this guard through settlement.
+            sender_token = active_sender.enter_context(
+                adapted.journal._dispatch_guard(grant=adapted.grant)
+            )
+        scoped = plan._privacy is not None
         with tracker.dispatch_lock:
-            reason = tracker.admit_call(request.prompt)
+            stage_limits = provider_stage_limits(provider)
+            retry = structural_retry or transport_retry
+            reason = tracker.admit_call(sanitized.prompt) or tracker.admit_stage(
+                stage_limits, retry=retry
+            )
             if reason is not None:
                 raise RequestHeld(reason)
             if (
@@ -638,45 +1377,154 @@ def dispatch_primary(
             if max_total_output_bytes is not None and (
                 tracker.response_bytes
                 + tracker.response_bytes_reserved
-                + request.max_response_bytes
+                + sanitized.max_response_bytes
                 > max_total_output_bytes
             ):
                 raise RequestHeld("output_budget")
             if tracker.remaining_seconds() <= 0:
                 raise RequestHeld("deadline_exceeded")
+            if adapted is not None:
+                if (
+                    tracker.response_bytes
+                    + tracker.response_bytes_reserved
+                    + sanitized.max_response_bytes
+                    > tracker.budget.max_output_bytes
+                ):
+                    raise RequestHeld("output_budget")
+                wire = plan.wire
+                assert wire is not None
+                assert route_digest is not None
+                assert encode_native is not None
+                with plan._use.reserve_for_journal():
+                    adapted._claim(
+                        wire,
+                        route_digest=route_digest,
+                        provider=provider,
+                        native_request=sanitized,
+                        encode_native=encode_native,
+                        packet_digest=payload_sha,
+                        response_bytes=sanitized.max_response_bytes,
+                        stage=stage_limits.scope,
+                        remaining_seconds=remaining_for_claim,
+                        original_body_sha256=(
+                            plan._privacy.original_sha256
+                            if plan._privacy is not None
+                            else None
+                        ),
+                    )
             tracker.record_packed_request(
                 plan.source_bytes, plan.input_bytes if plan.wire is not None else None
             )
+            tracker.charge_stage(stage_limits, retry=retry)
             if structural_retry:
                 tracker.structural_retries += 1
-            tracker.response_bytes_reserved += request.max_response_bytes
+            tracker.response_bytes_reserved += sanitized.max_response_bytes
+            usage_route = new_usage_route(
+                provider,
+                model_name,
+                retry="structural"
+                if structural_retry
+                else "transport"
+                if transport_retry
+                else "initial",
+                stage=stage_limits.scope if adapted else None,
+                local_capture=UsageCapture() if adapted is not None or scoped else None,
+                before_send=(lambda: adapted.require_current(tracker.remaining_seconds))
+                if adapted is not None
+                else None,
+            )
+            if usage_route is not None:
+                admit_provider_usage(usage_route)
         try:
-            response = complete_primary(
-                provider, request, plan, tracker.remaining_seconds
-            )
-        except RequestHeld:
-            raise
+            with observe_usage_route(usage_route):
+                if adapted is not None:
+                    adapted.require_current(tracker.remaining_seconds)
+                completion = _dispatch_primary_completion(
+                    provider,
+                    sanitized,
+                    plan,
+                    tracker.remaining_seconds,
+                    dispatch_fence=adapted.fence if adapted else None,
+                    bound_complete=complete if adapted is not None else None,
+                    plan_reserved=adapted is not None,
+                    clock=tracker.monotonic,
+                )
+                if completion.refusal is not None:
+                    if (
+                        adapted is not None
+                        and usage_route is None
+                        or usage_route is not None
+                        and usage_route.observation().state != "response_received"
+                    ):
+                        raise completion.refusal
+                    # Preserve the withheld result's bounded counters without
+                    # adding any response attribution to the usage record.
+                    report_provider_usage(tokens=completion.response.token_usage)
         except (ProviderError, ReviewFormatError, ReviewInputError) as exc:
-            # The built-in HTTP adapters turn rejected HTTP status responses into
-            # ProviderError without reading or decoding their error body. A network
-            # failure, timeout, truncated body or unclassified wire failure does
-            # not supply this evidence, so its whole reservation remains held.
-            rejected_http = plan.wire is not None and isinstance(
-                exc, ProviderHTTPRejected
+            observation = (
+                usage_route.observation()
+                if usage_route is not None
+                and (adapted is not None or scoped and usage_route.observes_transport)
+                else None
             )
+            not_sent = observation is not None and observation.state == "not_dispatched"
+            rejected_http = (
+                plan.wire is not None
+                and isinstance(exc, ProviderHTTPRejected)
+                and (
+                    adapted is None
+                    or (
+                        observation is not None
+                        and observation.state == "response_received"
+                        and _is_durable_http_rejection(provider, plan.wire, exc)
+                    )
+                )
+            )
+            if adapted is not None and observation is not None:
+                # The usage observation can report headers before the body is
+                # read. Only a definitive HTTP rejection can settle a sent
+                # attempt in this exception path.
+                if not_sent or rejected_http:
+                    adapted.record(
+                        observation,
+                        output_bytes=0 if rejected_http else None,
+                        _sender_token=sender_token,
+                    )
+            if isinstance(exc, RequestHeld):
+                if not_sent:
+                    with tracker.dispatch_lock:
+                        tracker.response_bytes_reserved -= sanitized.max_response_bytes
+                raise
             # Legacy embedded callbacks supply response text or a terminal typed
             # exception, not a durable wire receipt. Preserve that original local
             # correction/retry contract, never refund a chained transport error.
             callback_no_text = (
                 legacy_callback and plan.wire is None and exc.__cause__ is None
             )
-            if rejected_http or callback_no_text:
+            if rejected_http or callback_no_text or not_sent:
                 with tracker.dispatch_lock:
-                    tracker.response_bytes_reserved -= request.max_response_bytes
+                    tracker.response_bytes_reserved -= sanitized.max_response_bytes
+            if (
+                adapted is not None
+                and isinstance(exc, ProviderHTTPRejected)
+                and not rejected_http
+            ):
+                raise ProviderError(str(exc)) from None
             raise
-        text = getattr(response, "text", None)
+        text = getattr(completion.response, "text", None)
+        if adapted is not None and usage_route is not None:
+            actual_bytes = (
+                utf8_size(text, label="provider response")
+                if isinstance(text, str)
+                else None
+            )
+            adapted.record(
+                usage_route.observation(),
+                output_bytes=actual_bytes,
+                _sender_token=sender_token,
+            )
         with tracker.dispatch_lock:
-            tracker.response_bytes_reserved -= request.max_response_bytes
+            tracker.response_bytes_reserved -= sanitized.max_response_bytes
             if isinstance(text, str):
                 try:
                     tracker.record_response(text)
@@ -685,26 +1533,31 @@ def dispatch_primary(
                     # do not turn a returned malformed string into a zero charge.
                     tracker.response_bytes += len(text.encode("utf-8", "surrogatepass"))
                     raise
-        return response
+        if completion.refusal is None and tracker.remaining_seconds() <= 0:
+            raise RequestHeld("deadline_exceeded")
+        return completion.release()
 
-    return DEFAULT_REQUEST_GATEWAY.execute(
-        channel_limits=channel_limits,
-        provider=str(provider_name),
-        model=model_name,
-        endpoint=str(endpoint),
-        payload_sha256=payload_sha,
-        input_bytes=plan.input_bytes,
-        policy_version=PRIMARY_WIRE_ADMISSION_POLICY,
-        admit_and_send=_admit_and_send,
-        allow_cache=not legacy_callback and not structural_retry,
-        validate_cached=lambda payload: _validate_cached_primary_response(
-            payload, expected_provider=str(provider_name), request=request
-        ),
-        serialize_for_cache=_serialize_primary_response,
-    )
+    with ExitStack() as active_sender:
+        return DEFAULT_REQUEST_GATEWAY.execute(
+            channel_limits=channel_limits,
+            provider=str(provider_name),
+            model=model_name,
+            endpoint=str(endpoint),
+            payload_sha256=payload_sha,
+            input_bytes=plan.input_bytes,
+            policy_version=PRIMARY_WIRE_ADMISSION_POLICY,
+            admit_and_send=_admit_and_send,
+            allow_cache=adapted is None
+            and not legacy_callback
+            and not structural_retry,
+            validate_cached=lambda payload: _validate_cached_primary_response(
+                payload, expected_provider=str(provider_name), request=sanitized
+            ),
+            serialize_for_cache=_serialize_primary_response,
+        )
 
 
-def encode_decision(
+def _encode_decision_sanitized(
     provider: ReviewDecisionProvider, request: ReviewDecisionRequest
 ) -> EncodedRequest | None:
     encoder = getattr(provider, "encode_request", None)
@@ -722,6 +1575,32 @@ def encode_decision(
     return None
 
 
+def encode_decision(
+    provider: ReviewDecisionProvider, request: ReviewDecisionRequest
+) -> EncodedRequest | None:
+    _require_privacy_http_provider(provider, "evaluate")
+    sanitized, _ = sanitize_decision_request(request)
+    return _encode_decision_sanitized(provider, sanitized)
+
+
+def _pack_decision_sanitized(
+    provider: ReviewDecisionProvider,
+    request: ReviewDecisionRequest,
+    *,
+    window: int,
+    require_wire: bool = False,
+    evidence_ids: tuple[str, ...] = (),
+) -> PlannedRequest:
+    _require_privacy_http_provider(provider, "evaluate")
+    return pack(
+        lambda: _encode_decision_sanitized(provider, request),
+        source_bytes=utf8_size(request.state, label="decision state"),
+        window=route_input_ceiling(provider, window),
+        evidence_ids=evidence_ids,
+        require_wire=require_wire,
+    )
+
+
 def pack_decision(
     provider: ReviewDecisionProvider,
     request: ReviewDecisionRequest,
@@ -730,12 +1609,16 @@ def pack_decision(
     require_wire: bool = False,
     evidence_ids: tuple[str, ...] = (),
 ) -> PlannedRequest:
-    return pack(
-        lambda: encode_decision(provider, request),
-        source_bytes=utf8_size(request.state, label="decision state"),
-        window=route_input_ceiling(provider, window),
-        evidence_ids=evidence_ids,
+    try:
+        sanitized, _ = sanitize_decision_request(request)
+    except SanitizationUnavailableError:
+        raise RequestHeld("sanitization_unavailable") from None
+    return _pack_decision_sanitized(
+        provider,
+        sanitized,
+        window=window,
         require_wire=require_wire,
+        evidence_ids=evidence_ids,
     )
 
 
@@ -747,6 +1630,7 @@ def dispatch_decision(
     plan: PlannedRequest | None = None,
     require_wire: bool = False,
     allow_cache: bool = False,
+    evidence_followup: bool = False,
 ) -> ReviewDecisionResponse:
     """Require one adapter debit by default. Only reuse-aware callers opt in."""
     from .decision_diagnostics import DecisionReason, DecisionUnavailable
@@ -755,8 +1639,16 @@ def dispatch_decision(
     try:
         if work.remaining_seconds() <= 0:
             raise RequestHeld("deadline_exceeded")
-        plan = plan or pack_decision(
-            provider, request, window=window, require_wire=require_wire
+        if plan is not None:
+            _require_privacy_http_provider(provider, "evaluate")
+        try:
+            sanitized, _ = sanitize_decision_request(request)
+        except SanitizationUnavailableError:
+            raise DecisionUnavailable(
+                DecisionReason.UNKNOWN, "decision sanitization unavailable"
+            ) from None
+        plan = plan or _pack_decision_sanitized(
+            provider, sanitized, window=window, require_wire=require_wire
         )
         if require_wire and plan.wire is None:
             raise RequestHeld("request_encoding_unavailable")
@@ -769,7 +1661,7 @@ def dispatch_decision(
             if plan.wire is not None
             else (getattr(provider, "endpoint", "") or "")
         )
-        payload_sha = plan.wire.digest if plan.wire is not None else request.digest()
+        payload_sha = plan.wire.digest if plan.wire is not None else sanitized.digest()
         channel_limits = ChannelLimits(
             channel="decision_api",
             max_input_bytes=max(1, route_ceiling),
@@ -782,19 +1674,46 @@ def dispatch_decision(
             # before the gateway can store the response, including for an
             # extension that has no wire encoder to enforce one admission.
             before = work.calls
-            result = dispatch(
-                plan, work.remaining_seconds, lambda _: provider.evaluate(request, work)
+            route = new_usage_route(
+                provider,
+                sanitized.model,
+                stage="decision-followup" if evidence_followup else "decision",
+                decision=True,
             )
+            evaluate = provider.evaluate
+            with observe_usage_route(route):
+                result = _dispatch(
+                    plan,
+                    work.remaining_seconds,
+                    lambda _: evaluate(sanitized, work),
+                    adapter=evaluate,
+                    clock=getattr(work, "monotonic", None),
+                )
+                from .review_decision_contract import ReviewDecisionResponse
+
+                if isinstance(result, ReviewDecisionResponse):
+                    report_provider_usage(
+                        model=result.actual_model
+                        if result.actual_model != "unreported"
+                        else None,
+                        provider=result.actual_provider,
+                        tokens=normalize_usage(
+                            prompt=result.input_tokens,
+                            output=result.output_tokens,
+                            reasoning_in_completion=True,
+                        ),
+                    )
             if work.calls != before + 1:
                 raise ReviewInputError(
                     "decision adapter did not use one admitted dispatch"
                 )
+            result.validate(sanitized)
             return result
 
-        return DEFAULT_REQUEST_GATEWAY.execute(
+        response = DEFAULT_REQUEST_GATEWAY.execute(
             channel_limits=channel_limits,
-            provider=request.provider,
-            model=request.model,
+            provider=sanitized.provider,
+            model=sanitized.model,
             endpoint=str(endpoint),
             payload_sha256=payload_sha,
             input_bytes=plan.input_bytes,
@@ -802,12 +1721,15 @@ def dispatch_decision(
             admit_and_send=_admit_and_send,
             allow_cache=allow_cache,
             validate_cached=lambda payload: _validate_cached_decision_response(
-                payload, request=request
+                payload, request=sanitized
             ),
             serialize_for_cache=lambda resp: _serialize_decision_response(
-                resp, request=request
+                resp, request=sanitized
             ),
         )
+        if sanitized != request:
+            return replace(response, request_sha256=request.digest())
+        return response
     except RequestHeld as exc:
         reason = {
             "deadline_exceeded": DecisionReason.DEADLINE,
@@ -855,10 +1777,15 @@ def verify_primary(
     A hit must still fit the current response reservation. Durable receipts
     requiring one provider call per verification must never opt in.
     """
+    _require_privacy_http_adapter(provider.complete, owner=provider)
     window = work.tracker.input_window()
-    plan = plan or pack_primary(provider, request, window=window)
+    try:
+        sanitized, _ = sanitize_primary_request(request, surface="evidence_followup")
+    except SanitizationUnavailableError:
+        raise RequestHeld("sanitization_unavailable") from None
+    plan = plan or _pack_primary_sanitized(provider, sanitized, window=window)
     payload = (
-        plan.wire.body.decode("utf-8") if plan.wire is not None else request.prompt
+        plan.wire.body.decode("utf-8") if plan.wire is not None else sanitized.prompt
     )
     provider_name = (
         plan.wire.provider
@@ -868,22 +1795,22 @@ def verify_primary(
     model_name = (
         plan.wire.model
         if plan.wire is not None
-        else (request.model or getattr(provider, "model", None) or "")
+        else (sanitized.model or getattr(provider, "model", None) or "")
     )
     endpoint = (
         plan.wire.endpoint
         if plan.wire is not None
         else (getattr(provider, "endpoint", "") or "")
     )
-    payload_sha = _primary_payload_digest(request, plan)
+    payload_sha = _primary_payload_digest(sanitized, plan, provider=provider)
     # Use the same remaining reservation as DecisionExecution._reserve, not
     # the configured ceiling before earlier calls consumed part of it.
-    max_output = min(work.remaining_response_bytes(), request.max_response_bytes)
+    max_output = min(work.remaining_response_bytes(), sanitized.max_response_bytes)
     channel_limits = ChannelLimits(
         channel="decision_verify_llm",
         max_input_bytes=max(1, route_input_ceiling(provider, window)),
         max_output_bytes=max(1, max_output),
-        timeout_seconds=request.timeout_seconds
+        timeout_seconds=sanitized.timeout_seconds
         or max(0.001, work.settings.timeout_ms / 1000.0),
     )
 
@@ -904,7 +1831,31 @@ def verify_primary(
             raise ReviewInputError("verification response is not cacheable")
         return text, utf8_size(text, label="provider response")
 
-    return DEFAULT_REQUEST_GATEWAY.execute(
+    def _admit_and_send() -> str:
+        route = new_usage_route(provider, model_name, stage="verification")
+        with observe_usage_route(route):
+            return work.execute_primary(
+                payload,
+                lambda timeout, maximum: (
+                    _complete_primary_sanitized(
+                        provider,
+                        replace(
+                            sanitized,
+                            timeout_seconds=timeout,
+                            max_response_bytes=min(
+                                sanitized.max_response_bytes, maximum
+                            ),
+                        ),
+                        plan,
+                        work.remaining_seconds,
+                    ).text
+                ),
+                stage_limits=provider_stage_limits(provider).for_stage(
+                    "evidence-verification"
+                ),
+            )
+
+    text = DEFAULT_REQUEST_GATEWAY.execute(
         channel_limits=channel_limits,
         provider=str(provider_name),
         model=model_name,
@@ -912,24 +1863,12 @@ def verify_primary(
         payload_sha256=payload_sha,
         input_bytes=plan.input_bytes,
         policy_version=PRIMARY_WIRE_ADMISSION_POLICY,
-        admit_and_send=lambda: work.execute_primary(
-            payload,
-            lambda timeout, maximum: (
-                complete_primary(
-                    provider,
-                    replace(
-                        request,
-                        timeout_seconds=timeout,
-                        max_response_bytes=min(request.max_response_bytes, maximum),
-                    ),
-                    plan,
-                    work.remaining_seconds,
-                ).text
-            ),
-        ),
+        admit_and_send=_admit_and_send,
         # An exhausted reservation must go through the ordinary admission
         # check, even when a zero-byte response is present in the cache.
         allow_cache=allow_cache and max_output > 0,
         validate_cached=_validate_cached_text,
         serialize_for_cache=_serialize_text,
     )
+    work.tracker.record_review_output(provider)
+    return text

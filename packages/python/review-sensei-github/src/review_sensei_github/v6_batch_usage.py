@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from review_sensei.decision_provider import sha256
 from review_sensei.errors import ReviewInputError
 from review_sensei.hunk_subdivision import MAX_HUNK_SEGMENTS
+from review_sensei.llm_routing import STAGE_ID
 from review_sensei.outcomes import RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING
 from review_sensei.validation import MAX_PROVIDER_CALL_RESERVE
 
@@ -89,6 +90,8 @@ class BatchUsage:
     # None pins historical combined admission; zero means a witnessed initial
     # primary-only allowance. A missing field cannot invent unmetered calls.
     decision_api_calls: int | None = None
+    # One row per explicitly metered review stage. Never include source or output.
+    stage_usage: tuple[tuple[str, int, int], ...] = ()
 
     def __post_init__(self) -> None:
         # This is the representation ceiling. Replay also checks the immutable
@@ -99,7 +102,7 @@ class BatchUsage:
         if (
             any(
                 type(n) is not int or not 0 <= n < 2**32
-                for n in self.to_document().values()
+                for n in self._counters().values()
             )
             or not 0 <= self.metered_calls <= ceiling
             or self.subdivisions >= MAX_HUNK_SEGMENTS
@@ -108,11 +111,39 @@ class BatchUsage:
         ):
             raise unverified_accounting()
 
-    def to_document(self) -> dict[str, int]:
+        if (
+            type(self.stage_usage) is not tuple
+            or any(
+                type(row) is not tuple
+                or len(row) != 3
+                or not isinstance(row[0], str)
+                or not STAGE_ID.fullmatch(row[0])
+                or type(row[1]) is not int
+                or type(row[2]) is not int
+                or not 0 <= row[2] <= row[1]
+                or row[1] == 0
+                for row in self.stage_usage
+            )
+            or [row[0] for row in self.stage_usage]
+            != sorted({row[0] for row in self.stage_usage})
+            or sum(row[1] for row in self.stage_usage) > self.metered_calls
+            or sum(row[2] for row in self.stage_usage)
+            > self.transport_retries + self.structural_retries
+        ):
+            raise unverified_accounting()
+
+    def _counters(self) -> dict[str, int]:
         fields = asdict(self)
+        del fields["stage_usage"]
         if self.decision_api_calls is None:
             del fields["decision_api_calls"]
         return fields
+
+    def to_document(self) -> dict[str, Any]:
+        document: dict[str, Any] = self._counters()
+        if self.stage_usage:
+            document["stage_usage"] = [list(row) for row in self.stage_usage]
+        return document
 
     @property
     def metered_calls(self) -> int:
@@ -125,6 +156,9 @@ class BatchUsage:
     def apply(self, tracker: ResourceBudgetTracker) -> None:
         """Install operation spend while the tracker keeps its batch-local calls."""
         tracker.count_decision_api_against_call_limit = self.decision_api_calls is None
+        tracker.stage_usage = {
+            role: (calls, retries) for role, calls, retries in self.stage_usage
+        }
         tracker.prompt_bytes = self.prompt_bytes
         tracker.request_body_bytes = self.input_bytes
         tracker.response_bytes = self.output_bytes
@@ -143,6 +177,9 @@ class BatchUsage:
             raise unverified_accounting()
         successor = BatchUsage(
             provider_calls=self.provider_calls + new_calls,
+            stage_usage=tuple(
+                sorted((role, *counts) for role, counts in tracker.stage_usage.items())
+            ),
             decision_api_calls=(
                 self.decision_api_calls + tracker.decision_api_calls
                 if self.decision_api_calls is not None
@@ -164,8 +201,20 @@ class BatchUsage:
         return successor
 
     def require_successor(self, after: BatchUsage, *, new_calls: int) -> None:
-        previous = self.to_document()
-        successor = after.to_document()
+        previous = self._counters()
+        successor = after._counters()
+        prior = {role: (calls, retries) for role, calls, retries in self.stage_usage}
+        current = {role: (calls, retries) for role, calls, retries in after.stage_usage}
+        if prior.keys() - current.keys():
+            raise unverified_accounting()
+        added = 0
+        for role, (calls, retries) in current.items():
+            before_calls, before_retries = prior.get(role, (0, 0))
+            added += calls - before_calls
+            if not 0 <= retries - before_retries <= calls - before_calls:
+                raise unverified_accounting()
+        if added > after.metered_calls - self.metered_calls:
+            raise unverified_accounting()
         if (
             set(previous) != set(successor)
             or after.provider_calls != self.provider_calls + new_calls
@@ -227,6 +276,18 @@ class BatchAccounting:
         keys = set(BatchUsage().to_document())
         if primary_only:
             keys.add("decision_api_calls")
+        if "stage_usage" in usage:
+            rows = usage["stage_usage"]
+            if (
+                not isinstance(rows, list)
+                or not rows
+                or len(rows)
+                > RESOURCE_BUDGET_MAX_PROVIDER_CALLS_CEILING + MAX_PROVIDER_CALL_RESERVE
+                or not all(isinstance(row, list) and len(row) == 3 for row in rows)
+            ):
+                raise unverified_accounting()
+            usage = {**usage, "stage_usage": tuple(tuple(row) for row in rows)}
+            keys.add("stage_usage")
         if set(usage) != keys or (
             primary_only and type(usage["decision_api_calls"]) is not int
         ):

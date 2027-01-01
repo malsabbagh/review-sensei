@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
+import secrets
 import sys
 from collections.abc import Callable
 from dataclasses import replace
@@ -43,12 +45,19 @@ from ..failure_observation import (
 from ..learnings import (
     load_repository_learnings,
 )
+from ..local_decision_route import resolve_local_decision_model
 from ..models import (
     LearningEntry,
     ReviewRequest,
     ReviewResult,
     ReviewTransaction,
     transaction_stage_identity,
+)
+from ..outbound_privacy import (
+    OutboundPrivacyRefused,
+    privacy_run,
+    refuse_opaque_outbound,
+    require_outbound_clean,
 )
 from ..outcomes import (
     REVIEW_EXIT_INCOMPLETE,
@@ -59,8 +68,11 @@ from ..outcomes import (
 from ..planning import DEFAULT_TOTAL_WORK_BUDGET, related_paths_for_change
 from ..presentation import render_review
 from ..providers.profiles import get_provider_profile
+from ..sanitization import sanitization_scope
 from ..service import ReviewRun, same_admitted_primary
 from ..session import (
+    SESSION_LEDGER_ENV,
+    LocalSessionLedger,
     SessionRecord,
     has_unconsumed_successor_grant,
 )
@@ -68,7 +80,9 @@ from ..validation import read_bounded_utf8
 from ..workflow import prepare_diff
 from .inference_config import (
     _env_flag,
+    _explicit_cli_value,
     _facade,
+    _plan_primary_stage_routes,
     _review_exit_status,
     resolve_review_inference,
 )
@@ -100,11 +114,143 @@ from .subcommands import (
 )
 
 
+def _resolve_cli_workspace_root(
+    args: Any, work_configuration: Any
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve optional Sensei workspace root without altering unset defaults."""
+    explicit_roots = getattr(args, "sensei_dir", None)
+    cfg_ws_root = getattr(getattr(work_configuration, "workspace", None), "root", None)
+    has_env = "SENSEI_DIR" in os.environ
+    if explicit_roots is None and not has_env and cfg_ws_root is None:
+        return None, None
+    from ..workspace_checkpoint import resolve_sensei_root
+
+    cfg_path = getattr(args, "config", None)
+    if cfg_path is None and work_configuration.source is not None:
+        cfg_path = Path(work_configuration.source)
+    cfg_data = {"workspace": {"root": cfg_ws_root}} if cfg_ws_root is not None else None
+    resolved = resolve_sensei_root(
+        explicit_roots=explicit_roots,
+        env=os.environ,
+        config_path=cfg_path,
+        config_data=cfg_data,
+        check_filesystem=True,
+    )
+    if not resolved["configured"]:
+        return None, None
+    return resolved, getattr(args, "workspace_id", None)
+
+
+def _project_cli_local_workspace(
+    *,
+    workspace_root: str | None,
+    workspace_id: str | None,
+    authority_mode: str,
+    adopted_from: str | None,
+    ledger_root: Path | None,
+    repository: str | None,
+    pull_request: int | None,
+    base_sha: str | None,
+    head_sha: str | None,
+    provider_calls: int | None,
+) -> None:
+    if (
+        workspace_root is None
+        or ledger_root is None
+        or not repository
+        or pull_request is None
+        or not head_sha
+    ):
+        return
+    from ..session import LocalSessionLedger, SessionIdentity
+    from ..workspace_checkpoint import project_local_session_run
+
+    project_local_session_run(
+        workspace_root,
+        ledger=LocalSessionLedger(ledger_root),
+        identity=SessionIdentity(repository=repository, pull_request=pull_request),
+        base_sha=base_sha,
+        head_sha=head_sha,
+        workspace_id=workspace_id,
+        authority_mode=authority_mode,
+        adopted_from=adopted_from,
+        provider_calls=provider_calls,
+    )
+
+
+def _write_review_result(args: argparse.Namespace, result: ReviewResult) -> None:
+    rendered = render_review(result, output_format=args.format)
+    if privacy_run() is not None:
+        require_outbound_clean(result.to_dict(), surface="review_result")
+        require_outbound_clean(rendered, surface="rendered_review")
+    if args.output:
+        args.output.write_text(rendered, encoding="utf-8")
+    else:
+        sys.stdout.write(rendered)
+
+
+def _unqualified_ollama_outcome(outcome: RunOutcome) -> RunOutcome:
+    return replace(
+        outcome,
+        status="action_required",
+        diagnostic=outcome.diagnostic or "qualification_unverified",
+        provider_completion="unqualified",
+    )
+
+
+def _replay_unqualified_checkpoint(
+    args: argparse.Namespace,
+    ledger: object,
+    record: SessionRecord | None,
+    outcome: RunOutcome,
+    *,
+    provider_name: str,
+    model: str | None,
+    policy_digest: str,
+) -> RunOutcome:
+    if not args.local_session or not isinstance(ledger, LocalSessionLedger):
+        return outcome
+    transaction = record.transaction if record is not None else None
+    if (
+        record is None
+        or transaction is None
+        or transaction.result_sha256 is None
+        or record.last_committed_reservation_id != transaction.reservation_id
+        or transaction.base_sha != outcome.base_sha
+        or transaction.head_sha != outcome.head_sha
+        or transaction.policy_digest != policy_digest
+    ):
+        return outcome
+    retained = ledger.load_retained_checkpoint_result(
+        record.identity(), transaction=transaction, head_sha=outcome.head_sha
+    )
+    if (
+        retained is None
+        or retained.provider != provider_name
+        or retained.model != model
+        or retained.provider_completion != "unqualified"
+        or retained.transaction is None
+        or not retained.transaction.logical_identity_matches(transaction)
+        or retained.content_digest() != transaction.result_sha256
+    ):
+        return outcome
+    _write_review_result(args, replace(retained, transaction=None))
+    if outcome.diagnostic == "already_published":
+        outcome = replace(outcome, diagnostic=None)
+    return _unqualified_ollama_outcome(outcome)
+
+
 def main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -> int:
     """Normalize cancellation after command-specific cleanup has unwound."""
     try:
-        with _sigterm_as_keyboard_interrupt():
+        with (
+            sanitization_scope(task_id=f"cli:{secrets.token_hex(8)}"),
+            _sigterm_as_keyboard_interrupt(),
+        ):
             return _facade()._main(argv, hosted_hooks=hosted_hooks)
+    except OutboundPrivacyRefused as exc:
+        _print_cli_error("review-sensei:", exc)
+        return REVIEW_EXIT_INCOMPLETE
     except KeyboardInterrupt:
         _print_cli_error("review-sensei: cancelled")
         return 130
@@ -113,6 +259,16 @@ def main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -
 def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) -> int:
     _configure_standard_streams()
     args_list = list(argv) if argv is not None else sys.argv[1:]
+    if args_list and not args_list[0].startswith("-"):
+        refuse_opaque_outbound()
+    if args_list and args_list[0] == "knowledge-snapshot":
+        from .knowledge_snapshot import main as snapshot_main
+
+        return snapshot_main(args_list[1:])
+    if args_list and args_list[0] == "architecture-audit":
+        from ..architecture_audit.command import main as audit_main
+
+        return audit_main(args_list[1:])
     if args_list and args_list[0] in _MOVED_TO_GITHUB_CLI:
         return _delegate_moved_command(args_list)
     # The default review command is flag-based, so optional commands cannot be
@@ -179,6 +335,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
         print("review-sensei: reason=invalid-input", file=sys.stderr)
         return REVIEW_EXIT_INCOMPLETE
     if args.review_evidence is not None or args.evidence_request is not None:
+        refuse_opaque_outbound()
         from .review_evidence import run_evidence
 
         try:
@@ -206,6 +363,24 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             or args.configuration_context_output is not None
             or args.admission_context_output is not None
         )
+        if (
+            transaction_requested
+            or getattr(args, "session_ledger", None) is not None
+            or os.getenv(SESSION_LEDGER_ENV, "").strip()
+            or hosted_hooks is not None
+            or any(
+                getattr(args, name, None) is not None
+                for name in (
+                    "recovery_artifact",
+                    "context_selection_output",
+                    "work_recovery_dir",
+                    "work_recovery_key_file",
+                    "recovery_context_dir",
+                    "recovery_context_key_file",
+                )
+            )
+        ):
+            refuse_opaque_outbound()
         if not transaction_requested and (
             args.checkpoint_evidence_output is not None
             or args.checkpoint_diagnostics_output is not None
@@ -215,6 +390,9 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             )
         if local_session:
             _prepare_local_session(args, hosted_session_ledger=hosted_session_ledger)
+        explicit_session_ledger_arg = "--session-ledger" in getattr(
+            args, "_explicit_cli_options", ()
+        )
         if not hosted_session_ledger:
             for flag, value in (
                 ("--oidc-token", getattr(args, "oidc_token", None)),
@@ -260,11 +438,111 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     "(--session-ledger or --github-session-ledger), "
                     "repository/PR identity, and 40-character base/head SHAs"
                 )
-        provider_settings, api_key = resolve_review_inference(args, args_list)
-        if args.categories_dir and not args.stages_dir:
-            raise ReviewInputError("--categories-dir requires --stages-dir")
+        use_local_llm_routes = hosted_hooks is None and not hosted_session_ledger
+        work_configuration = load_configuration(
+            getattr(args, "config", None),
+            include_shared_routing=use_local_llm_routes,
+        )
+        if use_local_llm_routes:
+            # Respect the union of exact Decision and shadow option names;
+            # neither source can replace a key, endpoint or permission.
+            from ..configuration import ProviderEnvironment
+            from ..llm_routing import review_route_environment_names
+
+            decision_environment = ProviderEnvironment(
+                os.environ,
+                review_route_environment_names("decision")
+                | review_route_environment_names("decision-shadow"),
+            )
+            decision = resolve_local_decision_model(
+                work_configuration, environ=decision_environment
+            )
+            if decision != work_configuration.decision:
+                if (
+                    transaction_requested
+                    or getattr(args, "work_recovery_dir", None) is not None
+                ):
+                    raise ReviewInputError(
+                        "llm_route_incompatible: local Decision overrides do not change "
+                        "an existing transaction or recovery identity",
+                        diagnostic="llm_route_incompatible",
+                    )
+                work_configuration = replace(work_configuration, decision=decision)
+        explicit_provider = _explicit_cli_value(args, args_list, "provider")
+        explicit_model = _explicit_cli_value(args, args_list, "model")
+        provider_settings, api_key = resolve_review_inference(
+            args,
+            args_list,
+            include_shared_routing=use_local_llm_routes,
+            allow_reasoning=(
+                not transaction_requested
+                and getattr(args, "work_recovery_dir", None) is None
+                and getattr(args, "work_recovery_key_file", None) is None
+            ),
+            configuration=work_configuration,
+        )
+        if provider_settings.name == "ollama-cli" and (
+            args.recovery_artifact is not None
+            or args.configuration_context_output is not None
+            or args.admission_context_output is not None
+            or (args.transaction and not local_session)
+        ):
+            raise ReviewInputError(
+                "Ollama CLI cannot produce publication artifacts without a stop reason"
+            )
+        if args.stages_dir and args.stage_overlays_dir:
+            raise ReviewInputError(
+                "--stages-dir and --stage-overlays-dir cannot both be specified"
+            )
+        if args.categories_dir and not (args.stages_dir or args.stage_overlays_dir):
+            raise ReviewInputError(
+                "--categories-dir requires --stages-dir or --stage-overlays-dir"
+            )
         limits = _facade().DEFAULT_REVIEW_LIMITS
-        work_configuration = load_configuration(getattr(args, "config", None))
+        workspace_info, workspace_id = _resolve_cli_workspace_root(
+            args, work_configuration
+        )
+        if workspace_info is not None:
+            refuse_opaque_outbound()
+        workspace_root: str | None = (
+            workspace_info["root"] if workspace_info is not None else None
+        )
+        workspace_authority_mode = "native_authoritative"
+        workspace_adopted_from: str | None = None
+        if (
+            workspace_root is not None
+            and not hosted_session_ledger
+            and transaction_requested
+            and args.repository
+            and args.pull_request is not None
+        ):
+            from ..workspace_checkpoint import (
+                PRODUCT_NAME as _WS_PRODUCT,
+            )
+            from ..workspace_checkpoint import (
+                derive_run_namespace as _ws_derive_ns,
+            )
+            from ..workspace_checkpoint import (
+                run_directory as _ws_run_dir,
+            )
+
+            _ws_repo_id = (
+                args.repository
+                if ":" in args.repository
+                else f"local:{args.repository}"
+            )
+            _ws_ns = _ws_derive_ns(f"pr-{args.pull_request}", _ws_repo_id)
+            _ws_rdir = _ws_run_dir(workspace_root, _WS_PRODUCT, _ws_ns)
+            if not explicit_session_ledger_arg:
+                _ws_ledger = _ws_rdir / "checkpoints" / "native-ledger"
+                _ws_ledger.mkdir(parents=True, exist_ok=True)
+                args.session_ledger = _ws_ledger
+                workspace_authority_mode = "native_authoritative"
+            else:
+                workspace_authority_mode = "adopted_native"
+                workspace_adopted_from = str(
+                    Path(args.session_ledger).resolve(strict=False)
+                )
         if (
             getattr(args, "profile", None)
             and get_provider_profile(args.profile).endpoint_scope == "local"
@@ -277,7 +555,11 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
         work_budgets = work_configuration.advanced.review_work
         work_recovery = _work_recovery_from_cli(args, work_configuration)
         resource_budget = _facade()._configured_resource_budget(
-            _facade().ResourceBudget.for_limits(limits), work_configuration
+            replace(
+                _facade().ResourceBudget.for_limits(limits),
+                max_prompt_bytes=work_budgets.prompt_resource_limit(limits),
+            ),
+            work_configuration,
         )
         orchestrate = (
             bool(getattr(args, "orchestrate_large_changes", False))
@@ -334,18 +616,50 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             )
             learnings = learning_store.for_paths(changed_paths)
         stages = None
-        if args.stages_dir:
-            from ..stages import (
-                category_catalog_for_configured_stages,
-                load_stages_from_dir,
-            )
+        if args.stages_dir or args.stage_overlays_dir:
+            from ..stages import load_stages_with_overlays
 
-            stages = load_stages_from_dir(
-                args.stages_dir,
-                category_catalog=category_catalog_for_configured_stages(
-                    args.categories_dir
-                ),
+            stages = load_stages_with_overlays(
+                stages_dir=args.stages_dir,
+                stage_overlays_dir=args.stage_overlays_dir,
+                categories_dir=args.categories_dir,
             )
+        stage_models = {}
+        stage_efforts = {}
+        stage_limits = {}
+        if use_local_llm_routes:
+            routes = _plan_primary_stage_routes(
+                work_configuration,
+                stages=stages if stages is not None else _facade().DEFAULT_STAGES,
+                backend=args._sensei_backend,
+                model=provider_settings.model,
+                explicit_provider=explicit_provider
+                if isinstance(explicit_provider, str)
+                else None,
+                explicit_model=explicit_model
+                if isinstance(explicit_model, str)
+                else None,
+                explicit_reasoning=args.reasoning,
+                explicit_options=getattr(args, "_sensei_provider_options", None),
+                explicit_limits=getattr(args, "_sensei_limits", None),
+                primary_limits=provider_settings.stage_limits,
+                run_profile=provider_settings.profile,
+                endpoint=args.base_url,
+            )
+            for name, route in routes.items():
+                if (route.backend, route.model, route.reasoning_effort) != (
+                    args._sensei_backend,
+                    provider_settings.model,
+                    provider_settings.reasoning_effort,
+                ) or route.limits != provider_settings.stage_limits:
+                    stage_models[name] = route.model
+                    stage_efforts[name] = route.reasoning_effort
+                    stage_limits[name] = route.limits
+            if stage_models and (transaction_requested or work_recovery is not None):
+                raise ReviewInputError(
+                    "llm_route_incompatible: stage overrides cannot change a transaction or recovery identity",
+                    diagnostic="llm_route_incompatible",
+                )
         from ..convergence import (
             OPERATOR_REVIEW_MODES,
             resolve_review_convergence_policy,
@@ -602,6 +916,15 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                         diagnostic=admission_diagnostic(preflight_decision),
                         provider_calls=0,
                     )
+                    outcome = _replay_unqualified_checkpoint(
+                        args,
+                        ledger,
+                        preflight.record,
+                        outcome,
+                        provider_name=provider_settings.name,
+                        model=provider_settings.model,
+                        policy_digest=policy.digest(),
+                    )
                     _facade().emit_host_outcome(outcome, output_path=args.outcome)
                     return _review_exit_status(args, outcome)
             if not transaction_requested:
@@ -650,6 +973,15 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             registry=_facade().default_registry(),
             settings=provider_settings,
             stages=stages if stages is not None else _facade().DEFAULT_STAGES,
+            **(
+                {
+                    "stage_models": stage_models,
+                    "stage_efforts": stage_efforts,
+                    "stage_limits": stage_limits,
+                }
+                if stage_models
+                else {}
+            ),
         )
 
         service = _facade().ReviewService(
@@ -766,6 +1098,7 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
 
         from ..generated_mirrors import (
             VerifiedMirrorAttestation,
+            load_pinned_mirror_rules,
             verify_generated_mirrors,
         )
 
@@ -802,28 +1135,19 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                 check=False,
             )
             if top.returncode == 0 and top.stdout.strip():
-                hosted_policy_cfg = getattr(
-                    getattr(
-                        getattr(
-                            getattr(hosted_hooks, "ledger", None),
-                            "caller",
-                            None,
-                        ),
-                        "accounting",
-                        None,
-                    ),
-                    "configuration",
-                    None,
-                )
-                mirror_policy_commit = (
-                    getattr(hosted_policy_cfg, "commit", None) or resolved_base_sha
-                )
+                mirror_root = Path(top.stdout.strip())
                 verified_mirrors = verify_generated_mirrors(
-                    Path(top.stdout.strip()),
-                    rules=work_configuration.advanced.generated_mirrors,
+                    mirror_root,
+                    rules=load_pinned_mirror_rules(
+                        mirror_root,
+                        Path(work_configuration.source),
+                        resolved_base_sha,
+                    )
+                    if work_configuration.source is not None
+                    else (),
                     base_sha=resolved_base_sha,
                     head_sha=resolved_head_sha,
-                    policy_commit=mirror_policy_commit,
+                    policy_commit=resolved_base_sha,
                     changed_paths=changed_paths,
                 )
 
@@ -1108,6 +1432,39 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                         if prior_committed_transaction is None:
                             prior_committed_transaction = prior.transaction
                         history = prior.convergence_history
+                        is_completed_local_checkpoint = (
+                            bool(getattr(args, "local_session", False))
+                            and prior.transaction is not None
+                            and prior.transaction.phase == "publication_pending"
+                            and prior.transaction.result_sha256 is not None
+                            and prior.last_committed_reservation_id
+                            == prior.transaction.reservation_id
+                        )
+                        if (
+                            provider_settings.native_cli_binding is not None
+                            and prior.transaction is not None
+                            and prior.transaction.head_sha == head_sha
+                            and (
+                                (
+                                    prior.transaction.phase
+                                    not in {
+                                        "publication_succeeded",
+                                        "publication_suppressed",
+                                    }
+                                    and not is_completed_local_checkpoint
+                                )
+                                or (
+                                    prior.failed_attempts > 0
+                                    and prior.failed_attempts_head_sha == head_sha
+                                )
+                            )
+                        ):
+                            raise ReviewInputError(
+                                "unfinished native CLI review transactions cannot be "
+                                "resumed because external operator account and "
+                                "administrator policy state cannot be independently "
+                                "verified"
+                            )
                         # Preserve idempotency for an unchanged legacy attempt
                         # whose current context is proved by its full baseline.
                         if prior.transaction is not None and isinstance(history, dict):
@@ -1234,7 +1591,32 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     ),
                     provider_calls=0,
                 )
+                outcome = _replay_unqualified_checkpoint(
+                    args,
+                    ledger,
+                    prepared_round.record,
+                    outcome,
+                    provider_name=provider_settings.name,
+                    model=provider_settings.model,
+                    policy_digest=policy.digest(),
+                )
                 _facade().emit_host_outcome(outcome, output_path=args.outcome)
+                _project_cli_local_workspace(
+                    workspace_root=workspace_root,
+                    workspace_id=workspace_id,
+                    authority_mode=workspace_authority_mode,
+                    adopted_from=workspace_adopted_from,
+                    ledger_root=(
+                        Path(args.session_ledger)
+                        if args.session_ledger is not None and not hosted_session_ledger
+                        else None
+                    ),
+                    repository=args.repository,
+                    pull_request=args.pull_request,
+                    base_sha=resolved_base_sha,
+                    head_sha=head_sha,
+                    provider_calls=outcome.provider_calls,
+                )
                 if publication_recovery_required:
                     print(
                         "review-sensei: analysis already committed; publication "
@@ -1421,6 +1803,13 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
                     candidate_partial is not None
                     and getattr(candidate_partial, "review_status", None) == "partial"
                 ):
+                    if provider_settings.native_cli_binding is not None:
+                        raise ReviewInputError(
+                            "unfinished native CLI review transactions cannot be "
+                            "resumed because external operator account and "
+                            "administrator policy state cannot be independently "
+                            "verified"
+                        )
                     candidate_tx = getattr(candidate_partial, "transaction", None)
                     if candidate_tx is not None and (
                         not candidate_tx.logical_identity_matches(
@@ -1965,12 +2354,26 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
             raise ReviewInputError(
                 "admission context requires an admitted review transaction"
             )
+        if result.provider_completion == "unqualified":
+            result = replace(result, transaction=None)
         _facade().emit_host_outcome(outcome, output_path=args.outcome)
-        rendered = render_review(result, output_format=args.format)
-        if args.output:
-            args.output.write_text(rendered, encoding="utf-8")
-        else:
-            sys.stdout.write(rendered)
+        _project_cli_local_workspace(
+            workspace_root=workspace_root,
+            workspace_id=workspace_id,
+            authority_mode=workspace_authority_mode,
+            adopted_from=workspace_adopted_from,
+            ledger_root=(
+                Path(args.session_ledger)
+                if args.session_ledger is not None and not hosted_session_ledger
+                else None
+            ),
+            repository=args.repository,
+            pull_request=args.pull_request,
+            base_sha=outcome.base_sha,
+            head_sha=outcome.head_sha,
+            provider_calls=outcome.provider_calls,
+        )
+        _write_review_result(args, result)
         if args.recovery_artifact:
             if not args.repository or args.pull_request is None:
                 raise ReviewInputError(

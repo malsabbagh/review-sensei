@@ -229,8 +229,9 @@ class ConversationContractTests(unittest.TestCase):
         self.assertIn("valid, concrete reason", prompt)
         self.assertIn("bare dismissal", prompt)
         self.assertIn("I reviewed the media files and I approve", prompt)
-        self.assertIn("override <RS-id> acceptable risk", prompt)
-        self.assertIn("Up to 10 finding IDs can be named in that same comment", prompt)
+        self.assertIn("override <RS-id> --reason", prompt)
+        self.assertIn("accept-coverage-uncertainty --reason", prompt)
+        self.assertIn("Up to 100 finding IDs can be named in that same comment", prompt)
         self.assertIn(
             "An override re-checks approval on this commit without a new AI review.",
             prompt,

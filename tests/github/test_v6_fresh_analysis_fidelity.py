@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import io
 import json
 import os
 import random
@@ -155,6 +154,7 @@ from tests.github.test_v6_post_delivery import (
     _FakeGitHub,
     _receipt,
 )
+from tests.support.framed_response import framed_response
 from tests.support.provider_common_flow_contract import assert_transport_admission
 
 OWNER = "octo-org"
@@ -385,14 +385,22 @@ def _sample_decision_pass(
 
 def _reviewed_response(request, **_transport):
     assert_transport_admission(request)
-    return io.BytesIO(
+    return framed_response(
         json.dumps(
             {
                 "model": "gpt-4o-mini",
+                "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 8,
+                    "total_tokens": 28,
+                },
                 "choices": [
                     {
                         "finish_reason": "stop",
-                        "message": {"content": '{"summary":"Reviewed","comments":[]}'},
+                        "message": {
+                            "role": "assistant",
+                            "content": '{"summary":"Reviewed","comments":[]}',
+                        },
                     }
                 ],
             }
@@ -449,9 +457,7 @@ class V6FragmentDiscoveryTests(unittest.TestCase):
 
         self.send = mock.Mock(side_effect=_reviewed_response)
         self.enterContext(
-            mock.patch.object(
-                self.ctx.service.provider, "_opener", SimpleNamespace(open=self.send)
-            )
+            mock.patch.object(self.ctx.service.provider._safe_opener, "open", self.send)
         )
 
     def test_authenticated_sections_retain_exact_hunks_in_one_call(self) -> None:
@@ -1163,6 +1169,20 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
         self.assertEqual(missing_files["src/left.py"].outcome, "reviewed")
         self.assertEqual(missing_files["src/right.py"].outcome, "partially-reviewed")
         self.assertFalse(coverage_only_binary(missing_batch))
+        restored = ReviewResult(
+            summary="Old completion label with a missing batch.",
+            comments=(),
+            provider="openai-compatible",
+            review_status="complete",
+            coverage=missing_batch,
+        )
+        for mixed in (False, True):
+            check = check_outcome_for_result(
+                restored, policy="auto-approve", mixed_coverage_satisfied=mixed
+            )
+            self.assertEqual(check.conclusion, "action_required")
+            self.assertIn("src/right.py", check.summary)
+        self.assertEqual(restored.review_status, "complete")
 
         subset_plan = BatchPlanRecord(
             record_id="plan-subset",
@@ -1838,10 +1858,13 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            config = load_configuration(policy_root / ".reviewsensei.yml")
-
-            repo_dir = root / "repo"
-            repo_dir.mkdir()
+            policy_file = policy_root / ".reviewsensei.yml"
+            config = load_configuration(policy_file)
+            policy_text = policy_file.read_text(encoding="utf-8")
+            policy_file.write_text(
+                policy_text.split("  generated_mirrors:\n", 1)[0], encoding="utf-8"
+            )
+            repo_dir = policy_root
             _git(repo_dir, "init")
             (repo_dir / "src").mkdir()
             (repo_dir / "src" / "mod.py").write_text("v = 1\n", encoding="utf-8")
@@ -1853,6 +1876,18 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             _git(repo_dir, "add", ".")
             _git(repo_dir, "commit", "-m", "head")
             head_sha = _git(repo_dir, "rev-parse", "HEAD")
+            _git(repo_dir, "checkout", "-b", "trusted-policy", base_sha)
+            policy_file.write_text(
+                policy_text.replace("dist/out.txt", "dist/trusted.txt"),
+                encoding="utf-8",
+            )
+            trusted_rules = load_configuration(policy_file).advanced.generated_mirrors
+            _git(repo_dir, "add", ".reviewsensei.yml")
+            _git(repo_dir, "commit", "-m", "trusted policy")
+            policy_sha = _git(repo_dir, "rev-parse", "HEAD")
+            _git(repo_dir, "checkout", "--detach", base_sha)
+            self.assertNotEqual(_git(repo_dir, "rev-parse", "HEAD"), policy_sha)
+            self.assertFalse(load_configuration(policy_file).advanced.generated_mirrors)
             transport = _export_repo_transport(
                 repo_dir, base_sha=base_sha, head_sha=head_sha
             )
@@ -1905,6 +1940,10 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                     "review_sensei_github.v6_fresh_analysis.ReviewService",
                     _SpyService,
                 ),
+                mock.patch(
+                    "review_sensei_github.v6_fresh_analysis.batch_execution.verify_generated_mirrors",
+                    return_value=(),
+                ) as verify_mirrors,
             ):
                 prepare_v6_fresh_analysis_context(
                     owner=OWNER,
@@ -1914,13 +1953,22 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
                     workflow_token_transport=transport,
                     granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
                     policy_root=policy_root,
+                    policy_commit=policy_sha,
                 )
 
-            fake_registry.create.assert_called_once_with(config.decision, os.environ)
+            fake_registry.create.assert_called_once_with(
+                config.decision, {"OPENROUTER_API_KEY": "or-test"}
+            )
             self.assertEqual(captured_init["decision_configuration"], config.decision)
             self.assertIs(captured_init["decision_provider"], fake_dp)
-            self.assertEqual(
-                captured_init["generated_mirrors"], config.advanced.generated_mirrors
+            self.assertEqual(captured_init["generated_mirrors"], trusted_rules)
+            verify_mirrors.assert_called_once_with(
+                policy_root.resolve(),
+                rules=trusted_rules,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                policy_commit=policy_sha,
+                changed_paths=("src/mod.py",),
             )
 
     def test_gap10_merge_and_envelope_preserve_decision_verdict_and_comment_metadata(
@@ -2594,9 +2642,7 @@ class V6FreshAnalysisFidelityTests(unittest.TestCase):
             )
 
             send = mock.Mock(side_effect=_reviewed_response)
-            with mock.patch.object(
-                ctx.service.provider, "_opener", SimpleNamespace(open=send)
-            ):
+            with mock.patch.object(ctx.service.provider._safe_opener, "open", send):
                 execute_v6_batch(
                     ctx, ctx.planned_batches[0], remaining_provider_calls=1
                 )

@@ -6,6 +6,7 @@ import type { BrokerDispatchControl } from "./broker-dispatch-control";
 import type { WorkerEnv } from "./env";
 
 const MAX_RESPONSE_BYTES = 512 * 1024;
+export const MAX_NATIVE_GITHUB_BODY_BYTES = MAX_RESPONSE_BYTES;
 const MAX_PRIVATE_KEY_BYTES = 64 * 1024;
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const PUBLIC_WORKFLOW_REPOSITORY = "malsabbagh/review-sensei";
@@ -130,6 +131,8 @@ export interface InstallationToken {
 export interface LiveIssueComment {
   id: number;
   body: string;
+  bodyOversized?: boolean;
+  oversizedContainsLedgerMarker?: boolean;
   login: string;
   userType: string;
   association: string;
@@ -138,6 +141,7 @@ export interface LiveIssueComment {
 
 export interface IssueCommentsScanOptions {
   maxBodyBytes?: number;
+  allowOversizedNonLedgerBodies?: boolean;
   maxRequests?: number;
   maxComments?: number;
   startPage?: number;
@@ -210,6 +214,7 @@ export interface RevocationResult {
 
 export interface PullRequestBinding {
   created_at?: string;
+  draft?: boolean;
   head_sha: string;
   base_repo_id: number;
   state: "open" | "closed";
@@ -971,6 +976,7 @@ export class GitHubApi {
     const head = response.data.head;
     const base = response.data.base;
     const state = response.data.state;
+    const draft = response.data.draft;
     if (
       !isObject(head) ||
       typeof head.sha !== "string" ||
@@ -980,7 +986,8 @@ export class GitHubApi {
       typeof base.repo.id !== "number" ||
       !Number.isSafeInteger(base.repo.id) ||
       base.repo.id <= 0 ||
-      (state !== "open" && state !== "closed")
+      (state !== "open" && state !== "closed") ||
+      (draft !== undefined && typeof draft !== "boolean")
     ) {
       throw new PullRequestLookupError("github_pull_request_response_invalid", "malformed", response.status);
     }
@@ -1002,6 +1009,7 @@ export class GitHubApi {
       head_sha: head.sha,
       base_repo_id: baseRepoId,
       state,
+      ...(typeof draft === "boolean" ? { draft } : {}),
       head_repo_id: headRepoId,
       is_fork_pr: isForkPr,
       ...(typeof response.data.created_at === "string" ? { created_at: response.data.created_at } : {}),
@@ -1076,6 +1084,7 @@ export class GitHubApi {
     expectedIssueUrl: string,
     maxBodyBytes: number,
     expectedId?: number,
+    allowOversizedNonLedgerBodies = false,
   ): LiveIssueComment {
     if (!isObject(raw)) {
       throw new Error("github_issue_comment_response_invalid");
@@ -1091,7 +1100,6 @@ export class GitHubApi {
       id <= 0 ||
       (expectedId !== undefined && id !== expectedId) ||
       typeof body !== "string" ||
-      new TextEncoder().encode(body).byteLength > maxBodyBytes ||
       typeof association !== "string" ||
       issueUrl !== expectedIssueUrl ||
       !isObject(user) ||
@@ -1102,12 +1110,21 @@ export class GitHubApi {
     ) {
       throw new Error("github_issue_comment_response_invalid");
     }
+    const bodyBytes = new TextEncoder().encode(body).byteLength;
+    const bodyOversized = bodyBytes > maxBodyBytes;
+    if (bodyOversized && !allowOversizedNonLedgerBodies) {
+      throw new Error("github_issue_comment_response_invalid");
+    }
+    const oversizedContainsLedgerMarker =
+      bodyOversized && body.includes("<!-- reviewsensei:v6:record ");
     const performedViaAppId = isObject(raw.performed_via_github_app)
       ? this.optionalPositiveId(raw.performed_via_github_app.id)
       : null;
     return {
       id,
-      body,
+      body: bodyOversized ? "" : body,
+      ...(bodyOversized ? { bodyOversized: true } : {}),
+      ...(oversizedContainsLedgerMarker ? { oversizedContainsLedgerMarker: true } : {}),
       login: user.login,
       userType: user.type,
       association,
@@ -1167,7 +1184,7 @@ export class GitHubApi {
     pullRequest: number,
     sinceIso: string,
     token: string,
-    maxBodyBytesOrOptions: number | IssueCommentsScanOptions = 65536,
+    maxBodyBytesOrOptions: number | IssueCommentsScanOptions = MAX_NATIVE_GITHUB_BODY_BYTES,
     maxRequestsArg = 40,
     maxCommentsArg = 1000,
   ): Promise<LiveIssueCommentPage> {
@@ -1179,12 +1196,13 @@ export class GitHubApi {
             maxComments: maxCommentsArg,
           }
         : maxBodyBytesOrOptions;
-    const maxBodyBytes = options.maxBodyBytes ?? 65536;
+    const maxBodyBytes = options.maxBodyBytes ?? MAX_NATIVE_GITHUB_BODY_BYTES;
     const maxRequests = Math.max(1, options.maxRequests ?? 40);
     const maxComments = Math.max(1, options.maxComments ?? 1000);
     const startPage = options.startPage ?? 1;
     const initialPageSize = options.initialPageSize ?? 100;
     const nowMs = options.nowMs ?? Date.now();
+    const allowOversizedNonLedgerBodies = options.allowOversizedNonLedgerBodies === true;
 
     if (
       !Number.isSafeInteger(pullRequest) ||
@@ -1328,7 +1346,13 @@ export class GitHubApi {
           ? response.hasNextPage === true
           : response.data.length >= size;
       const items = response.data.map((entry) =>
-        this.parseIssueCommentObject(entry, expectedIssueUrl, maxBodyBytes),
+        this.parseIssueCommentObject(
+          entry,
+          expectedIssueUrl,
+          maxBodyBytes,
+          undefined,
+          allowOversizedNonLedgerBodies,
+        ),
       );
       return {
         kind: "ok",
@@ -1653,7 +1677,7 @@ export class GitHubApi {
       typeof state !== "string" ||
       state.length === 0 ||
       typeof body !== "string" ||
-      new TextEncoder().encode(body).byteLength > 65536 ||
+      new TextEncoder().encode(body).byteLength > MAX_NATIVE_GITHUB_BODY_BYTES ||
       (commitId !== null &&
         commitId !== undefined &&
         (typeof commitId !== "string" || !PUBLIC_WORKFLOW_SHA_PATTERN.test(commitId))) ||
@@ -1698,7 +1722,7 @@ export class GitHubApi {
       user.login.length > 256 ||
       typeof user.type !== "string" ||
       typeof body !== "string" ||
-      new TextEncoder().encode(body).byteLength > 65536 ||
+      new TextEncoder().encode(body).byteLength > MAX_NATIVE_GITHUB_BODY_BYTES ||
       prUrl !== `${this.apiUrl}${repoBase}/pulls/${pullRequest}` ||
       (commitId !== null &&
         commitId !== undefined &&
@@ -1751,7 +1775,8 @@ export class GitHubApi {
       throw new Error("github_check_run_response_invalid");
     }
     const readOutputField = (field: unknown): string | null =>
-      typeof field === "string" && new TextEncoder().encode(field).byteLength <= 65536
+      typeof field === "string" &&
+      new TextEncoder().encode(field).byteLength <= MAX_NATIVE_GITHUB_BODY_BYTES
         ? field
         : null;
     return {
@@ -1773,47 +1798,64 @@ export class GitHubApi {
     extractRawItems: (data: unknown) => unknown[] | null,
     parseItem: (raw: unknown) => T,
   ): Promise<{ items: T[]; complete: boolean }> {
-    const items: T[] = [];
-    const seenIds = new Set<number>();
-    const size = 100;
-    for (let page = 1; page <= 10; page += 1) {
-      let response: GitHubApiResponse;
-      try {
-        response = await readPage(size, page);
-      } catch {
-        return { items: [], complete: false };
-      }
-      if (response.status < 200 || response.status >= 300) {
-        return { items: [], complete: false };
-      }
-      const rawItems = extractRawItems(response.data);
-      if (rawItems === null || rawItems.length > size) {
-        return { items: [], complete: false };
-      }
-      for (const raw of rawItems) {
-        let parsed: T;
+    const maxRequests = 10;
+    let requests = 0;
+    for (const size of [100, 12, 4, 2, 1]) {
+      const items: T[] = [];
+      const seenIds = new Set<number>();
+      let hitTooLarge = false;
+      for (let page = 1; requests < maxRequests; page += 1) {
+        requests += 1;
+        let response: GitHubApiResponse;
         try {
-          parsed = parseItem(raw);
-        } catch {
+          response = await readPage(size, page);
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message === "github_response_too_large" &&
+            size > 1 &&
+            requests < maxRequests
+          ) {
+            hitTooLarge = true;
+            break;
+          }
           return { items: [], complete: false };
         }
-        if (!isObject(raw) || !Number.isSafeInteger(raw.id) || Number(raw.id) <= 0) {
+        if (response.status < 200 || response.status >= 300) {
           return { items: [], complete: false };
         }
-        const rawId = Number(raw.id);
-        if (seenIds.has(rawId)) {
-          continue;
-        }
-        seenIds.add(rawId);
-        items.push(parsed);
-        if (items.length > 1000) {
+        const rawItems = extractRawItems(response.data);
+        if (rawItems === null || rawItems.length > size) {
           return { items: [], complete: false };
+        }
+        for (const raw of rawItems) {
+          let parsed: T;
+          try {
+            parsed = parseItem(raw);
+          } catch {
+            return { items: [], complete: false };
+          }
+          if (!isObject(raw) || !Number.isSafeInteger(raw.id) || Number(raw.id) <= 0) {
+            return { items: [], complete: false };
+          }
+          const rawId = Number(raw.id);
+          if (seenIds.has(rawId)) {
+            continue;
+          }
+          seenIds.add(rawId);
+          items.push(parsed);
+          if (items.length > 1000) {
+            return { items: [], complete: false };
+          }
+        }
+        const hasMore =
+          response.hasNextPage !== undefined ? response.hasNextPage === true : rawItems.length >= size;
+        if (!hasMore) {
+          return { items, complete: true };
         }
       }
-      const hasMore =
-        response.hasNextPage !== undefined ? response.hasNextPage === true : rawItems.length >= size;
-      if (!hasMore) {
-        return { items, complete: true };
+      if (!hitTooLarge) {
+        return { items: [], complete: false };
       }
     }
     return { items: [], complete: false };

@@ -1,0 +1,62 @@
+{
+  "analyzer_version": "1.0.0",
+  "baseline_digest": "ab9fd2f54d1ae4fd37378240b53c4f8e38c243243ad09761a8fdc7a6a7828d6e",
+  "baseline_revision": "r3",
+  "conclusion": "aligned",
+  "coverage": [
+    {
+      "evidence": [
+        {
+          "blob": "0951513b692312a1c9612a3031013a51056c7338",
+          "end_line": 1,
+          "line": 1,
+          "path": "core/service.py",
+          "repo_id": "app"
+        }
+      ],
+      "kind": "module",
+      "reason": "",
+      "repo_id": "app",
+      "rule_id": "core",
+      "scope": "core/service.py",
+      "status": "assessed"
+    }
+  ],
+  "evaluated_at": "2025-12-31T23:59:59Z",
+  "execution": "completed",
+  "findings": [
+    {
+      "disposition": "approved_exception",
+      "evidence": [
+        {
+          "blob": "0951513b692312a1c9612a3031013a51056c7338",
+          "end_line": 1,
+          "line": 1,
+          "path": "core/service.py",
+          "repo_id": "app"
+        }
+      ],
+      "exception_id": "transition",
+      "expected": "Keep sdk out of core.",
+      "finding_id": "5f5e7c16f88b2e82d3636447fd0f386f82671e103c9dce7c64655b6bb15f7720",
+      "repo_id": "app",
+      "rule_id": "core",
+      "scope": "core/service.py"
+    }
+  ],
+  "inventory_digest": "ffafdde2f5c68efdeace0f1a788b4ee8faf3c3322a7cadc3ace6bb65175cc811",
+  "mode": "full",
+  "profile": "static-v1",
+  "project_id": "demo",
+  "repo_id": "app",
+  "report_digest": "edf4d6f503a1c344fba596b3cfb3cb0d999d05a39227567070d6421ee0d29fd4",
+  "request_digest": "5a1049889d8b384d45f6c8f92d7f454528c5ddc4b776efe36758eaa9882db2e8",
+  "schema": "architecture-report/v1",
+  "snapshot": [
+    {
+      "commit": "2f4a66a40805233263b240ab4d319e2183d9854e",
+      "repo_id": "app",
+      "tree": "8f1bde5f7f365bd8fef5d2c3a05bd380a47bd97e"
+    }
+  ]
+}

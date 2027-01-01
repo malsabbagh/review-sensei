@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from review_sensei.cli import _parser, main
 from review_sensei.configuration import documented_backend_names
+from review_sensei.providers.native_cli import NATIVE_CLI_BACKENDS
 
 
 class CanonicalDiagnosticsTests(unittest.TestCase):
@@ -53,20 +54,44 @@ class CanonicalDiagnosticsTests(unittest.TestCase):
                 self.assertFalse(effective["credential_present"])
 
     def test_backend_precedence_matches_review_for_all_public_backends(self):
-        backends = documented_backend_names()
+        backends = [
+            name
+            for name in documented_backend_names()
+            if name not in NATIVE_CLI_BACKENDS
+        ]
+        models = {
+            "local-ollama": "qwen3.5:4b",
+            "cloud-ollama": "deepseek-v4.1-flash:cloud",
+            "ollama-cli": "synthetic-review:latest",
+            "openrouter": "deepseek/deepseek-v4.1-flash",
+            "openai": "gpt-4o-mini",
+            "openai-compatible": "gpt-4o-mini",
+            "gemini": "gemini-3.8-flash",
+        }
+        self.assertCountEqual(backends, models)
         for command in ("doctor", "plan"):
             for file_backend in backends:
                 for override in backends:
                     with self.subTest(
                         command=command, file=file_backend, override=override
                     ):
-                        config = f"schema: 1\ninference:\n  backend: {file_backend}\n"
+                        config = f"schema: 1\ninference:\n  backend: {file_backend}\n  model: {models[file_backend]}\n"
                         for arguments, environment, expected in (
                             ((), {}, file_backend),
-                            ((), {"REVIEWSENSEI_PROVIDER": override}, override),
                             (
-                                ("--provider", override),
-                                {"REVIEWSENSEI_PROVIDER": file_backend},
+                                (),
+                                {
+                                    "REVIEWSENSEI_PROVIDER": override,
+                                    "REVIEWSENSEI_MODEL": models[override],
+                                },
+                                override,
+                            ),
+                            (
+                                ("--provider", override, "--model", models[override]),
+                                {
+                                    "REVIEWSENSEI_PROVIDER": file_backend,
+                                    "REVIEWSENSEI_MODEL": models[file_backend],
+                                },
                                 override,
                             ),
                         ):
@@ -112,18 +137,18 @@ class CanonicalDiagnosticsTests(unittest.TestCase):
             for timeout in (1, 3600):
                 _, output, _ = self.run_command(
                     command,
-                    f"schema: 1\nadvanced:\n  resources:\n    timeout_seconds: {timeout}\n",
+                    f"schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\nadvanced:\n  resources:\n    timeout_seconds: {timeout}\n",
                 )
                 self.assertEqual(
                     json.loads(output)["provider_configuration"]["timeout_seconds"],
                     timeout,
                 )
 
-    def test_retired_environment_cannot_override_canonical_defaults(self):
+    def test_retired_environment_cannot_override_explicit_configuration(self):
         for command in ("doctor", "plan"):
             _, output, _ = self.run_command(
                 command,
-                "schema: 1\n",
+                "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
                 environment={
                     "REVIEWSENSEI_PROVIDER_MODE": "cloud",
                     "OLLAMA_MODEL": "retired-model:cloud",
@@ -138,7 +163,7 @@ class CanonicalDiagnosticsTests(unittest.TestCase):
         for command in ("doctor", "plan"):
             _, output, _ = self.run_command(
                 command,
-                "schema: 1\ninference:\n  backend: cloud-ollama\n",
+                "schema: 1\ninference:\n  backend: cloud-ollama\n  model: deepseek-v4.1-flash:cloud\n",
                 arguments=("--config", ".reviewsensei.yml"),
             )
             self.assertEqual(
@@ -147,7 +172,14 @@ class CanonicalDiagnosticsTests(unittest.TestCase):
             _, output, _ = self.run_command(
                 command,
                 "schema: 1\n",
-                arguments=("--profile", "local-private", "--provider", "local-ollama"),
+                arguments=(
+                    "--profile",
+                    "local-private",
+                    "--provider",
+                    "local-ollama",
+                    "--model",
+                    "qwen3.5:4b",
+                ),
             )
             self.assertEqual(
                 json.loads(output)["provider_configuration"]["profile"], "local-private"
@@ -157,7 +189,7 @@ class CanonicalDiagnosticsTests(unittest.TestCase):
         for command in ("doctor", "plan"):
             status, output, error = self.run_command(
                 command,
-                "schema: 1\ninference:\n  backend: openrouter\n",
+                "schema: 1\ninference:\n  backend: openrouter\n  model: deepseek/deepseek-v4.1-flash\n",
                 arguments=("--base-url", "https://untrusted.example/v1"),
             )
             self.assertEqual(status, 2)

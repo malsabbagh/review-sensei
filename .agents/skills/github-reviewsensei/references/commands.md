@@ -36,8 +36,10 @@ run's own `head_sha`, and where `@v6` points now are not proof of what
 executed. Read `docs/approval-recovery.md` and
 `docs/v6-joint-reassessment-evidence.md` in upstream ReviewSensei at the
 verified workflow commit. Also check the caller on the trusted default branch supports that
-operation; a callable can support more commands than the installed caller.
-If the recorded revision or the operation's support cannot be established,
+operation and distinguish `@v6-stable` (published-only) from `@v6`
+(source-built); a callable can support more commands than the installed caller,
+and older callers may not recognize newer short aliases such as plain review
+commands. If the recorded revision or the operation's support cannot be established,
 inspect only. Do not try a live command to learn its meaning.
 
 Use the installed caller's supported grammar. Post a new, unedited top-level
@@ -52,7 +54,8 @@ without the mention will trigger the current V6 caller.
 | --- | --- | --- |
 | Inspect saved review state | `@reviewsensei review status` | No inference or review finalization; the bot can post a status reply when enabled. If no comment is authorized, inspect existing PR/Actions evidence only. |
 | Reconcile native approval and cleanup | `@reviewsensei verify` | Reuses an authenticated, complete current review without inference. Partial or missing reusable results can start fresh bounded analysis, so do not use for a status-only question. |
-| Start a deliberate fresh review | `@reviewsensei rescan commit 0123456789abcdef0123456789abcdef01234567` | Reviews the full current snapshot without the old incremental baseline. Uses a new bounded review; it does not waive coverage, decisions or required fixes. |
+| Start a full review (default) | `@reviewsensei review` (or `@reviewsensei review commit 0123456789abcdef0123456789abcdef01234567`) | Reviews the full current snapshot without the old incremental baseline. Uses a new bounded review; it does not waive coverage, decisions or required fixes. |
+| Start a deliberate fresh review (alias) | `@reviewsensei rescan commit 0123456789abcdef0123456789abcdef01234567` | Alias for `@reviewsensei review`: reviews the full current snapshot without the old incremental baseline. Uses a new bounded review; it does not waive coverage, decisions or required fixes. |
 | Review only authenticated pending text coverage | `@reviewsensei review remaining commit 0123456789abcdef0123456789abcdef01234567` | Confirm both the installed caller and resolved workflow support this exact operation, and that a verified current plan has pending text coverage. Retains prior completed coverage and findings. Not a repair for missing Decision verification or unverified ledger data. |
 | Pause / resume a paused review | `@reviewsensei review pause` / `@reviewsensei review continue` | Applies existing operator admission controls; `continue` does not mean review remaining or reset a budget. |
 | Discuss an individual finding | New inline reply with the explicit mention and factual evidence | A reply is not a disposition or approval. If there is an exact pending human finding, use targeted reassessment below. |
@@ -80,8 +83,9 @@ where supported rather than asking for unrestricted context.
 
 ## Clear real blockers without hiding incomplete work
 
-- For a real defect, fix and test the code, then inspect the new head's
-  review. Keep optional notes distinct from required fixes and decisions.
+- For a real defect, report the finding and evidence. Only edit and test code
+  if the user explicitly requested repairs; then inspect the new head's review.
+  Keep optional notes distinct from required fixes and decisions.
 - For an independently disproved finding, document the exact code/test
   contradiction. Do not infer a maintainer's risk decision. Use the documented
   `@reviewsensei override RS-ABC123 acceptable risk` form only through an eligible

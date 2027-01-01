@@ -6,8 +6,11 @@ import os
 import ssl
 import unicodedata
 from collections.abc import Callable
+from contextlib import suppress
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import (
     HTTPRedirectHandler,
     Request,
@@ -19,7 +22,23 @@ import certifi
 
 from ..errors import ProviderError, ProviderHTTPRejected, ReviewInputError
 from ..models import ProviderRequest, ProviderResponse
-from ..request_packing import EncodedRequest, consume_transport, primary_adapter
+from ..outbound_privacy import privacy_run, require_model_response_clean
+from ..provider_usage import (
+    mark_provider_response_received,
+    mark_provider_sent,
+    ollama_token_usage,
+    report_provider_usage,
+)
+from ..request_packing import (
+    EncodedRequest,
+    RequestHeld,
+    authorize_http_send,
+    consume_transport,
+    observes_provider_transport,
+    primary_adapter,
+    verify_http_outbound,
+)
+from ..stage_limits import StageLimits, valid_tokens
 from ..validation import validate_bounded_text
 from .transport import (
     MAX_TRANSPORT_TIMEOUT_SECONDS,
@@ -27,7 +46,8 @@ from .transport import (
     CancellationSafeHTTPSHandler,
     bounded_transport_timeout,
     parse_retry_after_seconds,
-    read_bounded_body,
+    read_bounded_http_body,
+    response_read_deadline,
     urllib_error_is_transient,
 )
 
@@ -64,6 +84,9 @@ class _NoRedirect(HTTPRedirectHandler):
     """Reject redirects before urllib can replay a credentialed request."""
 
     def redirect_request(self, req, fp, code, msg, headers, new):
+        if fp is not None:
+            with suppress(OSError):
+                fp.close()
         raise ProviderError("Ollama endpoint redirected")
 
 
@@ -82,10 +105,11 @@ class OllamaProvider:
         self,
         *,
         base_url: str = "http://127.0.0.1:11434/api",
-        model: str = "qwen3.5:4b",
+        model: str,
         api_key: str | None = None,
         timeout_seconds: float = 900,
         max_output_tokens: int | None = None,
+        stage_limits: StageLimits = StageLimits(),
         allow_model_override: bool = True,
         require_completion_metadata: bool = False,
         opener: Callable[..., Any] = urlopen,
@@ -108,9 +132,7 @@ class OllamaProvider:
             raise ValueError("Ollama completion metadata policy must be a boolean")
         if require_completion_metadata and allow_model_override:
             raise ValueError("strict Ollama completion requires a fixed model")
-        if max_output_tokens is not None and (
-            type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 16384
-        ):
+        if max_output_tokens is not None and (not valid_tokens(max_output_tokens)):
             raise ValueError("Ollama output token limit is invalid")
         if api_key is not None:
             if not isinstance(api_key, str):
@@ -141,6 +163,7 @@ class OllamaProvider:
         self.model = model
         self.api_key = api_key
         self.timeout_seconds = timeout_seconds
+        self.stage_limits = stage_limits
         self.max_output_tokens = max_output_tokens
         self.allow_model_override = allow_model_override
         self._require_completion_metadata = require_completion_metadata
@@ -235,8 +258,7 @@ class OllamaProvider:
         # Configuration is public and mutable: validate the current cap before
         # taking its minimum, never send a malformed/unbounded num_predict.
         if self.max_output_tokens is not None and (
-            type(self.max_output_tokens) is not int
-            or not 1 <= self.max_output_tokens <= 16384
+            not valid_tokens(self.max_output_tokens)
         ):
             raise ProviderError("Ollama output token limit is invalid")
         output_tokens = request.max_output_tokens
@@ -246,9 +268,7 @@ class OllamaProvider:
                 if output_tokens is not None
                 else self.max_output_tokens
             )
-        if output_tokens is not None and (
-            type(output_tokens) is not int or not 1 <= output_tokens <= 16384
-        ):
+        if output_tokens is not None and (not valid_tokens(output_tokens)):
             raise ProviderError("Ollama effective output token limit is invalid")
         if output_tokens is not None:
             payload["options"] = {"num_predict": output_tokens}
@@ -261,8 +281,19 @@ class OllamaProvider:
             self.endpoint,
             json.dumps(payload).encode("utf-8"),
             output_tokens,
+            privacy_paths=(("prompt",),),
         )
 
+    @property
+    def usage_provider(self) -> str:
+        if self.base_url in {
+            "https://ollama.com/api",
+            "https://ollama.com/api/generate",
+        }:
+            return "cloud-ollama"
+        return self.name
+
+    @observes_provider_transport
     @primary_adapter
     def complete(self, request: ProviderRequest) -> ProviderResponse:
         self._require_completion_binding()
@@ -284,26 +315,43 @@ class OllamaProvider:
             method="POST",
         )
 
+        builtin_opener = self._opener is urlopen
+        if builtin_opener:
+            assert self._safe_opener is not None
+            open_response = self._safe_opener.open
+        else:
+            open_response = self._call_custom_opener
+        outbound = verify_http_outbound(http_request, timeout)
         opened = False
         try:
-            if self._opener is urlopen:
-                assert self._safe_opener is not None
-                response_ctx = self._safe_opener.open(http_request, timeout=timeout)
-            else:
-                response_ctx = self._call_custom_opener(http_request, timeout=timeout)
-            opened = True
-            with response_ctx as response:
-                body = read_bounded_body(
-                    response,
-                    request.max_response_bytes,
-                    label="Ollama response",
-                )
+            timeout = authorize_http_send(outbound)
+            if not builtin_opener or self._opener is not urlopen:
+                if privacy_run() is not None:
+                    raise RequestHeld("sanitization_unavailable")
+                if outbound.has_dispatch_fence:
+                    raise RequestHeld("transport_route_denied")
+            with response_read_deadline(
+                timeout if builtin_opener else None, deadline_limit=outbound.deadline
+            ):
+                mark_provider_sent(preauthorized=True)
+                response_ctx = open_response(http_request, timeout=timeout)
+                opened = True
+                with response_ctx as response:
+                    mark_provider_response_received()
+                    body = read_bounded_http_body(
+                        response,
+                        request.max_response_bytes,
+                        label="Ollama",
+                    )
         except HTTPError as exc:
-            transient = exc.code == 429 or 500 <= exc.code < 600
-            failure = ProviderError if opened else ProviderHTTPRejected
+            mark_provider_response_received()
+            rejected = outbound.direct_rejection(exc.code, opened=opened)
+            failure = ProviderHTTPRejected if rejected else ProviderError
+            with suppress(OSError):
+                exc.close()
             raise failure(
                 f"Ollama request failed with HTTP {exc.code}",
-                transient=transient,
+                transient=rejected and exc.code in {429, 503},
                 retry_after_seconds=parse_retry_after_seconds(exc),
             ) from exc
         except ProviderError as exc:
@@ -319,11 +367,12 @@ class OllamaProvider:
                 raise ProviderError("Ollama request failed") from exc
             raise
         except (TimeoutError, URLError) as exc:
-            if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower():
+            cause = exc.reason if isinstance(exc, URLError) else exc
+            if isinstance(cause, TimeoutError) or "timed out" in str(exc).lower():
                 raise ProviderError("Ollama request timed out", transient=True) from exc
             transient = isinstance(exc, URLError) and urllib_error_is_transient(exc)
             raise ProviderError("Ollama request failed", transient=transient) from exc
-        except OSError as exc:
+        except (HTTPException, OSError) as exc:
             if "timed out" in str(exc).lower():
                 raise ProviderError("Ollama request timed out", transient=True) from exc
             if isinstance(exc, ConnectionError):
@@ -332,6 +381,7 @@ class OllamaProvider:
         except TypeError as exc:
             raise ProviderError("Ollama request failed") from exc
 
+        require_model_response_clean(body, surface="model_response")
         try:
             body_text = body.decode("utf-8", errors="strict")
         except UnicodeDecodeError as exc:
@@ -340,6 +390,28 @@ class OllamaProvider:
             data = json.loads(body_text)
         except (TypeError, json.JSONDecodeError) as exc:
             raise ProviderError("Ollama returned invalid JSON") from exc
+
+        tokens = ollama_token_usage(data)
+        if isinstance(data, dict):
+            try:
+                host = urlsplit(encoded.endpoint).hostname
+            except ValueError:
+                host = None
+            observed_provider = (
+                self.usage_provider
+                if (
+                    self.usage_provider == "cloud-ollama"
+                    or host in {"localhost", "127.0.0.1", "::1"}
+                )
+                else None
+            )
+            report_provider_usage(
+                model=data.get("model"),
+                provider=observed_provider,
+                tokens=tokens,
+            )
+            if data.get("error") is not None:
+                raise ProviderError("Ollama response reported an error")
 
         _validate_completion(
             data,
@@ -387,4 +459,6 @@ class OllamaProvider:
             model=model,
             limits=request.limits,
             revision=revision,
+            token_usage=tokens,
+            finish_reason="stop" if data.get("done_reason") == "stop" else None,
         )

@@ -13,23 +13,26 @@ import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, urlopen
 
 from review_sensei.configuration import ProductConfiguration, default_configuration
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
-from review_sensei.hosted import plan_hosted_execution
+from review_sensei.outbound_privacy import refuse_opaque_outbound
+from review_sensei.sanitization import sanitization_scope
 
+from . import consumer_approval
 from .errors import (
     GitHubHTTPRateLimitError,
     GitHubHTTPTransientError,
     GitHubResponseTooLargeError,
 )
 from .http import _header_value
+from .v6_autofix_ingress import refuse_reserved
 from .v6_coordinator_client import (
     COORDINATOR_STATES,
     DEFAULT_COORDINATOR_BASE_URL,
@@ -49,6 +52,7 @@ from .v6_fresh_analysis import (
     V6FreshAnalysisError,
     V6ReadOnlyAnalysisStage,
     _load_trusted_configuration,
+    _resolve_trusted_v6_stages,
     analyze_v6_context,
     compute_trusted_policy_and_config_digests,
     filtered_hosted_environ,
@@ -56,6 +60,7 @@ from .v6_fresh_analysis import (
     run_v6_fresh_pr_analysis,
     verify_live_pr_head,
 )
+from .v6_hosted_routing import bind_routes, verify_workflow_plan
 from .v6_maintainer_commands import (
     V6MaintainerState,
     execute_v6_maintainer_command,
@@ -74,6 +79,7 @@ from .v6_post_delivery import (
     load_latest_v6_review_envelope,
     run_v6_post_delivery,
 )
+from .v6_provider_pricing import ProviderRateTable
 from .v6_reassessment_parts import PartJournal
 from .v6_recovery_engine import (
     DEFAULT_CLOCK_MARGIN_MS,
@@ -88,18 +94,29 @@ from .v6_recovery_engine import (
     StaleWriterOwnershipError,
     TakeoverReconciliationResult,
     V6RecoveryEngine,
+    _AmbiguousWriteOutcomeError,
+    _inline_reply_matches_intent,
+    _mention_effect_matches,
+    _native_review_writer,
     _ThrottlePausedSignal,
+    _UnconfirmedLedgerRecord,
     render_v6_hold_summary,
     write_v6_step_summary,
 )
 from .v6_recovery_ledger import (
+    PREPLAN_HOLD_REASONS,
     CompletionReceiptRecord,
     GitHubThrottleCheckpoint,
     MaintainerStateRecord,
     OwnerMarkerRecord,
+    WriteIntentRecord,
     WriterOwnershipProof,
     canonical_sha256,
+    canonical_sha256_bytes,
+    effect_tag,
     extract_v6_record_markers,
+    reconcile_immutable_records,
+    record_to_dict,
     redact_secrets,
     verify_app_authored_record,
 )
@@ -113,16 +130,20 @@ from .v6_throttle_resume import (
     workflow_wait_seconds,
 )
 from .v6_transport import (
+    CredentialQuotaTracker,
     DualCredentialGitHubClient,
     DualCredentialTransport,
     evaluate_throttle_wait,
     on_github_wake_throttle,
 )
 from .v6_workflow_event import (
+    COMMENT_EVENTS,
+    EVENT_READ_ATTEMPTS,
     WorkflowOperation,
+    _NoRedirect,
     analyze_mention,
+    read_event_payload,
     read_workflow_event,
-    workflow_plan_digest,
 )
 
 _SHA1_40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -289,6 +310,7 @@ def _build_initial_result_loader(
                 visibility=config.visibility,
                 granted_scopes=config.granted_scopes,
                 policy_root=config.policy_root,
+                policy_commit=config.policy_commit,
                 provider=config.provider,
                 model=config.model,
                 provider_base_url=config.provider_base_url,
@@ -351,6 +373,7 @@ def _build_fresh_analysis_context_loader(
             visibility=config.visibility,
             granted_scopes=config.granted_scopes,
             policy_root=config.policy_root,
+            policy_commit=config.policy_commit,
             provider=config.provider,
             model=config.model,
             provider_base_url=config.provider_base_url,
@@ -614,6 +637,50 @@ class V6PilotRunConfig:
     source_comment_id: int | None = None
     source_kind: str | None = None
     review_remaining: bool = False
+    policy_commit: str | None = None
+    delivery_integrity_contract: Mapping[str, Any] | None = None
+    delivery_integrity_repo_path: Path | None = None
+    delivery_integrity_use_github_api: bool = False
+    delivery_integrity_claims: Sequence[Mapping[str, Any]] = ()
+    delivery_integrity_ci_receipts: Sequence[Mapping[str, Any]] = ()
+    delivery_integrity_qa_receipts: Sequence[Mapping[str, Any]] = ()
+    delivery_integrity_pstack_receipts: Sequence[Mapping[str, Any]] = ()
+    delivery_integrity_include_working_tree: bool = False
+    sensei_dir: Path | None = None
+    workspace_id: str | None = None
+    correlation_id: str | None = None
+    story_id: str | None = None
+    provider_rates: ProviderRateTable | None = None
+    usage_caller_allowance: Callable[[], int] | None = None
+
+
+def _historical_remaining_dispositions(
+    config: V6PilotRunConfig,
+    state: V6MaintainerState | None,
+    *,
+    eligible: bool,
+) -> frozenset[str]:
+    """Only a new verified exact-head comment may open a separate base-only window."""
+    op = config.workflow_operation
+    if (
+        not eligible
+        or state is None
+        or state.paused
+        or state.head_sha != config.head_sha
+        or config.event != GitHubEventKind.ISSUE_COMMENT
+        or config.run_attempt != 1
+        or op is None
+        or op.operation != "review"
+        or not op.review_remaining
+        or op.full_rescan
+        or op.head_sha != config.head_sha
+        or type(op.source_id) is not int
+        or op.source_id <= 0
+        or config.operation_id
+        != f"v6:{config.repository_id}:{config.pull_request}:rescan:{op.source_id}"
+    ):
+        return frozenset()
+    return state.disposed_fingerprints_for_head(config.head_sha)
 
 
 def _is_command_operation(config: V6PilotRunConfig) -> bool:
@@ -738,6 +805,7 @@ class V6PilotRunOutcome:
     published_review_verdict: int | None = None
     workflow_resume_attempted: bool = False
     throttle_rerun: ThrottleRerunTarget | None = None
+    delivery_integrity: Mapping[str, Any] | None = None
     _details: Mapping[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -819,6 +887,17 @@ class V6PilotRunOutcome:
             payload["post_delivery_diagnostics"] = list(self.post_delivery_diagnostics)
         if self.analyzed_head_sha is not None:
             payload["analyzed_head_sha"] = self.analyzed_head_sha
+        if self.delivery_integrity is not None:
+            payload["delivery_integrity"] = dict(self.delivery_integrity)
+        usage = (
+            self.recovery_outcome.provider_usage
+            if self.recovery_outcome is not None
+            else None
+        )
+        if usage is None and self.takeover_reconciliation is not None:
+            usage = self.takeover_reconciliation.provider_usage
+        if usage is not None:
+            payload["provider_usage"] = dict(usage)
         return payload
 
     def write(self, path: Path | None) -> None:
@@ -828,6 +907,18 @@ class V6PilotRunOutcome:
                 json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n",
                 encoding="utf-8",
             )
+
+
+_NON_PASSING_PAUSE_CHECK_CONCLUSIONS = frozenset(
+    {"action_required", "failure", "timed_out", "cancelled"}
+)
+
+
+def _has_confirmed_non_passing_pause_check(outcome: V6PilotRunOutcome) -> bool:
+    return (
+        outcome.check_run_id is not None
+        and outcome.check_conclusion in _NON_PASSING_PAUSE_CHECK_CONCLUSIONS
+    )
 
 
 class V6PilotRunner:
@@ -954,18 +1045,70 @@ class V6PilotRunner:
         self, config: V6PilotRunConfig, outcome: V6PilotRunOutcome
     ) -> V6PilotRunOutcome:
         paused = outcome.recovery_outcome
-        if (
-            outcome.status == "paused"
-            and isinstance(paused, RecoveryPaused)
-            and paused.workflow_checkpoint is not None
-        ):
-            target = throttle_rerun_target(
-                paused.workflow_checkpoint, repository=f"{config.owner}/{config.repo}"
-            )
-            if target is not None:
-                outcome = replace(outcome, throttle_rerun=target)
+        if outcome.status == "paused" and isinstance(paused, RecoveryPaused):
+            emitted_throttle_summary = False
+            if paused.workflow_checkpoint is not None:
+                target = throttle_rerun_target(
+                    paused.workflow_checkpoint,
+                    repository=f"{config.owner}/{config.repo}",
+                )
+                if target is not None:
+                    outcome = replace(outcome, throttle_rerun=target)
+                    write_v6_step_summary(
+                        "### ReviewSensei: GitHub throttle\n\n"
+                        + target.guidance()
+                        + "\n",
+                        sink=config.step_summary_sink,
+                    )
+                    emitted_throttle_summary = True
+            if not emitted_throttle_summary:
+                reason = paused.reason or "rate_limited"
+                cred = (
+                    f" (`{paused.throttled_credential}`)"
+                    if paused.throttled_credential
+                    else ""
+                )
+                resume_line = ""
+                try:
+                    if math.isfinite(paused.resume_after_epoch):
+                        resume_iso = (
+                            datetime.fromtimestamp(
+                                paused.resume_after_epoch, tz=timezone.utc
+                            )
+                            .isoformat(timespec="seconds")
+                            .replace("+00:00", "Z")
+                        )
+                        resume_line = (
+                            f"Earliest retry: `{resume_iso}` "
+                            f"(epoch `{int(paused.resume_after_epoch)}`).\n\n"
+                        )
+                except (OverflowError, OSError, ValueError):
+                    resume_line = ""
+                confirmed_pause_check = _has_confirmed_non_passing_pause_check(outcome)
+                if confirmed_pause_check:
+                    check_note = ""
+                elif outcome.check_run_id is None:
+                    check_note = (
+                        "No ReviewSensei check run was published for this pause.\n\n"
+                    )
+                else:
+                    check_note = (
+                        "ReviewSensei could not confirm a non-passing check run "
+                        "for this pause.\n\n"
+                    )
+                retry_instruction = (
+                    "Wait until the retry window passes, then comment `@reviewsensei review`.\n"
+                    if confirmed_pause_check
+                    else (
+                        "Wait until the retry window passes, then re-run failed jobs or "
+                        "comment `@reviewsensei review`.\n"
+                    )
+                )
                 write_v6_step_summary(
-                    "### ReviewSensei: GitHub throttle\n\n" + target.guidance() + "\n",
+                    "### ReviewSensei: GitHub throttle\n\n"
+                    f"Review paused before completion (`{reason}`){cred}.\n\n"
+                    f"{resume_line}{check_note}"
+                    f"{retry_instruction}",
                     sink=config.step_summary_sink,
                 )
         if outcome.post_delivery_diagnostics:
@@ -1202,6 +1345,11 @@ class V6PilotRunner:
         existing_owners: list[OwnerMarkerRecord] = []
         existing_record_ids: set[str] = set()
         existing_state_operation_ids: set[str] = set()
+        existing_reply_intents: list[
+            tuple[WriteIntentRecord, Mapping[str, Any], int | None]
+        ] = []
+        existing_reply_receipts: list[CompletionReceiptRecord] = []
+        existing_comment_ids_by_record_id: dict[str, int] = {}
         for comment in issue_comments:
             body_text = comment.get("body")
             if (
@@ -1220,14 +1368,31 @@ class V6PilotRunner:
                 recs = extract_v6_record_markers(body_text, strict=False)
             except ReviewInputError:
                 continue
+            raw_cid = comment.get("id")
+            comment_cid = raw_cid if type(raw_cid) is int and raw_cid > 0 else None
             for rec in recs:
                 rec_id = getattr(rec, "record_id", None)
                 if isinstance(rec_id, str):
                     existing_record_ids.add(rec_id)
+                    if comment_cid is not None:
+                        existing_comment_ids_by_record_id.setdefault(
+                            rec_id, comment_cid
+                        )
                 if isinstance(rec, MaintainerStateRecord):
                     existing_state_operation_ids.add(rec.operation_id)
                 if isinstance(rec, OwnerMarkerRecord):
                     existing_owners.append(rec)
+                if (
+                    isinstance(rec, WriteIntentRecord)
+                    and rec.operation_id == config.operation_id
+                    and rec.effect_kind in {"inline_reply", "issue_reply"}
+                ):
+                    existing_reply_intents.append((rec, comment, comment_cid))
+                if (
+                    isinstance(rec, CompletionReceiptRecord)
+                    and rec.operation_id == config.operation_id
+                ):
+                    existing_reply_receipts.append(rec)
 
         cmd_result = execute_v6_maintainer_command(
             dual_client=dual_client,
@@ -1360,31 +1525,476 @@ class V6PilotRunner:
             or cmd_result.state_record.operation_id in existing_state_operation_ids
         )
         inline_command = config.event == GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT
-        reply_comments = issue_comments
-        if inline_command and cmd_result.reply_body and op.root_id is not None:
-            reply_comments = self._paginate_workflow_get(
-                dual_client,
-                endpoint_id="pr_review_comments",
-                initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
-                config=config,
+        issue_comments_path = (
+            f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments"
+        )
+        command_resolutions: list[dict[str, Any]] = []
+        reply_receipt_verified = True
+
+        def _command_reply_hold(
+            blocker: str, missing: tuple[str, ...]
+        ) -> tuple[
+            RecoveryOutcome | None,
+            str,
+            str | None,
+            int | None,
+            list[dict[str, Any]],
+            bool,
+            V6MaintainerState | None,
+            Sequence[Mapping[str, Any]] | None,
+            tuple[str, ...],
+            str | None,
+        ]:
+            return (
+                RecoveryHold(
+                    operation_id=config.operation_id,
+                    blocker=blocker,
+                    missing_evidence=missing,
+                    model_calls_started=0,
+                    zero_model_calls_started=True,
+                ),
+                "hold",
+                blocker,
+                current_gen_owner_cid,
+                command_resolutions,
+                False,
+                cmd_result.updated_state,
+                None,
+                (),
+                None,
             )
-        reply_already_posted = any(
-            verify_app_authored_record(
-                c,
+
+        def _build_command_reply_envelope(
+            *,
+            effect_kind: str,
+            target_location: str,
+            base_body: str,
+        ) -> tuple[str, str, str]:
+            raw_body = f"{base_body}\n\n{reply_marker}"
+            payload = {
+                "schema": "reviewsensei:v6:command-reply:v1",
+                "kind": effect_kind,
+                "source_id": op.source_id,
+                "root_id": op.root_id if effect_kind == "inline_reply" else None,
+                "pr_head_sha": config.head_sha,
+                "target_location": target_location,
+                "body": raw_body,
+            }
+            payload_sha256 = canonical_sha256(payload)
+            tagged_body = (
+                f"{raw_body}\n\n{effect_tag(config.operation_id, payload_sha256)}"
+            )
+            return tagged_body, payload_sha256, canonical_sha256({"body": tagged_body})
+
+        def _reply_response_effect_id(
+            resp_body: Any,
+            *,
+            intent_rec: WriteIntentRecord,
+            reply_writer: Any,
+        ) -> int | None:
+            if not isinstance(resp_body, Mapping):
+                return None
+            raw_eff_id = resp_body.get("id")
+            if type(raw_eff_id) is not int or raw_eff_id <= 0:
+                return None
+            if intent_rec.effect_kind == "inline_reply":
+                app_info = resp_body.get("performed_via_github_app")
+                if app_info is None and expected_app_id is not None:
+                    authored = (
+                        reply_writer is not None
+                        and reply_writer.app_id == expected_app_id
+                        and verify_app_authored_record(
+                            resp_body,
+                            expected_bot_login=reply_writer.login,
+                            expected_bot_user_id=reply_writer.user_id,
+                        )
+                    )
+                else:
+                    authored = verify_app_authored_record(
+                        resp_body,
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=config.expected_bot_login,
+                        expected_bot_user_id=config.expected_bot_user_id,
+                    )
+                return (
+                    raw_eff_id
+                    if authored and _inline_reply_matches_intent(resp_body, intent_rec)
+                    else None
+                )
+            authored = verify_app_authored_record(
+                resp_body,
                 expected_app_id=expected_app_id,
                 expected_bot_login=config.expected_bot_login,
                 expected_bot_user_id=config.expected_bot_user_id,
             )
-            and isinstance(c.get("body"), str)
-            and reply_marker in c["body"]
-            for c in reply_comments
-        )
-        issue_comments_path = (
-            f"/repos/{config.owner}/{config.repo}/issues/{config.pull_request}/comments"
-        )
+            return (
+                raw_eff_id
+                if authored and _mention_effect_matches(resp_body, intent_rec)
+                else None
+            )
 
         guard = NoProgressGuard(operation_id=config.operation_id)
         current_gen_owner_cid = owner_comment_id
+        reply_summary = reconcile_immutable_records(
+            tuple(intent for intent, _, _ in existing_reply_intents),
+            tuple(existing_reply_receipts),
+        )
+        if reply_summary.conflicting_records or reply_summary.orphan_receipts:
+            return _command_reply_hold(
+                "contradictory_effect_match",
+                (f"effect_verification:{config.operation_id}",),
+            )
+        matched_reply_keys = {
+            (r.operation_id, r.writer_epoch, r.payload_sha256)
+            for r in reply_summary.matched_receipts
+        }
+        unreconciled_reply_intent_keys = {
+            (i.operation_id, i.writer_epoch, i.payload_sha256)
+            for i, _, _ in existing_reply_intents
+            if (i.operation_id, i.writer_epoch, i.payload_sha256)
+            not in matched_reply_keys
+        }
+        if (
+            len(reply_summary.matched_receipts) > 1
+            or len(reply_summary.unreconciled_intents) > 1
+            or len(unreconciled_reply_intent_keys) > 1
+            or (
+                reply_summary.matched_receipts
+                and (
+                    reply_summary.unreconciled_intents or unreconciled_reply_intent_keys
+                )
+            )
+        ):
+            return _command_reply_hold(
+                "ambiguous_write_outcome",
+                (f"effect_verification:{config.operation_id}",),
+            )
+
+        expected_reply_kind = "inline_reply" if inline_command else "issue_reply"
+        expected_reply_target = (
+            f"/repos/{config.owner}/{config.repo}/pulls/"
+            f"{config.pull_request}/comments/{op.root_id}/replies"
+            if inline_command and op.root_id is not None
+            else issue_comments_path
+        )
+
+        def _intent_matches_current_command(intent_rec: WriteIntentRecord) -> bool:
+            return (
+                intent_rec.pr_head_sha == config.head_sha
+                and intent_rec.effect_kind == expected_reply_kind
+                and (not inline_command or op.root_id is not None)
+                and intent_rec.target_location == expected_reply_target
+            )
+
+        def _has_legacy_command_reply() -> bool:
+            reply_comments = issue_comments
+            if inline_command and op.root_id is not None:
+                reply_comments = self._paginate_workflow_get(
+                    dual_client,
+                    endpoint_id="pr_review_comments",
+                    initial_path=f"/repos/{config.owner}/{config.repo}/pulls/{config.pull_request}/comments?per_page=100",
+                    config=config,
+                )
+            trusted_bot_login = config.expected_bot_login
+            trusted_bot_user_id = config.expected_bot_user_id
+            if inline_command and (
+                trusted_bot_login is None or trusted_bot_user_id is None
+            ):
+                # Recover the immutable bot actor from an authenticated App-authored
+                # ledger marker comment (e.g. an owner marker) when not explicitly configured.
+                for ledger_comment in issue_comments:
+                    body_text = ledger_comment.get("body")
+                    if (
+                        not isinstance(body_text, str)
+                        or "<!-- reviewsensei:v6:record " not in body_text
+                        or not verify_app_authored_record(
+                            ledger_comment,
+                            expected_app_id=expected_app_id,
+                            expected_bot_login=config.expected_bot_login,
+                            expected_bot_user_id=config.expected_bot_user_id,
+                        )
+                    ):
+                        continue
+                    actor = ledger_comment.get("user")
+                    if isinstance(actor, Mapping) and actor.get("type") == "Bot":
+                        raw_login = actor.get("login")
+                        raw_uid = actor.get("id")
+                        if (
+                            trusted_bot_login is None
+                            and isinstance(raw_login, str)
+                            and raw_login
+                        ):
+                            trusted_bot_login = raw_login
+                        if (
+                            trusted_bot_user_id is None
+                            and type(raw_uid) is int
+                            and raw_uid > 0
+                        ):
+                            trusted_bot_user_id = raw_uid
+                        if (
+                            trusted_bot_login is not None
+                            and trusted_bot_user_id is not None
+                        ):
+                            break
+
+            def _is_legacy_command_reply(comment: Mapping[str, Any]) -> bool:
+                body = comment.get("body")
+                if not isinstance(body, str) or reply_marker not in body:
+                    return False
+                if not inline_command:
+                    return verify_app_authored_record(
+                        comment,
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=config.expected_bot_login,
+                        expected_bot_user_id=config.expected_bot_user_id,
+                    )
+                if op.root_id is None or comment.get("in_reply_to_id") != op.root_id:
+                    return False
+                if comment.get("performed_via_github_app") is not None:
+                    return verify_app_authored_record(
+                        comment,
+                        expected_app_id=expected_app_id,
+                        expected_bot_login=trusted_bot_login,
+                        expected_bot_user_id=trusted_bot_user_id,
+                    )
+                # GitHub's pulls/{pr}/comments REST endpoint can omit performed_via_github_app.
+                # Match the trusted bot actor; if authorship cannot be established for a
+                # plausible marker+parent match, fail closed rather than posting a duplicate.
+                if trusted_bot_login is not None or trusted_bot_user_id is not None:
+                    actor = comment.get("user")
+                    if not isinstance(actor, Mapping):
+                        return True
+                    if actor.get("type") == "User":
+                        return False
+                    return verify_app_authored_record(
+                        comment,
+                        expected_bot_login=trusted_bot_login,
+                        expected_bot_user_id=trusted_bot_user_id,
+                    )
+                actor = comment.get("user")
+                if isinstance(actor, Mapping) and actor.get("type") == "User":
+                    return False
+                return True
+
+            return any(_is_legacy_command_reply(c) for c in reply_comments)
+
+        def _require_current_gen_reply_resolution(
+            intent_rec: WriteIntentRecord,
+            intent_cid: int | None,
+            receipt_rec: CompletionReceiptRecord | None,
+            receipt_cid: int | None,
+        ) -> (
+            tuple[
+                RecoveryOutcome | None,
+                str,
+                str | None,
+                int | None,
+                list[dict[str, Any]],
+                bool,
+                V6MaintainerState | None,
+                Sequence[Mapping[str, Any]] | None,
+                tuple[str, ...],
+                str | None,
+            ]
+            | None
+        ):
+            nonlocal reply_receipt_verified
+            if intent_rec.generation != grant.generation:
+                return None
+            resolved_intent_cid = (
+                intent_cid if type(intent_cid) is int and intent_cid > 0 else None
+            )
+            resolved_receipt_cid = (
+                receipt_cid if type(receipt_cid) is int and receipt_cid > 0 else None
+            )
+            if resolved_intent_cid is None or resolved_receipt_cid is None:
+                try:
+                    fresh_comments = self._paginate_workflow_get(
+                        dual_client,
+                        endpoint_id="pr_issue_comments",
+                        initial_path=f"{issue_comments_path}?per_page=100",
+                        config=config,
+                    )
+                except (StaleWriterOwnershipError, _ThrottlePausedSignal):
+                    raise
+                except Exception:
+                    fresh_comments = []
+                for comment in fresh_comments:
+                    body_text = comment.get("body")
+                    if (
+                        not isinstance(body_text, str)
+                        or "<!-- reviewsensei:v6:" not in body_text
+                        or not verify_app_authored_record(
+                            comment,
+                            expected_app_id=expected_app_id,
+                            expected_bot_login=config.expected_bot_login,
+                            expected_bot_user_id=config.expected_bot_user_id,
+                        )
+                    ):
+                        continue
+                    raw_cid = comment.get("id")
+                    if type(raw_cid) is not int or raw_cid <= 0:
+                        continue
+                    try:
+                        recs = extract_v6_record_markers(body_text, strict=False)
+                    except ReviewInputError:
+                        continue
+                    for rec in recs:
+                        if resolved_intent_cid is None and rec == intent_rec:
+                            resolved_intent_cid = raw_cid
+                        if (
+                            resolved_receipt_cid is None
+                            and receipt_rec is not None
+                            and rec == receipt_rec
+                        ):
+                            resolved_receipt_cid = raw_cid
+            if resolved_intent_cid is None or resolved_receipt_cid is None:
+                reply_receipt_verified = False
+                return _command_reply_hold(
+                    "v6_ledger_write_unconfirmed",
+                    (
+                        f"effect_verification:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                    ),
+                )
+            command_resolutions.append(
+                {
+                    "operation_id": intent_rec.operation_id,
+                    "intent_comment_id": resolved_intent_cid,
+                    "resolution": "receipt_present",
+                    "receipt_comment_id": resolved_receipt_cid,
+                }
+            )
+            return None
+
+        reply_already_posted = False
+        unreconciled_not_landed: (
+            tuple[WriteIntentRecord, Mapping[str, Any], int | None, Any] | None
+        ) = None
+        if reply_summary.matched_receipts and not reply_summary.unreconciled_intents:
+            matched_receipt = reply_summary.matched_receipts[0]
+            matched_entry = next(
+                (
+                    entry
+                    for entry in existing_reply_intents
+                    if entry[0].operation_id == matched_receipt.operation_id
+                    and entry[0].writer_epoch == matched_receipt.writer_epoch
+                    and entry[0].payload_sha256 == matched_receipt.payload_sha256
+                ),
+                None,
+            )
+            if matched_entry is None or not _intent_matches_current_command(
+                matched_entry[0]
+            ):
+                missing_key = (
+                    f"effect_verification:{matched_entry[0].operation_id}:{matched_entry[0].payload_sha256}"
+                    if matched_entry is not None
+                    else f"effect_verification:{config.operation_id}"
+                )
+                return _command_reply_hold("ambiguous_write_outcome", (missing_key,))
+            intent_rec, _comment_payload, intent_cid = matched_entry
+            receipt_cid = existing_comment_ids_by_record_id.get(
+                matched_receipt.record_id
+            )
+            resolution_hold = _require_current_gen_reply_resolution(
+                intent_rec, intent_cid, matched_receipt, receipt_cid
+            )
+            if resolution_hold is not None:
+                return resolution_hold
+            reply_already_posted = True
+        elif reply_summary.unreconciled_intents:
+            pending_intent = reply_summary.unreconciled_intents[0]
+            if not _intent_matches_current_command(pending_intent):
+                return _command_reply_hold(
+                    "ambiguous_write_outcome",
+                    (
+                        f"effect_verification:{pending_intent.operation_id}:{pending_intent.payload_sha256}",
+                    ),
+                )
+            pending_payload, pending_cid = next(
+                (payload, cid)
+                for intent, payload, cid in existing_reply_intents
+                if intent == pending_intent
+            )
+            pending_writer = _native_review_writer(
+                pending_intent,
+                pending_payload,
+                expected_app_id=expected_app_id,
+                expected_bot_login=config.expected_bot_login,
+                expected_bot_user_id=config.expected_bot_user_id,
+            )
+            if current_gen_owner_cid is None:
+                current_gen_owner_cid = engine._persist_owner_marker_if_needed(
+                    request=request,
+                    guard=guard,
+                    prior_hint=None,
+                    existing_owners=tuple(existing_owners),
+                )
+            outcome_known, landed, verified_id, _gets = (
+                engine._reconcile_effect_surface(
+                    request=request,
+                    guard=guard,
+                    prior_hint=None,
+                    expected_payload_sha256=pending_intent.payload_sha256,
+                    scanned_reviews=(),
+                    expected_head_sha=config.head_sha,
+                    rescan_before_verify=True,
+                    operation_id=pending_intent.operation_id,
+                    effect_kind=pending_intent.effect_kind,
+                    intent=pending_intent,
+                    review_writer=pending_writer,
+                )
+            )
+            if not outcome_known:
+                return _command_reply_hold(
+                    "ambiguous_write_outcome",
+                    (
+                        f"effect_verification:{pending_intent.operation_id}:{pending_intent.payload_sha256}",
+                    ),
+                )
+            if landed and verified_id is not None:
+                try:
+                    receipt_rec, _rgets, receipt_cid = (
+                        engine._persist_completion_receipt(
+                            request=request,
+                            guard=guard,
+                            prior_hint=None,
+                            github_effect_id=verified_id,
+                            payload_sha256=pending_intent.payload_sha256,
+                            existing_receipts=existing_reply_receipts,
+                            comment_ids_by_record_id=existing_comment_ids_by_record_id,
+                            operation_id=pending_intent.operation_id,
+                            effect_writer_epoch=pending_intent.writer_epoch,
+                        )
+                    )
+                except (StaleWriterOwnershipError, _ThrottlePausedSignal):
+                    raise
+                except Exception:
+                    return _command_reply_hold(
+                        "v6_ledger_write_unconfirmed",
+                        (
+                            f"completion_receipt:{pending_intent.operation_id}:{pending_intent.payload_sha256}",
+                        ),
+                    )
+                resolution_hold = _require_current_gen_reply_resolution(
+                    pending_intent, pending_cid, receipt_rec, receipt_cid
+                )
+                if resolution_hold is not None:
+                    return resolution_hold
+                reply_already_posted = True
+            else:
+                unreconciled_not_landed = (
+                    pending_intent,
+                    pending_payload,
+                    pending_cid,
+                    pending_writer,
+                )
+        else:
+            if _has_legacy_command_reply():
+                return _command_reply_hold(
+                    "ambiguous_write_outcome",
+                    (f"effect_verification:{config.operation_id}",),
+                )
+
         if current_gen_owner_cid is None:
             current_gen_owner_cid = engine._persist_owner_marker_if_needed(
                 request=request,
@@ -1392,6 +2002,205 @@ class V6PilotRunner:
                 prior_hint=None,
                 existing_owners=tuple(existing_owners),
             )
+
+        def _post_receipted_command_reply(
+            *,
+            reply_effect_kind: str,
+            reply_target_path: str,
+            base_body: str,
+        ) -> (
+            tuple[
+                RecoveryOutcome | None,
+                str,
+                str | None,
+                int | None,
+                list[dict[str, Any]],
+                bool,
+                V6MaintainerState | None,
+                Sequence[Mapping[str, Any]] | None,
+                tuple[str, ...],
+                str | None,
+            ]
+            | None
+        ):
+            nonlocal current_gen_owner_cid
+            if op.source_id is None or op.source_id <= 0:
+                return _command_reply_hold(
+                    "ambiguous_write_outcome",
+                    (f"effect_verification:{config.operation_id}",),
+                )
+            tagged_body, payload_sha256, target_digest = _build_command_reply_envelope(
+                effect_kind=reply_effect_kind,
+                target_location=reply_target_path,
+                base_body=base_body,
+            )
+            if unreconciled_not_landed is not None:
+                if _has_legacy_command_reply():
+                    return _command_reply_hold(
+                        "ambiguous_write_outcome",
+                        (f"effect_verification:{config.operation_id}",),
+                    )
+                intent_rec, _intent_payload, intent_cid, reply_writer = (
+                    unreconciled_not_landed
+                )
+                if (
+                    intent_rec.effect_kind != reply_effect_kind
+                    or intent_rec.target_location != reply_target_path
+                    or intent_rec.pr_head_sha != config.head_sha
+                    or intent_rec.payload_sha256 != payload_sha256
+                    or intent_rec.target_digest != target_digest
+                ):
+                    return _command_reply_hold(
+                        "ambiguous_write_outcome",
+                        (
+                            f"effect_verification:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                        ),
+                    )
+            else:
+                intent_rec = WriteIntentRecord(
+                    record_id=f"intent:{config.operation_id}:{grant.lease_epoch}",
+                    operation_id=config.operation_id,
+                    writer_epoch=grant.lease_epoch,
+                    pr_head_sha=config.head_sha,
+                    effect_kind=reply_effect_kind,
+                    payload_sha256=payload_sha256,
+                    target_digest=target_digest,
+                    generation=grant.generation,
+                    target_location=reply_target_path,
+                )
+                try:
+                    confirmed_intent = engine._post_publication_record(
+                        request, guard, None, intent_rec, "write_intent"
+                    )
+                except (StaleWriterOwnershipError, _ThrottlePausedSignal):
+                    raise
+                except _UnconfirmedLedgerRecord:
+                    return _command_reply_hold(
+                        "v6_ledger_write_unconfirmed",
+                        (
+                            f"write_intent:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                        ),
+                    )
+                raw_intent_cid = confirmed_intent.get("id")
+                intent_cid = (
+                    raw_intent_cid
+                    if type(raw_intent_cid) is int and raw_intent_cid > 0
+                    else None
+                )
+                reply_writer = _native_review_writer(
+                    intent_rec,
+                    confirmed_intent,
+                    expected_app_id=expected_app_id,
+                    expected_bot_login=config.expected_bot_login,
+                    expected_bot_user_id=config.expected_bot_user_id,
+                )
+
+            if verify_post_write is not None:
+                verify_post_write(
+                    reply_effect_kind, reply_effect_kind, reply_target_path
+                )
+            verified_reply_id: int | None = None
+            try:
+                reply_resp = dual_client.execute(
+                    reply_effect_kind,
+                    method="POST",
+                    path=reply_target_path,
+                    event=config.event,
+                    visibility=config.visibility,
+                    granted_scopes=config.granted_scopes,
+                    credential_kind=CredentialKind.APP_BROKER,
+                    body={"body": tagged_body},
+                    now_epoch=self.clock(),
+                )
+            except (StaleWriterOwnershipError, _ThrottlePausedSignal):
+                raise
+            except (
+                _AmbiguousWriteOutcomeError,
+                GitHubHTTPTransientError,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+            ):
+                reply_resp = None
+
+            if reply_resp is not None and reply_resp.status in {
+                400,
+                403,
+                404,
+                409,
+                410,
+                413,
+                422,
+            }:
+                return _command_reply_hold(
+                    "v6_command_reply_rejected",
+                    (
+                        f"effect_verification:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                    ),
+                )
+            if reply_resp is not None and reply_resp.status in {200, 201}:
+                verified_reply_id = _reply_response_effect_id(
+                    reply_resp.body,
+                    intent_rec=intent_rec,
+                    reply_writer=reply_writer,
+                )
+            if verified_reply_id is None:
+                outcome_known, landed, reconciled_id, _gets = (
+                    engine._reconcile_effect_surface(
+                        request=request,
+                        guard=guard,
+                        prior_hint=None,
+                        expected_payload_sha256=intent_rec.payload_sha256,
+                        scanned_reviews=(),
+                        expected_head_sha=intent_rec.pr_head_sha,
+                        rescan_before_verify=True,
+                        operation_id=intent_rec.operation_id,
+                        effect_kind=intent_rec.effect_kind,
+                        intent=intent_rec,
+                        review_writer=reply_writer,
+                    )
+                )
+                if (
+                    not outcome_known
+                    or not landed
+                    or type(reconciled_id) is not int
+                    or reconciled_id <= 0
+                ):
+                    return _command_reply_hold(
+                        "ambiguous_write_outcome",
+                        (
+                            f"effect_verification:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                        ),
+                    )
+                verified_reply_id = reconciled_id
+
+            try:
+                receipt_rec, _rgets, receipt_cid = engine._persist_completion_receipt(
+                    request=request,
+                    guard=guard,
+                    prior_hint=None,
+                    github_effect_id=verified_reply_id,
+                    payload_sha256=intent_rec.payload_sha256,
+                    existing_receipts=existing_reply_receipts,
+                    comment_ids_by_record_id=existing_comment_ids_by_record_id,
+                    operation_id=intent_rec.operation_id,
+                    effect_writer_epoch=intent_rec.writer_epoch,
+                )
+            except (StaleWriterOwnershipError, _ThrottlePausedSignal):
+                raise
+            except Exception:
+                return _command_reply_hold(
+                    "v6_ledger_write_unconfirmed",
+                    (
+                        f"completion_receipt:{intent_rec.operation_id}:{intent_rec.payload_sha256}",
+                    ),
+                )
+            resolution_hold = _require_current_gen_reply_resolution(
+                intent_rec, intent_cid, receipt_rec, receipt_cid
+            )
+            if resolution_hold is not None:
+                return resolution_hold
+            return None
 
         if inline_command:
             needs_inline_state = (
@@ -1426,23 +2235,18 @@ class V6PilotRunner:
                     now_epoch=self.clock(),
                 )
             if needs_inline_reply:
+                assert cmd_result.reply_body is not None
                 inline_reply_path = (
                     f"/repos/{config.owner}/{config.repo}/pulls/"
                     f"{config.pull_request}/comments/{op.root_id}/replies"
                 )
-                if verify_post_write is not None:
-                    verify_post_write("inline_reply", "inline_reply", inline_reply_path)
-                dual_client.execute(
-                    "inline_reply",
-                    method="POST",
-                    path=inline_reply_path,
-                    event=config.event,
-                    visibility=config.visibility,
-                    granted_scopes=config.granted_scopes,
-                    credential_kind=CredentialKind.APP_BROKER,
-                    body={"body": f"{cmd_result.reply_body}\n\n{reply_marker}"},
-                    now_epoch=self.clock(),
+                reply_hold = _post_receipted_command_reply(
+                    reply_effect_kind="inline_reply",
+                    reply_target_path=inline_reply_path,
+                    base_body=cmd_result.reply_body,
                 )
+                if reply_hold is not None:
+                    return reply_hold
         else:
             needs_issue_state = (
                 cmd_result.state_comment_body is not None
@@ -1460,33 +2264,22 @@ class V6PilotRunner:
                 config.workflow_operation.verify()
             if needs_issue_state:
                 assert cmd_result.state_comment_body is not None
-                if verify_post_write is not None:
-                    verify_post_write("issue_reply", "issue_reply", issue_comments_path)
-                dual_client.execute(
-                    "issue_reply",
-                    method="POST",
-                    path=issue_comments_path,
-                    event=config.event,
-                    visibility=config.visibility,
-                    granted_scopes=config.granted_scopes,
-                    credential_kind=CredentialKind.APP_BROKER,
-                    body={"body": f"{cmd_result.state_comment_body}\n\n{reply_marker}"},
-                    now_epoch=self.clock(),
+                reply_hold = _post_receipted_command_reply(
+                    reply_effect_kind="issue_reply",
+                    reply_target_path=issue_comments_path,
+                    base_body=cmd_result.state_comment_body,
                 )
+                if reply_hold is not None:
+                    return reply_hold
             elif needs_issue_reply:
-                if verify_post_write is not None:
-                    verify_post_write("issue_reply", "issue_reply", issue_comments_path)
-                dual_client.execute(
-                    "issue_reply",
-                    method="POST",
-                    path=issue_comments_path,
-                    event=config.event,
-                    visibility=config.visibility,
-                    granted_scopes=config.granted_scopes,
-                    credential_kind=CredentialKind.APP_BROKER,
-                    body={"body": f"{cmd_result.reply_body}\n\n{reply_marker}"},
-                    now_epoch=self.clock(),
+                assert cmd_result.reply_body is not None
+                reply_hold = _post_receipted_command_reply(
+                    reply_effect_kind="issue_reply",
+                    reply_target_path=issue_comments_path,
+                    base_body=cmd_result.reply_body,
                 )
+                if reply_hold is not None:
+                    return reply_hold
 
         if (
             cmd_result.should_trigger_review
@@ -1528,7 +2321,7 @@ class V6PilotRunner:
                 review_remaining=False,
             )
             rev_outcome = engine.recover_and_publish(review_request)
-            resolutions: list[dict[str, Any]] = []
+            resolutions: list[dict[str, Any]] = list(command_resolutions)
             owner_cid = current_gen_owner_cid
             verified_before_release = False
             if isinstance(rev_outcome, RecoveryCompleted):
@@ -1554,9 +2347,12 @@ class V6PilotRunner:
                                 "receipt_comment_id": rev_outcome.receipt_comment_id,
                             }
                         )
-                        verified_before_release = True
+                        verified_before_release = reply_receipt_verified
                 else:
-                    verified_before_release = rev_outcome.receipt_comment_id is not None
+                    verified_before_release = (
+                        rev_outcome.receipt_comment_id is not None
+                        and reply_receipt_verified
+                    )
                 return (
                     rev_outcome,
                     "completed",
@@ -1600,8 +2396,8 @@ class V6PilotRunner:
             "completed",
             cmd_result.diagnostic,
             current_gen_owner_cid,
-            [],
-            True,
+            command_resolutions,
+            reply_receipt_verified,
             cmd_result.updated_state,
             review_payloads,
             cmd_result.resolved_fingerprints,
@@ -1875,11 +2671,14 @@ class V6PilotRunner:
         config: V6PilotRunConfig,
         *,
         resume: GitHubThrottleCheckpoint | None = None,
+        observe_quota: Callable[[CredentialQuotaTracker], None] | None = None,
     ) -> V6PilotRunOutcome:
         """Execute one full v6 coordinator + PR-governed recovery lifecycle."""
 
+        refuse_opaque_outbound()
+
         if resume is None:
-            return self._run(config, resume=None)
+            return self._run(config, resume=None, observe_quota=observe_quota)
 
         def pause_wake(error: GitHubHTTPRateLimitError) -> NoReturn:
             raise _ThrottlePausedSignal(
@@ -1888,12 +2687,16 @@ class V6PilotRunner:
 
         with on_github_wake_throttle(pause_wake):
             try:
-                return self._run(config, resume=resume)
+                return self._run(config, resume=resume, observe_quota=observe_quota)
             except _ThrottlePausedSignal as paused:
                 return self._write_admission_pause(config, paused.outcome)
 
     def _run(
-        self, config: V6PilotRunConfig, *, resume: GitHubThrottleCheckpoint | None
+        self,
+        config: V6PilotRunConfig,
+        *,
+        resume: GitHubThrottleCheckpoint | None,
+        observe_quota: Callable[[CredentialQuotaTracker], None] | None,
     ) -> V6PilotRunOutcome:
         workflow_review = (
             config.workflow_operation is not None
@@ -2379,10 +3182,28 @@ class V6PilotRunner:
                     step_summary_sink=config.step_summary_sink,
                     operation_id=config.operation_id,
                     current_head_sha=config.head_sha,
+                    provider_rates=config.provider_rates,
                     fresh_pull_request_review=fresh_pull_request_review,
                     allow_same_head_rescan=explicit_full_rescan,
                     allow_same_head_review_remaining=same_head_review_remaining,
                     token_cleared=token_cleared,
+                    read_drained_slot=(
+                        lambda: self.coordinator.status(
+                            pull_request=config.pull_request, slot_key=slot_key
+                        )
+                    )
+                    if slot_status.state in {"ACTIVE", "DRAINING"}
+                    or (
+                        slot_status.state == "RECONCILING"
+                        and not slot_status.token_cleared
+                    )
+                    else None,
+                    inventory_slot=slot_status
+                    if workflow_review
+                    and operation is not None
+                    and not operation.targeted_reassessment
+                    and config.effect_kind == "pr_review_publish"
+                    else None,
                     publication_context=publication_context
                     if same_head_review_remaining
                     else None,
@@ -2512,7 +3333,19 @@ class V6PilotRunner:
                 )
                 else None
             )
-            may_analyze_read_only = independent_head or rescan_comment_id is not None
+            # A failed pre-plan proof (including a refused Gate 2) is never a
+            # fresh budget, a read-only claim, or an instruction to retry.
+            inventory_recovery = takeover_recon.recovered_inventory_hold is not None
+            inventory_blocked = (
+                "inventory_hold_witness" in takeover_recon.missing_evidence
+                or any(
+                    h.reason_code in PREPLAN_HOLD_REASONS
+                    for h in takeover_recon.unresolved_holds
+                )
+            )
+            may_analyze_read_only = not (inventory_blocked or inventory_recovery) and (
+                independent_head or rescan_comment_id is not None
+            )
 
             def analyze_while_publication_held(diagnostic: str) -> V6PilotRunOutcome:
                 held = V6PilotRunOutcome(
@@ -2554,17 +3387,25 @@ class V6PilotRunner:
                 return self._analyze_read_only(config, held_publication=held)
 
             try:
+                if inventory_blocked:
+                    raise V6CoordinatorError(
+                        "Inventory evidence could not be proved.",
+                        diagnostic=takeover_recon.blocker or "unresolved_durable_hold",
+                    )
                 if may_analyze_read_only and takeover_recon.blocker is not None:
                     return analyze_while_publication_held(takeover_recon.blocker)
                 hold_cid = (
                     takeover_recon.prior_analysis_hold_comment_id
                     or takeover_recon.verified_lost_write_hold_comment_id
                 )
+                # Ownerless holds use the inherited, digest-bound owner route below.
+                # This route retains the current generation's owner anchor.
                 stale_head_orphaned_recovery = (
                     inspect_held_predecessor
                     and hold_cid is None
                     and token_cleared
                     and slot_status.last_reason_code == "v6_lease_hold"
+                    and len(gen_owners) == 1
                     and anchor_comment_id is not None
                     and reconciled_head_sha == slot_status.owner_head_sha
                     and config.head_sha != slot_status.owner_head_sha
@@ -2667,6 +3508,38 @@ class V6PilotRunner:
                         and reconciled_head_sha == slot_status.owner_head_sha
                         and current_gen_intent_anchor_cid is not None
                     )
+                    predecessor_owners = [
+                        owner_rec
+                        for owner_rec in takeover_recon.owner_lineage
+                        if owner_rec.generation == current_generation - 1
+                    ]
+                    # OwnerMarkerRecord has no comment ID. Its canonical digest
+                    # binds to the slot's retained owner ID; the coordinator
+                    # independently reads that exact comment. Older generations
+                    # remain part of the authenticated lineage.
+                    ownerless_prior_owner_recovery = (
+                        hold_cid is None
+                        and verified_owner_anchor_cid is None
+                        and slot_status.last_reason_code
+                        in {"v6_lease_slot_continuity_unproved", "v6_lease_hold"}
+                        and token_cleared
+                        and slot_status.reservation_id is None
+                        and slot_status.owner_comment_id is not None
+                        and slot_status.owner_record_sha256 is not None
+                        and not gen_owners
+                        and len(predecessor_owners) == 1
+                        and predecessor_owners[0].slot_key == slot_key
+                        and predecessor_owners[0].lease_epoch < current_epoch
+                        and canonical_sha256(record_to_dict(predecessor_owners[0]))
+                        == slot_status.owner_record_sha256
+                        and recon_evidence.get("old_generation") == current_generation
+                        and raw_resolutions == []
+                        and not takeover_recon.unresolved_holds
+                        and takeover_recon.blocker is None
+                        and reconcilable_hold_reason
+                        and reconciled_head_sha == slot_status.owner_head_sha
+                        and config.head_sha != slot_status.owner_head_sha
+                    )
                     require_durable_hold_cid = (
                         slot_status.last_reason_code
                         in ZERO_CALL_MENTION_HOLD_REASON_CODES
@@ -2681,6 +3554,7 @@ class V6PilotRunner:
                                 require_durable_hold_cid
                                 or stale_head_orphaned_recovery
                                 or ownerless_evidence_invalid_recovery
+                                or ownerless_prior_owner_recovery
                             )
                             else (
                                 verified_owner_anchor_cid
@@ -2691,8 +3565,15 @@ class V6PilotRunner:
                         )
                     )
                     resolve_anchor_cid = (
-                        current_gen_intent_anchor_cid
-                        if ownerless_evidence_invalid_recovery
+                        (
+                            slot_status.owner_comment_id
+                            if ownerless_prior_owner_recovery
+                            else current_gen_intent_anchor_cid
+                        )
+                        if (
+                            ownerless_evidence_invalid_recovery
+                            or ownerless_prior_owner_recovery
+                        )
                         else (
                             reconcile_anchor_comment_id
                             if hold_cid is not None
@@ -2744,6 +3625,7 @@ class V6PilotRunner:
                             resolve_cid is None
                             and not stale_head_orphaned_recovery
                             and not ownerless_evidence_invalid_recovery
+                            and not ownerless_prior_owner_recovery
                         )
                         or (
                             not token_cleared and not continuity_hold_revokes_on_resolve
@@ -2753,6 +3635,7 @@ class V6PilotRunner:
                             == "v6_lease_slot_continuity_unproved"
                             and hold_cid is None
                             and not continuity_hold_owner_anchored
+                            and not ownerless_prior_owner_recovery
                         )
                         or not reconcilable_hold_reason
                         or (hold_cid is None and resolve_anchor_cid is None)
@@ -2817,10 +3700,21 @@ class V6PilotRunner:
                     anchor_comment_id=reconcile_anchor_comment_id,
                     head_sha=reconciled_head_sha,
                 )
+                if inventory_recovery and (
+                    comp.slot_key,
+                    comp.generation,
+                    comp.lease_epoch,
+                    comp.state,
+                ) != (slot_key, current_generation, current_epoch, "IDLE"):
+                    raise V6CoordinatorError(
+                        "Inventory reconciliation was not confirmed.",
+                        diagnostic="v6_lease_slot_continuity_unproved",
+                    )
             except (V6CoordinatorError, ReviewSenseiError) as exc:
                 diag = getattr(exc, "diagnostic", None) or "v6_lease_reconciling"
                 if (
                     isinstance(exc, V6CoordinatorError)
+                    and may_analyze_read_only
                     and diag == "v6_lease_reconciliation_evidence_invalid"
                     and (
                         rescan_comment_id is not None
@@ -2924,6 +3818,7 @@ class V6PilotRunner:
             config.event == GitHubEventKind.PULL_REQUEST
             or resume is not None
             or config.require_published_verdict
+            or same_head_review_remaining
         ):
             try:
                 pre_loaded_maintainer_state = read_maintainer_state(
@@ -3041,6 +3936,9 @@ class V6PilotRunner:
         post_approval_review_id: int | None = None
         post_resolved_thread_ids: tuple[str, ...] = ()
         post_delivery_diagnostics: tuple[str, ...] = ()
+        captured_delivery_integrity: list[dict[str, Any]] = []
+        post_integrity_verified = False
+        clear_delivery_observation: Callable[[], None] | None = None
         approval_writer: V6ApprovalWriter | None = None
         post_delivery_client: DualCredentialGitHubClient | None = None
         post_maintainer_state: V6MaintainerState | None = pre_loaded_maintainer_state
@@ -3056,6 +3954,7 @@ class V6PilotRunner:
                 return replace(
                     paused,
                     model_calls_started=prior.model_calls_started,
+                    provider_usage=prior.provider_usage,
                     operation_model_calls_total=prior.operation_model_calls_total,
                     operation_model_calls_unknown=prior.operation_model_calls_total
                     is None,
@@ -3065,6 +3964,7 @@ class V6PilotRunner:
         skip_post_delivery = False
         current_binding: V6ReviewBinding | None = None
         effective_configuration = default_configuration()
+        pending_usage_overflow: dict[str, Callable[[], Mapping[str, Any]]] = {}
         try:
             app_transport = self.app_transport_factory(grant)
             dual_client = DualCredentialGitHubClient(
@@ -3073,6 +3973,8 @@ class V6PilotRunner:
                 is_ghec=self.is_ghec,
             )
             post_delivery_client = dual_client
+            if observe_quota is not None:
+                observe_quota(dual_client.workflow_quota)
             fence_verifier = (
                 self.broker_fence_verifier
                 if self.broker_fence_verifier is not None
@@ -3089,6 +3991,10 @@ class V6PilotRunner:
                 sleeper=self.sleeper,
                 now_fn=self.clock,
                 broker_fence_verifier=fence_verifier,
+                usage_caller_allowance=config.usage_caller_allowance,
+                usage_coordinator_requests=lambda: max(
+                    4, int(getattr(self.coordinator, "observed_exchange_requests", 0))
+                ),
                 mutation_bound=MutationSanityBound(
                     # Accommodate up to ~250 batches (2 ledger writes each) plus
                     # owner, plan, result, intent, and receipt writes.
@@ -3161,12 +4067,155 @@ class V6PilotRunner:
                 run_id=config.run_id,
                 run_attempt=config.run_attempt,
             )
+            delivery_integrity_transform: Callable[[Any], Any] | None = None
+            if config.delivery_integrity_contract is not None:
+                di_base_sha = config.base_sha or (
+                    config.workflow_operation.base_sha
+                    if config.workflow_operation is not None
+                    else None
+                )
+                if di_base_sha is None or (
+                    config.delivery_integrity_repo_path is None
+                    and not config.delivery_integrity_use_github_api
+                ):
+                    # Caught by run()'s fail-closed (ReviewSenseiError, V6CoordinatorError)
+                    # handler, emitting a fenced RecoveryHold outcome without releasing lease.
+                    raise ReviewInputError(
+                        "hosted delivery integrity requires base_sha and "
+                        "delivery_integrity_repo_path or delivery_integrity_use_github_api",
+                        diagnostic="v6_delivery_integrity_inputs_missing",
+                    )
+                from review_sensei.delivery_integrity import (
+                    build_git_diff_tree_inventory,
+                )
+
+                from .v6_delivery_integrity import (
+                    _input_fingerprint,
+                    apply_v6_delivery_integrity_to_review,
+                    build_github_api_diff_tree_inventory,
+                    fetch_github_ci_receipts,
+                )
+
+                di_contract = config.delivery_integrity_contract
+                di_repo_path = config.delivery_integrity_repo_path
+                di_expected_app_id = effective_expected_app_id or grant.app_id
+                di_workflow_transport = self.workflow_token_transport
+
+                # This cache belongs to this invocation, never to the runner.
+                # The assessment and its digest share one observation. Before
+                # finalization we clear it even if the same runner will retry.
+                @cache
+                def _di_inputs() -> tuple[
+                    Mapping[str, Any], Sequence[Mapping[str, Any]], str
+                ]:
+                    di_ci_receipts: Sequence[Mapping[str, Any]] = tuple(
+                        config.delivery_integrity_ci_receipts
+                    )
+                    if di_repo_path is not None:
+                        di_inventory = build_git_diff_tree_inventory(
+                            di_repo_path,
+                            base_sha=di_base_sha,
+                            head_sha=config.head_sha,
+                            include_working_tree=config.delivery_integrity_include_working_tree,
+                        )
+                    else:
+                        # All delivery-integrity inventory and CI reads are bulk
+                        # read-only WORKFLOW_GITHUB_TOKEN endpoints per
+                        # v6_credential_matrix; forbid App broker fallback here.
+                        class _ReadOnlyNoBrokerTransport:
+                            def request(
+                                self,
+                                method: str,
+                                path: str,
+                                *,
+                                headers: Mapping[str, str] | None = None,
+                                body: dict[str, Any] | None = None,
+                                timeout_seconds: float | None = None,
+                            ) -> tuple[int, Mapping[str, str], Any]:
+                                raise ReviewInputError(
+                                    "app broker transport is forbidden for read-only delivery-integrity reads",
+                                    diagnostic="v6_app_fallback_forbidden",
+                                )
+
+                        di_client = DualCredentialGitHubClient(
+                            workflow_token_transport=di_workflow_transport,
+                            broker_app_transport=_ReadOnlyNoBrokerTransport(),
+                            is_ghec=self.is_ghec,
+                        )
+                        di_inventory = build_github_api_diff_tree_inventory(
+                            dual_client=di_client,
+                            owner=config.owner,
+                            repo=config.repo,
+                            pull_number=config.pull_request,
+                            base_sha=di_base_sha,
+                            head_sha=config.head_sha,
+                            event=config.event,
+                            visibility=config.visibility,
+                            granted_scopes=config.granted_scopes,
+                        )
+                        # GitHub Checks API is the sole authoritative CI source
+                        # on head_sha for the hosted API path; caller-supplied
+                        # CI receipts are intentionally ignored here.
+                        di_ci_receipts = fetch_github_ci_receipts(
+                            dual_client=di_client,
+                            owner=config.owner,
+                            repo=config.repo,
+                            head_sha=config.head_sha,
+                            event=config.event,
+                            visibility=config.visibility,
+                            granted_scopes=config.granted_scopes,
+                            expected_app_id=di_expected_app_id,
+                        )
+                    # Check-run pagination order is immaterial. Preserve multiplicity,
+                    # identity and status, including non-mandatory failures.
+                    digest = _input_fingerprint(
+                        repository=f"{config.owner}/{config.repo}",
+                        pr_number=config.pull_request,
+                        base_sha=di_base_sha,
+                        head_sha=config.head_sha,
+                        inventory=di_inventory,
+                        contract=di_contract,
+                        claims=config.delivery_integrity_claims,
+                        ci_receipts=sorted(di_ci_receipts, key=canonical_sha256),
+                        qa_receipts=config.delivery_integrity_qa_receipts,
+                        pstack_receipts=config.delivery_integrity_pstack_receipts,
+                        review_receipt=None,  # Authenticated separately by the native ledger.
+                    )
+                    return di_inventory, di_ci_receipts, digest
+
+                def _apply_di(review_result: Any) -> Any:
+                    di_inventory, di_ci_receipts, _ = _di_inputs()
+                    updated, di_summary = apply_v6_delivery_integrity_to_review(
+                        review_result,
+                        repository=f"{config.owner}/{config.repo}",
+                        base_sha=di_base_sha,
+                        head_sha=config.head_sha,
+                        inventory=di_inventory,
+                        contract=di_contract,
+                        operation_id=config.operation_id,
+                        claims=config.delivery_integrity_claims,
+                        ci_receipts=di_ci_receipts,
+                        qa_receipts=config.delivery_integrity_qa_receipts,
+                        pstack_receipts=config.delivery_integrity_pstack_receipts,
+                        include_working_tree=config.delivery_integrity_include_working_tree,
+                    )
+                    captured_delivery_integrity.append(di_summary)
+                    return updated
+
+                delivery_integrity_transform = _apply_di
+                clear_delivery_observation = _di_inputs.cache_clear
+                current_binding = replace(
+                    current_binding, delivery_integrity_digest=lambda: _di_inputs()[2]
+                )
+
             request = RecoveryRequest(
                 owner=config.owner,
                 repo=config.repo,
                 repository_id=config.repository_id,
                 pull_request=config.pull_request,
                 operation_id=config.operation_id,
+                provider_rates=config.provider_rates,
+                defer_usage_overflow=pending_usage_overflow.__setitem__,
                 ownership_proof=proof,
                 event=config.event,
                 visibility=config.visibility,
@@ -3270,10 +4319,20 @@ class V6PilotRunner:
                     "policy_digest": resolved_policy_digest,
                     "configuration_digest": resolved_config_digest,
                 },
+                recovered_inventory_hold=(
+                    takeover_recon.recovered_inventory_hold
+                    if takeover_recon is not None
+                    else None
+                ),
                 recovered_publication_hold=(
                     takeover_recon.recovered_publication_hold
                     if takeover_recon is not None
                     else None
+                ),
+                remaining_disposed_instances=_historical_remaining_dispositions(
+                    config,
+                    pre_loaded_maintainer_state,
+                    eligible=same_head_review_remaining,
                 ),
                 fresh_analysis_context_loader=fresh_context_loader,
                 fresh_analysis_context_loader_no_prior=fresh_context_loader_no_prior,
@@ -3289,6 +4348,8 @@ class V6PilotRunner:
                     config.workflow_operation is not None
                     and config.workflow_operation.full_rescan
                 ),
+                post_analysis_transform=delivery_integrity_transform,
+                delivery_integrity_digest=current_binding.delivery_integrity_digest,
             )
 
             checkpoint_fence = (
@@ -3455,8 +4516,27 @@ class V6PilotRunner:
                         receipt_comment_id=adopted_receipt_cid,
                         published_payloads=adopted_payloads,
                         operation_model_calls_total=takeover_recon.operation_model_calls_total,
+                        provider_usage=takeover_recon.provider_usage,
                     )
                     receipt_verified_before_release = adopted_receipt_cid is not None
+
+            # Preserve any predecessor's receipt and fence the hold check before
+            # rejecting a stale subject, without dispatching fresh analysis.
+            if (
+                recovery_outcome is None
+                and config.delivery_integrity_contract is not None
+            ):
+                subject = config.delivery_integrity_contract.get("subject")
+                if (
+                    not isinstance(subject, Mapping)
+                    or subject.get("repository") != f"{config.owner}/{config.repo}"
+                    or subject.get("base_sha") != di_base_sha
+                    or subject.get("head_sha") != config.head_sha
+                ):
+                    raise ReviewInputError(
+                        "Delivery contract does not match this repository, base and head",
+                        diagnostic="v6_delivery_integrity_subject_mismatch",
+                    )
 
             if _is_command_operation(config) and config.workflow_operation is not None:
                 (
@@ -3484,6 +4564,17 @@ class V6PilotRunner:
                 )
                 skip_post_delivery = (
                     recovery_outcome is None and post_review_payloads is None
+                ) or (
+                    outcome_status == "hold"
+                    and post_review_payloads is None
+                    and isinstance(recovery_outcome, RecoveryHold)
+                    and recovery_outcome.blocker
+                    in {
+                        "ambiguous_write_outcome",
+                        "contradictory_effect_match",
+                        "v6_ledger_write_unconfirmed",
+                        "v6_command_reply_rejected",
+                    }
                 )
             else:
                 reaction_id = self._best_effort_add_mention_reaction(
@@ -3807,21 +4898,40 @@ class V6PilotRunner:
                 diag_code = (
                     getattr(exc, "diagnostic", None) or "v6_runner_failed_closed"
                 )
+                started = (
+                    exc.provider_calls
+                    if isinstance(exc, V6FreshAnalysisError)
+                    and exc.provider_calls is not None
+                    else 0
+                )
                 self._emit_hold_summary(
                     config,
                     slot_key=grant.slot_key,
                     blocker=str(diag_code),
                     missing_evidence=(redact_secrets(str(exc)),),
+                    model_calls=started,
                 )
                 recovery_outcome = RecoveryHold(
                     operation_id=config.operation_id,
                     blocker=str(diag_code),
                     missing_evidence=(redact_secrets(str(exc)),),
-                    zero_model_calls_started=True,
+                    model_calls_started=started,
+                    zero_model_calls_started=started == 0,
                 )
                 outcome_status = "hold"
             receipt_verified_before_release = False
         finally:
+            if isinstance(recovery_outcome, RecoveryHold) and (
+                recovery_outcome.missing_evidence == ("inventory_hold_witness",)
+                or (
+                    takeover_recon is not None
+                    and takeover_recon.recovered_inventory_hold is not None
+                    and recovery_outcome.blocker
+                    in {"unresolved_durable_hold", "corrupted_app_ledger_marker"}
+                )
+            ):
+                # A failed recheck grants no authority for a replacement status check.
+                skip_post_delivery = True
             if (
                 post_delivery_client is not None
                 and not skip_post_delivery
@@ -3829,6 +4939,10 @@ class V6PilotRunner:
             ):
                 post_pause = None
                 try:
+                    # CI can change after the finding-bearing review is posted.
+                    # Read it again before deciding on a check or approval.
+                    if clear_delivery_observation is not None:
+                        clear_delivery_observation()
                     post_outcome = run_v6_post_delivery(
                         dual_client=post_delivery_client,
                         owner=config.owner,
@@ -3859,6 +4973,7 @@ class V6PilotRunner:
                         require_published_verdict=config.require_published_verdict,
                     )
                     published_verdict = post_outcome.published_review_verdict
+                    post_integrity_verified = post_outcome.delivery_integrity_verified
                     post_check_run_id = post_outcome.check_run_id
                     post_check_conclusion = post_outcome.check_conclusion
                     post_approval_review_id = post_outcome.approval_review_id
@@ -3903,12 +5018,26 @@ class V6PilotRunner:
                 elif outcome_status == "completed":
                     diag_code = diag_code or "v6_ledger_write_unconfirmed"
             try:
-                rel = self.coordinator.release(
-                    slot_key=grant.slot_key,
-                    generation=grant.generation,
-                    lease_epoch=grant.lease_epoch,
-                    reservation_id=grant.reservation_id,
-                )
+                try:
+                    # The lease still fences optional reporting after normal
+                    # publication. The initial summary survives an append failure.
+                    if recovery_outcome is not None:
+                        flush_usage = pending_usage_overflow.get(
+                            recovery_outcome.operation_id
+                        )
+                        if flush_usage is not None:
+                            recovery_outcome = replace(
+                                recovery_outcome, provider_usage=flush_usage()
+                            )
+                except Exception:
+                    pass
+                finally:
+                    rel = self.coordinator.release(
+                        slot_key=grant.slot_key,
+                        generation=grant.generation,
+                        lease_epoch=grant.lease_epoch,
+                        reservation_id=grant.reservation_id,
+                    )
                 final_state = rel.state
                 if (
                     isinstance(recovery_outcome, RecoveryPaused)
@@ -4080,6 +5209,26 @@ class V6PilotRunner:
                     )
                 except Exception:
                     operation_model_calls_total = "unknown"
+        # Reconcile the completed write and its spend even when a later read
+        # cannot establish that the saved assessment still applies.
+        if (
+            config.delivery_integrity_contract is not None
+            and outcome_status == "completed"
+            and not post_integrity_verified
+            and (
+                (
+                    isinstance(recovery_outcome, RecoveryCompleted)
+                    and not _is_reply_operation(config)
+                )
+                or post_review_payloads is not None
+            )
+        ):
+            published_verdict = None
+            outcome_status = "hold"
+            diag_code = diag_code or next(
+                iter(post_delivery_diagnostics),
+                "v6_delivery_integrity_replay_unverified",
+            )
         if config.require_published_verdict and outcome_status == "completed":
             if (
                 published_verdict is not None
@@ -4100,6 +5249,51 @@ class V6PilotRunner:
             if published_verdict is None:
                 diag_code = diag_code or "v6_published_verdict_unverified"
                 outcome_status = "hold"
+        delivery_integrity_summary: dict[str, Any] | None = None
+        if outcome_status == "completed":
+            if captured_delivery_integrity:
+                delivery_integrity_summary = captured_delivery_integrity[-1]
+            elif (
+                post_integrity_verified
+                and isinstance(recovery_outcome, RecoveryCompleted)
+                and (
+                    recovery_outcome.reconciled_from_existing_effect
+                    or recovery_outcome.used_pr_resident_result
+                )
+            ):
+                # A saved result may have been published for the first time
+                # on this run, after interruption before the original intent.
+                from .v6_delivery_integrity import extract_v6_delivery_integrity_summary
+
+                try:
+                    existing_reviews = self._paginate_workflow_get(
+                        dual_client,
+                        endpoint_id="pr_reviews",
+                        initial_path=(
+                            f"/repos/{config.owner}/{config.repo}/pulls/"
+                            f"{config.pull_request}/reviews?per_page=100"
+                        ),
+                        config=config,
+                    )
+                    matched_reviews = [
+                        rev
+                        for rev in existing_reviews
+                        if str(rev.get("id")) == str(recovery_outcome.github_effect_id)
+                        and rev.get("commit_id") == config.head_sha
+                        and verify_app_authored_record(
+                            rev,
+                            expected_app_id=effective_expected_app_id or grant.app_id,
+                            expected_bot_login=config.expected_bot_login,
+                            expected_bot_user_id=config.expected_bot_user_id,
+                        )
+                    ]
+                    delivery_integrity_summary = extract_v6_delivery_integrity_summary(
+                        matched_reviews,
+                        expected_operation_id=recovery_outcome.operation_id,
+                        expected_head_sha=config.head_sha,
+                    )
+                except (ReviewSenseiError, V6CoordinatorError, OSError):
+                    delivery_integrity_summary = None
         return self._write_outcome(
             config,
             V6PilotRunOutcome(
@@ -4122,6 +5316,7 @@ class V6PilotRunner:
                 approval_review_id=post_approval_review_id,
                 resolved_thread_ids=post_resolved_thread_ids,
                 post_delivery_diagnostics=post_delivery_diagnostics,
+                delivery_integrity=delivery_integrity_summary,
             ),
         )
 
@@ -4152,42 +5347,177 @@ def run_v6_pilot(
         is_ghec=is_ghec,
         github_api_url=github_api_url,
     )
-    outcome = runner.run(config)
-    paused = outcome.recovery_outcome
-    if isinstance(paused, RecoveryPaused) and paused.workflow_checkpoint is not None:
-        ticket = paused.workflow_checkpoint
-        wait = workflow_wait_seconds(ticket, clock())
-        if wait is not None:
-            if wait:
-                sleeper(wait)
-            if clock() >= ticket.eligible_at:
-                resumed = runner.run(config, resume=ticket)
-                before, after = outcome.model_calls_started, resumed.model_calls_started
-                calls: int | Literal["unknown"] = (
-                    before + after
-                    if isinstance(before, int) and isinstance(after, int)
-                    else "unknown"
-                )
-                operation_total = resumed.operation_model_calls_total
-                if isinstance(operation_total, int) and isinstance(
-                    outcome.operation_model_calls_total, int
-                ):
-                    operation_total = max(
-                        operation_total, outcome.operation_model_calls_total
+    task_id = f"{config.owner}/{config.repo}#{config.pull_request}:{config.head_sha}:{config.operation_id}"
+    workspace_enabled = config.sensei_dir is not None or "SENSEI_DIR" in os.environ
+    observed: list[CredentialQuotaTracker] = []
+    with sanitization_scope(task_id=task_id, surface="primary_review"):
+        outcome = (
+            runner.run(config, observe_quota=observed.append)
+            if workspace_enabled
+            else runner.run(config)
+        )
+        paused = outcome.recovery_outcome
+        if (
+            isinstance(paused, RecoveryPaused)
+            and paused.workflow_checkpoint is not None
+        ):
+            ticket = paused.workflow_checkpoint
+            wait = workflow_wait_seconds(ticket, clock())
+            if wait is not None:
+                if wait:
+                    sleeper(wait)
+                if clock() >= ticket.eligible_at:
+                    # An early exit on resume cannot reuse the prior run's budget.
+                    observed.clear()
+                    resumed = (
+                        runner.run(config, resume=ticket, observe_quota=observed.append)
+                        if workspace_enabled
+                        else runner.run(config, resume=ticket)
                     )
-                outcome = replace(
-                    resumed,
-                    workflow_resume_attempted=True,
-                    model_calls_started=calls,
-                    operation_model_calls_total=operation_total,
+                    before, after = (
+                        outcome.model_calls_started,
+                        resumed.model_calls_started,
+                    )
+                    calls: int | Literal["unknown"] = (
+                        before + after
+                        if isinstance(before, int) and isinstance(after, int)
+                        else "unknown"
+                    )
+                    operation_total = resumed.operation_model_calls_total
+                    if isinstance(operation_total, int) and isinstance(
+                        outcome.operation_model_calls_total, int
+                    ):
+                        operation_total = max(
+                            operation_total, outcome.operation_model_calls_total
+                        )
+                    outcome = replace(
+                        resumed,
+                        workflow_resume_attempted=True,
+                        model_calls_started=calls,
+                        operation_model_calls_total=operation_total,
+                    )
+                    outcome.write(config.outcome_path)
+    if workspace_enabled:
+        from review_sensei.workspace_checkpoint import resolve_sensei_root
+
+        from .v6_workspace_projection import SummaryReason, project_v6_pilot_outcome
+
+        resolved_ws = resolve_sensei_root(
+            cli_sensei_dir=config.sensei_dir,
+            env=os.environ,
+            check_filesystem=True,
+        )
+        if resolved_ws["configured"] and resolved_ws["root"] is not None:
+            try:
+                quota = observed.pop() if observed else None
+                if (
+                    quota is not None
+                    and config.effect_kind == "pr_review_publish"
+                    and outcome.lease_released
+                    and outcome.slot_key is not None
+                ):
+                    from .v6_workspace_readback import rebuild_after_v6_review
+
+                    rebuild_after_v6_review(
+                        resolved_ws["root"],
+                        config=config,
+                        outcome=outcome,
+                        client=DualCredentialGitHubClient(
+                            workflow_token_transport=workflow_token_transport,
+                            broker_app_transport=_FailClosedReadOnlyAppTransport(),
+                            workflow_quota=quota,
+                            is_ghec=is_ghec,
+                        ),
+                        coordinator=coordinator,
+                    )
+                else:
+                    if config.effect_kind != "pr_review_publish":
+                        reason = SummaryReason.OTHER_EFFECT
+                    elif not outcome.lease_released:
+                        reason = SummaryReason.LEASE_PENDING
+                    elif outcome.slot_key is None:
+                        reason = SummaryReason.NO_SLOT
+                    else:
+                        reason = SummaryReason.NO_READER
+                    print(
+                        f"review-sensei: workspace summary only ({reason.value})",
+                        file=sys.stderr,
+                    )
+                    project_v6_pilot_outcome(
+                        resolved_ws["root"],
+                        repository=f"{config.owner}/{config.repo}",
+                        pull_request=config.pull_request,
+                        operation_id=config.operation_id,
+                        head_sha=config.head_sha,
+                        base_sha=config.base_sha,
+                        outcome=outcome,
+                        summary_reason=reason,
+                        workspace_id=config.workspace_id,
+                        correlation_id=config.correlation_id,
+                        story_id=config.story_id,
+                    )
+            except Exception as exc:
+                print(
+                    f"review-sensei: warning: workspace projection skipped: {redact_secrets(str(exc))[:256]}",
+                    file=sys.stderr,
                 )
-                outcome.write(config.outcome_path)
     return outcome
+
+
+class _OrdinaryRetryRequests:
+    """Share the caller's remaining requests across GitHub and the coordinator."""
+
+    def __init__(self, remaining: int, api_url: str) -> None:
+        self.remaining = remaining
+        self.api_url = api_url
+        self.opener = build_opener(_NoRedirect())
+        self.release_reserved = False
+
+    def reserve(self, count: int) -> None:
+        if count > self.remaining:
+            raise ReviewInputError(
+                "Retry request limit exhausted.", diagnostic="v6_retry_request_limit"
+            )
+        self.remaining -= count
+
+    def open(self, request: Request, *, timeout: float) -> Any:
+        self.reserve(1)
+        return self.opener.open(request, timeout=timeout)
+
+    def reserve_exchange(self, route: str) -> None:
+        # Each exchange needs one OIDC GET and one Worker POST. Protect a
+        # single release before acquiring a writer, even if review runs out.
+        if route == "/github/v6/lease/release" and self.release_reserved:
+            self.release_reserved = False
+            return
+        acquiring = route == "/github/v6/lease/acquire"
+        try:
+            self.reserve(4 if acquiring else 2)
+        except ReviewInputError as exc:
+            raise V6CoordinatorError(
+                "Retry request limit exhausted.", diagnostic=exc.diagnostic
+            ) from None
+        if acquiring:
+            self.release_reserved = True
+
+    def app_transport(self, grant: V6LeaseGrant) -> DualCredentialTransport:
+        return UrllibGitHubTransport(
+            token=grant.token, api_url=self.api_url, opener=self.open
+        )
+
+    def bind(self, operation: WorkflowOperation) -> WorkflowOperation:
+        def verify() -> None:
+            # The event reader can repeat its live PR read on transient 5xx.
+            self.reserve(EVENT_READ_ATTEMPTS)
+            operation.verify()
+
+        return replace(operation, verify=verify)
 
 
 def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     """CLI handler for ``review-sensei-github v6-pilot-run``."""
 
+    refuse_opaque_outbound()
     parser = argparse.ArgumentParser(prog="review-sensei-github v6-pilot-run")
     parser.add_argument("--repository", required=True)
     parser.add_argument("--repository-id", type=int, required=True)
@@ -4216,6 +5546,11 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     parser.add_argument(
         "--outcome", "--publication-outcome", dest="outcome", type=Path, default=None
     )
+    parser.add_argument(
+        "--provider-rates",
+        type=Path,
+        help="Optional local JSON rate table for estimates in the V6 outcome.",
+    )
     parser.add_argument("--step-summary-path", type=Path, default=None)
     parser.add_argument("--initial-findings-json", type=Path, default=None)
     parser.add_argument("--analyze-fresh-pr", action="store_true", default=False)
@@ -4235,7 +5570,61 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
     parser.add_argument(
         "--affirmative-non-submission", action="store_true", default=False
     )
+    parser.add_argument("--delivery-integrity-contract", type=Path, default=None)
+    parser.add_argument("--delivery-integrity-repo-path", type=Path, default=None)
+    parser.add_argument(
+        "--delivery-integrity-github-api",
+        action="store_true",
+        default=False,
+        help="Build delivery-integrity diff inventory and CI receipts via read-only GitHub API.",
+    )
+    parser.add_argument("--delivery-integrity-claims", type=Path, default=None)
+    parser.add_argument("--delivery-integrity-ci-receipts", type=Path, default=None)
+    parser.add_argument("--delivery-integrity-qa-receipts", type=Path, default=None)
+    parser.add_argument("--delivery-integrity-pstack-receipts", type=Path, default=None)
+    parser.add_argument(
+        "--delivery-integrity-include-working-tree",
+        action="store_true",
+        default=False,
+    )
+    parser.add_argument("--sensei-dir", action="append", default=None)
+    parser.add_argument("--workspace-id", default=None)
+    parser.add_argument("--correlation-id", default=None)
+    parser.add_argument("--story-id", default=None)
     options = parser.parse_args(list(argv))
+    try:
+        provider_rates = (
+            ProviderRateTable.read(options.provider_rates)
+            if options.provider_rates is not None
+            else None
+        )
+    except ReviewInputError as exc:
+        parser.error(str(exc))
+
+    event_path = options.workflow_event_path
+    actions_name = os.environ.get("GITHUB_EVENT_NAME")
+    if actions_name in COMMENT_EVENTS or options.event in COMMENT_EVENTS:
+        actions = os.environ.get("GITHUB_ACTIONS") == "true"
+        actions_event = os.environ.get("GITHUB_EVENT_PATH")
+        if actions and (
+            not actions_event or event_path is None or Path(actions_event) != event_path
+        ):
+            raise ReviewInputError("v6_actions_context_mismatch")
+        # A missing or ambiguous comment cannot establish a non-autofix route.
+        try:
+            payload = read_event_payload(event_path) if event_path is not None else {}
+        except ReviewInputError:
+            payload = {}
+        comment = payload.get("comment")
+        if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
+            raise ReviewInputError(
+                "v6_autofix_reserved", diagnostic="v6_autofix_reserved"
+            )
+        refuse_reserved(payload)
+        if actions and actions_name != options.event:
+            raise ReviewInputError("v6_actions_context_mismatch")
+    elif event_path is not None and event_path.is_file():
+        refuse_reserved(read_event_payload(event_path))
 
     if _REPO_SLUG_RE.fullmatch(options.repository) is None:
         raise ReviewInputError("repository slug is invalid")
@@ -4283,6 +5672,14 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         raise ReviewInputError(
             "--require-published-verdict requires a verified workflow event"
         )
+    downstream = bool(
+        options.workflow_event_path is not None
+        and options.require_published_verdict
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_REPOSITORY") != consumer_approval.REPO
+    )
+    retry_limit = 0
+    retry_requests = None
     if options.workflow_event_path is not None:
         if (
             options.policy_root is None
@@ -4293,6 +5690,17 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             raise ReviewInputError(
                 "installed workflow requires trusted fresh-analysis configuration"
             )
+        retry_policy = None
+        if downstream and options.event == "pull_request" and run_attempt > 1:
+            retry_policy = _load_trusted_configuration(options.policy_root)
+            # Reserve all attempts for the initial live PR read and the
+            # verification just before returning an approval-only result.
+            retry_limit = retry_policy.api_request_limit - 2 * EVENT_READ_ATTEMPTS
+            if retry_limit <= 0:
+                raise ReviewInputError(
+                    "Recovery request limit exhausted.",
+                    diagnostic="v6_retry_approval_unverified",
+                )
         operation = read_workflow_event(
             options.workflow_event_path,
             event=GitHubEventKind(options.event),
@@ -4306,9 +5714,16 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             visibility=RepositoryVisibility(options.visibility),
         )
         options.head_sha = operation.head_sha
-        if expected_plan := os.environ.get("V6_EXPECTED_PLAN_SHA"):
-            current = plan_hosted_execution(
-                _load_trusted_configuration(options.policy_root),
+        if (
+            "V6_EXPECTED_PLAN_SHA" in os.environ
+            or "V6_EXPECTED_POLICY_COMMIT" in os.environ
+        ):
+            trusted = retry_policy or _load_trusted_configuration(options.policy_root)
+            current = bind_routes(
+                trusted,
+                stages=_resolve_trusted_v6_stages(
+                    trusted, policy_root=options.policy_root
+                ),
                 cli_provider=options.provider,
                 cli_model=options.model,
                 environ=filtered_hosted_environ(),
@@ -4327,11 +5742,7 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
                 base_url=effective_base_url,
                 allow_custom_endpoint=effective_allow_custom,
             )
-            if workflow_plan_digest(effective_current) != expected_plan:
-                raise ReviewInputError(
-                    "trusted inference plan changed",
-                    diagnostic="v6_workflow_plan_changed",
-                )
+            verify_workflow_plan(effective_current)
     operation_id = options.operation_id or default_v6_operation_id(
         repository_id=options.repository_id,
         pull_request=options.pull_request,
@@ -4362,13 +5773,131 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             raise ReviewInputError(
                 "installed workflow operation identity differs from the event"
             )
-    coordinator = V6CoordinatorClient(base_url=options.coordinator_url)
+    # The canonical consumer already invokes this installed entry point after
+    # reading its trusted policy. Do not ask the coordinator for a lease or
+    # contact a provider to verify a result the App has already published.
+    if downstream:
+        if (
+            options.repository != os.environ.get("GITHUB_REPOSITORY")
+            or str(options.repository_id) != os.environ.get("GITHUB_REPOSITORY_ID")
+            or options.event != os.environ.get("GITHUB_EVENT_NAME")
+            or options.github_api_url.rstrip("/") != "https://api.github.com"
+            or str(run_id) != os.environ.get("GITHUB_RUN_ID")
+            or str(run_attempt) != os.environ.get("GITHUB_RUN_ATTEMPT")
+        ):
+            raise ReviewInputError(
+                "consumer workflow identity differs",
+                diagnostic="v6_retry_context_unverified",
+            )
+    if (
+        downstream
+        and options.event == "pull_request"
+        and (
+            operation is None
+            or not isinstance(operation.base_sha, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", operation.base_sha)
+        )
+    ):
+        raise ReviewInputError(
+            "Consumer PR base is required for a bound review.",
+            diagnostic="v6_retry_context_unverified",
+        )
+    if (
+        downstream
+        and operation is not None
+        and options.event == "pull_request"
+        and run_attempt > 1
+    ):
+        try:
+            verified = consumer_approval.probe(
+                options.repository,
+                options.repository_id,
+                options.pull_request,
+                operation.head_sha,
+                request_limit=retry_limit,
+                retry=(
+                    run_id,
+                    run_attempt,
+                    os.environ["GITHUB_TRIGGERING_ACTOR"],
+                    operation.base_sha,
+                ),
+            )
+            if verified["mode"] == "approved":
+                operation.verify()
+                receipt = {
+                    "protocol": "v6",
+                    "status": "skipped",
+                    "reason": "existing_native_approval_verified",
+                    "approval_review_id": verified["native_review"],
+                    "analyzed_head_sha": operation.head_sha,
+                    "model_calls_started": 0,
+                    "publication_writes": 0,
+                    "original_run": verified["original_run"],
+                }
+                if "rescan_run" in verified:
+                    receipt["rescan_run"] = verified["rescan_run"]
+                    receipt["original_job"] = verified["original_job"]
+                rendered = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
+                if options.outcome is not None:
+                    options.outcome.write_text(rendered, encoding="utf-8")
+                summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                if summary:
+                    with Path(summary).open("a", encoding="utf-8") as sink:
+                        print(consumer_approval.describe(verified), file=sink)
+                sys.stdout.write(rendered)
+                return 0
+            if verified["mode"] != "review":
+                raise consumer_approval.Ineligible("Unknown consumer retry mode.")
+            used = verified["requests_used"]
+            if type(used) is not int or not 0 < used <= retry_limit:
+                raise consumer_approval.Ineligible("Invalid retry request accounting.")
+            # The initial PR read is already reserved. Carry the other
+            # reservation into ordinary review for its first event recheck.
+            retry_requests = _OrdinaryRetryRequests(
+                retry_limit - used + EVENT_READ_ATTEMPTS, options.github_api_url
+            )
+            operation = retry_requests.bind(operation)
+            wf_transport = UrllibGitHubTransport(
+                token=gh_token,
+                api_url=options.github_api_url,
+                opener=retry_requests.open,
+            )
+        except consumer_approval.READ_ERRORS as error:
+            reason = (
+                str(error)
+                if isinstance(error, consumer_approval.Ineligible)
+                else "Original Actions attempt could not be verified."
+            )
+            raise ReviewInputError(
+                reason, diagnostic="v6_retry_approval_unverified"
+            ) from None
+
+    coordinator = V6CoordinatorClient(
+        base_url=options.coordinator_url,
+        reserve_exchange=retry_requests.reserve_exchange if retry_requests else None,
+    )
     writes_enabled = True
+    usage_caller_allowance: Callable[[], int] | None = None
     if options.policy_root is not None:
         try:
-            writes_enabled = _load_trusted_configuration(
-                options.policy_root
-            ).github.writes
+            trusted_policy = _load_trusted_configuration(options.policy_root)
+            writes_enabled = trusted_policy.github.writes
+            if downstream and options.event == "pull_request":
+                # Ordinary consumer retries share a caller allowance with the
+                # App and coordinator. Keep event verification reserved
+                # when sizing the ledger retained by the first run.
+                future_allowance = (
+                    trusted_policy.api_request_limit - 2 * EVENT_READ_ATTEMPTS
+                )
+
+                def review_caller_allowance() -> int:
+                    if retry_requests is None:
+                        return future_allowance
+                    return min(
+                        future_allowance, retry_requests.remaining - EVENT_READ_ATTEMPTS
+                    )
+
+                usage_caller_allowance = review_caller_allowance
         except ReviewInputError:
             writes_enabled = False
 
@@ -4380,6 +5909,114 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             cli_capabilities = ("issue_reply",)
         else:
             cli_capabilities = ("review_publish", "check_publish", "thread_resolve")
+
+    di_contract: Mapping[str, Any] | None = None
+    di_claims: tuple[Mapping[str, Any], ...] = ()
+    di_ci_receipts: tuple[Mapping[str, Any], ...] = ()
+    di_qa_receipts: tuple[Mapping[str, Any], ...] = ()
+    di_pstack_receipts: tuple[Mapping[str, Any], ...] = ()
+
+    def _load_di_json(path: Path, *, expect_list: bool, flag: str) -> Any:
+        from review_sensei.review_decision_contract import strict_json
+        from review_sensei.validation import read_bounded_utf8
+
+        target_path = path
+        if path.is_symlink():
+            raise ReviewInputError(
+                f"symlink rejected for {flag}",
+                diagnostic="v6_delivery_integrity_invalid_cli_input",
+            )
+        if options.policy_root is not None:
+            policy_root_resolved = options.policy_root.resolve(strict=True)
+            resolved_target = path.resolve(strict=True)
+            try:
+                rel_parts = resolved_target.relative_to(policy_root_resolved).parts
+            except ValueError as exc:
+                raise ReviewInputError(
+                    f"{flag} path escapes trusted policy root",
+                    diagnostic="v6_delivery_integrity_invalid_cli_input",
+                ) from exc
+            cur = policy_root_resolved
+            for part in rel_parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ReviewInputError(
+                        f"symlink rejected inside trusted policy root for {flag}",
+                        diagnostic="v6_delivery_integrity_invalid_cli_input",
+                    )
+            if not resolved_target.is_file():
+                raise ReviewInputError(
+                    f"{flag} must be a regular file",
+                    diagnostic="v6_delivery_integrity_invalid_cli_input",
+                )
+            target_path = resolved_target
+
+        try:
+            raw_text = read_bounded_utf8(target_path, maximum=1_048_576)
+            parsed = strict_json(raw_text)
+        except (OSError, ValueError, ReviewInputError) as exc:
+            raise ReviewInputError(
+                f"invalid JSON for {flag}: {exc}",
+                diagnostic="v6_delivery_integrity_invalid_cli_input",
+            ) from exc
+        if expect_list:
+            if not isinstance(parsed, list) or not all(
+                isinstance(item, Mapping) for item in parsed
+            ):
+                raise ReviewInputError(
+                    f"{flag} must be a JSON array of objects",
+                    diagnostic="v6_delivery_integrity_invalid_cli_input",
+                )
+            return tuple(dict(item) for item in parsed)
+        if not isinstance(parsed, Mapping):
+            raise ReviewInputError(
+                f"{flag} must be a JSON object",
+                diagnostic="v6_delivery_integrity_invalid_cli_input",
+            )
+        return dict(parsed)
+
+    if options.delivery_integrity_contract is not None:
+        di_contract = _load_di_json(
+            options.delivery_integrity_contract,
+            expect_list=False,
+            flag="--delivery-integrity-contract",
+        )
+    if options.delivery_integrity_claims is not None:
+        di_claims = _load_di_json(
+            options.delivery_integrity_claims,
+            expect_list=True,
+            flag="--delivery-integrity-claims",
+        )
+    if options.delivery_integrity_ci_receipts is not None:
+        di_ci_receipts = _load_di_json(
+            options.delivery_integrity_ci_receipts,
+            expect_list=True,
+            flag="--delivery-integrity-ci-receipts",
+        )
+    if options.delivery_integrity_qa_receipts is not None:
+        di_qa_receipts = _load_di_json(
+            options.delivery_integrity_qa_receipts,
+            expect_list=True,
+            flag="--delivery-integrity-qa-receipts",
+        )
+    if options.delivery_integrity_pstack_receipts is not None:
+        di_pstack_receipts = _load_di_json(
+            options.delivery_integrity_pstack_receipts,
+            expect_list=True,
+            flag="--delivery-integrity-pstack-receipts",
+        )
+
+    resolved_sensei_dir: Path | None = None
+    if options.sensei_dir is not None or "SENSEI_DIR" in os.environ:
+        from review_sensei.workspace_checkpoint import resolve_sensei_root
+
+        ws_resolution = resolve_sensei_root(
+            explicit_roots=options.sensei_dir,
+            env=os.environ,
+            check_filesystem=True,
+        )
+        if ws_resolution["configured"] and ws_resolution["root"] is not None:
+            resolved_sensei_dir = Path(ws_resolution["root"])
 
     config = V6PilotRunConfig(
         owner=owner,
@@ -4400,6 +6037,8 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         affirmative_non_submission=options.affirmative_non_submission,
         step_summary_sink=options.step_summary_path,
         outcome_path=options.outcome,
+        provider_rates=provider_rates,
+        usage_caller_allowance=usage_caller_allowance,
         initial_findings_path=options.initial_findings_json,
         analyze_fresh_pr=options.analyze_fresh_pr,
         require_published_verdict=bool(
@@ -4408,10 +6047,23 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
             and operation.operation == "review"
         ),
         policy_root=options.policy_root,
+        policy_commit=os.environ.get("V6_EXPECTED_POLICY_COMMIT"),
         provider=options.provider,
         model=options.model,
         provider_base_url=options.provider_base_url,
         allow_custom_endpoint=options.allow_custom_endpoint,
+        delivery_integrity_contract=di_contract,
+        delivery_integrity_repo_path=options.delivery_integrity_repo_path,
+        delivery_integrity_use_github_api=options.delivery_integrity_github_api,
+        delivery_integrity_claims=di_claims,
+        delivery_integrity_ci_receipts=di_ci_receipts,
+        delivery_integrity_qa_receipts=di_qa_receipts,
+        delivery_integrity_pstack_receipts=di_pstack_receipts,
+        delivery_integrity_include_working_tree=options.delivery_integrity_include_working_tree,
+        sensei_dir=resolved_sensei_dir,
+        workspace_id=options.workspace_id,
+        correlation_id=options.correlation_id,
+        story_id=options.story_id,
     )
     if operation is not None:
         config = replace(
@@ -4491,11 +6143,93 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         config,
         coordinator=coordinator,
         workflow_token_transport=wf_transport,
+        app_transport_factory=retry_requests.app_transport if retry_requests else None,
         github_api_url=options.github_api_url,
     )
-    sys.stdout.write(json.dumps(outcome.to_dict(), indent=2, sort_keys=True) + "\n")
+    payload = outcome.to_dict()
+    if downstream and operation is not None:
+        # The runner can attest to its own publication, never another job's
+        # result. It has no remaining caller allowance for discovery reads.
+        if (
+            run_attempt == 1
+            and options.event in consumer_approval.RESCAN_EVENTS
+            and operation.base_sha
+        ):
+            command_scope = dict(
+                consumer_approval.attestation(
+                    options.repository_id,
+                    options.pull_request,
+                    operation.head_sha,
+                    operation.base_sha,
+                    run_id,
+                ),
+                event=options.event,
+            )
+            if (
+                consumer_approval.settled_publication(payload)
+                and isinstance(outcome.recovery_outcome, RecoveryCompleted)
+                and outcome.recovery_outcome.receipt.github_effect_id
+                == payload["github_effect_id"]
+            ):
+                publication_receipt = outcome.recovery_outcome.receipt
+                # Derive the expected trailer from the confirmed receipt,
+                # never from a later live review or command-supplied text.
+                payload["consumer_marker_sha256"] = canonical_sha256_bytes(
+                    effect_tag(
+                        publication_receipt.operation_id,
+                        publication_receipt.payload_sha256,
+                    ).encode()
+                )
+                payload["consumer_command_scope"] = command_scope
+                if (
+                    operation.operation == "review"
+                    and operation.full_rescan
+                    and not operation.review_remaining
+                    and consumer_approval.settled_rescan(payload)
+                ):
+                    payload["consumer_rescan_intent"] = consumer_approval.rescan_intent(
+                        command_scope, payload
+                    )
+            elif consumer_approval.confirmed_nonpublication(payload):
+                payload["consumer_nonpublication_scope"] = command_scope
+        if options.event == "pull_request" and run_attempt == 1:
+            # Printed by the frozen runner itself, not a workflow step in customer YAML.
+            payload["consumer_retry_binding"] = consumer_approval.attestation(
+                options.repository_id,
+                options.pull_request,
+                operation.head_sha,
+                operation.base_sha,
+                run_id,
+            )
+            if outcome.diagnostic in consumer_approval.PROVIDER_FAILURES:
+                # Job-specific retries use the original signed runner. Old jobs
+                # must never be advertised as supporting this recovery mode.
+                payload["consumer_provider_retry_version"] = 1
+        elif (
+            options.event
+            in ("issue_comment", "pull_request_review_comment", "workflow_dispatch")
+            and outcome.status == "completed"
+            and outcome.diagnostic is None
+            and outcome.lease_released
+            and outcome.approval_review_id
+        ):
+            # Only the standalone inspector can recommend a retry. Do not
+            # start another GitHub request or read an archive after settlement.
+            notice = (
+                "Original Actions job unchanged. After both workflows finish, "
+                "use inspect-consumer to check eligibility."
+            )
+            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+                try:
+                    with Path(summary).open("a", encoding="utf-8") as sink:
+                        print(notice, file=sink)
+                except OSError:
+                    pass
+    sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     if config.require_published_verdict:
         if outcome.status == "completed":
-            return 0 if outcome.published_review_verdict in (0, 1) else 1
-        return 0 if outcome.status in {"analyzed", "paused", "skipped"} else 1
+            return 0 if outcome.published_review_verdict in (0, 1, 2) else 1
+        if outcome.status == "paused":
+            return 0 if _has_confirmed_non_passing_pause_check(outcome) else 1
+        return 0 if outcome.status in {"analyzed", "skipped"} else 1
     return 0 if outcome.status in {"analyzed", "completed", "paused", "skipped"} else 1

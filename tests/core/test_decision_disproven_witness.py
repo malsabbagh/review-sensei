@@ -44,6 +44,7 @@ class Verifier:
 
     def complete(self, request):
         self.calls += 1
+        self.request = request
         data = json.loads(request.prompt)
         answer = dict(
             outcome="contradicted",
@@ -77,6 +78,8 @@ class ClaimProofTests(unittest.TestCase):
     def test_disproven_is_fresh_claim_and_head_bound_and_does_not_delete_comment(self):
         verifier = Verifier()
         result = examine(verifier=verifier)
+        self.assertTrue(verifier.request.json_mode)
+        self.assertIn("JSON", json.loads(verifier.request.prompt)["instructions"])
         [record] = result.decision_pass["candidates"]
         self.assertEqual(
             (result.review_status, record["settlement"], verifier.calls),

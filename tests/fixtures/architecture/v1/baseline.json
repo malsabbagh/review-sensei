@@ -1,0 +1,33 @@
+{
+  "approved_by": "Owner",
+  "exceptions": [],
+  "modules": [],
+  "project_id": "demo",
+  "repositories": [
+    {
+      "default_ref": "refs/heads/main",
+      "repo_id": "app"
+    }
+  ],
+  "revision": "r1",
+  "rules": [
+    {
+      "document": {
+        "commit": "692413aea6678bddafb0c8cde89234cc2587c002",
+        "path": "docs/rule.md",
+        "repo_id": "app",
+        "sha256": "7b2ad1c91328c8e602180a2c3c2e7db090662ecbeeac1c843e555cfd6d5d27ff"
+      },
+      "expected": "Keep sdk out of core.",
+      "kind": "forbidden_import",
+      "peer": "",
+      "repo_id": "app",
+      "rule_id": "core",
+      "scope": [
+        "core/*.py"
+      ],
+      "target": "sdk"
+    }
+  ],
+  "schema": "architecture-baseline/v1"
+}

@@ -32,6 +32,7 @@ from review_sensei_github.v6_credential_matrix import (
 )
 from review_sensei_github.v6_finding_history import (
     PriorFinding,
+    PriorFindingHistory,
     load_prior_finding_history,
 )
 from review_sensei_github.v6_fresh_analysis import (
@@ -54,7 +55,16 @@ from review_sensei_github.v6_pilot_runner import (
     V6PilotRunConfig,
     run_v6_pilot,
 )
-from review_sensei_github.v6_post_delivery import V6ApprovalWriter, run_v6_post_delivery
+from review_sensei_github.v6_post_delivery import (
+    _MAX_APPROVAL_INTENT_ID_BYTES,
+    V6ApprovalWriter,
+    _approval_intent_id,
+    _approval_payload,
+    _publish_eligible_approval,
+    _ReviewEvidence,
+    _superseded_root_digest,
+    run_v6_post_delivery,
+)
 from review_sensei_github.v6_recovery_engine import (
     DEFAULT_MAX_NATIVE_REVIEW_BODY_BYTES,
     RecoveryCompleted,
@@ -64,24 +74,31 @@ from review_sensei_github.v6_recovery_engine import (
 from review_sensei_github.v6_recovery_ledger import (
     BatchDispatchRecord,
     BatchOutputRecord,
+    BatchPlanManifestRecord,
     BatchPlanRecord,
     CompletionReceiptRecord,
     MaintainerStateRecord,
     NonSubmissionProofRecord,
+    OwnerMarkerRecord,
     ResultManifestRecord,
     ResultPartRecord,
     UnresolvedResultRecord,
     WriteIntentRecord,
     canonical_sha256,
     extract_v6_record_markers,
+    format_v6_record_comment,
     format_v6_record_marker,
+    parse_v6_record_marker,
     record_to_dict,
 )
 from review_sensei_github.v6_transport import (
     DEFAULT_APP_CHECKPOINT_RESERVE,
     DualCredentialGitHubClient,
 )
-from review_sensei_github.v6_workflow_event import resolve_workflow_event
+from review_sensei_github.v6_workflow_event import (
+    WorkflowOperation,
+    resolve_workflow_event,
+)
 
 from review_sensei.bounded_evidence import evidence_manifest, partition_evidence
 from review_sensei.context import finding_lifecycle_for_comment
@@ -105,6 +122,9 @@ from tests.github.test_v6_one_writer_runner import (
     _ScriptedTransport,
     _SimulatedCoordinatorStore,
     _SimulatedPRSurface,
+)
+from tests.support.v6_decision_fixture import (
+    sample_decision_pass as _sample_decision_pass,
 )
 
 BASE_SHA = "b" * 40
@@ -326,7 +346,7 @@ class _Wave2BHarness(unittest.TestCase):
             )
         )
         (self.tmp / ".reviewsensei.yml").write_text(
-            "schema: 1\ngithub:\n  writes: true\n  reviews: auto-approve\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  reviews: auto-approve\n",
             encoding="utf-8",
         )
 
@@ -509,6 +529,8 @@ class _Wave2BHarness(unittest.TestCase):
         write_result: Callable[[UnresolvedResultRecord], object] | None = None,
         review_head: str = HEAD_A,
         suffix: str | None = None,
+        policy_digest: str | None = None,
+        configuration_digest: str | None = None,
     ) -> list[str]:
         result = ReviewResult(
             summary="Review complete",
@@ -518,6 +540,10 @@ class _Wave2BHarness(unittest.TestCase):
             review_status=review_status,
         )
         policy, configuration = self._trusted_digests()
+        if policy_digest is not None:
+            policy = policy_digest
+        if configuration_digest is not None:
+            configuration = configuration_digest
         payloads, digests = _review_result_to_unresolved_payload(
             result,
             diff_sha256="d" * 64,
@@ -1186,7 +1212,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.source_comment.update(id=724, body="@reviewsensei review status")
         rc, status = self._invoke_cli("issue_comment")
         self.assertEqual(rc, 0, status)
-        status_body = self.pr.comments[-1]["body"]
+        status_body = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("Open blocking findings**: 1", status_body)
         self.assertIn(current.body, status_body)
 
@@ -1197,7 +1227,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         rc, missing = self._invoke_cli("issue_comment")
         self.assertEqual(rc, 0, missing)
         self.assertEqual(missing["diagnostic"], "v6_disposition_target_not_found")
-        for reply in (status_body, self.pr.comments[-1]["body"]):
+        latest_reply = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
+        for reply in (status_body, latest_reply):
             self.assertEqual(reply.count(warning), 1)
             for detail in (
                 excluded.path,
@@ -1346,9 +1381,32 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         original_comments = copy.deepcopy(self.pr.comments)
         original = self.pr.reviews[0].copy()
         self.source_comment.update(id=494, body="@reviewsensei rescan")
-        with patch(
-            "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
-            return_value=context or self._fresh_context(),
+        send = self.pr.handle_app
+
+        def stamp_new_review(call):
+            result = send(call)
+            if (
+                call["method"] == "POST"
+                and call["path"].endswith("/reviews")
+                and self.pr.reviews
+                and "submitted_at" not in self.pr.reviews[-1]
+            ):
+                stamp = f"2026-12-15T00:00:0{len(self.pr.reviews) - 1}Z"
+                self.pr.reviews[-1]["submitted_at"] = stamp
+                if (
+                    isinstance(result, tuple)
+                    and len(result) == 3
+                    and isinstance(result[2], dict)
+                ):
+                    result[2]["submitted_at"] = stamp
+            return result
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=stamp_new_review),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=context or self._fresh_context(),
+            ),
         ):
             rc, fresh = self._invoke_cli("issue_comment")
         self.assertEqual(rc, 0, fresh)
@@ -1359,6 +1417,1786 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         for saved in original_comments:
             self.assertIn(saved, self.pr.comments)
         return fresh
+
+    def _seed_original_finding(
+        self,
+        *,
+        needs_human: bool = False,
+        review_status: str = "partial",
+        blocking: bool = True,
+        policy_digest: str | None = None,
+        configuration_digest: str | None = None,
+    ) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(
+                ReviewComment(
+                    path="src/a.py",
+                    line=1,
+                    side="RIGHT",
+                    severity="high" if blocking else "low",
+                    category="correctness",
+                    body="Keep the original value.",
+                    blocking=blocking,
+                    effective_blocking=blocking,
+                    needs_human=needs_human,
+                ),
+            ),
+            review_status=review_status,
+            policy_digest=policy_digest,
+            configuration_digest=configuration_digest,
+        )
+        if self.pr.reviews and "submitted_at" not in self.pr.reviews[-1]:
+            self.pr.reviews[-1]["submitted_at"] = "2026-12-15T00:00:00Z"
+        policy, configuration = self._trusted_digests()
+        base_sha = self.pull["base"]["sha"]
+        self.pr.add_comment(
+            format_v6_record_marker(
+                BatchPlanRecord(
+                    record_id="plan:op-initial-review",
+                    operation_id="op-initial-review",
+                    base_sha=base_sha,
+                    merge_base_sha=base_sha,
+                    pr_head_sha=HEAD_A,
+                    inventory_sha256="c" * 64,
+                    policy_digest=policy_digest or policy,
+                    configuration_digest=configuration_digest or configuration,
+                    max_provider_calls=2,
+                    batches=(),
+                    non_text_changes=(),
+                )
+            ),
+            is_app=True,
+        )
+
+    def _approved_rescan_over_partial(
+        self, *, rescan_base: str | None = None, blocking: bool = True
+    ) -> None:
+        self._seed_original_finding(blocking=blocking)
+        if rescan_base is not None:
+            # Retarget the live PR before constructing the second review.
+            # Each publication keeps its own valid base and receipts.
+            self.pull["base"]["sha"] = self.pr.base_sha = rescan_base
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self._stamp_review_order()
+
+    def _stamp_review_order(self) -> None:
+        # The synthetic API has no clock. Model the timestamps returned by
+        # GitHub for the original review, subsequent review and approval.
+        self.assertEqual(len(self.pr.reviews), 3)
+        for index, row in enumerate(self.pr.reviews):
+            row["submitted_at"] = f"2026-12-15T00:00:0{index}Z"
+
+    def _successor_history(self, head: str) -> PriorFindingHistory:
+        self.pull["head"]["sha"] = self.pr.head_sha = self.store.live_head_sha = head
+
+        def read(call):
+            if "/compare/" in call["path"]:
+                return (
+                    200,
+                    {},
+                    {
+                        "status": "ahead",
+                        "merge_base_commit": {
+                            "sha": call["path"].split("/compare/")[1].split("...")[0]
+                        },
+                        "files": [
+                            {
+                                "filename": "src/b.py",
+                                "status": "modified",
+                                "patch": "@@ -1 +1 @@\n-old\n+new",
+                            }
+                        ],
+                    },
+                )
+            return self.pr.handle_wf(call)
+
+        return load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=head,
+            workflow_token_transport=_ScriptedTransport(read),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=self.pr.reviews[-1]["user"]["id"],
+        )
+
+    def _review_successor(
+        self, head: str, history: PriorFindingHistory
+    ) -> tuple[int, dict[str, Any]]:
+        self.pr.run_id += 1
+        event = self._event("pull_request")
+        event["action"] = "synchronize"
+        context = replace(
+            self._fresh_context(),
+            head_sha=head,
+            repository_id=REPO_ID,
+            prior_head_sha=history.prior_head_sha,
+            prior_findings=history.prior_findings,
+        )
+        with (
+            patch.dict(os.environ, {"GITHUB_RUN_ID": str(self.pr.run_id)}),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=context,
+            ),
+        ):
+            return self._invoke_cli(
+                "pull_request", event, require_published_verdict=True
+            )
+
+    def test_approved_rescan_of_partial_review_stays_superseded_on_next_head(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        previous = copy.deepcopy(self.pr.reviews)
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_head_sha, HEAD_A)
+        self.assertEqual(history.prior_findings, ())
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
+        self.assertEqual(self.pr.reviews[: len(previous)], previous)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_historical_rescan_proofs_are_loaded_only_for_the_requested_head(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        original, rescan, _ = self.pr.reviews
+        unrelated = [
+            {**row, "id": row["id"] + 100_000, "commit_id": "e" * 40}
+            for row in self.pr.reviews
+        ]
+        reviews = [*self.pr.reviews, *unrelated]
+
+        def snapshot() -> _ReviewEvidence:
+            return _ReviewEvidence(
+                repository=f"{OWNER}/{REPO}",
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha="d" * 40,
+                app_id=APP_ID,
+                app_slug="reviewsensei[bot]",
+                configured_bot_id=original["user"]["id"],
+                fetch_comments=lambda: self.pr.comments,
+                fetch_reviews=lambda: reviews,
+            )
+
+        evidence = snapshot()
+        (instance,) = evidence.review_targets(original["id"]).instances
+        with patch.object(
+            evidence, "_proof_for_review", wraps=evidence._proof_for_review
+        ) as proof:
+            for _ in range(2):
+                self.assertTrue(
+                    evidence.superseded_partial(
+                        original["id"], instance, thread_id="THREAD-1"
+                    )
+                )
+            self.assertFalse(
+                evidence.superseded_partial(
+                    original["id"], instance, thread_id="THREAD-2"
+                )
+            )
+        ids = [call.args[0] for call in proof.call_args_list]
+        self.assertEqual(ids.count(rescan["id"]), 1)
+        self.assertFalse(set(ids).intersection(row["id"] for row in unrelated))
+        # Attribution and ID uniqueness still cover the entire snapshot.
+        reviews.append(dict(unrelated[0]))
+        self.assertFalse(
+            snapshot().superseded_partial(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+
+    def test_rescan_with_changed_policy_cannot_retire_partial_finding(self) -> None:
+        self._assert_changed_binding_blocks_rescan(policy_digest="1" * 64)
+
+    def test_rescan_with_changed_config_cannot_retire_partial_finding(self) -> None:
+        self._assert_changed_binding_blocks_rescan(configuration_digest="2" * 64)
+
+    def _assert_changed_binding_blocks_rescan(
+        self,
+        *,
+        policy_digest: str | None = None,
+        configuration_digest: str | None = None,
+    ) -> None:
+        self._seed_original_finding(
+            review_status="partial",
+            policy_digest=policy_digest,
+            configuration_digest=configuration_digest,
+        )
+        fresh = self._rescan_above_original_thread()
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_rescan_proof_requires_matching_policy_and_config_binding(self) -> None:
+        other_policy = "1" * 64
+        other_config = "2" * 64
+        self._approved_rescan_over_partial()
+        original, scan, _ = self.pr.reviews
+        head = "d" * 40
+        (origin_entry, origin_rec) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, UnresolvedResultRecord)
+            and record.pr_head_sha == HEAD_A
+            and record.operation_id == "op-initial-review"
+        ][0]
+        base_sha = self.pull["base"]["sha"]
+        policy, _ = self._trusted_digests()
+
+        def assert_open() -> None:
+            (old,) = self._successor_history(head).prior_findings
+            self.assertEqual(old.thread_id, "THREAD-1")
+            self.assertTrue(old.blocks_approval)
+
+        original_digests = origin_rec.required_evidence_digests
+        mutations = (
+            (
+                "different_policy",
+                tuple(
+                    f"v6:policy_digest:{other_policy}"
+                    if d.startswith("v6:policy_digest:")
+                    else d
+                    for d in original_digests
+                ),
+            ),
+            (
+                "different_config",
+                tuple(
+                    f"v6:configuration_digest:{other_config}"
+                    if d.startswith("v6:configuration_digest:")
+                    else d
+                    for d in original_digests
+                ),
+            ),
+            (
+                "missing_policy",
+                tuple(
+                    d for d in original_digests if not d.startswith("v6:policy_digest:")
+                ),
+            ),
+            (
+                "missing_config",
+                tuple(
+                    d
+                    for d in original_digests
+                    if not d.startswith("v6:configuration_digest:")
+                ),
+            ),
+            (
+                "conflicting_config",
+                (*original_digests, f"v6:config:{other_config}"),
+            ),
+        )
+        for label, mutated in mutations:
+            new_rec = replace(origin_rec, required_evidence_digests=mutated)
+            with (
+                self.subTest(mutated=label),
+                patch.dict(origin_entry, body=format_v6_record_marker(new_rec)),
+            ):
+                assert_open()
+        # Confirm the unmutated baseline still passes.
+        self.assertEqual(self._successor_history(head).prior_findings, ())
+
+        # Replacing tags and plan together (or using a partless manifest) must
+        # fail when the receipted review_binding disagrees.
+        origin_plan_entry = next(
+            entry
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, BatchPlanRecord)
+            and record.operation_id == origin_rec.operation_id
+        )
+        without_plan = [row for row in self.pr.comments if row is not origin_plan_entry]
+        _, current_config = self._trusted_digests()
+        replacement_manifest = BatchPlanManifestRecord(
+            record_id=f"plan-manifest:{origin_rec.operation_id}",
+            operation_id=origin_rec.operation_id,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            policy_digest=other_policy,
+            configuration_digest=current_config,
+            max_provider_calls=2,
+            plan_sha256="f" * 64,
+            total_parts=1,
+            part_record_ids=("plan-part:0",),
+            part_sha256s=("e" * 64,),
+            batch_count=0,
+        )
+        replaced_digests = tuple(
+            f"v6:policy_digest:{other_policy}"
+            if d.startswith("v6:policy_digest:")
+            else d
+            for d in original_digests
+        )
+        with (
+            patch.dict(
+                origin_entry,
+                body=format_v6_record_marker(
+                    replace(origin_rec, required_evidence_digests=replaced_digests)
+                ),
+            ),
+            patch.object(
+                self.pr,
+                "comments",
+                [
+                    *without_plan,
+                    {
+                        "id": 999996,
+                        "user": dict(original["user"]),
+                        "performed_via_github_app": {"id": APP_ID},
+                        "body": format_v6_record_marker(replacement_manifest),
+                    },
+                ],
+            ),
+        ):
+            assert_open()
+
+        # Removing the origin's BatchPlanRecord while keeping the receipted
+        # review_binding still passes (the receipt authenticates the binding).
+        with patch.object(self.pr, "comments", without_plan):
+            self.assertEqual(self._successor_history(head).prior_findings, ())
+
+        # Stripping review_binding from the envelope (even with matching tags,
+        # plan, and a matching receipt digest) must withhold supersession.
+        unbound_env = {
+            k: v
+            for k, v in origin_rec.findings_payload[0].items()
+            if k != "review_binding"
+        }
+        unbound_payload = (unbound_env,)
+        unbound_sha = canonical_sha256(unbound_payload)
+        unbound_rec = replace(
+            origin_rec,
+            payload_sha256=unbound_sha,
+            findings_payload=unbound_payload,
+        )
+        (origin_intent_entry, origin_intent) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id == origin_rec.operation_id
+        ][0]
+        (origin_receipt_entry, origin_receipt) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == original["id"]
+        ][0]
+        old_tag = _effect_tag(origin_rec.operation_id, origin_rec.payload_sha256)
+        new_tag = _effect_tag(origin_rec.operation_id, unbound_sha)
+        with (
+            patch.dict(origin_entry, body=format_v6_record_marker(unbound_rec)),
+            patch.dict(
+                origin_intent_entry,
+                body=format_v6_record_marker(
+                    replace(origin_intent, payload_sha256=unbound_sha)
+                ),
+            ),
+            patch.dict(
+                origin_receipt_entry,
+                body=format_v6_record_marker(
+                    replace(origin_receipt, payload_sha256=unbound_sha)
+                ),
+            ),
+            patch.dict(
+                original,
+                body=original["body"].replace(old_tag, new_tag),
+            ),
+        ):
+            assert_open()
+            history = self._successor_history(head)
+            rc, out = self._review_successor(head, replace(history, prior_findings=()))
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", out)
+
+        # Editing a mismatched policy/config tag to match the rescan without
+        # rewriting the original receipt or plan must stay blocked.
+        mismatched_plan = BatchPlanRecord(
+            record_id="plan:op-initial-review",
+            operation_id=origin_rec.operation_id,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            policy_digest=other_policy,
+            configuration_digest=current_config,
+            max_provider_calls=2,
+            batches=(),
+            non_text_changes=(),
+        )
+        (origin_receipt_before,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == original["id"]
+        ]
+        with patch.dict(
+            origin_plan_entry, body=format_v6_record_marker(mismatched_plan)
+        ):
+            assert_open()
+            history = self._successor_history(head)
+            rc, out = self._review_successor(head, replace(history, prior_findings=()))
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", out)
+            (origin_receipt_after,) = [
+                record
+                for entry in self.pr.comments
+                for record in extract_v6_record_markers(entry["body"])
+                if isinstance(record, CompletionReceiptRecord)
+                and record.github_effect_id == original["id"]
+            ]
+            self.assertEqual(origin_receipt_after, origin_receipt_before)
+
+        # Missing configuration_digest must never be backfilled from a
+        # same-operation BatchPlanRecord (whether on another head or the same head).
+        missing_config = tuple(
+            d for d in original_digests if not d.startswith("v6:configuration_digest:")
+        )
+        _, current_config = self._trusted_digests()
+        for plan_label, plan_head in (("other_head", "e" * 40), ("same_head", HEAD_A)):
+            borrowed_plan = BatchPlanRecord(
+                record_id=f"plan:{origin_rec.operation_id}:{plan_label}",
+                operation_id=origin_rec.operation_id,
+                base_sha=base_sha,
+                merge_base_sha=base_sha,
+                pr_head_sha=plan_head,
+                inventory_sha256="c" * 64,
+                policy_digest=policy,
+                configuration_digest=current_config,
+                max_provider_calls=2,
+                batches=(),
+                non_text_changes=(),
+            )
+            with (
+                self.subTest(backfill=plan_label),
+                patch.dict(
+                    origin_entry,
+                    body=format_v6_record_marker(
+                        replace(origin_rec, required_evidence_digests=missing_config)
+                    ),
+                ),
+                patch.object(
+                    self.pr,
+                    "comments",
+                    [
+                        *self.pr.comments,
+                        {
+                            "id": 999998,
+                            "user": dict(original["user"]),
+                            "performed_via_github_app": {"id": APP_ID},
+                            "body": format_v6_record_marker(borrowed_plan),
+                        },
+                    ],
+                ),
+            ):
+                assert_open()
+                history = self._successor_history(head)
+                rc, out = self._review_successor(
+                    head, replace(history, prior_findings=())
+                )
+                self.assertNotEqual(rc, 0)
+                self.assertIn(
+                    "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+                )
+                self.assertNotIn("approval_review_id", out)
+
+        # A same-operation BatchPlanRecord on another head also fails even when
+        # all tags are present on the result record.
+        mismatched_head_plan = BatchPlanRecord(
+            record_id=f"plan:{origin_rec.operation_id}:wrong-head",
+            operation_id=origin_rec.operation_id,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha="e" * 40,
+            inventory_sha256="c" * 64,
+            policy_digest=policy,
+            configuration_digest=current_config,
+            max_provider_calls=2,
+            batches=(),
+            non_text_changes=(),
+        )
+        with patch.object(
+            self.pr,
+            "comments",
+            [
+                *self.pr.comments,
+                {
+                    "id": 999997,
+                    "user": dict(original["user"]),
+                    "performed_via_github_app": {"id": APP_ID},
+                    "body": format_v6_record_marker(mismatched_head_plan),
+                },
+            ],
+        ):
+            assert_open()
+
+        # A conflicting BatchPlanRecord for the rescan also withholds reuse.
+        scan_op = next(
+            record.operation_id
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        )
+        conflicting_plan = BatchPlanRecord(
+            record_id=f"plan:{scan_op}:conflict",
+            operation_id=scan_op,
+            base_sha=base_sha,
+            merge_base_sha=base_sha,
+            pr_head_sha=HEAD_A,
+            inventory_sha256="c" * 64,
+            policy_digest=policy,
+            configuration_digest=other_config,
+            max_provider_calls=2,
+            batches=(),
+            non_text_changes=(),
+        )
+        with patch.object(
+            self.pr,
+            "comments",
+            [
+                *self.pr.comments,
+                {
+                    "id": 999999,
+                    "user": dict(original["user"]),
+                    "performed_via_github_app": {"id": APP_ID},
+                    "body": format_v6_record_marker(conflicting_plan),
+                },
+            ],
+        ):
+            assert_open()
+            history = self._successor_history(head)
+            rc, out = self._review_successor(head, replace(history, prior_findings=()))
+            self.assertNotEqual(rc, 0)
+            self.assertIn(
+                "approval_blocking_thread_open", out["post_delivery_diagnostics"]
+            )
+            self.assertNotIn("approval_review_id", out)
+
+    def test_same_head_rescan_on_another_base_cannot_retire_the_original(self) -> None:
+        other_base = "c" * 40
+        self.assertNotEqual(self.pull["base"]["sha"], other_base)
+        self._seed_original_finding(blocking=True)
+        self.pull["base"]["sha"] = self.pr.base_sha = other_base
+        fresh = self._rescan_above_original_thread()
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_complete_review_without_confirmed_rescan_keeps_partial_blocker_open(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        # Ordinary pull_request run publishes a complete replacement review
+        # with no confirmed rescan receipt; it must NOT skip the open partial blocker.
+        rc, ordinary = self._run_workflow_verdict(self._fresh_context())
+        self.assertNotEqual(rc, 0, ordinary)
+        self.assertIn(
+            "approval_blocking_thread_open", ordinary["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", ordinary)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_third_tied_or_unattributed_review_blocks_live_rescan_supersession(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        original = self.pr.reviews[0]
+        # Add a third App review whose commit_id is malformed/missing, then
+        # test a third review on HEAD_A tied with the rescan's submission time.
+        for label, extra in (
+            (
+                "unattributed",
+                dict(
+                    original,
+                    id=original["id"] + 1,
+                    commit_id="not-a-sha",
+                    submitted_at="2026-12-15T00:00:00Z",
+                ),
+            ),
+            (
+                "tied_with_rescan",
+                dict(
+                    original,
+                    id=original["id"] + 1,
+                    commit_id=HEAD_A,
+                    submitted_at="2026-12-15T00:00:02Z",
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                self.pr.reviews[:] = [original, extra]
+                fresh = self._rescan_above_original_thread()
+                self.assertIn(
+                    "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+                )
+                self.assertNotIn("approval_review_id", fresh)
+                self.assertFalse(
+                    any(r.get("state") == "APPROVED" for r in self.pr.reviews)
+                )
+                self.pr.reviews[:] = [original]
+                self.pr.comments[:] = [
+                    entry
+                    for entry in self.pr.comments
+                    if not any(
+                        ":rescan:" in getattr(record, "operation_id", "")
+                        for record in extract_v6_record_markers(entry["body"])
+                    )
+                ]
+
+    def test_retry_with_existing_approval_rejects_newly_reopened_root(self) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        self._approve_rescan_while_resolved()
+        # Same writer and confirmed rescan on retry, but THREAD-1 was resolved
+        # when the original approval was reserved and is now open.
+        _, scan, approval = self.pr.reviews
+        (scan_receipt,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        _, scan_intent = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id == scan_receipt.operation_id
+        ][0]
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        writer = V6ApprovalWriter(
+            generation=scan_intent.generation or 1,
+            writer_epoch=scan_intent.writer_epoch,
+            before_write=lambda *_: self.fail("must not write new intent or approval"),
+        )
+        prepared = SimpleNamespace(
+            has_envelope=True,
+            result=ReviewResult(
+                summary="Clean rescan",
+                comments=(),
+                provider="fixture",
+                model="fixture",
+                review_status="complete",
+            ),
+            targets=evidence.review_targets(scan["id"]),
+            inventory_sha256="c" * 64,
+            carried_instances=frozenset(),
+            cleared_fresh_instances=frozenset(),
+            cleared_fresh_review_id=None,
+            cf_blocking=False,
+            cf_needs_human=False,
+        )
+        from review_sensei_github.v6_post_delivery import _maybe_publish_approval
+
+        approval_id, diagnostics = _maybe_publish_approval(
+            dual_client=DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+            ),
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            prepared=prepared,
+            maintainer_state=V6MaintainerState(),
+            expected_app_id=APP_ID,
+            expected_bot_login="reviewsensei[bot]",
+            now_epoch=None,
+            writer=writer,
+            evidence=evidence,
+            confirmed_rescan=scan_receipt,
+        )
+        self.assertIsNone(approval_id)
+        self.assertIn("approval_blocking_thread_open", diagnostics)
+        self.assertEqual(approval["state"], "APPROVED")
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_rescan_with_tied_or_missing_submission_order_keeps_blocker_open(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        send = self.pr.handle_app
+
+        def tie_timestamps(call):
+            result = send(call)
+            if call["method"] == "POST" and call["path"].endswith("/reviews"):
+                stamp = self.pr.reviews[0]["submitted_at"]
+                self.pr.reviews[-1]["submitted_at"] = stamp
+                if (
+                    isinstance(result, tuple)
+                    and len(result) == 3
+                    and isinstance(result[2], dict)
+                ):
+                    result[2]["submitted_at"] = stamp
+            return result
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=tie_timestamps),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=self._fresh_context(),
+            ),
+        ):
+            self.source_comment.update(id=494, body="@reviewsensei rescan")
+            rc, fresh = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 0, fresh)
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_mismatched_approval_receipt_payload_rejects_same_head_rescan_root(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        original, _, approval = self.pr.reviews
+        (receipt_entry, receipt) = [
+            (entry, record)
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == approval["id"]
+        ][0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertTrue(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        with patch.dict(
+            receipt_entry,
+            body=format_v6_record_marker(replace(receipt, payload_sha256="0" * 64)),
+        ):
+            tampered = _ReviewEvidence(
+                repository=f"{OWNER}/{REPO}",
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                app_id=APP_ID,
+                app_slug="reviewsensei[bot]",
+                configured_bot_id=original["user"]["id"],
+                fetch_comments=lambda: self.pr.comments,
+                fetch_reviews=lambda: self.pr.reviews,
+            )
+            self.assertFalse(
+                tampered.has_authenticated_same_head_rescan_root(
+                    original["id"], instance, thread_id="THREAD-1"
+                )
+            )
+
+    def test_different_writer_owner_cannot_mint_linked_rescan_approval(self) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        # Remove the approval review/intent/receipt so only the prior writer's
+        # confirmed rescan remains, then try to mint an approval under a new writer.
+        scan = self.pr.reviews[1]
+        self.pr.reviews[:] = self.pr.reviews[:2]
+        self.pr.comments[:] = [
+            entry
+            for entry in self.pr.comments
+            if not any(
+                getattr(record, "operation_id", "").endswith(":approval")
+                for record in extract_v6_record_markers(entry["body"])
+            )
+        ]
+        (scan_receipt,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        new_writer = V6ApprovalWriter(
+            generation=99,
+            writer_epoch=99,
+            before_write=lambda *_: self.fail("must not write under mismatched writer"),
+        )
+        approval_id, diagnostics = _publish_eligible_approval(
+            dual_client=DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+            ),
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_login="reviewsensei[bot]",
+            expected_bot_user_id=original["user"]["id"],
+            native_bot_user_id=original["user"]["id"],
+            now_epoch=None,
+            evidence=evidence,
+            owned_reviews=evidence.owned_reviews,
+            writer=new_writer,
+            check_confirmed=True,
+            confirmed_rescan=scan_receipt,
+            superseded_roots=(root_digest,),
+        )
+        self.assertIsNone(approval_id)
+        self.assertEqual(diagnostics, ("approval_rescan_owner_mismatch",))
+        self.assertEqual(len(self.pr.reviews), 2)
+
+    def test_verify_after_reopened_partial_blocker_without_root_proof_holds(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        self._approve_rescan_while_resolved()
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertFalse(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        rc, verified = self._verify(495)
+        self.assertEqual(rc, 0, verified)
+        self.assertEqual(verified["model_calls_started"], 0)
+        self.assertIn(
+            "approval_blocking_thread_open", verified["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", verified)
+
+    def test_competing_approval_blocks_same_head_rescan_replay(self) -> None:
+        self._approved_rescan_over_partial()
+        original, _, approval = self.pr.reviews
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertTrue(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        for label, stamp in (
+            ("tied", approval["submitted_at"]),
+            ("later", "2026-12-15T00:00:05Z"),
+        ):
+            competing = dict(
+                approval,
+                id=approval["id"] + 1,
+                body="Competing approval",
+                submitted_at=stamp,
+            )
+            with (
+                self.subTest(case=label),
+                patch.object(self.pr, "reviews", [*self.pr.reviews, competing]),
+            ):
+                replayed = _ReviewEvidence(
+                    repository=f"{OWNER}/{REPO}",
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    app_id=APP_ID,
+                    app_slug="reviewsensei[bot]",
+                    configured_bot_id=original["user"]["id"],
+                    fetch_comments=lambda: self.pr.comments,
+                    fetch_reviews=lambda: self.pr.reviews,
+                )
+                self.assertFalse(
+                    replayed.has_authenticated_same_head_rescan_root(
+                        original["id"], instance, thread_id="THREAD-1"
+                    )
+                )
+
+    def test_authenticated_same_head_rescan_root_allows_verify_replay(self) -> None:
+        self._approved_rescan_over_partial()
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        self.assertTrue(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-1"
+            )
+        )
+        self.assertFalse(
+            evidence.has_authenticated_same_head_rescan_root(
+                original["id"], instance, thread_id="THREAD-OTHER"
+            )
+        )
+
+    def test_non_clean_confirmed_rescan_cannot_skip_open_partial_blocker(self) -> None:
+        self._seed_original_finding(review_status="partial", blocking=True)
+        advisory = ReviewComment(
+            path="src/a.py",
+            line=1,
+            side="RIGHT",
+            severity="low",
+            category="maintainability",
+            body="Consider renaming this helper.",
+            blocking=False,
+            effective_blocking=False,
+            needs_human=False,
+        )
+        context = self._fresh_context()
+        context.service.review = Mock(
+            return_value=ReviewResult(
+                summary="Advisory found",
+                comments=(advisory,),
+                provider="fixture",
+                model="fixture",
+                review_status="complete",
+            )
+        )
+        fresh = self._rescan_above_original_thread(context=context)
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def test_ordinary_approval_cannot_retire_a_reopened_partial_finding(self) -> None:
+        self._seed_original_finding()
+        # Temporarily resolve the thread so the ordinary pull_request run
+        # can publish a complete review and approval with genuine receipts.
+        # Reopen it before either successor reader examines the evidence.
+        with patch.dict(self.pr.review_threads[0], isResolved=True):
+            rc, ordinary = self._run_workflow_verdict(self._fresh_context())
+        self.assertEqual(rc, 0, ordinary)
+        self.assertEqual(ordinary["check_conclusion"], "success")
+        self.assertEqual(ordinary["approval_review_id"], self.pr.reviews[-1]["id"])
+        self._stamp_review_order()
+        self._assert_original_still_blocks_successor()
+
+    def test_approved_rescan_cannot_retire_a_reopened_partial_blocker(self) -> None:
+        self._seed_original_finding(review_status="partial")
+        self._approve_rescan_while_resolved()
+        _, intent = self._rescan_approval_intent()
+        self.assertNotIn(":supersedes:", intent.record_id)
+        self._assert_original_still_blocks_successor()
+
+    def test_rewriting_approval_intent_id_cannot_claim_resolved_root_superseded(
+        self,
+    ) -> None:
+        self._seed_original_finding(review_status="partial")
+        self._approve_rescan_while_resolved()
+        original, scan, approval = self.pr.reviews
+        self.assertNotIn("rescan-supersession", approval["body"])
+        intent_entry, intent = self._rescan_approval_intent()
+        (scan_receipt,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha="d" * 40,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        forged_id = (
+            f"intent:{intent.operation_id}:{intent.writer_epoch}:rescan:"
+            f"{canonical_sha256(record_to_dict(scan_receipt))}:supersedes:{root_digest}"
+        )
+        with patch.dict(
+            intent_entry,
+            body=format_v6_record_marker(replace(intent, record_id=forged_id)),
+        ):
+            self._assert_original_still_blocks_successor()
+
+    def test_approved_rescan_cannot_retire_an_open_human_decision(self) -> None:
+        self._seed_original_finding(needs_human=True)
+        self._approve_rescan_while_resolved()
+        self._assert_original_still_blocks_successor(needs_human=True)
+
+    def test_approved_rescan_cannot_retire_a_complete_review_blocker(self) -> None:
+        self._seed_original_finding(review_status="complete")
+        self._approve_rescan_while_resolved()
+        self._assert_original_still_blocks_successor()
+
+    def _approve_rescan_while_resolved(self) -> None:
+        # The original thread was resolved when the full rescan earned
+        # approval, then reopened before the successor head arrived.
+        with patch.dict(self.pr.review_threads[0], isResolved=True):
+            fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        self._stamp_review_order()
+
+    def _assert_original_still_blocks_successor(
+        self, *, needs_human: bool = False
+    ) -> None:
+        self.assertEqual(
+            [(r["state"], r["commit_id"]) for r in self.pr.reviews],
+            [("COMMENTED", HEAD_A), ("COMMENTED", HEAD_A), ("APPROVED", HEAD_A)],
+        )
+        head = "d" * 40
+        history = self._successor_history(head)
+        (old,) = history.prior_findings
+        self.assertEqual(old.thread_id, "THREAD-1")
+        self.assertTrue(old.blocks_approval)
+        self.assertEqual(old.needs_human, needs_human)
+        # Independently exercise delivery even if analysis omitted the thread.
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        self.assertFalse(
+            any(
+                review.get("state") == "APPROVED" and review.get("commit_id") == head
+                for review in self.pr.reviews
+            )
+        )
+
+    def test_same_second_approval_requires_the_exact_confirmed_rescan(self) -> None:
+        self._approved_rescan_over_partial()
+        original, scan, approval = self.pr.reviews
+        scan["submitted_at"] = approval["submitted_at"]
+        # Neither API order nor review IDs establish a happens-before edge.
+        self.pr.reviews[:] = [approval, original, scan]
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        row, intent = self._rescan_approval_intent()
+        (confirmed,) = [
+            record
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.github_effect_id == scan["id"]
+        ]
+        old_id = f"intent:{intent.operation_id}:{intent.writer_epoch}"
+        linked_id = old_id + ":rescan:" + canonical_sha256(record_to_dict(confirmed))
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=head,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        self.assertEqual(
+            intent.record_id,
+            f"{linked_id}:supersedes:{root_digest}",
+        )
+        for other in (
+            old_id,
+            linked_id,
+            f"{old_id}:rescan:{'0' * 64}:supersedes:{root_digest}",
+            f"{linked_id}:supersedes:{'0' * 64}",
+            f"{linked_id}:supersedes:{root_digest},{root_digest}",
+            f"{linked_id}:supersedes:not-a-digest",
+        ):
+            with (
+                self.subTest(link=other),
+                patch.dict(
+                    row, body=format_v6_record_marker(replace(intent, record_id=other))
+                ),
+            ):
+                (prior,) = self._successor_history(head).prior_findings
+                self.assertTrue(prior.blocks_approval)
+                self.assertEqual(prior.thread_id, "THREAD-1")
+        # A third submission at that timestamp is ambiguous even with the link.
+        with patch.dict(original, submitted_at=approval["submitted_at"]):
+            self.assertTrue(self._successor_history(head).prior_findings)
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
+
+    def test_lost_linked_approval_recovers_without_reposting_at_tied_time(self) -> None:
+        self._seed_original_finding()
+        self.source_comment.update(id=494, body="@reviewsensei rescan")
+        send = self.pr.handle_app
+        approvals = []
+
+        def lose_after_storage(call):
+            result = send(call)
+            if (
+                call["method"] == "POST"
+                and call["path"].endswith("/reviews")
+                and self.pr.reviews
+                and "submitted_at" not in self.pr.reviews[-1]
+            ):
+                stamp = f"2026-12-15T00:00:0{len(self.pr.reviews) - 1}Z"
+                self.pr.reviews[-1]["submitted_at"] = stamp
+                if (
+                    isinstance(result, tuple)
+                    and len(result) == 3
+                    and isinstance(result[2], dict)
+                ):
+                    result[2]["submitted_at"] = stamp
+            if (call.get("body") or {}).get("event") == "APPROVE":
+                approvals.append(self.pr.reviews[-1]["id"])
+                raise TimeoutError("approval response unavailable")
+            if approvals and call["method"] == "GET" and "/reviews/" in call["path"]:
+                raise TimeoutError("initial readback unavailable")
+            return result
+
+        with (
+            patch.object(self.pr, "handle_app", side_effect=lose_after_storage),
+            patch(
+                "review_sensei_github.v6_pilot_runner.prepare_v6_fresh_analysis_context",
+                return_value=self._fresh_context(),
+            ),
+        ):
+            rc, held = self._invoke_cli("issue_comment")
+        self.assertEqual(rc, 1, held)
+        self.assertFalse(held["lease_released"])
+        self.assertIn(
+            "approval_write_outcome_unverified", held["post_delivery_diagnostics"]
+        )
+        self._stamp_review_order()
+        _, scan, approval = self.pr.reviews
+        scan["submitted_at"] = approval["submitted_at"]
+        self.assertEqual(approvals, [approval["id"]])
+        _, intent = self._rescan_approval_intent()
+
+        def receipts_for(effect_id):
+            return [
+                record
+                for row in self.pr.comments
+                for record in extract_v6_record_markers(row["body"])
+                if isinstance(record, CompletionReceiptRecord)
+                and record.github_effect_id == effect_id
+            ]
+
+        (confirmed,) = receipts_for(scan["id"])
+        original = self.pr.reviews[0]
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha="d" * 40,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        root_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        self.assertEqual(
+            intent.record_id,
+            f"intent:{intent.operation_id}:{intent.writer_epoch}:rescan:"
+            + canonical_sha256(record_to_dict(confirmed))
+            + f":supersedes:{root_digest}",
+        )
+        self.assertEqual(receipts_for(approval["id"]), [])
+        with patch.object(self.pr, "handle_app", wraps=send) as recovery:
+            rc, recovered = self._verify(495)
+        self.assertEqual(rc, 0, recovered)
+        self.assertTrue(recovered["lease_released"])
+        self.assertEqual(recovered["model_calls_started"], 0)
+        self.assertEqual(recovered["approval_review_id"], approval["id"])
+        self.assertFalse(
+            any(
+                (call.args[0].get("body") or {}).get("event") == "APPROVE"
+                for call in recovery.call_args_list
+            )
+        )
+        self.assertEqual(self._rescan_approval_intent()[1], intent)
+        (receipt,) = receipts_for(approval["id"])
+        self.assertEqual(receipt.writer_epoch, intent.writer_epoch)
+        self.assertEqual(receipt.operation_id, intent.operation_id)
+        self.assertEqual(receipt.payload_sha256, intent.payload_sha256)
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], head)
+
+    def _rescan_approval_intent(self):
+        (pair,) = [
+            (row, record)
+            for row in self.pr.comments
+            for record in extract_v6_record_markers(row["body"])
+            if isinstance(record, WriteIntentRecord)
+            and record.operation_id.endswith(":approval")
+        ]
+        return pair
+
+    def test_legacy_same_second_approval_keeps_both_successor_gates_closed(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        _, scan, approval = self.pr.reviews
+        row, record = self._rescan_approval_intent()
+        row["body"] = format_v6_record_marker(
+            replace(
+                record, record_id=f"intent:{record.operation_id}:{record.writer_epoch}"
+            )
+        )
+        # Legacy intents lack finding-specific supersession evidence even when
+        # timestamps are ordered.
+        (old,) = self._successor_history("d" * 40).prior_findings
+        self.assertEqual(old.thread_id, "THREAD-1")
+        self.assertTrue(old.blocks_approval)
+        scan["submitted_at"] = approval["submitted_at"]
+        self._assert_original_still_blocks_successor()
+
+    def test_historical_rescan_requires_unambiguous_submission_order(self) -> None:
+        self._approved_rescan_over_partial()
+        head = "d" * 40
+        original, scan, approval = self.pr.reviews
+        # A pending review can receive its ID before the rescan and be
+        # submitted after approval. Keep all three authenticated receipts.
+        later = dict(
+            original,
+            id=original["id"] - 1,
+            body="Another verdict",
+            state="CHANGES_REQUESTED",
+            submitted_at="2026-12-15T00:00:03Z",
+        )
+
+        def assert_open():
+            (old,) = self._successor_history(head).prior_findings
+            self.assertEqual(old.thread_id, "THREAD-1")
+            self.assertTrue(old.blocks_approval)
+
+        with patch.object(self.pr, "reviews", [later, original, scan, approval]):
+            assert_open()
+            with patch.dict(later, id=approval["id"] + 1):
+                del later["commit_id"]
+                assert_open()
+            for commit in (None, "", "not a SHA", "x" * 40, 123):
+                with (
+                    self.subTest(commit=commit),
+                    patch.dict(later, id=approval["id"] + 1, commit_id=commit),
+                ):
+                    assert_open()
+            with patch.dict(later, commit_id="e" * 40):
+                self.assertEqual(self._successor_history(head).prior_findings, ())
+            # A higher ID submitted before the rescan cannot invalidate the
+            # later pair just because the ID would sort after the approval.
+            with patch.dict(
+                later, id=approval["id"] + 1, submitted_at="2026-12-15T00:00:00.500Z"
+            ):
+                self.assertEqual(self._successor_history(head).prior_findings, ())
+        for row, stamp in (
+            (original, scan["submitted_at"]),
+            (scan, "2026-12-15T00:00:03Z"),
+            (approval, original["submitted_at"]),
+            (original, None),
+            (scan, "2026-02-30T00:00:00Z"),
+            (approval, "2026-12-15T00:00:02"),
+        ):
+            with (
+                self.subTest(review=row["id"], stamp=stamp),
+                patch.dict(row, submitted_at=stamp),
+            ):
+                assert_open()
+        # Delivery must make the same decision even when analysis omitted
+        # the earlier finding. Do not rely on the order of the API rows.
+        self.pr.reviews.insert(0, later)
+        history = self._successor_history(head)
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+
+    def test_historical_rescan_must_retain_its_publication_and_approval_proof(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        head = "d" * 40
+        _, scan, approval = self.pr.reviews
+
+        def assert_open():
+            (old,) = self._successor_history(head).prior_findings
+            self.assertEqual((old.prior_head_sha, old.thread_id), (HEAD_A, "THREAD-1"))
+            self.assertTrue(old.blocks_approval)
+
+        for description, row, change in (
+            ("dismissed", approval, {"state": "DISMISSED"}),
+            ("wrong head", approval, {"commit_id": "e" * 40}),
+            ("edited approval", approval, {"body": "Edited " + approval["body"]}),
+            ("edited rescan", scan, {"body": "Edited " + scan["body"]}),
+            (
+                "different writer",
+                approval,
+                {"user": dict(approval["user"], type="User")},
+            ),
+        ):
+            with self.subTest(reason=description), patch.dict(row, change):
+                assert_open()
+        examined = set()
+        for entry in self.pr.comments:
+            for record in extract_v6_record_markers(entry["body"]):
+                if not isinstance(
+                    record,
+                    (CompletionReceiptRecord, WriteIntentRecord, OwnerMarkerRecord),
+                ):
+                    continue
+                if not record.operation_id.endswith((":approval", ":rescan:494")):
+                    continue
+                name = (type(record).__name__, record.operation_id)
+                examined.add(name)
+                with (
+                    self.subTest(removed=name),
+                    patch.object(
+                        self.pr,
+                        "comments",
+                        [row for row in self.pr.comments if row is not entry],
+                    ),
+                ):
+                    assert_open()
+                if isinstance(record, (WriteIntentRecord, OwnerMarkerRecord)):
+                    changed = replace(record, generation=100)
+                    with (
+                        self.subTest(changed=name),
+                        patch.dict(entry, body=format_v6_record_marker(changed)),
+                    ):
+                        assert_open()
+        self.assertEqual(len(examined), 5)
+
+        # History preparation and delivery are separate reads. Lose the
+        # approval receipt between them while the native pair stays intact.
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        before = copy.deepcopy(self.pr.reviews)
+        (approval_receipt,) = [
+            entry
+            for entry in self.pr.comments
+            for record in extract_v6_record_markers(entry["body"])
+            if isinstance(record, CompletionReceiptRecord)
+            and record.operation_id.endswith(":approval")
+            and record.github_effect_id == approval["id"]
+        ]
+        self.pr.comments.remove(approval_receipt)
+        self.assertEqual(self.pr.reviews, before)
+        rc, out = self._review_successor(head, history)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+        self.assertEqual(self.pr.reviews[: len(before)], before)
+        self.assertFalse(
+            any(
+                review.get("state") == "APPROVED" and review.get("commit_id") == head
+                for review in self.pr.reviews
+            )
+        )
+        self.assertFalse(self.pr.review_threads[0]["isResolved"])
+
+    def _duplicate_origin_delivery(
+        self, *, blocking: bool
+    ) -> tuple[int, dict[str, Any]]:
+        self._approved_rescan_over_partial(blocking=blocking)
+        duplicate = copy.deepcopy(self.pr.review_threads[0])
+        duplicate["id"] = "THREAD-2"
+        self.pr.review_threads.append(duplicate)
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertCountEqual(
+            [finding.thread_id for finding in history.prior_findings],
+            ["THREAD-1", "THREAD-2"],
+        )
+        # Exercise the independent live check even without a carried blocker.
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, False]
+        )
+        return rc, out
+
+    def test_duplicate_open_blocking_threads_block_rescan_approval(self) -> None:
+        self._seed_original_finding(blocking=True)
+        duplicate = copy.deepcopy(self.pr.review_threads[0])
+        duplicate["id"] = "THREAD-2"
+        self.pr.review_threads.append(duplicate)
+        fresh = self._rescan_above_original_thread()
+        self.assertIn(
+            "approval_blocking_thread_open", fresh["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", fresh)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "COMMENTED"]
+        )
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, False]
+        )
+
+    def test_duplicate_open_advisory_threads_allow_rescan_without_supersedes(
+        self,
+    ) -> None:
+        self._seed_original_finding(blocking=False)
+        duplicate = copy.deepcopy(self.pr.review_threads[0])
+        duplicate["id"] = "THREAD-2"
+        self.pr.review_threads.append(duplicate)
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        _, intent = self._rescan_approval_intent()
+        self.assertNotIn(":supersedes:", intent.record_id)
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, False]
+        )
+
+    def test_resolved_duplicate_does_not_block_superseding_the_remaining_open_root(
+        self,
+    ) -> None:
+        self._seed_original_finding(blocking=True)
+        resolved_dup = copy.deepcopy(self.pr.review_threads[0])
+        resolved_dup["id"] = "THREAD-2"
+        resolved_dup["isResolved"] = True
+        self.pr.review_threads.append(resolved_dup)
+        fresh = self._rescan_above_original_thread()
+        self.assertEqual(fresh["approval_review_id"], self.pr.reviews[-1]["id"])
+        self._stamp_review_order()
+        original = self.pr.reviews[0]
+        _, intent = self._rescan_approval_intent()
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha="d" * 40,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=original["user"]["id"],
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        (instance,) = evidence.review_targets(original["id"]).instances
+        open_digest = _superseded_root_digest(original["id"], instance, "THREAD-1")
+        resolved_digest = _superseded_root_digest(original["id"], instance, "THREAD-2")
+        self.assertIn(f":supersedes:{open_digest}", intent.record_id)
+        self.assertNotIn(resolved_digest, intent.record_id)
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(history.prior_findings, ())
+        # Reopening the resolved duplicate restores ambiguity on both gates.
+        with patch.dict(resolved_dup, isResolved=False):
+            reopened = self._successor_history(head)
+            self.assertCountEqual(
+                [finding.thread_id for finding in reopened.prior_findings],
+                ["THREAD-1", "THREAD-2"],
+            )
+            rc_blocked, out_blocked = self._review_successor(
+                head, replace(reopened, prior_findings=())
+            )
+            self.assertNotEqual(rc_blocked, 0)
+            self.assertIn(
+                "approval_blocking_thread_open",
+                out_blocked["post_delivery_diagnostics"],
+            )
+            self.assertNotIn("approval_review_id", out_blocked)
+        rc, out = self._review_successor(head, history)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(
+            [thread["isResolved"] for thread in self.pr.review_threads], [False, True]
+        )
+
+    def test_approval_supersession_capacity_holds_at_intent_boundary(self) -> None:
+        operation_id = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
+        rescan_receipt = CompletionReceiptRecord(
+            record_id=f"receipt:v6:{REPO_ID}:{PR_NUMBER}:rescan:494:1",
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:494",
+            writer_epoch=1,
+            github_effect_id=502,
+            payload_sha256="a" * 64,
+            completed_at="2026-12-15T00:00:01Z",
+        )
+        prefix = (
+            f"intent:{operation_id}:1:rescan:"
+            f"{canonical_sha256(record_to_dict(rescan_receipt))}:supersedes:"
+        )
+        remaining = _MAX_APPROVAL_INTENT_ID_BYTES - len(prefix.encode("utf-8"))
+        # Each 64-hex digest takes 65 bytes including its comma separator.
+        fitting_count = (remaining + 1) // 65
+        fitting = [f"{i:064x}" for i in range(fitting_count)]
+        # Pad the exact boundary by adjusting the operation string only for the
+        # pure encoding check, then verify real digests crossing the cap hold.
+        exact_pad_len = _MAX_APPROVAL_INTENT_ID_BYTES - len(
+            (prefix + ",".join(fitting)).encode("utf-8")
+        )
+        self.assertGreaterEqual(exact_pad_len, 0)
+        self.assertLess(exact_pad_len, 65)
+        exact_id = _approval_intent_id(
+            operation_id + ("x" * exact_pad_len), 1, rescan_receipt, fitting
+        )
+        self.assertEqual(len(exact_id.encode("utf-8")), _MAX_APPROVAL_INTENT_ID_BYTES)
+        rescan_sha = canonical_sha256(record_to_dict(rescan_receipt))
+        fitting_intent = WriteIntentRecord(
+            record_id=exact_id,
+            operation_id=operation_id,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_approval_publish",
+            payload_sha256="b" * 64,
+            target_digest="c" * 64,
+            generation=1,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+        )
+        comment_body = format_v6_record_comment(fitting_intent)
+        marker_line = next(
+            line
+            for line in comment_body.splitlines()
+            if line.startswith("<!-- reviewsensei:v6:")
+        )
+        self.assertEqual(parse_v6_record_marker(marker_line), fitting_intent)
+        (recovered_intent,) = extract_v6_record_markers(comment_body)
+        self.assertIsInstance(recovered_intent, WriteIntentRecord)
+        self.assertEqual(recovered_intent, fitting_intent)
+        self.assertIn(f":rescan:{rescan_sha}:supersedes:", recovered_intent.record_id)
+        recovered_roots = recovered_intent.record_id.split(":supersedes:", 1)[1].split(
+            ","
+        )
+        self.assertEqual(recovered_roots, fitting)
+        with self.assertRaisesRegex(
+            ValueError, "approval_supersession_capacity_exceeded"
+        ):
+            _approval_intent_id(
+                operation_id + ("x" * (exact_pad_len + 1)), 1, rescan_receipt, fitting
+            )
+
+        overflow = [*fitting, f"{fitting_count:064x}"]
+        self.assertGreater(
+            len((prefix + ",".join(overflow)).encode("utf-8")),
+            _MAX_APPROVAL_INTENT_ID_BYTES,
+        )
+        evidence = _ReviewEvidence(
+            repository=f"{OWNER}/{REPO}",
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            app_id=APP_ID,
+            app_slug="reviewsensei[bot]",
+            configured_bot_id=None,
+            fetch_comments=lambda: self.pr.comments,
+            fetch_reviews=lambda: self.pr.reviews,
+        )
+        writer = V6ApprovalWriter(
+            generation=1,
+            writer_epoch=1,
+            before_write=lambda *_: self.fail("must not persist intent or approve"),
+        )
+        rescan_intent = WriteIntentRecord(
+            record_id=f"intent:{rescan_receipt.operation_id}:1",
+            operation_id=rescan_receipt.operation_id,
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            effect_kind="pr_review_publish",
+            payload_sha256="a" * 64,
+            target_digest="d" * 64,
+            generation=1,
+            target_location=f"/repos/{OWNER}/{REPO}/pulls/{PR_NUMBER}/reviews",
+        )
+        with (
+            patch.object(
+                evidence,
+                "owned_reviews",
+                {502: {"id": 502, "state": "COMMENTED", "commit_id": HEAD_A}},
+            ),
+            patch.object(
+                evidence,
+                "_proof_for_review",
+                return_value=SimpleNamespace(intent=rescan_intent),
+            ),
+        ):
+            approval_id, diagnostics = _publish_eligible_approval(
+                dual_client=DualCredentialGitHubClient(
+                    workflow_token_transport=_ScriptedTransport(self.pr.handle_wf),
+                    broker_app_transport=_ScriptedTransport(self.pr.handle_app),
+                ),
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                expected_app_id=APP_ID,
+                expected_bot_login="reviewsensei[bot]",
+                expected_bot_user_id=None,
+                native_bot_user_id=None,
+                now_epoch=None,
+                evidence=evidence,
+                owned_reviews={},
+                writer=writer,
+                check_confirmed=True,
+                confirmed_rescan=rescan_receipt,
+                superseded_roots=overflow,
+            )
+        self.assertIsNone(approval_id)
+        self.assertEqual(diagnostics, ("approval_supersession_capacity_exceeded",))
+        self.assertEqual(self.pr.reviews, [])
+        self.assertEqual(self.pr.comments, [])
+
+    def test_ambiguous_origin_threads_cannot_share_a_rescan_proof(self) -> None:
+        rc, out = self._duplicate_origin_delivery(blocking=True)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+
+    def test_duplicate_classified_advisories_stay_open_without_blocking(self) -> None:
+        rc, out = self._duplicate_origin_delivery(blocking=False)
+        self.assertEqual((rc, out["check_conclusion"]), (0, "success"), out)
+        self.assertEqual(out["approval_review_id"], self.pr.reviews[-1]["id"])
+        self.assertEqual(self.pr.reviews[-1]["commit_id"], "d" * 40)
+
+    def test_dismissed_rescan_approval_does_not_satisfy_next_head(self) -> None:
+        self._approved_rescan_over_partial()
+        self.pr.reviews[-1]["state"] = "DISMISSED"
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(len(history.prior_findings), 1)
+        # Even a clean new analysis cannot skip independent delivery checks.
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
+
+    def test_an_approval_on_the_origin_does_not_retire_a_different_open_thread(
+        self,
+    ) -> None:
+        self._approved_rescan_over_partial()
+        other = "e" * 40
+        self._seed_review_envelope_and_thread(
+            comments=(
+                ReviewComment(
+                    path="src/b.py",
+                    line=1,
+                    body="Check the other path.",
+                    blocking=True,
+                    effective_blocking=True,
+                ),
+            ),
+            review_head=other,
+            review_status="partial",
+        )
+        head = "d" * 40
+        history = self._successor_history(head)
+        self.assertEqual(
+            [(row.prior_head_sha, row.thread_id) for row in history.prior_findings],
+            [(other, "THREAD-2")],
+        )
+        rc, out = self._review_successor(head, replace(history, prior_findings=()))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("approval_blocking_thread_open", out["post_delivery_diagnostics"])
+        self.assertNotIn("approval_review_id", out)
 
     def test_scoped_advisory_from_an_earlier_qualified_review_allows_approval(
         self,
@@ -1623,8 +3461,9 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self._seed_review_envelope_and_thread(comments=())
         config_path = self.tmp / ".reviewsensei.yml"
         config_path.write_text(
-            config_path.read_text(encoding="utf-8")
-            + "inference:\n  model: fixture-model\n",
+            config_path.read_text(encoding="utf-8").replace(
+                "model: qwen3.5:4b", "model: fixture-model", 1
+            ),
             encoding="utf-8",
         )
         self._verify_changed_inputs()
@@ -1730,7 +3569,16 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.assertNotIn("approval_review_id", unreadable)
         original["commit_id"] = HEAD_A
-        _, resolved = self._verify(428)
+        _, unbound = self._verify(428)
+        self.assertIn(
+            "approval_receipt_ambiguous", unbound["post_delivery_diagnostics"]
+        )
+        self.assertNotIn("approval_review_id", unbound)
+        _, payload = _approval_payload(
+            HEAD_A, f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
+        )
+        original["body"] = payload["body"]
+        _, resolved = self._verify(429)
         self.assertEqual(resolved["approval_review_id"], original["id"])
         self.assertEqual(
             [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"]
@@ -1755,9 +3603,10 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
 
     def test_unlabelled_approval_requires_the_verified_review_writer_id(self) -> None:
         self._seed_review_envelope_and_thread(comments=())
-        native = self.pr.add_review(
-            "Existing approval", commit_id=HEAD_A, state="APPROVED"
+        _, payload = _approval_payload(
+            HEAD_A, f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A}:approval"
         )
+        native = self.pr.add_review(payload["body"], commit_id=HEAD_A, state="APPROVED")
         native.pop("performed_via_github_app")
         actor = native["user"]
         intent_comment = next(
@@ -1886,8 +3735,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         (check_resolution,) = [
             r for r in resolutions if r["operation_id"].endswith(":check")
         ]
-        self.assertEqual(len(resolutions), 2)
+        (reply_resolution,) = [
+            r for r in resolutions if ":command:466" in r["operation_id"]
+        ]
+        self.assertEqual(len(resolutions), 3)
         self.assertEqual(check_resolution["resolution"], "receipt_present")
+        self.assertEqual(reply_resolution["resolution"], "receipt_present")
         self.assertEqual(resolution["resolution"], "adopted_effect")
         self.assertEqual(resolution["native_effect_id"], approval_id)
         _, replay = self._verify(468)
@@ -2384,7 +4237,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.pr.add_comment(format_v6_record_marker(result), is_app=True)
         self.source_comment.update(id=720, body="@reviewsensei review status")
         self._invoke_cli("issue_comment")
-        status = self.pr.comments[-1]["body"]
+        status = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("Open blocking findings**: 1", status)
         self.assertIn("Open human-decision findings**: 1", status)
         self._append_partitioned_result(
@@ -2392,7 +4249,11 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         )
         self.source_comment.update(id=721)
         self._invoke_cli("issue_comment")
-        status = self.pr.comments[-1]["body"]
+        status = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
         self.assertIn("Open blocking findings**: 0", status)
         self.assertIn("Open human-decision findings**: 0", status)
 
@@ -2688,7 +4549,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertEqual(out_verify_paused["status"], "completed")
         self.assertEqual(out_verify_paused["diagnostic"], "v6_paused_by_maintainer")
         self.assertTrue(out_verify_paused["lease_released"])
-        self.assertIn("paused", self.pr.comments[-1]["body"].lower())
+        latest_verify_reply = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
+        self.assertIn("paused", latest_verify_reply.lower())
 
         # 4. @reviewsensei review status reports current paused & open finding state.
         self.source_comment = {
@@ -2699,7 +4565,12 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         rc_status, out_status = self._invoke_cli("issue_comment")
         self.assertEqual(rc_status, 0, out_status)
         self.assertEqual(out_status["status"], "completed")
-        self.assertIn("Open blocking findings**: 1", self.pr.comments[-1]["body"])
+        latest_status_reply = next(
+            c["body"]
+            for c in reversed(self.pr.comments)
+            if "<!-- reviewsensei:command-reply op=" in c["body"]
+        )
+        self.assertIn("Open blocking findings**: 1", latest_status_reply)
 
         # 5. @reviewsensei review continue unpauses; head already has complete review so no new review run.
         self.source_comment = {
@@ -2722,12 +4593,19 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             "body": f"@reviewsensei override {rs_id} acceptable risk",
             "in_reply_to_id": 17,
         }
+        before_inline = len(self.pr.reviews)
         rc_inline_ovr, out_inline_ovr = self._invoke_cli("pull_request_review_comment")
         self.assertEqual(rc_inline_ovr, 0, out_inline_ovr)
         self.assertEqual(out_inline_ovr["status"], "completed")
         self.assertTrue(out_inline_ovr["lease_released"])
         self.assertEqual(out_inline_ovr["check_conclusion"], "success")
         self.assertIsNotNone(out_inline_ovr["approval_review_id"])
+        # An inline disposition reuses the prior review. Its thread reply
+        # does not create a second marked COMMENTED review for recovery.
+        self.assertEqual(
+            [(r["id"], r["state"]) for r in self.pr.reviews[before_inline:]],
+            [(out_inline_ovr["approval_review_id"], "APPROVED")],
+        )
         self.assertEqual(out_inline_ovr["resolved_thread_ids"], ["THREAD-1"])
         self.assertTrue(self.pr.review_threads[0]["isResolved"])
         self.assertTrue(
@@ -2737,6 +4615,37 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             )
         )
         self.assertEqual(self.pr.reviews[-1]["state"], "APPROVED")
+
+        # Verify the inline command reply also persisted its durable intent and receipt.
+        inline_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:205"
+        inline_reply_comment = next(
+            rc
+            for rc in self.pr.review_comments
+            if "Recorded human disposition" in rc["body"]
+        )
+        inline_markers = [
+            r
+            for c in self.pr.comments
+            for r in extract_v6_record_markers(c["body"])
+            if getattr(r, "operation_id", None) == inline_op
+        ]
+        (inline_intent,) = [
+            r for r in inline_markers if isinstance(r, WriteIntentRecord)
+        ]
+        (inline_receipt,) = [
+            r for r in inline_markers if isinstance(r, CompletionReceiptRecord)
+        ]
+        self.assertEqual(inline_intent.effect_kind, "inline_reply")
+        self.assertEqual(
+            inline_intent.target_location,
+            f"/repos/{self.slug}/pulls/{PR_NUMBER}/comments/17/replies",
+        )
+        self.assertEqual(
+            inline_intent.target_digest,
+            canonical_sha256({"body": inline_reply_comment["body"]}),
+        )
+        self.assertEqual(inline_receipt.payload_sha256, inline_intent.payload_sha256)
+        self.assertEqual(inline_receipt.github_effect_id, inline_reply_comment["id"])
 
         # 7. Unauthorized actor is rejected before acquiring write lease.
         self.actor_permission = "read"
@@ -2808,6 +4717,7 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
                 effect_endpoint_id="command",
                 run_id=5002,
                 workflow_operation=op_unauth_assoc,
+                policy_root=self.tmp,
                 expected_app_id=APP_ID,
             ),
             coordinator=fresh_coord,
@@ -2821,6 +4731,916 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         self.assertFalse(
             load_v6_maintainer_state(fresh_pr.comments, head_sha=HEAD_A).paused
         )
+
+    def test_command_reply_reconciles_lost_receipt_without_duplicate_post(
+        self,
+    ) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        for event, comment_id, body, is_inline in (
+            ("issue_comment", 881, "@reviewsensei review status", False),
+            (
+                "pull_request_review_comment",
+                882,
+                "@reviewsensei review status",
+                True,
+            ),
+        ):
+            with self.subTest(event=event):
+                op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{comment_id}"
+                self.source_comment = {
+                    **self.source_comment,
+                    "id": comment_id,
+                    "body": body,
+                    "in_reply_to_id": 17 if is_inline else None,
+                }
+                orig_handle_app = self.pr.handle_app
+                dropped_receipt = False
+
+                def drop_first_receipt(call: dict[str, Any]):
+                    nonlocal dropped_receipt
+                    if (
+                        not dropped_receipt
+                        and call["method"] == "POST"
+                        and call["path"]
+                        == f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                        and isinstance(call.get("body"), Mapping)
+                        and '"schema":"reviewsensei:v6:receipt:v1"'
+                        in str(call["body"].get("body", ""))
+                        and op_id in str(call["body"].get("body", ""))
+                    ):
+                        dropped_receipt = True
+                        raise ConnectionError("lost receipt post")
+                    status, headers, payload = orig_handle_app(call)
+                    if (
+                        is_inline
+                        and call["method"] == "POST"
+                        and call["path"].endswith("/comments/17/replies")
+                        and status == 201
+                        and isinstance(payload, Mapping)
+                    ):
+                        # Mirror GitHub's pulls/{pr}/comments REST surface omitting performed_via_github_app.
+                        stripped = dict(payload)
+                        stripped.pop("performed_via_github_app", None)
+                        self.pr.review_comments[-1].pop(
+                            "performed_via_github_app", None
+                        )
+                        return status, headers, stripped
+                    return status, headers, payload
+
+                with patch.object(
+                    self.pr, "handle_app", side_effect=drop_first_receipt
+                ):
+                    rc1, out1 = self._invoke_cli(event)
+                self.assertNotEqual(rc1, 0, out1)
+                self.assertEqual(out1["status"], "hold", out1)
+                self.assertEqual(out1["diagnostic"], "v6_ledger_write_unconfirmed")
+                self.assertTrue(dropped_receipt)
+
+                replies_after_first = [
+                    r
+                    for r in (
+                        self.pr.review_comments if is_inline else self.pr.comments
+                    )
+                    if f"<!-- reviewsensei:command-reply op={op_id} -->"
+                    in str(r.get("body", ""))
+                ]
+                self.assertEqual(len(replies_after_first), 1)
+                first_reply_id = replies_after_first[0]["id"]
+
+                # Retry reconciles the already-landed reply and persists its receipt without re-posting.
+                self.pr.run_status = "completed"
+                rc2, out2 = self._invoke_cli(event)
+                self.assertEqual(rc2, 0, out2)
+                self.assertEqual(out2["status"], "completed", out2)
+                self.assertTrue(out2["lease_released"])
+
+                replies_after_retry = [
+                    r
+                    for r in (
+                        self.pr.review_comments if is_inline else self.pr.comments
+                    )
+                    if f"<!-- reviewsensei:command-reply op={op_id} -->"
+                    in str(r.get("body", ""))
+                ]
+                self.assertEqual(len(replies_after_retry), 1)
+                self.assertEqual(replies_after_retry[0]["id"], first_reply_id)
+
+                records = [
+                    r
+                    for c in self.pr.comments
+                    for r in extract_v6_record_markers(c["body"])
+                    if getattr(r, "operation_id", None) == op_id
+                ]
+                intents = [r for r in records if isinstance(r, WriteIntentRecord)]
+                receipts = [
+                    r for r in records if isinstance(r, CompletionReceiptRecord)
+                ]
+                self.assertEqual(len(intents), 1)
+                self.assertEqual(len(receipts), 1)
+                self.assertEqual(receipts[0].github_effect_id, first_reply_id)
+                self.assertEqual(receipts[0].payload_sha256, intents[0].payload_sha256)
+
+    def test_command_reply_reuses_stored_receipt_after_lost_response(self) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        comment_id = 883
+        op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{comment_id}"
+        self.source_comment = {
+            **self.source_comment,
+            "id": comment_id,
+            "body": "@reviewsensei review status",
+            "in_reply_to_id": None,
+        }
+        orig_handle_app = self.pr.handle_app
+        dropped_after_store = False
+        reply_posts = 0
+        receipt_posts = 0
+
+        def store_then_drop_receipt(call: dict[str, Any]):
+            nonlocal dropped_after_store, reply_posts, receipt_posts
+            body_text = (
+                str(call["body"].get("body", ""))
+                if isinstance(call.get("body"), Mapping)
+                else ""
+            )
+            is_receipt_post = (
+                call["method"] == "POST"
+                and call["path"] == f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                and '"schema":"reviewsensei:v6:receipt:v1"' in body_text
+                and op_id in body_text
+            )
+            is_reply_post = (
+                call["method"] == "POST"
+                and call["path"] == f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                and f"<!-- reviewsensei:command-reply op={op_id} -->" in body_text
+            )
+            if is_reply_post:
+                reply_posts += 1
+            if is_receipt_post:
+                receipt_posts += 1
+            status, headers, payload = orig_handle_app(call)
+            if is_receipt_post and not dropped_after_store and status == 201:
+                dropped_after_store = True
+                raise ConnectionError("receipt response lost after GitHub stored it")
+            return status, headers, payload
+
+        with patch.object(self.pr, "handle_app", side_effect=store_then_drop_receipt):
+            rc1, out1 = self._invoke_cli("issue_comment")
+        self.assertEqual(rc1, 0, out1)
+        self.assertEqual(out1["status"], "completed", out1)
+        self.assertTrue(dropped_after_store)
+        self.assertEqual((reply_posts, receipt_posts), (1, 1))
+
+        stored_receipt_ids = [
+            c["id"]
+            for c in self.pr.comments
+            if any(
+                isinstance(r, CompletionReceiptRecord) and r.operation_id == op_id
+                for r in extract_v6_record_markers(c["body"])
+            )
+        ]
+        stored_reply_ids = [
+            c["id"]
+            for c in self.pr.comments
+            if f"<!-- reviewsensei:command-reply op={op_id} -->" in c["body"]
+        ]
+        self.assertEqual(len(stored_receipt_ids), 1)
+        self.assertEqual(len(stored_reply_ids), 1)
+
+        # Retry must reuse the stored receipt and reply with zero additional POSTs.
+        with patch.object(self.pr, "handle_app", side_effect=store_then_drop_receipt):
+            rc2, out2 = self._invoke_cli("issue_comment")
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual(out2["status"], "completed", out2)
+        self.assertTrue(out2["lease_released"])
+        self.assertEqual((reply_posts, receipt_posts), (1, 1))
+        self.assertEqual(
+            [
+                c["id"]
+                for c in self.pr.comments
+                if any(
+                    isinstance(r, CompletionReceiptRecord) and r.operation_id == op_id
+                    for r in extract_v6_record_markers(c["body"])
+                )
+            ],
+            stored_receipt_ids,
+        )
+        self.assertEqual(
+            [
+                c["id"]
+                for c in self.pr.comments
+                if f"<!-- reviewsensei:command-reply op={op_id} -->" in c["body"]
+            ],
+            stored_reply_ids,
+        )
+
+    def test_command_reply_holds_on_legacy_unreceipted_ack_and_mixed_state(
+        self,
+    ) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        # 1. RS-E5BE9D: legacy App-authored ack marker with no intent/receipt must HOLD, not complete or repost.
+        legacy_id = 884
+        legacy_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{legacy_id}"
+        self.pr.add_comment(
+            f"Recorded.\n\n<!-- reviewsensei:command-reply op={legacy_op} -->",
+            is_app=True,
+        )
+        self.source_comment = {
+            **self.source_comment,
+            "id": legacy_id,
+            "body": "@reviewsensei review status",
+            "in_reply_to_id": None,
+        }
+        before_comments = len(self.pr.comments)
+        rc_legacy, out_legacy = self._invoke_cli("issue_comment")
+        self.assertNotEqual(rc_legacy, 0, out_legacy)
+        self.assertEqual(out_legacy["status"], "hold", out_legacy)
+        self.assertEqual(out_legacy["diagnostic"], "ambiguous_write_outcome")
+        self.assertFalse(out_legacy["lease_released"])
+        # No duplicate ack comment was posted.
+        self.assertEqual(
+            sum(
+                1
+                for c in self.pr.comments[before_comments:]
+                if f"<!-- reviewsensei:command-reply op={legacy_op} -->" in c["body"]
+            ),
+            0,
+        )
+
+        # 2. RS-E6FB9F: mixed state (one matched receipt + one unreconciled intent under different writer epochs) must HOLD before any reply mutation.
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        mixed_pr = _SimulatedPRSurface(
+            head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+        )
+        mixed_id = 885
+        mixed_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{mixed_id}"
+        target = f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+        digest1 = canonical_sha256({"body": "first"})
+        mixed_pr.add_comment(
+            format_v6_record_comment(
+                WriteIntentRecord(
+                    record_id=f"intent:{mixed_op}:1",
+                    operation_id=mixed_op,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_A,
+                    effect_kind="issue_reply",
+                    payload_sha256=digest1,
+                    target_digest=digest1,
+                    generation=1,
+                    target_location=target,
+                )
+            ),
+            is_app=True,
+        )
+        mixed_pr.add_comment(
+            format_v6_record_comment(
+                CompletionReceiptRecord(
+                    record_id=f"receipt:{mixed_op}:1",
+                    operation_id=mixed_op,
+                    writer_epoch=1,
+                    github_effect_id=9001,
+                    payload_sha256=digest1,
+                    completed_at="2026-11-29T00:00:00Z",
+                )
+            ),
+            is_app=True,
+        )
+        mixed_pr.add_comment(
+            format_v6_record_comment(
+                WriteIntentRecord(
+                    record_id=f"intent:{mixed_op}:2",
+                    operation_id=mixed_op,
+                    writer_epoch=2,
+                    pr_head_sha=HEAD_A,
+                    effect_kind="issue_reply",
+                    payload_sha256=digest1,
+                    target_digest=digest1,
+                    generation=2,
+                    target_location=target,
+                )
+            ),
+            is_app=True,
+        )
+        mixed_mutations: list[tuple[str, str]] = []
+        orig_mixed_app = mixed_pr.handle_app
+
+        def track_mixed_app(call: dict[str, Any]):
+            if call["method"] == "POST":
+                mixed_mutations.append((call["method"], call["path"]))
+            return orig_mixed_app(call)
+
+        mixed_op_obj = WorkflowOperation(
+            head_sha=HEAD_A,
+            operation="command",
+            verify=lambda: None,
+            source_id=mixed_id,
+            command_kind="issue",
+            command_body="@reviewsensei review status",
+            command_actor="maintainer",
+            command_actor_association="OWNER",
+            command_actor_user_type="User",
+        )
+        mixed_cfg = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id=mixed_op,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            capabilities=("issue_reply",),
+            effect_kind="command",
+            effect_endpoint_id="command",
+            run_id=5099,
+            workflow_operation=mixed_op_obj,
+            policy_root=self.tmp,
+            expected_app_id=APP_ID,
+        )
+        mixed_client = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(mixed_pr.handle_wf),
+            broker_app_transport=_ScriptedTransport(track_mixed_app),
+        )
+        ownership = SimpleNamespace(
+            writer_epoch=2,
+            pr_head_sha=HEAD_A,
+            operation_id=mixed_op,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+        )
+        mixed_grant = SimpleNamespace(
+            generation=2,
+            lease_epoch=2,
+            to_ownership_proof=Mock(return_value=ownership),
+        )
+        mixed_req = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id=mixed_op,
+            ownership_proof=ownership,
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=mixed_cfg.visibility,
+            granted_scopes=mixed_cfg.granted_scopes,
+        )
+        mixed_engine = Mock()
+        mixed_runner = V6PilotRunner(
+            coordinator=Mock(),
+            workflow_token_transport=_ScriptedTransport(mixed_pr.handle_wf),
+            clock=lambda: self.now,
+        )
+        mixed_res = mixed_runner._execute_maintainer_command(
+            config=mixed_cfg,
+            grant=mixed_grant,
+            dual_client=mixed_client,
+            engine=mixed_engine,
+            request=mixed_req,
+            expected_app_id=APP_ID,
+            current_binding=Mock(),
+            configuration=_load_trusted_configuration(self.tmp),
+            owner_comment_id=99,
+        )
+        self.assertEqual(mixed_res[1], "hold", mixed_res)
+        self.assertEqual(mixed_res[2], "ambiguous_write_outcome")
+        self.assertFalse(mixed_res[5])
+        self.assertEqual(mixed_mutations, [])
+        mixed_engine._post_publication_record.assert_not_called()
+        mixed_engine._reconcile_effect_surface.assert_not_called()
+        mixed_engine._persist_completion_receipt.assert_not_called()
+
+    def test_command_reply_holds_on_legacy_inline_reply_without_app_metadata(
+        self,
+    ) -> None:
+        self._seed_review_envelope_and_thread(
+            comments=(ReviewComment("src/a.py", 2, "Needs guard.", blocking=True),)
+        )
+        # 1. Bot identity matches configured/owner-marker bot actor with performed_via_github_app omitted.
+        legacy_id = 886
+        legacy_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{legacy_id}"
+        self.pr.review_comments.append(
+            {
+                "id": 9886,
+                "in_reply_to_id": 17,
+                "pull_request_review_id": 1001,
+                "commit_id": HEAD_A,
+                "pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
+                "body": f"Recorded.\n\n<!-- reviewsensei:command-reply op={legacy_op} -->",
+                "user": dict(self.pr.comments[0]["user"]),
+            }
+        )
+        self.source_comment = {
+            **self.source_comment,
+            "id": legacy_id,
+            "body": "@reviewsensei review status",
+            "in_reply_to_id": 17,
+        }
+        before_inline = len(self.pr.review_comments)
+        rc, out = self._invoke_cli("pull_request_review_comment")
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["status"], "hold", out)
+        self.assertEqual(out["diagnostic"], "ambiguous_write_outcome")
+        self.assertFalse(out["lease_released"])
+        self.assertEqual(len(self.pr.review_comments), before_inline)
+
+        # 2. Authorship cannot be established (no app metadata, no trusted bot identity) for
+        # a plausible marker+parent match -> still hold rather than repost.
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        unknown_pr = _SimulatedPRSurface(
+            head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+        )
+        unk_id = 887
+        unk_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:{unk_id}"
+        unknown_pr.review_comments.append(
+            {
+                "id": 9887,
+                "in_reply_to_id": 17,
+                "pull_request_review_id": 1002,
+                "commit_id": HEAD_A,
+                "pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
+                "body": f"Recorded.\n\n<!-- reviewsensei:command-reply op={unk_op} -->",
+                "user": {"id": 999999, "login": "unknown[bot]", "type": "Bot"},
+            }
+        )
+        unk_mutations: list[tuple[str, str]] = []
+        orig_unk_app = unknown_pr.handle_app
+
+        def track_unk_app(call: dict[str, Any]):
+            if call["method"] == "POST":
+                unk_mutations.append((call["method"], call["path"]))
+            return orig_unk_app(call)
+
+        unk_op_obj = WorkflowOperation(
+            head_sha=HEAD_A,
+            operation="command",
+            verify=lambda: None,
+            source_id=unk_id,
+            root_id=17,
+            command_kind="inline",
+            command_body="@reviewsensei review status",
+            command_actor="maintainer",
+            command_actor_association="OWNER",
+            command_actor_user_type="User",
+        )
+        unk_cfg = V6PilotRunConfig(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=HEAD_A,
+            operation_id=unk_op,
+            event=GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT,
+            capabilities=("inline_reply",),
+            effect_kind="command",
+            effect_endpoint_id="command",
+            run_id=5100,
+            workflow_operation=unk_op_obj,
+            policy_root=self.tmp,
+            expected_app_id=APP_ID,
+        )
+        unk_client = DualCredentialGitHubClient(
+            workflow_token_transport=_ScriptedTransport(unknown_pr.handle_wf),
+            broker_app_transport=_ScriptedTransport(track_unk_app),
+        )
+        ownership = SimpleNamespace(
+            writer_epoch=1,
+            pr_head_sha=HEAD_A,
+            operation_id=unk_op,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+        )
+        unk_res = V6PilotRunner(
+            coordinator=Mock(),
+            workflow_token_transport=_ScriptedTransport(unknown_pr.handle_wf),
+            clock=lambda: self.now,
+        )._execute_maintainer_command(
+            config=unk_cfg,
+            grant=SimpleNamespace(
+                generation=1,
+                lease_epoch=1,
+                to_ownership_proof=Mock(return_value=ownership),
+            ),
+            dual_client=unk_client,
+            engine=Mock(),
+            request=RecoveryRequest(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id=unk_op,
+                ownership_proof=ownership,
+                event=GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT,
+                visibility=unk_cfg.visibility,
+                granted_scopes=unk_cfg.granted_scopes,
+            ),
+            expected_app_id=APP_ID,
+            current_binding=Mock(),
+            configuration=_load_trusted_configuration(self.tmp),
+            owner_comment_id=99,
+        )
+        self.assertEqual(unk_res[1], "hold", unk_res)
+        self.assertEqual(unk_res[2], "ambiguous_write_outcome")
+        self.assertFalse(unk_res[5])
+        self.assertEqual(unk_mutations, [])
+
+    def test_command_reply_holds_on_intent_head_kind_or_target_mismatch(self) -> None:
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        other_head = "b" * 40
+        issue_target = f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+        other_target = f"/repos/{self.slug}/issues/{PR_NUMBER + 1}/comments"
+        for branch in ("matched_receipt", "unreconciled_intent"):
+            for mismatch in ("head", "kind", "target"):
+                with self.subTest(branch=branch, mismatch=mismatch):
+                    pr = _SimulatedPRSurface(
+                        head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+                    )
+                    cid = 890
+                    op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{cid}"
+                    digest = canonical_sha256({"body": f"{branch}-{mismatch}"})
+                    intent = WriteIntentRecord(
+                        record_id=f"intent:{op_id}:1",
+                        operation_id=op_id,
+                        writer_epoch=1,
+                        pr_head_sha=other_head if mismatch == "head" else HEAD_A,
+                        effect_kind="inline_reply"
+                        if mismatch == "kind"
+                        else "issue_reply",
+                        payload_sha256=digest,
+                        target_digest=digest,
+                        generation=1,
+                        target_location=other_target
+                        if mismatch == "target"
+                        else issue_target,
+                    )
+                    pr.add_comment(format_v6_record_comment(intent), is_app=True)
+                    if branch == "matched_receipt":
+                        pr.add_comment(
+                            format_v6_record_comment(
+                                CompletionReceiptRecord(
+                                    record_id=f"receipt:{op_id}:1",
+                                    operation_id=op_id,
+                                    writer_epoch=1,
+                                    github_effect_id=9890,
+                                    payload_sha256=digest,
+                                    completed_at="2026-11-29T00:00:00Z",
+                                )
+                            ),
+                            is_app=True,
+                        )
+                    mutations: list[tuple[str, str]] = []
+                    orig_app = pr.handle_app
+
+                    def track_app(
+                        call: dict[str, Any],
+                        _orig=orig_app,
+                        _mutations=mutations,
+                    ):
+                        if call["method"] == "POST":
+                            _mutations.append((call["method"], call["path"]))
+                        return _orig(call)
+
+                    op_obj = WorkflowOperation(
+                        head_sha=HEAD_A,
+                        operation="command",
+                        verify=lambda: None,
+                        source_id=cid,
+                        command_kind="issue",
+                        command_body="@reviewsensei review status",
+                        command_actor="maintainer",
+                        command_actor_association="OWNER",
+                        command_actor_user_type="User",
+                    )
+                    cfg = V6PilotRunConfig(
+                        owner=OWNER,
+                        repo=REPO,
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                        head_sha=HEAD_A,
+                        operation_id=op_id,
+                        event=GitHubEventKind.ISSUE_COMMENT,
+                        capabilities=("issue_reply",),
+                        effect_kind="command",
+                        effect_endpoint_id="command",
+                        run_id=5101,
+                        workflow_operation=op_obj,
+                        policy_root=self.tmp,
+                        expected_app_id=APP_ID,
+                    )
+                    ownership = SimpleNamespace(
+                        writer_epoch=1,
+                        pr_head_sha=HEAD_A,
+                        operation_id=op_id,
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                    )
+                    engine = Mock()
+                    res = V6PilotRunner(
+                        coordinator=Mock(),
+                        workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                        clock=lambda: self.now,
+                    )._execute_maintainer_command(
+                        config=cfg,
+                        grant=SimpleNamespace(
+                            generation=1,
+                            lease_epoch=1,
+                            to_ownership_proof=Mock(return_value=ownership),
+                        ),
+                        dual_client=DualCredentialGitHubClient(
+                            workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                            broker_app_transport=_ScriptedTransport(track_app),
+                        ),
+                        engine=engine,
+                        request=RecoveryRequest(
+                            owner=OWNER,
+                            repo=REPO,
+                            repository_id=REPO_ID,
+                            pull_request=PR_NUMBER,
+                            operation_id=op_id,
+                            ownership_proof=ownership,
+                            event=GitHubEventKind.ISSUE_COMMENT,
+                            visibility=cfg.visibility,
+                            granted_scopes=cfg.granted_scopes,
+                        ),
+                        expected_app_id=APP_ID,
+                        current_binding=Mock(),
+                        configuration=_load_trusted_configuration(self.tmp),
+                        owner_comment_id=99,
+                    )
+                    self.assertEqual(res[1], "hold", res)
+                    self.assertEqual(res[2], "ambiguous_write_outcome")
+                    self.assertFalse(res[5])
+                    self.assertEqual(mutations, [])
+                    engine._reconcile_effect_surface.assert_not_called()
+                    engine._post_publication_record.assert_not_called()
+                    engine._persist_completion_receipt.assert_not_called()
+
+    def test_command_reply_holds_on_pending_intent_with_legacy_ack(self) -> None:
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        for event, effect_kind, is_inline in (
+            (GitHubEventKind.ISSUE_COMMENT, "issue_reply", False),
+            (GitHubEventKind.PULL_REQUEST_REVIEW_COMMENT, "inline_reply", True),
+        ):
+            with self.subTest(effect_kind=effect_kind):
+                pr = _SimulatedPRSurface(
+                    head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+                )
+                cid = 895 if not is_inline else 896
+                op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{cid}"
+                target = (
+                    f"/repos/{self.slug}/pulls/{PR_NUMBER}/comments/17/replies"
+                    if is_inline
+                    else f"/repos/{self.slug}/issues/{PR_NUMBER}/comments"
+                )
+                # Seed a pending intent (epoch 1) AND a legacy-only ack (no v6 effect tag).
+                digest = canonical_sha256({"body": "pending-plus-legacy"})
+                intent = WriteIntentRecord(
+                    record_id=f"intent:{op_id}:1",
+                    operation_id=op_id,
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_A,
+                    effect_kind=effect_kind,
+                    payload_sha256=digest,
+                    target_digest=digest,
+                    generation=1,
+                    target_location=target,
+                )
+                pr.add_comment(format_v6_record_comment(intent), is_app=True)
+                if is_inline:
+                    # Omit performed_via_github_app to mirror GitHub's pulls/{pr}/comments surface.
+                    pr.review_comments.append(
+                        {
+                            "id": 9896,
+                            "in_reply_to_id": 17,
+                            "pull_request_review_id": 1001,
+                            "commit_id": HEAD_A,
+                            "pull_request_url": f"https://api.github.com/repos/{self.slug}/pulls/{PR_NUMBER}",
+                            "body": f"Recorded.\n\n<!-- reviewsensei:command-reply op={op_id} -->",
+                            "user": dict(pr.comments[0]["user"]),
+                        }
+                    )
+                else:
+                    pr.add_comment(
+                        f"Recorded.\n\n<!-- reviewsensei:command-reply op={op_id} -->",
+                        is_app=True,
+                    )
+                mutations: list[tuple[str, str]] = []
+                orig_app = pr.handle_app
+
+                def track_app(
+                    call: dict[str, Any], _orig=orig_app, _mutations=mutations
+                ):
+                    if call["method"] == "POST":
+                        _mutations.append((call["method"], call["path"]))
+                    return _orig(call)
+
+                op_obj = WorkflowOperation(
+                    head_sha=HEAD_A,
+                    operation="command",
+                    verify=lambda: None,
+                    source_id=cid,
+                    root_id=17 if is_inline else None,
+                    command_kind="inline" if is_inline else "issue",
+                    command_body="@reviewsensei review status",
+                    command_actor="maintainer",
+                    command_actor_association="OWNER",
+                    command_actor_user_type="User",
+                )
+                cfg = V6PilotRunConfig(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    head_sha=HEAD_A,
+                    operation_id=op_id,
+                    event=event,
+                    capabilities=(effect_kind,),
+                    effect_kind="command",
+                    effect_endpoint_id="command",
+                    run_id=5102,
+                    workflow_operation=op_obj,
+                    policy_root=self.tmp,
+                    expected_app_id=APP_ID,
+                )
+                ownership = SimpleNamespace(
+                    writer_epoch=1,
+                    pr_head_sha=HEAD_A,
+                    operation_id=op_id,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                )
+                engine = Mock()
+                # v6 effect scan finds nothing because the ack has no v6 effect tag.
+                engine._reconcile_effect_surface.return_value = (True, False, None, 1)
+                res = V6PilotRunner(
+                    coordinator=Mock(),
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    clock=lambda: self.now,
+                )._execute_maintainer_command(
+                    config=cfg,
+                    grant=SimpleNamespace(
+                        generation=1,
+                        lease_epoch=1,
+                        to_ownership_proof=Mock(return_value=ownership),
+                    ),
+                    dual_client=DualCredentialGitHubClient(
+                        workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                        broker_app_transport=_ScriptedTransport(track_app),
+                    ),
+                    engine=engine,
+                    request=RecoveryRequest(
+                        owner=OWNER,
+                        repo=REPO,
+                        repository_id=REPO_ID,
+                        pull_request=PR_NUMBER,
+                        operation_id=op_id,
+                        ownership_proof=ownership,
+                        event=event,
+                        visibility=cfg.visibility,
+                        granted_scopes=cfg.granted_scopes,
+                    ),
+                    expected_app_id=APP_ID,
+                    current_binding=Mock(),
+                    configuration=_load_trusted_configuration(self.tmp),
+                    owner_comment_id=99,
+                )
+                self.assertEqual(res[1], "hold", res)
+                self.assertEqual(res[2], "ambiguous_write_outcome")
+                self.assertFalse(res[5])
+                self.assertEqual(mutations, [])
+                engine._post_publication_record.assert_not_called()
+                engine._persist_completion_receipt.assert_not_called()
+
+    def test_command_reply_recovers_or_holds_on_missing_comment_ids(self) -> None:
+        from review_sensei_github.v6_pilot_runner import V6PilotRunner
+        from review_sensei_github.v6_recovery_engine import RecoveryRequest
+
+        def run_case(*, include_intent_on_pr: bool):
+            pr = _SimulatedPRSurface(
+                head_sha=HEAD_A, enable_v6_post_delivery_graphql=True
+            )
+            cid = 897 if include_intent_on_pr else 898
+            op_id = f"v6:{REPO_ID}:{PR_NUMBER}:command:{cid}"
+            op_obj = WorkflowOperation(
+                head_sha=HEAD_A,
+                operation="command",
+                verify=lambda: None,
+                source_id=cid,
+                command_kind="issue",
+                command_body="@reviewsensei review status",
+                command_actor="maintainer",
+                command_actor_association="OWNER",
+                command_actor_user_type="User",
+            )
+            cfg = V6PilotRunConfig(
+                owner=OWNER,
+                repo=REPO,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                head_sha=HEAD_A,
+                operation_id=op_id,
+                event=GitHubEventKind.ISSUE_COMMENT,
+                capabilities=("issue_reply",),
+                effect_kind="command",
+                effect_endpoint_id="command",
+                run_id=5103,
+                workflow_operation=op_obj,
+                policy_root=self.tmp,
+                expected_app_id=APP_ID,
+            )
+            ownership = SimpleNamespace(
+                writer_epoch=1,
+                pr_head_sha=HEAD_A,
+                operation_id=op_id,
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+            )
+            engine = Mock()
+
+            def post_intent(_req, _guard, _hint, record, _label):
+                if include_intent_on_pr:
+                    # Persist on PR, but omit id from the returned payload to force readback recovery.
+                    row = pr.add_comment(format_v6_record_comment(record), is_app=True)
+                    return {k: v for k, v in row.items() if k != "id"}
+                # Return no id and do NOT persist on PR -> authenticated readback cannot recover it.
+                return {}
+
+            engine._post_publication_record.side_effect = post_intent
+            engine._persist_completion_receipt.side_effect = lambda **kw: (
+                CompletionReceiptRecord(
+                    record_id=f"receipt:{kw['operation_id']}:{kw['effect_writer_epoch']}",
+                    operation_id=kw["operation_id"],
+                    writer_epoch=kw["effect_writer_epoch"],
+                    github_effect_id=kw["github_effect_id"],
+                    payload_sha256=kw["payload_sha256"],
+                    completed_at="2026-11-29T00:00:00Z",
+                ),
+                0,
+                9050,
+            )
+            res = V6PilotRunner(
+                coordinator=Mock(),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                clock=lambda: self.now,
+            )._execute_maintainer_command(
+                config=cfg,
+                grant=SimpleNamespace(
+                    generation=1,
+                    lease_epoch=1,
+                    to_ownership_proof=Mock(return_value=ownership),
+                ),
+                dual_client=DualCredentialGitHubClient(
+                    workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                    broker_app_transport=_ScriptedTransport(pr.handle_app),
+                ),
+                engine=engine,
+                request=RecoveryRequest(
+                    owner=OWNER,
+                    repo=REPO,
+                    repository_id=REPO_ID,
+                    pull_request=PR_NUMBER,
+                    operation_id=op_id,
+                    ownership_proof=ownership,
+                    event=GitHubEventKind.ISSUE_COMMENT,
+                    visibility=cfg.visibility,
+                    granted_scopes=cfg.granted_scopes,
+                ),
+                expected_app_id=APP_ID,
+                current_binding=Mock(),
+                configuration=_load_trusted_configuration(self.tmp),
+                owner_comment_id=99,
+            )
+            return pr, op_id, res
+
+        pr_ok, op_ok, res_ok = run_case(include_intent_on_pr=True)
+        self.assertEqual(res_ok[1], "completed", res_ok)
+        self.assertTrue(res_ok[5])
+        self.assertEqual(len(res_ok[4]), 1)
+        self.assertEqual(res_ok[4][0]["resolution"], "receipt_present")
+        self.assertEqual(res_ok[4][0]["operation_id"], op_ok)
+        self.assertGreater(res_ok[4][0]["intent_comment_id"], 0)
+        self.assertEqual(res_ok[4][0]["receipt_comment_id"], 9050)
+        self.assertEqual(
+            pr_ok.comments[-2]["id"],
+            res_ok[4][0]["intent_comment_id"],
+        )
+
+        _pr_bad, _op_bad, res_bad = run_case(include_intent_on_pr=False)
+        self.assertEqual(res_bad[1], "hold", res_bad)
+        self.assertEqual(res_bad[2], "v6_ledger_write_unconfirmed")
+        self.assertFalse(res_bad[5])
+        self.assertEqual(res_bad[4], [])
 
     def test_unreadable_pause_state_holds_before_lease_or_analysis(self) -> None:
         sizes = []
@@ -2956,6 +5776,320 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
         ):
             return self._invoke_cli("pull_request", require_published_verdict=True)
 
+    def test_workspace_rebuild_reports_native_approval_and_preserves_batches(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_workspace_projection import V6LocalProjectionIndex
+
+        root = self.tmp / "workspace"
+        context = self._fresh_context()
+        with patch.dict(os.environ, {"SENSEI_DIR": str(root)}):
+            code, outcome = self._run_workflow_verdict(context)
+        self.assertEqual(code, 0, outcome)
+        self.assertTrue(outcome["approval_review_id"])
+        (blob,) = root.glob("review-sensei/v1/runs/*/artifacts/sha256/*")
+        payload = json.loads(blob.read_bytes())
+        self.assertEqual(payload["current_head_sha"], HEAD_A)
+        self.assertTrue(payload["current_approval_valid"])
+        self.assertFalse(payload["local_projection_authoritative"])
+        self.assertEqual(payload["github_effect_id"], outcome["github_effect_id"])
+        self.assertEqual(payload["approval_review_id"], outcome["approval_review_id"])
+        self.assertEqual(payload["check_run_id"], outcome["check_run_id"])
+        self.assertEqual(payload["check_conclusion"], "success")
+        self.assertEqual(payload["finding_instances"], [])
+        self.assertEqual([b["batch_id"] for b in payload["batches"]], ["batch-000"])
+        (index,) = root.rglob("projection.sqlite")
+        snapshot = V6LocalProjectionIndex(index, read_only=True).snapshot()
+        self.assertEqual(snapshot["meta"]["writer_authority"], "false")
+        self.assertEqual(snapshot["batches"][0]["batch_id"], "batch-000")
+
+    def test_workspace_rebuild_uses_the_two_native_instances_without_copying_prose(
+        self,
+    ) -> None:
+        from review_sensei.human_assessment import finding_instance_fingerprint
+
+        root = self.tmp / "workspace"
+        context = self._fresh_context()
+        comments = tuple(
+            ReviewComment(
+                path="src/a.py",
+                line=1,
+                side="RIGHT",
+                severity="high",
+                category="correctness",
+                body=body,
+                blocking=True,
+                effective_blocking=True,
+            )
+            for body in ("Account for incomplete units.", "Keep the previous count.")
+        )
+        context.service.review.return_value = replace(
+            context.service.review.return_value, comments=comments
+        )
+        with patch.dict(os.environ, {"SENSEI_DIR": str(root)}):
+            _, outcome = self._run_workflow_verdict(context)
+        self.assertEqual(outcome["check_conclusion"], "failure")
+        (blob,) = root.glob("review-sensei/v1/runs/*/artifacts/sha256/*")
+        raw = blob.read_text(encoding="utf-8")
+        for comment in comments:
+            self.assertNotIn(comment.body, raw)
+        payload = json.loads(raw)
+        self.assertFalse(payload["current_approval_valid"])
+        self.assertEqual(payload["check_conclusion"], "failure")
+        self.assertEqual(
+            sorted(f["finding_instance_id"] for f in payload["finding_instances"]),
+            sorted(finding_instance_fingerprint(c) for c in comments),
+        )
+
+    def test_workspace_rebuild_needs_both_native_surfaces_and_a_stable_writer(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_workspace_readback import rebuild_after_v6_review
+
+        root = self.tmp / "workspace"
+        context = self._fresh_context()
+        with (
+            patch.dict(os.environ, {"SENSEI_DIR": str(root)}),
+            patch(
+                "review_sensei_github.v6_workspace_readback.rebuild_after_v6_review",
+                wraps=rebuild_after_v6_review,
+            ) as reader,
+        ):
+            code, outcome = self._run_workflow_verdict(context)
+        self.assertEqual(code, 0, outcome)
+        reader.assert_called_once()
+        params = reader.call_args.kwargs
+        expected = self.pr.reviews[-1]
+        self.assertEqual(expected["state"], "APPROVED")
+        (check,) = self.pr.check_runs
+        original_calls = context.service.review.call_count
+        original = copy.deepcopy(vars(self.pr))
+        slot = self.coordinator.status(
+            pull_request=PR_NUMBER, slot_key=outcome["slot_key"]
+        )
+        self.assertEqual(slot.state, "IDLE")
+
+        # The outcome and its saved IDs stay unchanged in every case.
+        for label, reviews, checks, valid in (
+            (
+                "rest",
+                [
+                    {k: v for k, v in row.items() if k != "performed_via_github_app"}
+                    for row in self.pr.reviews
+                ],
+                [check],
+                True,
+            ),
+            ("missing-review", self.pr.reviews[:-1], [check], False),
+            (
+                "comment",
+                [*self.pr.reviews[:-1], dict(expected, state="COMMENTED")],
+                [check],
+                False,
+            ),
+            (
+                "newer-verdict",
+                [
+                    *self.pr.reviews,
+                    dict(
+                        expected,
+                        id=999,
+                        state="CHANGES_REQUESTED",
+                        body="Later verdict",
+                    ),
+                ],
+                [check],
+                False,
+            ),
+            (
+                "dismissed",
+                [*self.pr.reviews[:-1], dict(expected, state="DISMISSED")],
+                [check],
+                False,
+            ),
+            (
+                "wrong-review",
+                [*self.pr.reviews[:-1], dict(expected, id=999)],
+                [check],
+                False,
+            ),
+            (
+                "old-approval",
+                [*self.pr.reviews[:-1], dict(expected, commit_id="d" * 40)],
+                [check],
+                False,
+            ),
+            ("missing-check", self.pr.reviews, [], False),
+            ("wrong-check", self.pr.reviews, [dict(check, id=999)], False),
+            ("wrong-app", self.pr.reviews, [dict(check, app={"id": 88})], False),
+            ("wrong-head", self.pr.reviews, [dict(check, head_sha="d" * 40)], False),
+            ("failed", self.pr.reviews, [dict(check, conclusion="failure")], False),
+            ("running", self.pr.reviews, [dict(check, status="in_progress")], False),
+            ("duplicates", self.pr.reviews, [check, dict(check, id=999)], False),
+        ):
+            with (
+                self.subTest(case=label),
+                patch.object(self.pr, "reviews", reviews),
+                patch.object(self.pr, "check_runs", checks),
+            ):
+                projection = rebuild_after_v6_review(self.tmp / label, **params)[
+                    "export_payload"
+                ]
+                self.assertEqual(projection["current_approval_valid"], valid)
+                self.assertEqual(projection["effect_certainty"], "confirmed")
+                if label == "missing-check":
+                    self.assertFalse(projection["check_scan_inconclusive"])
+                    self.assertEqual(projection["check_readback"], "absent")
+                elif label == "wrong-check":
+                    self.assertEqual(projection["check_readback"], "mismatched")
+                    self.assertEqual(projection["next_safe_action"], "hold")
+                elif valid:
+                    self.assertEqual(projection["check_readback"], "matched")
+        with patch(
+            "review_sensei_github.v6_workspace_readback.NativeCheck.scan",
+            side_effect=OSError("fixture unavailable"),
+        ):
+            unavailable = rebuild_after_v6_review(self.tmp / "unreadable", **params)[
+                "export_payload"
+            ]
+            self.assertTrue(unavailable["check_scan_inconclusive"])
+            self.assertEqual(unavailable["check_readback"], "inconclusive")
+            self.assertEqual(unavailable["next_safe_action"], "hold")
+            self.assertEqual(unavailable["effect_certainty"], "confirmed")
+            self.assertFalse(unavailable["current_approval_valid"])
+        for i, comment in enumerate(self.pr.comments):
+            for rec in extract_v6_record_markers(comment["body"]):
+                if not isinstance(rec, (WriteIntentRecord, CompletionReceiptRecord)):
+                    continue
+                label = f"foreign-record-id-{i}"
+                other = replace(rec, record_id="unrelated-operation-record")
+                comments = list(self.pr.comments)
+                comments[i] = dict(comment, body=format_v6_record_marker(other))
+                with (
+                    self.subTest(case=label),
+                    patch.object(self.pr, "comments", comments),
+                ):
+                    observed = rebuild_after_v6_review(self.tmp / label, **params)[
+                        "export_payload"
+                    ]
+                    self.assertFalse(observed["current_approval_valid"])
+                    if rec.operation_id.endswith(":check"):
+                        self.assertEqual(observed["check_readback"], "unbound")
+                if (
+                    isinstance(rec, WriteIntentRecord)
+                    and rec.effect_kind == "pr_review_publish"
+                ):
+                    # All controls retain the original receipt and the successful
+                    # native surfaces. Head and path are fields of the intent.
+                    for key, changed in (
+                        (
+                            "head",
+                            dict(
+                                comment,
+                                body=format_v6_record_marker(
+                                    replace(rec, pr_head_sha="d" * 40)
+                                ),
+                            ),
+                        ),
+                        (
+                            "path",
+                            dict(
+                                comment,
+                                body=format_v6_record_marker(
+                                    replace(rec, target_location="/other/pr/reviews")
+                                ),
+                            ),
+                        ),
+                        (
+                            "author",
+                            dict(
+                                comment,
+                                user={"id": 9, "type": "User", "login": "someone"},
+                            ),
+                        ),
+                    ):
+                        comments[i] = changed
+                        with (
+                            self.subTest(binding=key),
+                            patch.object(self.pr, "comments", comments),
+                        ):
+                            observed = rebuild_after_v6_review(
+                                self.tmp / f"foreign-{key}", **params
+                            )["export_payload"]
+                            self.assertEqual(observed["check_readback"], "matched")
+                            self.assertFalse(observed["current_approval_valid"])
+                if isinstance(rec, WriteIntentRecord) and rec.effect_kind in {
+                    "pr_review_publish",
+                    "pr_approval_publish",
+                }:
+                    # A parsable embedded marker alone is not the exact intent
+                    # comment required to identify the App's review writer.
+                    comments[i] = dict(
+                        comment, body="Extra prose\n\n" + format_v6_record_marker(rec)
+                    )
+                    with (
+                        self.subTest(writer=rec.effect_kind),
+                        patch.object(self.pr, "comments", comments),
+                    ):
+                        observed = rebuild_after_v6_review(
+                            self.tmp / f"writer-{i}", **params
+                        )["export_payload"]
+                        self.assertFalse(observed["current_approval_valid"])
+        # Keep the native verdict, check and saved outcome intact but remove
+        # individual pieces of their authenticated history. No saved result
+        # substitutes for the plan and its completed batch evidence.
+        for record_type in (
+            BatchPlanRecord,
+            BatchDispatchRecord,
+            BatchOutputRecord,
+            UnresolvedResultRecord,
+            WriteIntentRecord,
+            CompletionReceiptRecord,
+        ):
+            for i, comment in enumerate(self.pr.comments):
+                if not any(
+                    isinstance(r, record_type)
+                    for r in extract_v6_record_markers(comment["body"])
+                ):
+                    continue
+                label = f"without-{record_type.__name__}-{i}"
+                comments = self.pr.comments[:i] + self.pr.comments[i + 1 :]
+                with (
+                    self.subTest(case=label),
+                    patch.object(self.pr, "comments", comments),
+                ):
+                    projection = rebuild_after_v6_review(self.tmp / label, **params)[
+                        "export_payload"
+                    ]
+                    self.assertFalse(projection["current_approval_valid"])
+                    if record_type is WriteIntentRecord and any(
+                        isinstance(r, WriteIntentRecord)
+                        and r.effect_kind == "pr_review_publish"
+                        for r in extract_v6_record_markers(comment["body"])
+                    ):
+                        self.assertEqual(projection["check_readback"], "matched")
+                    if record_type in (BatchDispatchRecord, BatchOutputRecord):
+                        self.assertEqual(projection["effect_certainty"], "confirmed")
+        with patch.object(
+            self.coordinator,
+            "status",
+            side_effect=[slot, replace(slot, generation=slot.generation + 1)],
+        ):
+            held = rebuild_after_v6_review(self.tmp / "drift", **params)[
+                "export_payload"
+            ]
+            self.assertFalse(held["current_approval_valid"])
+            self.assertEqual(held["next_safe_action"], "hold")
+        with patch.object(self.pr, "head_sha", "b" * 40):
+            moved = rebuild_after_v6_review(self.tmp / "moved", **params)[
+                "export_payload"
+            ]
+            self.assertFalse(moved["current_approval_valid"])
+            self.assertEqual(moved["acknowledgment_state"], "superseded")
+        self.assertEqual(context.service.review.call_count, original_calls)
+        for field in ("comments", "reviews", "check_runs"):
+            self.assertEqual(getattr(self.pr, field), original[field])
+
     def test_workflow_fails_incomplete_coverage(self) -> None:
         context = self._fresh_context()
         context.service.review.return_value = replace(
@@ -2986,10 +6120,237 @@ class V6Wave2BIntegrationTests(_Wave2BHarness):
             ),
         )
         rc, out = self._run_workflow_verdict(context)
-        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(rc, 0, out)
         self.assertEqual(out["check_conclusion"], "failure")
-        self.assertNotIn("published_review_verdict", out)
+        self.assertEqual(out["published_review_verdict"], 2)
         self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+
+    def test_reportable_comment_outcomes_exit_zero_across_policies(self) -> None:
+        blocker = (
+            ReviewComment(
+                path="src/a.py",
+                line=1,
+                side="RIGHT",
+                severity="high",
+                category="correctness",
+                body="Fix the boundary check.",
+                blocking=True,
+                effective_blocking=True,
+            ),
+        )
+        human = (
+            ReviewComment(
+                path="src/a.py",
+                line=1,
+                side="RIGHT",
+                severity="medium",
+                category="correctness",
+                body="Confirm expected behavior.",
+                blocking=False,
+                effective_blocking=False,
+                needs_human=True,
+            ),
+        )
+        cases = (
+            ("auto-approve", "decision_partial", human, "action_required", 2),
+            ("blocking", "decision_partial", human, "action_required", 2),
+            ("advisory", "decision_partial", human, "neutral", 2),
+            ("blocking", "complete", blocker, "failure", 2),
+            ("advisory", "complete", blocker, "neutral", 2),
+            ("auto-approve", "complete", human, "action_required", 2),
+            ("blocking", "complete", human, "action_required", 2),
+            ("advisory", "complete", human, "neutral", 2),
+        )
+        for policy_mode, review_kind, comments, check, verdict in cases:
+            with self.subTest(
+                policy=policy_mode, kind=review_kind, comments=len(comments)
+            ):
+                self.tearDown()
+                self.setUp()
+                (self.tmp / ".reviewsensei.yml").write_text(
+                    "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n"
+                    f"github:\n  writes: true\n  reviews: {policy_mode}\n",
+                    encoding="utf-8",
+                )
+                context = self._fresh_context()
+                base_result = context.service.review.return_value
+                extra: dict[str, Any] = {}
+                if review_kind == "decision_partial":
+                    # Mirror a published primary-complete review routed to
+                    # human_review by Decision triage (like PR #85).
+                    extra["decision_pass"] = _sample_decision_pass(
+                        comments=comments,
+                        summary=base_result.summary,
+                    )
+                context.service.review.return_value = replace(
+                    base_result,
+                    review_status=(
+                        "partial" if review_kind == "decision_partial" else "complete"
+                    ),
+                    comments=comments,
+                    **extra,
+                )
+                rc, out = self._run_workflow_verdict(context)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(out["status"], "completed", out)
+                self.assertEqual(out["published_review_verdict"], verdict, out)
+                self.assertEqual(out["check_conclusion"], check, out)
+                self.assertEqual(
+                    [r["state"] for r in self.pr.reviews], ["COMMENTED"], out
+                )
+
+    def test_tampered_comment_review_state_still_fails_closed(self) -> None:
+        (self.tmp / ".reviewsensei.yml").write_text(
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n"
+            "github:\n  writes: true\n  reviews: blocking\n",
+            encoding="utf-8",
+        )
+        context = self._fresh_context()
+        context.service.review.return_value = replace(
+            context.service.review.return_value,
+            comments=(
+                ReviewComment(
+                    path="src/a.py",
+                    line=1,
+                    side="RIGHT",
+                    severity="high",
+                    category="correctness",
+                    body="Fix the boundary check.",
+                    blocking=True,
+                    effective_blocking=True,
+                ),
+            ),
+        )
+        rc, out = self._run_workflow_verdict(context)
+        self.assertEqual((rc, out["published_review_verdict"]), (0, 2))
+        (finding_review,) = self.pr.reviews
+        with patch.dict(finding_review, state="DISMISSED"):
+            rc_bad, out_bad = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc_bad, 0, out_bad)
+        self.assertEqual(out_bad["status"], "hold")
+        self.assertNotIn("published_review_verdict", out_bad)
+        self.assertTrue(
+            {
+                "approval_review_details_unverified",
+                "v6_native_verdict_unconfirmed",
+            }.intersection(out_bad["post_delivery_diagnostics"]),
+            out_bad,
+        )
+
+    def test_mixed_coverage_approval_requires_finding_review_in_final_readback(
+        self,
+    ) -> None:
+        from review_sensei_github import v6_post_delivery
+
+        context = self._fresh_context()
+        base_result = context.service.review.return_value
+        context.service.review.return_value = replace(
+            base_result,
+            review_status="partial",
+            comments=(),
+            decision_pass=_sample_decision_pass(
+                comments=(), summary=base_result.summary
+            ),
+        )
+        # First verify the happy path: accepted coverage uncertainty approves a
+        # partial review and emits verdict 2 when both APPROVED and COMMENTED
+        # are present in the final readback.
+        with patch.object(
+            v6_post_delivery,
+            "_effective_coverage_flags",
+            return_value=(True, False),
+        ):
+            rc_ok, out_ok = self._run_workflow_verdict(context)
+        self.assertEqual(rc_ok, 0, out_ok)
+        self.assertEqual(out_ok["published_review_verdict"], 2, out_ok)
+        self.assertEqual(out_ok["check_conclusion"], "success", out_ok)
+        self.assertEqual(
+            [r["state"] for r in self.pr.reviews], ["COMMENTED", "APPROVED"], out_ok
+        )
+
+        # Now hide the COMMENTED finding review ONLY on the final verdict
+        # readback while leaving APPROVED visible -> must fail closed!
+        real_confirm = v6_post_delivery._confirm_published_review_comment
+        with (
+            patch.object(
+                v6_post_delivery,
+                "_effective_coverage_flags",
+                return_value=(True, False),
+            ),
+            patch.object(
+                v6_post_delivery,
+                "_confirm_published_review_comment",
+                lambda reviews, *args, **kwargs: real_confirm(
+                    [r for r in (reviews or ()) if r.get("state") != "COMMENTED"],
+                    *args,
+                    **kwargs,
+                ),
+            ),
+        ):
+            rc_bad, out_bad = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc_bad, 0, out_bad)
+        self.assertEqual(out_bad["status"], "hold", out_bad)
+        self.assertNotIn("published_review_verdict", out_bad)
+        self.assertIn(
+            "v6_native_verdict_unconfirmed",
+            out_bad["post_delivery_diagnostics"],
+            out_bad,
+        )
+
+    def test_inline_human_thread_open_completes_as_reportable_verdict_two(
+        self,
+    ) -> None:
+        from review_sensei_github import v6_post_delivery
+
+        context = self._fresh_context()
+        context.service.review.return_value = replace(
+            context.service.review.return_value,
+            comments=(
+                ReviewComment(
+                    path="src/a.py",
+                    line=1,
+                    side="RIGHT",
+                    severity="medium",
+                    category="correctness",
+                    body="Confirm whether this fallback is intended.",
+                    blocking=False,
+                    effective_blocking=False,
+                    needs_human=True,
+                ),
+            ),
+        )
+        with patch.object(
+            v6_post_delivery,
+            "_evaluate_open_app_blocking_threads",
+            return_value="approval_human_thread_open",
+        ):
+            rc, out = self._run_workflow_verdict(context)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(out["published_review_verdict"], 2)
+        self.assertEqual(out["check_conclusion"], "action_required")
+        self.assertEqual(
+            out["post_delivery_diagnostics"],
+            ["human_adjudication_open", "approval_human_thread_open"],
+        )
+        self.assertEqual([r["state"] for r in self.pr.reviews], ["COMMENTED"])
+
+    def test_open_human_thread_with_success_check_stays_fail_closed(self) -> None:
+        from review_sensei_github import v6_post_delivery
+
+        context = self._fresh_context()
+        with patch.object(
+            v6_post_delivery,
+            "_evaluate_open_app_blocking_threads",
+            return_value="approval_human_thread_open",
+        ):
+            rc, out = self._run_workflow_verdict(context)
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(out["status"], "hold")
+        self.assertEqual(out["check_conclusion"], "success")
+        self.assertNotIn("published_review_verdict", out)
+        self.assertIn("approval_human_thread_open", out["post_delivery_diagnostics"])
+        self.assertFalse(any(r.get("state") == "APPROVED" for r in self.pr.reviews))
 
     def _run_blocking_verdict(self) -> tuple[int, dict[str, Any]]:
         context = self._fresh_context()
@@ -3949,6 +7310,75 @@ class V6MixedFragmentDiscoveryTests(_Wave2BHarness):
                     remaining_provider_calls=1,
                 )
             self.assertEqual(send.call_count, 2)
+
+    def test_load_prior_finding_history_retains_resolved_threads_separately(
+        self,
+    ) -> None:
+        old_head = "e" * 40
+        fixed_comment = ReviewComment(
+            "src/a.py", 2, "Require explicit guard check.", effective_blocking=True
+        )
+        open_comment = ReviewComment(
+            "src/a.py", 5, "Preserve timeout bound.", effective_blocking=True
+        )
+        self._seed_review_envelope_and_thread(
+            comments=(fixed_comment, open_comment), review_head=old_head
+        )
+
+        def read(call):
+            if call["path"] == f"/repos/{self.slug}/compare/{old_head}...{HEAD_A}":
+                return (
+                    200,
+                    {},
+                    {
+                        "status": "identical",
+                        "merge_base_commit": {"sha": old_head},
+                        "files": [],
+                    },
+                )
+            return self.pr.handle_wf(call)
+
+        self.pr.review_threads[0]["isResolved"] = True
+        history = load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=HEAD_A,
+            workflow_token_transport=_ScriptedTransport(read),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=self.pr.reviews[-1]["user"]["id"],
+        )
+        self.assertEqual(history.prior_head_sha, old_head)
+        self.assertEqual(
+            [pf.body for pf in history.prior_findings], [open_comment.body]
+        )
+        self.assertEqual(
+            [(pf.body, pf.thread_id) for pf in history.resolved_prior_findings],
+            [(fixed_comment.body, self.pr.review_threads[0]["id"])],
+        )
+
+        # When every prior thread is resolved (1 -> 0), prior_findings is empty
+        # while prior_head_sha and resolved_prior_findings are preserved.
+        self.pr.review_threads[1]["isResolved"] = True
+        all_resolved = load_prior_finding_history(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            current_head_sha=HEAD_A,
+            workflow_token_transport=_ScriptedTransport(read),
+            granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+            expected_app_id=APP_ID,
+            expected_bot_user_id=self.pr.reviews[-1]["user"]["id"],
+        )
+        self.assertEqual(all_resolved.prior_head_sha, old_head)
+        self.assertEqual(all_resolved.prior_findings, ())
+        self.assertEqual(
+            [pf.thread_id for pf in all_resolved.resolved_prior_findings],
+            [t["id"] for t in self.pr.review_threads],
+        )
 
 
 if __name__ == "__main__":

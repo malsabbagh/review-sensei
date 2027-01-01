@@ -1,0 +1,304 @@
+{
+  "resolution": [
+    {
+      "expect": {
+        "discarded_source": "shared.global",
+        "forbid_native_effort": true,
+        "reasoning": null
+      },
+      "id": "new-provider-must-not-inherit-old-pair-effort",
+      "layers_low_to_high": [
+        {
+          "model": "old-model",
+          "provider": "cloud-ollama",
+          "reasoning": "high",
+          "source": "shared.global"
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "provider": "openai",
+          "source": "env.stage"
+        }
+      ]
+    },
+    {
+      "expect": {
+        "reasoning": "medium",
+        "source": "env.global"
+      },
+      "id": "global-standalone-intent-may-inherit",
+      "layers_low_to_high": [
+        {
+          "model": "gpt-6.2-sol",
+          "provider": "openai",
+          "source": "shared.global"
+        },
+        {
+          "reasoning": "medium",
+          "source": "env.global"
+        },
+        {
+          "model": "gpt-6.3-astra",
+          "provider": "openai",
+          "source": "env.stage"
+        }
+      ]
+    },
+    {
+      "expect": {
+        "discarded_source": "shared.global",
+        "forbid_native_effort": true,
+        "reasoning": null
+      },
+      "id": "old-pair-options-cannot-poison-new-profile",
+      "layers_low_to_high": [
+        {
+          "model": "gpt-5.1",
+          "provider": "openai",
+          "provider_options": {
+            "openai": {
+              "reasoning_effort": "none"
+            }
+          },
+          "source": "shared.global"
+        },
+        {
+          "model": "gpt-6.2-sol",
+          "provider": "openai",
+          "source": "env.stage"
+        }
+      ]
+    },
+    {
+      "expect": [
+        "off",
+        "off",
+        "typed_error_no_calls"
+      ],
+      "id": "off-string-vs-false",
+      "inputs": [
+        "reasoning: off",
+        "reasoning: \"off\"",
+        "reasoning: false"
+      ]
+    },
+    {
+      "expect": {
+        "new_provider_calls": 0,
+        "receipt_route": "original"
+      },
+      "id": "retained-operation",
+      "inputs": [
+        "resolve route",
+        "change operator env",
+        "replay completed receipt"
+      ]
+    }
+  ],
+  "schema": "sensei.provider-capability-vectors/1",
+  "wire": [
+    {
+      "expect": {
+        "evidence": "mock-request",
+        "omit": [
+          "temperature",
+          "top_p"
+        ],
+        "wire_path": "reasoning_effort",
+        "wire_value": "medium"
+      },
+      "id": "chat-medium",
+      "model": "gpt-6.2-sol",
+      "profile": "openai.chat.text.v1",
+      "reasoning": "medium"
+    },
+    {
+      "expect": {
+        "evidence": "mock-request",
+        "omit": [
+          "reasoning_effort",
+          "temperature",
+          "top_p"
+        ]
+      },
+      "id": "chat-omitted",
+      "model": "gpt-6.2-sol",
+      "profile": "openai.chat.text.v1"
+    },
+    {
+      "expect": {
+        "outcome": "unsupported_option",
+        "provider_calls": 0
+      },
+      "id": "chat-off-is-not-omitted",
+      "model": "gpt-6.2-sol",
+      "profile": "openai.chat.text.v1",
+      "reasoning": "off"
+    },
+    {
+      "expect": {
+        "evidence": "mock-request",
+        "wire_path": "reasoning_effort",
+        "wire_value": "none"
+      },
+      "id": "chat-explicit-off-legacy",
+      "model": "gpt-5.1",
+      "profile": "openai.chat.text.v1",
+      "reasoning": "off"
+    },
+    {
+      "expect": {
+        "outcome": "unsupported_option",
+        "provider_calls": 0
+      },
+      "id": "chat-never-effort-persistent",
+      "model": "gpt-6.3-astra",
+      "profile": "openai.chat.text.v1",
+      "reasoning": "persistent"
+    },
+    {
+      "expect": {
+        "outcome": "option_conflict",
+        "provider_calls": 0
+      },
+      "id": "chat-contradiction",
+      "model": "gpt-6.3-astra",
+      "native_logical_effort": "high",
+      "profile": "openai.chat.text.v1",
+      "reasoning": "medium"
+    },
+    {
+      "endpoint_origin": "https://third-party.invalid",
+      "expect": {
+        "outcome": "not_first_party_or_unqualified",
+        "provider_calls": 0
+      },
+      "id": "chat-custom-origin",
+      "model": "gpt-6.2-sol",
+      "profile": "openai.chat.text.v1",
+      "reasoning": "medium"
+    },
+    {
+      "expect": {
+        "outcome": "missing_route",
+        "provider_calls": 0
+      },
+      "id": "chat-missing-model",
+      "model": null,
+      "profile": "openai.chat.text.v1",
+      "reasoning": "medium"
+    },
+    {
+      "expect": {
+        "evidence": "mock-request",
+        "omit": [
+          "temperature",
+          "top_p"
+        ],
+        "wire_path": "reasoning.effort",
+        "wire_value": "medium"
+      },
+      "id": "responses-medium",
+      "model": "gpt-6.2-sol",
+      "profile": "openai.responses.text.v1",
+      "reasoning": "medium"
+    },
+    {
+      "expect": {
+        "evidence": "mock-request",
+        "omit": [
+          "reasoning.effort",
+          "temperature",
+          "top_p"
+        ]
+      },
+      "id": "responses-omitted",
+      "model": "gpt-6.2-sol",
+      "profile": "openai.responses.text.v1"
+    },
+    {
+      "expect": {
+        "outcome": "unsupported_option",
+        "provider_calls": 0
+      },
+      "id": "responses-off-is-not-omitted",
+      "model": "gpt-6.2-sol",
+      "profile": "openai.responses.text.v1",
+      "reasoning": "off"
+    },
+    {
+      "expect": {
+        "evidence": "mock-request",
+        "wire_path": "reasoning.effort",
+        "wire_value": "none"
+      },
+      "id": "responses-explicit-off-legacy",
+      "model": "gpt-5.1",
+      "profile": "openai.responses.text.v1",
+      "reasoning": "off"
+    },
+    {
+      "expect": {
+        "outcome": "unsupported_option",
+        "provider_calls": 0
+      },
+      "id": "responses-never-effort-persistent",
+      "model": "gpt-6.3-astra",
+      "profile": "openai.responses.text.v1",
+      "reasoning": "persistent"
+    },
+    {
+      "expect": {
+        "outcome": "option_conflict",
+        "provider_calls": 0
+      },
+      "id": "responses-contradiction",
+      "model": "gpt-6.3-astra",
+      "native_logical_effort": "high",
+      "profile": "openai.responses.text.v1",
+      "reasoning": "medium"
+    },
+    {
+      "endpoint_origin": "https://third-party.invalid",
+      "expect": {
+        "outcome": "not_first_party_or_unqualified",
+        "provider_calls": 0
+      },
+      "id": "responses-custom-origin",
+      "model": "gpt-6.2-sol",
+      "profile": "openai.responses.text.v1",
+      "reasoning": "medium"
+    },
+    {
+      "expect": {
+        "outcome": "missing_route",
+        "provider_calls": 0
+      },
+      "id": "responses-missing-model",
+      "model": null,
+      "profile": "openai.responses.text.v1",
+      "reasoning": "medium"
+    },
+    {
+      "expect": {
+        "outcome": "unsupported_option",
+        "provider_calls": 0
+      },
+      "id": "chat-astra-max",
+      "model": "gpt-6.3-astra",
+      "native_logical_effort": "max",
+      "profile": "openai.chat.text.v1"
+    },
+    {
+      "expect": {
+        "evidence": "mock-request",
+        "wire_path": "reasoning.effort",
+        "wire_value": "max"
+      },
+      "id": "responses-astra-max",
+      "model": "gpt-6.3-astra",
+      "native_logical_effort": "max",
+      "profile": "openai.responses.text.v1"
+    }
+  ]
+}

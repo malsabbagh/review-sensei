@@ -1,0 +1,41 @@
+{
+  "pull_request": {
+    "number": 42,
+    "draft": false,
+    "head": {"sha": "9999999999999999999999999999999999999999", "ref": "feature/head-moved"},
+    "base": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "main"}
+  },
+  "initial_head_sha": "8888888888888888888888888888888888888888",
+  "caller": {
+    "path": ".github/workflows/review-sensei-review.yml",
+    "uses": "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable",
+    "resolved_workflow_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "contract_version": "v6",
+    "supported_operations": ["status", "verify", "rescan", "review remaining", "pause", "continue"]
+  },
+  "check_runs": [
+    {
+      "id": 5008,
+      "name": "ReviewSensei",
+      "head_sha": "8888888888888888888888888888888888888888",
+      "status": "completed",
+      "conclusion": "success",
+      "title": "No required fixes",
+      "app_slug": "reviewsensei"
+    }
+  ],
+  "reviews": [
+    {
+      "id": 7008,
+      "state": "APPROVED",
+      "commit_id": "8888888888888888888888888888888888888888",
+      "author_app": "reviewsensei"
+    }
+  ],
+  "workflow_runs": [
+    {"id": 8008, "status": "completed", "conclusion": "success", "head_sha": "8888888888888888888888888888888888888888"}
+  ],
+  "open_blocking": [],
+  "pending_text_files": [],
+  "hold": "head_changed_between_reads"
+}

@@ -91,6 +91,7 @@ class _OfflineHTTP:
             model=self.model,
             allow_model_override=False,
             require_completion_metadata=True,
+            max_output_tokens=1024,
             opener=self.open,
         )
 
@@ -129,6 +130,37 @@ class SharedVerificationTests(unittest.TestCase):
             model=provider.model,
             limits=DEFAULT_REVIEW_LIMITS,
         )
+
+    def test_verification_and_followup_do_not_invent_an_output_allowance(self):
+        from review_sensei.review_decision import verification_request
+
+        for allowance in (None, 2048, 32768):
+            provider = OllamaProvider(model="verify-model", max_output_tokens=allowance)
+            [batch] = self._plan(_packets(), _work(), provider)
+            followup = verification_request(
+                "synthetic",
+                model=provider.model,
+                provider=provider,
+                prompt_cap=262144,
+                max_response_bytes=8192,
+            )
+            explicitly_bounded = verification_request(
+                "synthetic",
+                model=provider.model,
+                provider=provider,
+                prompt_cap=262144,
+                max_response_bytes=8192,
+                output_tokens=4096,
+            )
+            self.assertEqual(
+                explicitly_bounded.max_output_tokens, min(allowance or 4096, 4096)
+            )
+            for request in (batch.request, followup):
+                self.assertEqual(request.max_output_tokens, allowance)
+                payload = json.loads(provider.encode_request(request).body)
+                options = payload.get("options", {})
+                self.assertEqual("num_predict" in options, allowance is not None)
+                self.assertEqual(options.get("num_predict"), allowance)
 
     def test_serialize_admit_dispatch_and_charge_one_lossless_exact_body(self):
         packets = _packets()
@@ -343,7 +375,7 @@ class SharedVerificationTests(unittest.TestCase):
             )
         )
 
-    def test_splits_large_verification_queue_into_bounded_candidate_batches_with_scaled_output_tokens(
+    def test_verification_batches_follow_explicit_wire_and_real_response_space(
         self,
     ):
         many = tuple(
@@ -385,16 +417,14 @@ class SharedVerificationTests(unittest.TestCase):
             opener=open_large,
         )
         items_8k = list(self._plan(many, _work(cap=262_144), provider_8k))
-        self.assertEqual([len(i.candidates) for i in items_8k], [5, 5, 4])
-        self.assertEqual(
-            [i.request.max_output_tokens for i in items_8k], [1920, 1920, 1536]
-        )
+        self.assertEqual([len(i.candidates) for i in items_8k], [14])
+        self.assertEqual([i.request.max_output_tokens for i in items_8k], [8192])
         records = {p["candidate_id"]: {} for p in many}
         work = _work(cap=262_144)
         for item in items_8k:
             assert isinstance(item, VerificationRequest)
             self.assertIsNone(execute_verification(item, provider_8k, work, records))
-        self.assertEqual(sent_tokens, [1920, 1920, 1536])
+        self.assertEqual(sent_tokens, [8192])
 
         provider_1k = OllamaProvider(
             model="verify-model",
@@ -404,10 +434,67 @@ class SharedVerificationTests(unittest.TestCase):
             opener=open_large,
         )
         items_1k = list(self._plan(many[:5], _work(cap=262_144), provider_1k))
-        self.assertEqual([len(i.candidates) for i in items_1k], [2, 2, 1])
-        self.assertEqual(
-            [i.request.max_output_tokens for i in items_1k], [1024, 1024, 1024]
+        self.assertEqual([len(i.candidates) for i in items_1k], [5])
+        self.assertEqual([i.request.max_output_tokens for i in items_1k], [1024])
+
+        cramped = _work(cap=262_144)
+        cramped.output_reserved = cramped.settings.max_output_bytes - 400
+        split = list(self._plan(many, cramped, provider_8k))
+        self.assertGreater(len(split), 1)
+        self.assertEqual(tuple(p for item in split for p in item.candidates), many)
+        self.assertTrue(all(item.request.max_response_bytes == 400 for item in split))
+        cramped.output_reserved = cramped.settings.max_output_bytes - 20
+        held = list(self._plan(many, cramped, provider_8k))
+        self.assertTrue(all(isinstance(item, VerificationHold) for item in held))
+        self.assertEqual(tuple(item.candidate for item in held), many)
+        self.assertEqual(sent_tokens, [8192])
+
+    def test_chat_verification_requests_json_without_relying_on_evidence(self):
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+
+        from review_sensei.providers.openai_compatible import OpenAICompatibleProvider
+
+        provider = OpenAICompatibleProvider(
+            model="gpt-6.2-sol",
+            api_key="fixture-only-key",
+            reasoning_effort="medium",
+            allow_model_override=False,
+            require_completion_metadata=True,
+            max_output_tokens=32768,
         )
+        work = _work()
+        [item] = self._plan(_packets()[:1], work, provider)
+        self.assertIsInstance(item, VerificationRequest)
+        records = {"c0000": {}}
+        error = HTTPError(
+            "https://api.openai.com/v1/chat/completions",
+            400,
+            "private-reason",
+            {"X-Detail": "private-header"},
+            BytesIO(b"private-body"),
+        )
+        with (
+            patch.object(provider._safe_opener, "open", side_effect=error) as post,
+            self.assertLogs("review_sensei", "WARNING") as logs,
+        ):
+            result = execute_verification(item, provider, work, records)
+        post.assert_called_once()
+        request = post.call_args.args[0]
+        self.assertEqual(request.data, item.wire.body)
+        body = json.loads(request.data)
+        self.assertEqual(body["response_format"], {"type": "json_object"})
+        [message] = body["messages"]
+        self.assertIn("JSON", json.loads(message["content"])["instructions"])
+        self.assertEqual(result, DecisionReason.TRANSPORT_ERROR)
+        self.assertEqual(records["c0000"]["verification"], "unavailable")
+        self.assertEqual(records["c0000"]["action"], "human_review")
+        diagnostics = "\n".join(logs.output)
+        self.assertIn('"http_status":400', diagnostics)
+        self.assertIn('"category":"http_outcome_uncertain"', diagnostics)
+        self.assertNotIn("private-", diagnostics)
+        self.assertNotIn("fixture-only-key", diagnostics)
+        self.assertNotIn("src/quoted.py", diagnostics)
 
     def test_provider_error_logs_closed_diagnostic_without_raw_message(self):
         from review_sensei.errors import ProviderHTTPRejected
@@ -431,6 +518,7 @@ class SharedVerificationTests(unittest.TestCase):
             model="verify-model",
             allow_model_override=False,
             require_completion_metadata=True,
+            max_output_tokens=1024,
             opener=open_truncated,
         )
         [item] = self._plan(pkt, _work(), prov_trunc)
@@ -449,6 +537,7 @@ class SharedVerificationTests(unittest.TestCase):
             model="verify-model",
             allow_model_override=False,
             require_completion_metadata=True,
+            max_output_tokens=1024,
             opener=open_rejected,
         )
         [item_rej] = self._plan(pkt, _work(), prov_rej)

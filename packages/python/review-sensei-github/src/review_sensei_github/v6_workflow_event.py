@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -14,7 +15,7 @@ from typing import Any, TypeGuard
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from review_sensei.configuration import ProductConfiguration
+from review_sensei.configuration import ProductConfiguration, ProviderEnvironment
 from review_sensei.conversation import ConversationService
 from review_sensei.disposition import parse_maintainer_command
 from review_sensei.errors import ReviewInputError, ReviewSenseiError
@@ -23,7 +24,11 @@ from review_sensei.feedback import (
     FeedbackSelection,
     FeedbackSelector,
 )
-from review_sensei.hosted import HostedPlan, plan_hosted_execution
+from review_sensei.outbound_privacy import (
+    OutboundPrivacyRefused,
+    refuse_opaque_outbound,
+    require_outbound_clean,
+)
 from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
 from review_sensei.presentation import escape_markdown_text
 from review_sensei.providers.base import ReviewProvider
@@ -44,6 +49,7 @@ from .errors import (
 from .http import GitHubHttp
 from .human_assessment import FeedbackBudgetHttp
 from .trigger import issue_comment_requests_remaining, resolve_issue_comment
+from .v6_autofix_ingress import AutofixHandler, refuse_reserved, route_autofix
 from .v6_credential_matrix import (
     WORKFLOW_READ_ONLY_SCOPES,
     CredentialKind,
@@ -53,10 +59,18 @@ from .v6_credential_matrix import (
 from .v6_fresh_analysis import (
     V6FreshAnalysisError,
     _load_trusted_configuration,
+    _resolve_trusted_v6_stages,
     compute_trusted_policy_and_config_digests,
     filtered_hosted_environ,
     materialize_v6_reassessment_diffs,
     v6_provider_settings,
+)
+from .v6_hosted_routing import (
+    ROUTE_INPUTS,
+    WORKFLOW_CREDENTIALS,
+    bind_routes,
+    verify_workflow_plan,
+    workflow_plan_digest,
 )
 from .v6_reassessment_parts import PartJournal
 from .v6_reassessment_progress import LOCAL_REFUSALS
@@ -78,6 +92,11 @@ COMMENT_EVENTS = {
 }
 _SHA = re.compile("[0-9a-f]{40}")
 _SHA256 = re.compile("[0-9a-f]{64}")
+_REPO_SLUG = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+_MAINTAINER_FORK_EVENTS = {
+    GitHubEventKind.ISSUE_COMMENT,
+    GitHubEventKind.WORKFLOW_DISPATCH,
+}
 
 
 def refuse(reason: str) -> ReviewInputError:
@@ -165,6 +184,7 @@ class WorkflowOperation:
 
 _TRANSIENT_RETRY_SLEEP = time.sleep
 _TRANSIENT_EVENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+EVENT_READ_ATTEMPTS = 3
 
 
 def _request_with_transient_retry(
@@ -173,7 +193,7 @@ def _request_with_transient_retry(
     path: str,
     *,
     token: str,
-    max_attempts: int = 3,
+    max_attempts: int = EVENT_READ_ATTEMPTS,
 ) -> tuple[int, Any]:
     """Retry bounded transient 5xx responses without masking 403/429 rate-limit pauses."""
 
@@ -202,6 +222,7 @@ def resolve_workflow_event(
     workflow_token_transport: DualCredentialTransport | None = None,
     visibility: RepositoryVisibility = RepositoryVisibility.PUBLIC,
 ) -> WorkflowOperation:
+    refuse_reserved(payload)
     repository_info = _object(payload.get("repository"))
     if (
         repository_info.get("full_name") != repository
@@ -216,6 +237,36 @@ def resolve_workflow_event(
             raise refuse("v6_untrusted_caller_ref")
     elif ref != f"refs/pull/{pull_request}/merge":
         raise refuse("v6_untrusted_caller_ref")
+
+    def _is_fork_head(data: Mapping[str, Any]) -> bool:
+        base_obj = data.get("base")
+        base_repo = base_obj.get("repo") if isinstance(base_obj, dict) else None
+        if (
+            not isinstance(base_repo, dict)
+            or base_repo.get("fork") is not False
+            or type(base_repo.get("id")) is not int
+            or base_repo["id"] != repository_id
+            or base_repo.get("full_name") != repository
+        ):
+            raise refuse("v6_untrusted_head_repository")
+        head_obj = data.get("head")
+        head_repo = head_obj.get("repo") if isinstance(head_obj, dict) else None
+        head_full_name = (
+            head_repo.get("full_name") if isinstance(head_repo, dict) else None
+        )
+        if (
+            not isinstance(head_repo, dict)
+            or not isinstance(head_repo.get("fork"), bool)
+            or not _positive(head_repo.get("id"))
+            or not isinstance(head_full_name, str)
+            or _REPO_SLUG.fullmatch(head_full_name) is None
+        ):
+            raise refuse("v6_untrusted_head_repository")
+        return (
+            head_repo["fork"] is not False
+            or head_repo["id"] != repository_id
+            or head_full_name != repository
+        )
 
     def live_pr() -> dict[str, Any]:
         status, data = _request_with_transient_retry(
@@ -233,15 +284,10 @@ def resolve_workflow_event(
             raise refuse("v6_pr_metadata_invalid")
         if data.get("state") != "open" or data.get("draft") is not False:
             raise refuse("v6_pr_not_reviewable")
-        for side in ("head", "base"):
-            identity = _object(_object(data.get(side)).get("repo"))
-            if (
-                identity.get("fork") is not False
-                or type(identity.get("id")) is not int
-                or identity["id"] != repository_id
-                or identity.get("full_name") != repository
-            ):
+        if _is_fork_head(data):
+            if event not in _MAINTAINER_FORK_EVENTS:
                 raise refuse("v6_untrusted_head_repository")
+            verify_maintainer()
         return data
 
     def verify_maintainer() -> None:
@@ -271,13 +317,21 @@ def resolve_workflow_event(
         ):
             raise refuse("v6_rescan_permission_unverified")
 
+    raw_head_repo: Any = None
     if event is GitHubEventKind.WORKFLOW_DISPATCH:
         verify_maintainer()
         inputs = _object(payload.get("inputs"))
+        raw_head_repo = inputs.get("head_repository")
         if (
             str(inputs.get("pull_request_number")) != str(pull_request)
             or inputs.get("operation", "review") != "review"
-            or inputs.get("head_repository") not in (None, "", repository)
+            or (
+                raw_head_repo not in (None, "")
+                and (
+                    not isinstance(raw_head_repo, str)
+                    or _REPO_SLUG.fullmatch(raw_head_repo) is None
+                )
+            )
         ):
             raise refuse("v6_dispatch_binding_invalid")
     elif event is GitHubEventKind.ISSUE_COMMENT:
@@ -303,6 +357,15 @@ def resolve_workflow_event(
         }:
             raise refuse("v6_event_binding_invalid")
     pull = live_pr()
+    is_fork_head = _is_fork_head(pull)
+    if (
+        event is GitHubEventKind.WORKFLOW_DISPATCH
+        and raw_head_repo not in (None, "")
+        and raw_head_repo
+        != _object(_object(pull.get("head")).get("repo")).get("full_name")
+    ):
+        raise refuse("v6_dispatch_binding_invalid")
+    allow_fork_head = event is GitHubEventKind.ISSUE_COMMENT and is_fork_head
     review_author = pull.get("user")
     if not isinstance(review_author, Mapping):
         review_author = None
@@ -412,6 +475,7 @@ def resolve_workflow_event(
                 app_slug="reviewsensei[bot]",
                 expected_head_sha=head,
                 defer_evidence=defer,
+                allow_fork_head=allow_fork_head,
             )
         except GitHubHTTPRateLimitError:
             raise
@@ -566,6 +630,7 @@ def resolve_workflow_event(
             repository_id=repository_id,
             operation=operation,
             selector=selector,
+            allow_fork_head=allow_fork_head,
         )
 
         def revalidate() -> None:
@@ -575,6 +640,7 @@ def resolve_workflow_event(
                 operation=operation,
                 selector=selector,
                 feedback=feedback,
+                allow_fork_head=allow_fork_head,
             )
 
         return feedback, revalidate
@@ -884,6 +950,15 @@ def _assess_fair_turn(
     ), turn.marker(visited, not outcome.provider_calls)
 
 
+def _verify_mention_handoff(payload: object, tracker: ResourceBudgetTracker) -> None:
+    try:
+        require_outbound_clean(payload, surface="hosted_mention_handoff")
+    except OutboundPrivacyRefused:
+        raise V6FreshAnalysisError(
+            "sanitization_unavailable", provider_calls=tracker.provider_calls
+        ) from None
+
+
 def analyze_mention(
     operation: WorkflowOperation,
     configuration: ProductConfiguration,
@@ -906,6 +981,8 @@ def analyze_mention(
     expected_bot_user_id: int | None = None,
 ) -> tuple[tuple[dict[str, Any], ...], tuple[str, ...]]:
     """Prepare authorized live context only when the PR ledger requests a fresh result."""
+    if journal is not None:
+        refuse_opaque_outbound()
     assert operation.conversation is not None and operation.source_digest is not None
     plan, settings = v6_provider_settings(
         configuration,
@@ -913,27 +990,24 @@ def analyze_mention(
         model=model,
         provider_base_url=provider_base_url,
         allow_custom_endpoint=allow_custom_endpoint,
+        expected_plan_sha=expected_plan_sha,
+        journal_plan_sha=journal.provider_plan if journal else None,
     )
-    expected = (
-        expected_plan_sha
-        if expected_plan_sha is not None
-        else os.environ.get("V6_EXPECTED_PLAN_SHA")
-    )
-    if expected or journal is not None:
-        effective_plan = replace(
-            plan,
-            base_url=settings.base_url
-            if settings.base_url is not None
-            else plan.base_url,
-            allow_custom_endpoint=settings.allow_custom_endpoint,
+    if journal is not None:
+        journal.provider_plan = verify_workflow_plan(
+            replace(
+                plan,
+                base_url=settings.base_url
+                if settings.base_url is not None
+                else plan.base_url,
+                # Match the exact legacy invocation identity verified before
+                # selecting the credential, including its inert CLI flag.
+                allow_custom_endpoint=bool(allow_custom_endpoint)
+                or settings.allow_custom_endpoint,
+            ),
+            expected_plan_sha=expected_plan_sha,
+            journal_plan_sha=journal.provider_plan,
         )
-        effective_digest = workflow_plan_digest(effective_plan)
-        if expected and effective_digest != expected:
-            raise refuse("v6_workflow_plan_changed")
-        if journal is not None:
-            if journal.provider_plan and journal.provider_plan != effective_digest:
-                raise refuse("v6_workflow_plan_changed")
-            journal.provider_plan = effective_digest
     prepared = None
     tracker = ResourceBudgetTracker(
         ResourceBudget.create(
@@ -943,13 +1017,16 @@ def analyze_mention(
     )
 
     if operation.targeted_feedback is not None:
-        return _analyze_targeted_mention(
+        settings = plan.settings_for("reassessment", settings)
+        targeted_payload, digests = _analyze_targeted_mention(
             operation,
             journal=journal,
             create_provider=lambda: default_registry().create(settings),
             model=settings.model,
             tracker=tracker,
         )
+        _verify_mention_handoff(targeted_payload, tracker)
+        return targeted_payload, digests
 
     effective_reassessment_ctx: V6ReassessmentContext | None = None
     if operation.operation in {"issue_reply", "inline_reply"}:
@@ -1010,6 +1087,7 @@ def analyze_mention(
             # before paying for inference or saving its evidence.
             operation.verify()
             progress = None
+            settings = plan.settings_for("reassessment", settings)
             reviewer = default_registry().create(settings)
             if effective_reassessment_ctx.fair_turn is not None:
                 policy_digest, config_digest = (
@@ -1084,11 +1162,13 @@ def analyze_mention(
             reassessment_payload["resolved_finding_fingerprints"] = list(
                 outcome.resolved_inline_fingerprints
             )
+        _verify_mention_handoff(reassessment_payload, tracker)
         return (reassessment_payload,), (operation.source_digest,)
 
     try:
         if prepared is None:
             prepared = operation.conversation()
+        settings = plan.settings_for("reply", settings)
         reply = ConversationService(default_registry().create(settings)).reply(
             prepared.context,
             model=settings.model,
@@ -1100,18 +1180,52 @@ def analyze_mention(
             provider_calls=tracker.provider_calls,
         ) from exc
     text = escape_markdown_text(reply.body)
-    return (
-        {
-            "schema": "reviewsensei:v6:mention-reply:v1",
-            "kind": operation.operation,
-            "source": operation.source_digest,
-            "source_id": operation.source_id,
-            "root_id": operation.root_id,
-            "body": text,
-            "resolve": bool(reply.resolve),
-            "provider_calls": tracker.provider_calls,
-        },
-    ), (operation.source_digest,)
+    payload = {
+        "schema": "reviewsensei:v6:mention-reply:v1",
+        "kind": operation.operation,
+        "source": operation.source_digest,
+        "source_id": operation.source_id,
+        "root_id": operation.root_id,
+        "body": text,
+        "resolve": bool(reply.resolve),
+        "provider_calls": tracker.provider_calls,
+    }
+    _verify_mention_handoff(payload, tracker)
+    return (payload,), (operation.source_digest,)
+
+
+def read_event_payload(path: Path) -> dict[str, Any]:
+    """Bound the entire event and forbid duplicate keys hiding an earlier intent."""
+
+    def unique_object(entries: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(entries)
+        if len(entries) != len(result):
+            raise ValueError
+        return result
+
+    try:
+        if not path.is_file():
+            raise OSError
+        with path.open("rb") as source:
+            data = source.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            raise OSError
+        payload = _object(json.loads(data, object_pairs_hook=unique_object))
+    except OSError:
+        raise refuse("v6_event_unavailable_or_oversized") from None
+    except (ValueError, RecursionError):
+        raise refuse("v6_event_binding_invalid") from None
+    # A PR edit can carry a prior description in the same changes field.
+    if "comment" not in payload:
+        return payload
+    # Bound both spellings before scanning an edited comment for commands.
+    changes = payload.get("changes")
+    previous = changes.get("body") if isinstance(changes, dict) else None
+    for item, name in ((payload.get("comment"), "body"), (previous, "from")):
+        text = item.get(name) if isinstance(item, dict) else None
+        if isinstance(text, str) and len(text) > 65_536:
+            raise refuse("v6_event_unavailable_or_oversized")
+    return payload
 
 
 def read_workflow_event(
@@ -1133,11 +1247,9 @@ def read_workflow_event(
         or os.environ.get("GITHUB_REPOSITORY_ID") != str(repository_id)
     ):
         raise refuse("v6_actions_context_mismatch")
-    if not path.is_file() or path.stat().st_size > 1024 * 1024:
-        raise refuse("v6_event_unavailable_or_oversized")
     return resolve_workflow_event(
         event=event,
-        payload=_object(json.loads(path.read_bytes())),
+        payload=read_event_payload(path),
         repository=repository,
         repository_id=repository_id,
         pull_request=pull_request,
@@ -1150,23 +1262,59 @@ def read_workflow_event(
     )
 
 
-def workflow_plan_digest(plan: HostedPlan) -> str:
-    return canonical_sha256(
-        [
-            plan.backend,
-            plan.model,
-            plan.runner_kind,
-            plan.base_url,
-            plan.allow_custom_endpoint,
-            plan.credential_env,
-            plan.upstream_provider,
-        ]
-    )
+def _planning_environment() -> Mapping[str, str]:
+    """Read declared route inputs only. No provider credential is visible."""
+    return ProviderEnvironment(filtered_hosted_environ(), allowed=ROUTE_INPUTS)
 
 
-def plan_workflow() -> None:
+def check_hosted_routes(arguments: Sequence[str]) -> int:
+    """Inspect trusted role requirements without event, token or output-file access."""
+    from .v6_hosted_roles import ISOLATED, RoleSetupError, inspect_hosted_roles
+
+    usage = "usage: review-sensei-github check-hosted-routes --policy-root DIR --policy-sha256 HEX"
+    if list(arguments) in (["--help"], ["-h"]):
+        print(usage)
+        return 0
+    if (
+        len(arguments) != 4
+        or arguments[0] != "--policy-root"
+        or not arguments[1]
+        or arguments[2] != "--policy-sha256"
+        or not _SHA256.fullmatch(arguments[3])
+    ):
+        print(usage, file=sys.stderr)
+        return 2
+    try:
+        environment = _planning_environment()
+        if any(environment.get(key, "").strip() for key in ROUTE_INPUTS):
+            raise RoleSetupError("v6_role_overrides_forbidden")
+        inspected = inspect_hosted_roles(Path(arguments[1]), arguments[3])
+    except RoleSetupError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except (OSError, ValueError, ReviewSenseiError):
+        print("v6_role_policy_invalid", file=sys.stderr)
+        return 2
+    print(json.dumps(inspected.report(), sort_keys=True))
+    return 2 if ISOLATED in inspected.roles else 0
+
+
+def plan_workflow(
+    *,
+    autofix_handler: AutofixHandler | None = None,
+    autofix_apply_handler: AutofixHandler | None = None,
+    autofix_direct_handler: AutofixHandler | None = None,
+) -> None:
     """Bind the configured provider and runner kind to a verified PR head."""
     env = os.environ
+    if route_autofix(
+        read_event_payload(Path(env["GITHUB_EVENT_PATH"])),
+        env,
+        propose=autofix_handler,
+        apply=autofix_apply_handler,
+        direct=autofix_direct_handler,
+    ):
+        return
     event = GitHubEventKind(env["EVENT_KIND"])
     operation = read_workflow_event(
         Path(env["GITHUB_EVENT_PATH"]),
@@ -1179,12 +1327,12 @@ def plan_workflow() -> None:
         token=env["GITHUB_TOKEN"],
     )
     config = _load_trusted_configuration(Path(env["POLICY_ROOT"]))
-    plan = plan_hosted_execution(config, environ=filtered_hosted_environ())
-    if plan.credential_required and plan.credential_env not in {
-        "OLLAMA_API_KEY",
-        "OPENROUTER_API_KEY",
-        "OPENAI_API_KEY",
-    }:
+    plan = bind_routes(
+        config,
+        environ=_planning_environment(),
+        stages=_resolve_trusted_v6_stages(config, policy_root=Path(env["POLICY_ROOT"])),
+    )
+    if plan.credential_required and plan.credential_env not in WORKFLOW_CREDENTIALS:
         raise refuse("v6_undeclared_provider_credential")
     if plan.runner_kind not in {"hosted", "local"}:
         raise refuse("v6_unsupported_runner_kind")
@@ -1198,7 +1346,10 @@ def plan_workflow() -> None:
     )
     with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         print("head_sha=" + operation.head_sha, file=output)
-        print("plan_sha=" + workflow_plan_digest(plan), file=output)
+        digest = workflow_plan_digest(
+            plan, policy_commit=env.get("V6_EXPECTED_POLICY_COMMIT")
+        )
+        print("plan_sha=" + digest, file=output)
         print(
             "credential="
             + ((plan.credential_env or "") if plan.credential_required else ""),
@@ -1209,9 +1360,13 @@ def plan_workflow() -> None:
         print("artifacts=" + config.github.artifacts, file=output)
 
 
-def main() -> None:
+def main(argv: Sequence[str] = ()) -> None:
+    if argv:
+        if argv[0] != "check-hosted-routes":
+            raise SystemExit(2)
+        raise SystemExit(check_hosted_routes(argv[1:]))
     plan_workflow()
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

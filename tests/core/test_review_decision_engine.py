@@ -335,13 +335,34 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         paths = [f"src/item_{i}.py" for i in range(3)]
         # Three independently bounded, genuine hunks reproduce the #639 HOLD shape.
         diff = diff_for(*paths).replace("+new\n", "+field = '" + "é" * 2_900 + "'\n")
-        decision = DecisionFixture()
         originals = [comment(path) for path in paths]
-        run = self.service(ReviewFixture(comments=originals), decision).run(
+
+        # Default 65_536-byte allowance batches all three distinct files into one call.
+        batched = DecisionFixture()
+        batched_run = self.service(ReviewFixture(comments=originals), batched).run(
             replace(self.request(), diff=diff)
         )
+        self.assertEqual(len(batched.requests), 1)
+        self.assertLessEqual(len(batched.requests[0].state.encode("utf-8")), 65_536)
+        self.assertEqual(batched_run.result.decision_pass["status"], "complete")
+
+        # A 16_384-byte per-request window splits cleanly across two requests
+        # without dropping candidates when cumulative max_input_bytes allows both.
+        decision = DecisionFixture()
+        window_tracker = ResourceBudgetTracker(
+            ResourceBudget.create(max_provider_calls=8)
+        )
+        window_tracker.request_window_bytes = 16_384
+        split_result = run_decisions(
+            replace(self.request(), diff=diff),
+            batched_run.result,
+            provider=decision,
+            review_provider=ReviewFixture(comments=originals),
+            settings=configuration(),
+            tracker=window_tracker,
+        )
         self.assertEqual(
-            run.result.comments, tuple(ReviewComment(**c) for c in originals)
+            split_result.comments, tuple(ReviewComment(**c) for c in originals)
         )
         sizes = [len(request.state.encode("utf-8")) for request in decision.requests]
         self.assertEqual(len(sizes), 2)
@@ -353,7 +374,7 @@ class ReviewDecisionEngineTests(unittest.TestCase):
             [p["candidate_id"] for p in packets], ["c0000", "c0001", "c0002"]
         )
         self.assertTrue(all("é" * 2_900 in p["evidence"][0]["text"] for p in packets))
-        self.assertEqual(run.result.decision_pass["status"], "complete")
+        self.assertEqual(split_result.decision_pass["status"], "complete")
 
     def test_shared_exact_hunk_leaves_budget_for_followup(self):
         path = "tests/test_ledger.py"
@@ -810,6 +831,45 @@ class ReviewDecisionEngineTests(unittest.TestCase):
         self.assertIn("Remaining verification input budget", result.summary)
         self.assertNotIn("Complete verification evidence did not fit", result.summary)
         self.assertLessEqual(result.decision_pass["input_bytes"], cap)
+
+    def test_verification_deadline_stop_reports_deadline_not_input_budget(self):
+        request = replace(
+            self.request(),
+            diff=diff_for("src/a.py", "src/b.py"),
+        )
+        initial = ReviewResult(
+            "Fixture",
+            tuple(ReviewComment(**comment(path)) for path in ("src/a.py", "src/b.py")),
+            "fixture",
+            review_status="complete",
+        )
+        clock = [0.0]
+
+        class _SlowDecision(DecisionFixture):
+            def evaluate(self, req, execution):
+                res = super().evaluate(req, execution)
+                clock[0] = 60.0
+                return res
+
+        review = ReviewFixture()
+        result = run_decisions(
+            request,
+            initial,
+            provider=_SlowDecision(answers={"next": "verify_further"}),
+            review_provider=review,
+            settings=configuration(timeout_ms=30_000),
+            tracker=ResourceBudgetTracker(
+                ResourceBudget.create(max_provider_calls=8, timeout_ms=120_000),
+                monotonic=lambda: clock[0],
+            ),
+        )
+        self.assertEqual(review.verification_requests, [])
+        self.assertEqual(
+            [c["verification"] for c in result.decision_pass["candidates"]],
+            ["unavailable", "unavailable"],
+        )
+        self.assertIn("Remaining verification deadline expired", result.summary)
+        self.assertNotIn("Remaining verification input budget", result.summary)
 
     def test_followup_splits_combined_overflow_without_dropping_evidence(self):
         request = replace(

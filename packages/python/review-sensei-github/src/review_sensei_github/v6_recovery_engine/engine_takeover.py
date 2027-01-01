@@ -14,7 +14,8 @@ from review_sensei.bounded_evidence import (
     partition_evidence,
 )
 from review_sensei.diff import DiffFileRecord, analyze_diff
-from review_sensei.errors import ReviewInputError
+from review_sensei.errors import ReviewInputError, ReviewSenseiError
+from review_sensei.provider_usage import ProviderUsageObservation, take_provider_usage
 
 from ..errors import (
     GitHubHTTPError,
@@ -23,6 +24,7 @@ from ..errors import (
     GitHubHTTPTransientError,
     GitHubResponseTooLargeError,
 )
+from ..v6_coordinator_client import V6SlotStatus
 from ..v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -42,6 +44,15 @@ from ..v6_pagination import (
     PaginatedRecord,
     StabilityVerifiedPaginator,
 )
+from ..v6_provider_pricing import ProviderRateTable
+from ..v6_provider_usage import (
+    USAGE_APPEND_PREFIX,
+    USAGE_PREFIX,
+    UsageJournal,
+    UsageSubject,
+    source_digest,
+    usage_journal,
+)
 from ..v6_reassessment_parts import (
     JOINT_DISPATCH_UNCONFIRMED,
     PART_DISPATCH_UNCONFIRMED,
@@ -50,6 +61,7 @@ from ..v6_reassessment_parts import (
 from ..v6_reassessment_parts import refused as refuse_part_recovery
 from ..v6_recovery_ledger import (
     MAX_MARKER_ENCODED_BYTES,
+    PREPLAN_HOLD_REASONS,
     VALID_NON_SUBMISSION_PROOF_KINDS,
     AdvisoryProgressHint,
     BatchAttemptRecord,
@@ -61,6 +73,7 @@ from ..v6_recovery_ledger import (
     CompletionReceiptRecord,
     DurableHoldRecord,
     GitHubThrottleCheckpoint,
+    MaintainerStateRecord,
     NonSubmissionProofRecord,
     OwnerMarkerRecord,
     ReassessmentPartRecord,
@@ -117,6 +130,7 @@ from .effects_and_fencing import (
     _classify_effect,
     _EffectMatch,
     _exact_ledger_marker_at,
+    _is_command_reply_effect,
     _match_native_effects_for_intent,
     _mention_effect_matches,
     _native_review_writer,
@@ -125,6 +139,7 @@ from .effects_and_fencing import (
     verify_write_response_readback,
     verify_writer_ownership,
 )
+from .ledger_usage import recovery_usage_summary
 from .ledger_window import (
     _ambiguous_batch_dispatch_guidance,
     _batch_output_has_complete_analysis_coverage,
@@ -169,6 +184,8 @@ class _V6TakeoverBase:
         broker_fence_verifier: Callable[[WriterOwnershipProof], Mapping[str, Any]]
         | None = None,
         throttle_ledger: ThrottleLedger | None = None,
+        usage_caller_allowance: Callable[[], int] | None = None,
+        usage_coordinator_requests: Callable[[], int] | None = None,
     ) -> None:
         if not isinstance(client, DualCredentialGitHubClient):
             raise TypeError("client must be a DualCredentialGitHubClient")
@@ -184,6 +201,8 @@ class _V6TakeoverBase:
         self.remaining_job_seconds = float(remaining_job_seconds)
         self.now_fn = now_fn
         self.broker_fence_verifier = broker_fence_verifier
+        self.usage_caller_allowance = usage_caller_allowance
+        self.usage_coordinator_requests = usage_coordinator_requests
         self._known_owner_comment_ids: dict[tuple[str, int, int, str], int] = {}
         if throttle_ledger is not None:
             self.client.throttle_ledger = throttle_ledger
@@ -972,32 +991,57 @@ class _V6TakeoverBase:
         batch_dispatches: list[BatchDispatchRecord] = []
         batch_attempts: list[BatchAttemptRecord] = []
         batch_outputs: list[BatchOutputRecord] = []
+        maintainer_states: list[MaintainerStateRecord] = []
         hints: list[AdvisoryProgressHint] = []
         app_marker_comments: list[PaginatedRecord] = []
         anchor_comment_id: int | None = None
         comment_ids_by_record_id: dict[str, int] = {}
         owner_comment_ids_by_generation: dict[int, int] = {}
         malformed_app_markers: list[tuple[int | None, str]] = []
+        usage_comments: list[tuple[int | None, str]] = []
+        usage_comment_ids_by_digest: dict[str, int] = {}
 
         for item in comment_records:
             payload = item.payload
             if not isinstance(payload, Mapping):
                 continue
             body = payload.get("body")
-            if not isinstance(body, str) or "<!-- reviewsensei:v6:" not in body:
+            if not isinstance(body, str) or (
+                "<!-- reviewsensei:v6:" not in body
+                and USAGE_PREFIX not in body
+                and USAGE_APPEND_PREFIX not in body
+            ):
                 continue
+            raw_cid = payload.get("id", item.record_id)
+            cid: int | None = raw_cid if type(raw_cid) is int and raw_cid > 0 else None
             if not verify_app_authored_record(
                 payload,
                 expected_app_id=expected_app_id,
                 expected_bot_login=expected_bot_login,
                 expected_bot_user_id=expected_bot_user_id,
             ):
+                app = payload.get("performed_via_github_app")
+                if (
+                    expected_app_id is not None
+                    and isinstance(app, Mapping)
+                    and type(app.get("id")) is int
+                    and app.get("id") == expected_app_id
+                    and "<!-- reviewsensei:v6:record " in body
+                ):
+                    # GitHub attributes this ledger marker to the expected App,
+                    # but its actor disagrees with the configured bot identity.
+                    # Treat it as a conflict instead of hiding the old writer.
+                    malformed_app_markers.append(
+                        (cid, "v6_untrusted_app_ledger_author")
+                    )
                 if "reviewsensei:v6:owner" in body:
                     # Preserve spoofed owner comments so validate_owner_lineage fails closed.
                     app_marker_comments.append(item)
                 continue
-            raw_cid = payload.get("id", item.record_id)
-            cid: int | None = raw_cid if type(raw_cid) is int and raw_cid > 0 else None
+            if USAGE_PREFIX in body or USAGE_APPEND_PREFIX in body:
+                usage_comments.append((cid, body))
+            if "<!-- reviewsensei:v6:" not in body:
+                continue
             parsed_records: list[V6LedgerRecord] = []
             for raw_line in iter_v6_ledger_lines(body):
                 stripped = raw_line.strip()
@@ -1025,6 +1069,10 @@ class _V6TakeoverBase:
                 rec_id = getattr(rec, "record_id", None)
                 if isinstance(rec_id, str) and cid is not None:
                     comment_ids_by_record_id.setdefault(rec_id, cid)
+                    digest = source_digest(rec)
+                    usage_comment_ids_by_digest[digest] = min(
+                        cid, usage_comment_ids_by_digest.get(digest, cid)
+                    )
                 if isinstance(rec, OwnerMarkerRecord):
                     owners.append(rec)
                     if cid is not None:
@@ -1066,6 +1114,8 @@ class _V6TakeoverBase:
                     batch_attempts.append(rec)
                 elif isinstance(rec, BatchOutputRecord):
                     batch_outputs.append(rec)
+                elif isinstance(rec, MaintainerStateRecord):
+                    maintainer_states.append(rec)
                 elif isinstance(rec, AdvisoryProgressHint):
                     hints.append(rec)
         if (
@@ -1097,7 +1147,11 @@ class _V6TakeoverBase:
             batch_dispatches=tuple(batch_dispatches),
             batch_attempts=tuple(batch_attempts),
             batch_outputs=tuple(batch_outputs),
+            maintainer_states=tuple(maintainer_states),
             malformed_app_markers=tuple(malformed_app_markers),
+            usage_comments=tuple(usage_comments),
+            usage_comment_ids_by_digest=usage_comment_ids_by_digest,
+            issue_comment_count=len(comment_records),
         )
 
     def _collect_ledger_records(
@@ -1175,7 +1229,12 @@ class _V6TakeoverBase:
             return True, False, None
         if resp.status not in (200, 201) or not isinstance(resp.body, Mapping):
             return False, False, None
-        if _MENTION_EFFECT.fullmatch(target_op_id) and (
+        if (
+            _MENTION_EFFECT.fullmatch(target_op_id)
+            or _is_command_reply_effect(
+                target_op_id, effect_kind or request.effect_kind
+            )
+        ) and (
             intent is None
             or resp.body.get("id") != candidate_effect_id
             or not _mention_effect_matches(resp.body, intent)
@@ -1506,6 +1565,7 @@ class _V6TakeoverBase:
         step_summary_detail: str | None = None,
         batch_execution_error: Exception | None = None,
         non_submission_proof_comment_id: int | None = None,
+        usage_rows: Sequence[ProviderUsageObservation] = (),
     ) -> RecoveryHold:
         if (
             request.emit_durable_hold_on_pr
@@ -1538,6 +1598,17 @@ class _V6TakeoverBase:
                     f"/repos/{request.owner}/{request.repo}/issues/"
                     f"{request.pull_request}/comments"
                 )
+                hold_body = format_v6_record_comment(hold_record)
+                journal = usage_journal.get()
+                overflow: tuple[str, ...] = ()
+                if journal is not None and usage_rows:
+                    try:
+                        hold_body, overflow = journal.decorate(
+                            hold_body, hold_record, usage_rows
+                        )
+                    except Exception:
+                        overflow = ()
+                        journal.incomplete_operations.add(hold_record.operation_id)
                 self.mutation_bound.consume("write_intent_comment", "durable_hold")
                 hold_resp = self._execute_with_throttle(
                     request=request,
@@ -1558,18 +1629,25 @@ class _V6TakeoverBase:
                         visibility=request.visibility,
                         granted_scopes=request.granted_scopes,
                         credential_kind=CredentialKind.APP_BROKER,
-                        body={"body": format_v6_record_comment(hold_record)},
+                        body={"body": hold_body},
                         allow_checkpoint_reserve_override=True,
                         now_epoch=ts,
                     ),
                 )
-                verify_write_response_readback(
+                hold_cid = verify_write_response_readback(
                     hold_resp,
                     expected_marker=hold_record,
                     expected_app_id=request.expected_app_id,
                     expected_bot_login=request.expected_bot_login,
                     expected_bot_user_id=request.expected_bot_user_id,
                 )
+                if journal is not None:
+                    journal.confirm(
+                        hold_record,
+                        hold_resp.body.get("body"),
+                        overflow,
+                        comment_id=hold_cid if type(hold_cid) is int else None,
+                    )
             except _ThrottlePausedSignal:
                 if request.required_throttle_checkpoint is not None:
                     raise
@@ -2161,6 +2239,9 @@ class _V6TakeoverBase:
         effect_kind_label: str,
         find_existing_cid: Callable[[_CollectedLedger], int | None],
         exception_caption: str | None = None,
+        usage_rows: Sequence[ProviderUsageObservation] = (),
+        usage_adoption: str | None = None,
+        usage_decision_policy: str | None = None,
     ) -> int:
         marker_body = format_v6_record_comment(
             record, legacy_checkpoint_guidance=exception_caption is None
@@ -2169,6 +2250,26 @@ class _V6TakeoverBase:
             decorated = marker_body + "\n\n" + exception_caption
             if len(decorated.encode("utf-8")) <= MAX_MARKER_ENCODED_BYTES:
                 marker_body = decorated
+        journal = usage_journal.get()
+        overflow: tuple[str, ...] = ()
+        if journal is not None and usage_rows:
+            # Historical finding qualification compares the whole review result
+            # comment. Reply results use the line-framed recovery reader.
+            keep_body = isinstance(
+                record, (UnresolvedResultRecord, ResultManifestRecord)
+            ) and (request.effect_kind not in {"issue_reply", "inline_reply"})
+            try:
+                marker_body, overflow = journal.decorate(
+                    marker_body,
+                    record,
+                    usage_rows,
+                    keep_body=keep_body,
+                    adoption=usage_adoption,
+                    decision_policy=usage_decision_policy,
+                )
+            except Exception:
+                overflow = ()
+                journal.incomplete_operations.add(record.operation_id)
         marker_path = (
             f"/repos/{request.owner}/{request.repo}/issues/"
             f"{request.pull_request}/comments"
@@ -2206,6 +2307,10 @@ class _V6TakeoverBase:
                 expected_bot_user_id=request.expected_bot_user_id,
             )
             if type(eff_id) is int and eff_id > 0:
+                if journal is not None:
+                    journal.confirm(
+                        record, resp.body.get("body"), overflow, comment_id=eff_id
+                    )
                 return eff_id
             raise _AmbiguousWriteOutcomeError(
                 "ledger comment response missing positive integer id"
@@ -2248,6 +2353,10 @@ class _V6TakeoverBase:
             if found_cid is not None and _exact_ledger_marker_at(
                 rescan.records, request=request, record=record, comment_id=found_cid
             ):
+                if journal is not None:
+                    for usage_cid, usage_body in rescanned.usage_comments:
+                        journal.read_body(usage_body, comment_id=usage_cid)
+                    journal.confirm(record, None, overflow, comment_id=found_cid)
                 return found_cid
             raise _AmbiguousWriteOutcomeError(
                 f"ledger marker write unconfirmed for {effect_kind_label}"
@@ -2268,6 +2377,9 @@ class _V6TakeoverBase:
                 prior_hint=prior_hint,
                 record=record,
                 effect_kind_label="reassessment_part",
+                usage_rows=take_provider_usage()
+                if "response_bytes" in record.part_payload
+                else (),
                 find_existing_cid=lambda snapshot: (
                     snapshot.comment_ids_by_record_id.get(record.record_id)
                 ),
@@ -2313,6 +2425,9 @@ class _V6TakeoverBase:
                 != cid
             ):
                 raise refuse_part_recovery()
+            journal = usage_journal.get()
+            if journal is not None:
+                journal.updated_mention_cursors[record.record_id] = (cid, record)
 
         records: dict[str, tuple[int, ReassessmentPartRecord]] = {}
         for record in collected.assessment_parts:
@@ -2367,6 +2482,7 @@ class _V6TakeoverBase:
         raw_digests: Sequence[str],
         collected: _CollectedLedger,
         recovered_from: DurableHoldRecord | None = None,
+        usage_rows: Sequence[ProviderUsageObservation] = (),
     ) -> tuple[
         tuple[UnresolvedResultRecord, ...],
         tuple[ResultPartRecord, ...],
@@ -2431,6 +2547,7 @@ class _V6TakeoverBase:
                 prior_hint=prior_hint,
                 record=inline_rec,
                 effect_kind_label="unresolved_result",
+                usage_rows=usage_rows,
                 find_existing_cid=_find_inline_cid,
             )
             if type(cid) is int and cid > 0:
@@ -2588,6 +2705,7 @@ class _V6TakeoverBase:
             prior_hint=prior_hint,
             record=manifest_rec,
             effect_kind_label="result_manifest",
+            usage_rows=usage_rows,
             find_existing_cid=_find_manifest_cid,
         )
         updated_cids[manifest_rec.record_id] = manifest_cid
@@ -2626,9 +2744,12 @@ class _V6TakeoverBase:
         allow_same_head_rescan: bool = False,
         allow_same_head_review_remaining: bool = False,
         token_cleared: bool = False,
+        inventory_slot: V6SlotStatus | None = None,
+        read_drained_slot: Callable[[], V6SlotStatus] | None = None,
         publication_context: Callable[[bool], V6FreshAnalysisContext | None]
         | None = None,
         current_scope: Mapping[str, str | None] | None = None,
+        provider_rates: ProviderRateTable | None = None,
     ) -> TakeoverReconciliationResult:
         """Execute read-only takeover reconciliation strictly on ``GITHUB_TOKEN``."""
 
@@ -2727,6 +2848,22 @@ class _V6TakeoverBase:
                 collected, operation_id=operation_id
             )
         )
+        provider_usage = None
+        if current_head_sha is not None:
+            journal = UsageJournal(
+                UsageSubject(repository_id, pull_request, current_head_sha),
+                operation_id,
+            )
+            provider_usage = recovery_usage_summary(
+                journal,
+                collected,
+                provider_rates,
+                operation=operation_id,
+                repository=f"{owner}/{repo}",
+                expected_app_id=expected_app_id,
+                reported_total=op_calls_total,
+                reported_unknown=op_calls_unknown,
+            )
         owners = collected.owners
         intents = collected.intents
         receipts = collected.receipts
@@ -2812,6 +2949,7 @@ class _V6TakeoverBase:
                     anchor_comment_id=anchor_comment_id,
                     operation_model_calls_total=op_calls_total,
                     operation_model_calls_unknown=op_calls_unknown,
+                    provider_usage=provider_usage,
                 )
 
         if old_generation is not None and old_generation >= 1:
@@ -2865,6 +3003,11 @@ class _V6TakeoverBase:
                     )
             return items
 
+        from .inventory_hold_recovery import (
+            prove_check_only_preplan_hold,
+            prove_inventory_hold,
+            refresh_drained_slot,
+        )
         from .result_persistence_flow import recover_publication_candidate
         from .result_persistence_recovery import (
             settled_publication_recovery,
@@ -2872,6 +3015,7 @@ class _V6TakeoverBase:
         )
 
         recovered_publication_hold = None
+        recovered_inventory_hold = None
         unresolved_holds = []
         prior_analysis_hold_cid: int | None = None
         reconciled_zero_call_mention_hold = False
@@ -2885,7 +3029,86 @@ class _V6TakeoverBase:
             and o.generation == effective_old_gen
             and (old_lease_epoch is None or o.lease_epoch == old_lease_epoch)
         ]
+        if (
+            inventory_slot is not None
+            and read_drained_slot is not None
+            and token_cleared is True
+            and any(h.reason_code in PREPLAN_HOLD_REASONS for h in holds)
+        ):
+            inventory_slot = refresh_drained_slot(inventory_slot, read_drained_slot)
+        has_check_only_preplan_candidate = (
+            len(same_gen_owners) == 1
+            and not any(h.generation == effective_old_gen for h in holds)
+            and len(target_intents) == 1
+            and target_intents[0].effect_kind == "check_run"
+            and same_gen_owners[0].operation_id
+            == f"v6:{repository_id}:{pull_request}:{same_gen_owners[0].pr_head_sha[:12]}:pr_review_publish"
+            and not any(
+                p.operation_id == same_gen_owners[0].operation_id
+                for p in collected.batch_plans
+            )
+            and not any(
+                p.operation_id == same_gen_owners[0].operation_id
+                for p in collected.batch_plan_manifests
+            )
+        )
+        preplan_holds = [h for h in holds if h.reason_code in PREPLAN_HOLD_REASONS]
+        newest_preplan_hold = (
+            max(preplan_holds, key=lambda h: h.generation) if preplan_holds else None
+        )
+        proved_newest_preplan = False
+        earlier_preplan_holds: list[DurableHoldRecord] = []
         for hold in holds:
+            if hold.reason_code in PREPLAN_HOLD_REASONS:
+                if newest_preplan_hold is not None and (
+                    hold.generation < newest_preplan_hold.generation
+                    or has_check_only_preplan_candidate
+                ):
+                    earlier_preplan_holds.append(hold)
+                    continue
+                witness = None
+                if (
+                    inventory_slot is not None
+                    and token_cleared is True
+                    and scan_check_runs
+                    and scan_review_comments
+                    and lineage_login
+                    and old_generation == inventory_slot.generation
+                    and old_lease_epoch == inventory_slot.lease_epoch
+                    and current_head_sha is not None
+                    and _SHA1_40_RE.fullmatch(current_head_sha) is not None
+                ):
+                    witness = prove_inventory_hold(
+                        collected,
+                        hold,
+                        request=replace(
+                            req,
+                            slot_key=slot_key,
+                            ownership_proof=replace(
+                                dummy_proof, pr_head_sha=current_head_sha
+                            ),
+                            fresh_pull_request_review=fresh_pull_request_review,
+                            full_rescan=allow_same_head_rescan,
+                            review_remaining=allow_same_head_review_remaining,
+                        ),
+                        owners=validated_owners,
+                        comments=comment_res.records,
+                        reviews=review_res.records,
+                        review_comments=review_comments,
+                        client=self.client,
+                        now=self.now_fn(),
+                        slot=inventory_slot,
+                    )
+                if witness is None:
+                    unresolved_holds.append(hold)
+                else:
+                    proved_newest_preplan = True
+                    if hold.generation == effective_old_gen:
+                        recovered_inventory_hold = witness
+                        prior_analysis_hold_cid = collected.comment_ids_by_record_id[
+                            hold.record_id
+                        ]
+                continue
             if hold.resolved_by_record_id is not None:
                 continue
             if (
@@ -2968,6 +3191,10 @@ class _V6TakeoverBase:
                     fresh_pull_request_review=fresh_pull_request_review,
                     allow_same_head_rescan=allow_same_head_rescan,
                     allow_same_head_review_remaining=allow_same_head_review_remaining,
+                    native_reviews=review_res.records,
+                    expected_app_id=expected_app_id,
+                    expected_bot_login=expected_bot_login,
+                    expected_bot_user_id=expected_bot_user_id,
                 )
             ):
                 if same_generation:
@@ -3108,10 +3335,189 @@ class _V6TakeoverBase:
                 collected.assessment_parts, prior_op
             )
             pending_deferred_intents.extend(unconfirmed_ids)
-        if unresolved_holds or pending_dispatches or pending_deferred_intents:
+
+        def _match_non_submission_proof(
+            intent: WriteIntentRecord,
+        ) -> tuple[NonSubmissionProofRecord | None, int | None]:
+            intent_cid = collected.comment_ids_by_record_id.get(intent.record_id)
+            if intent_cid is None:
+                return None, None
+            intent_gen = (
+                intent.generation
+                if intent.generation is not None
+                else effective_old_gen
+            )
+            for proof in non_submissions:
+                if (
+                    proof.operation_id == intent.operation_id
+                    and proof.generation == intent_gen
+                    and proof.payload_sha256 == intent.payload_sha256
+                    and proof.pr_head_sha == intent.pr_head_sha
+                    and proof.slot_key == slot_key
+                    and proof.proof_kind in VALID_NON_SUBMISSION_PROOF_KINDS
+                ):
+                    pcid = collected.comment_ids_by_record_id.get(proof.record_id)
+                    if pcid is not None and pcid > intent_cid:
+                        return proof, pcid
+            return None, None
+
+        check_runs_by_head: dict[str, tuple[PaginatedRecord, ...]] = {}
+
+        # Losing the hold itself must not convert a check-only automatic
+        # writer into an ordinary completed review.
+        missing_inventory_hold = (
+            inventory_slot is not None
+            and len(same_gen_owners) == 1
+            and not any(h.generation == effective_old_gen for h in holds)
+            and len(target_intents) == 1
+            and target_intents[0].effect_kind == "check_run"
+            and same_gen_owners[0].operation_id
+            == f"v6:{repository_id}:{pull_request}:{same_gen_owners[0].pr_head_sha[:12]}:pr_review_publish"
+            and not any(
+                p.operation_id == same_gen_owners[0].operation_id
+                for p in collected.batch_plans
+            )
+            and not any(
+                p.operation_id == same_gen_owners[0].operation_id
+                for p in collected.batch_plan_manifests
+            )
+        )
+        # Allow a sole check_run intent proved aborted before dispatch with zero
+        # receipts and a strictly validated, suite-complete zero-match check
+        # inventory to flow through normal non-submission reconciliation instead
+        # of wedging as a missing hold.
+        if (
+            missing_inventory_hold
+            and not unresolved_holds
+            and not pending_dispatches
+            and not pending_deferred_intents
+            and type(expected_app_id) is int
+            and expected_app_id > 0
+            and scan_check_runs
+            and recovered_inventory_hold is None
+        ):
+            check_intent = target_intents[0]
+            has_receipt = any(
+                r.operation_id == check_intent.operation_id for r in receipts
+            )
+            matched_check_proof, matched_check_proof_cid = _match_non_submission_proof(
+                check_intent
+            )
+            if (
+                not has_receipt
+                and matched_check_proof is not None
+                and matched_check_proof_cid is not None
+                and matched_check_proof.proof_kind == "pre_dispatch_terminal_abort"
+            ):
+                from ..v6_native_check import NativeCheck
+
+                native_check = NativeCheck(
+                    client=self.client,
+                    repository=f"{owner}/{repo}",
+                    repository_id=repository_id,
+                    pull_request=pull_request,
+                    head=check_intent.pr_head_sha,
+                    event=event,
+                    visibility=visibility,
+                    scopes=granted_scopes,
+                    now=self.now_fn(),
+                    app_id=expected_app_id,
+                    bot_login=expected_bot_login,
+                    bot_user_id=expected_bot_user_id,
+                    ledger=lambda: (),
+                    writer=None,
+                )
+                try:
+                    raw_suite_runs = native_check.scan_all_via_suites(
+                        execute_fn=exec_fn
+                    )
+                except (ReviewSenseiError, OSError, ValueError, TypeError):
+                    raw_suite_runs = None
+                if raw_suite_runs is not None:
+                    check_runs = tuple(
+                        PaginatedRecord.from_payload(item["id"], item)
+                        for item in raw_suite_runs
+                    )
+                    matched_check_ids, contradictory_check = (
+                        _match_native_effects_for_intent(
+                            check_intent,
+                            review_writer=collected.review_writers.get(check_intent),
+                            expected_app_id=expected_app_id,
+                            expected_bot_login=expected_bot_login,
+                            expected_bot_user_id=expected_bot_user_id,
+                            reviews=review_res.records,
+                            issue_comments=comment_res.records,
+                            review_comments=review_comments,
+                            check_runs=check_runs,
+                            review_threads=review_threads,
+                        )
+                    )
+                    if not matched_check_ids and not contradictory_check:
+                        check_runs_by_head[check_intent.pr_head_sha] = check_runs
+                        missing_inventory_hold = False
+        if (
+            missing_inventory_hold
+            and not unresolved_holds
+            and not pending_dispatches
+            and not pending_deferred_intents
+            and inventory_slot is not None
+            and token_cleared is True
+            and scan_check_runs
+            and scan_review_comments
+            and lineage_login
+            and old_generation == inventory_slot.generation
+            and old_lease_epoch == inventory_slot.lease_epoch
+            and current_head_sha is not None
+            and _SHA1_40_RE.fullmatch(current_head_sha) is not None
+            and len(same_gen_owners) == 1
+            and recovered_inventory_hold is None
+        ):
+            refreshed_slot = (
+                refresh_drained_slot(inventory_slot, read_drained_slot)
+                if read_drained_slot is not None
+                else inventory_slot
+            )
+            if refreshed_slot is not None:
+                inventory_slot = refreshed_slot
+                check_only_witness = prove_check_only_preplan_hold(
+                    collected,
+                    same_gen_owners[0],
+                    request=replace(
+                        req,
+                        slot_key=slot_key,
+                        ownership_proof=replace(
+                            dummy_proof, pr_head_sha=current_head_sha
+                        ),
+                        fresh_pull_request_review=fresh_pull_request_review,
+                        full_rescan=allow_same_head_rescan,
+                        review_remaining=allow_same_head_review_remaining,
+                    ),
+                    owners=validated_owners,
+                    comments=comment_res.records,
+                    reviews=review_res.records,
+                    review_comments=review_comments,
+                    client=self.client,
+                    now=self.now_fn(),
+                    slot=inventory_slot,
+                )
+                if check_only_witness is not None:
+                    recovered_inventory_hold = check_only_witness
+                    missing_inventory_hold = False
+        if (
+            earlier_preplan_holds
+            and recovered_inventory_hold is None
+            and not proved_newest_preplan
+        ):
+            unresolved_holds.extend(earlier_preplan_holds)
+        if (
+            missing_inventory_hold
+            or unresolved_holds
+            or pending_dispatches
+            or pending_deferred_intents
+        ):
             blocker = (
                 "unresolved_durable_hold"
-                if unresolved_holds
+                if unresolved_holds or missing_inventory_hold
                 else (
                     "ambiguous_deferred_decision_outcome"
                     if pending_deferred_intents and not pending_dispatches
@@ -3119,7 +3525,8 @@ class _V6TakeoverBase:
                 )
             )
             missing = (
-                tuple(h.record_id for h in unresolved_holds)
+                (("inventory_hold_witness",) if missing_inventory_hold else ())
+                + tuple(h.record_id for h in unresolved_holds)
                 + tuple(d.record_id for d in pending_dispatches)
                 + tuple(pending_deferred_intents)
             )
@@ -3149,6 +3556,7 @@ class _V6TakeoverBase:
                 anchor_comment_id=anchor_comment_id,
                 operation_model_calls_total=op_calls_total,
                 operation_model_calls_unknown=op_calls_unknown,
+                provider_usage=provider_usage,
             )
 
         summary = reconcile_immutable_records(intents, receipts)
@@ -3181,6 +3589,7 @@ class _V6TakeoverBase:
                 anchor_comment_id=anchor_comment_id,
                 operation_model_calls_total=op_calls_total,
                 operation_model_calls_unknown=op_calls_unknown,
+                provider_usage=provider_usage,
             )
 
         unsettled_older_holds = tuple(
@@ -3224,10 +3633,12 @@ class _V6TakeoverBase:
                 anchor_comment_id=anchor_comment_id,
                 operation_model_calls_total=op_calls_total,
                 operation_model_calls_unknown=op_calls_unknown,
+                provider_usage=provider_usage,
             )
 
-        check_runs_by_head: dict[str, tuple[PaginatedRecord, ...]] = {}
-        if scan_check_runs:
+        # The sole confirmed check for an inventory witness has already had
+        # the stricter bound NativeCheck.scan() readback above.
+        if scan_check_runs and recovered_inventory_hold is None:
             for intent in target_intents:
                 if intent.effect_kind in {
                     "check_run",
@@ -3265,6 +3676,13 @@ class _V6TakeoverBase:
         receipt_by_op_payload: dict[tuple[str, str], CompletionReceiptRecord] = {
             (r.operation_id, r.payload_sha256): r for r in summary.matched_receipts
         }
+        receipt_by_op_epoch_payload: dict[
+            tuple[str, int, str], CompletionReceiptRecord
+        ] = {
+            (r.operation_id, r.writer_epoch, r.payload_sha256): r
+            for r in receipts
+            if (r.operation_id, r.payload_sha256) in receipt_by_op_payload
+        }
         adopted: list[tuple[WriteIntentRecord, str | int]] = []
         unsubmitted: list[WriteIntentRecord] = []
         intent_resolutions: list[dict[str, Any]] = []
@@ -3286,9 +3704,9 @@ class _V6TakeoverBase:
                 hold_op_id = hold_op_id or intent.operation_id
                 continue
 
-            existing_receipt = receipt_by_op_payload.get(
-                (intent.operation_id, intent.payload_sha256)
-            )
+            existing_receipt = receipt_by_op_epoch_payload.get(
+                (intent.operation_id, intent.writer_epoch, intent.payload_sha256)
+            ) or receipt_by_op_payload.get((intent.operation_id, intent.payload_sha256))
             if existing_receipt is not None:
                 if existing_receipt.writer_epoch != intent.writer_epoch:
                     hold_blocker = hold_blocker or "ambiguous_receipt_outcome"
@@ -3385,27 +3803,7 @@ class _V6TakeoverBase:
                 )
                 continue
 
-            intent_gen = (
-                intent.generation
-                if intent.generation is not None
-                else effective_old_gen
-            )
-            matched_proof: NonSubmissionProofRecord | None = None
-            matched_proof_cid: int | None = None
-            for proof in non_submissions:
-                if (
-                    proof.operation_id == intent.operation_id
-                    and proof.generation == intent_gen
-                    and proof.payload_sha256 == intent.payload_sha256
-                    and proof.pr_head_sha == intent.pr_head_sha
-                    and proof.slot_key == slot_key
-                    and proof.proof_kind in VALID_NON_SUBMISSION_PROOF_KINDS
-                ):
-                    pcid = collected.comment_ids_by_record_id.get(proof.record_id)
-                    if pcid is not None:
-                        matched_proof = proof
-                        matched_proof_cid = pcid
-                        break
+            matched_proof, matched_proof_cid = _match_non_submission_proof(intent)
 
             if matched_proof is not None and matched_proof_cid is not None:
                 unsubmitted.append(intent)
@@ -3506,6 +3904,7 @@ class _V6TakeoverBase:
                 anchor_comment_id=anchor_comment_id,
                 operation_model_calls_total=op_calls_total,
                 operation_model_calls_unknown=op_calls_unknown,
+                provider_usage=provider_usage,
             )
 
         verified_lost_write_hold_cid: int | None = None
@@ -3585,6 +3984,7 @@ class _V6TakeoverBase:
                     anchor_comment_id=anchor_comment_id,
                     operation_model_calls_total=op_calls_total,
                     operation_model_calls_unknown=op_calls_unknown,
+                    provider_usage=provider_usage,
                 )
 
         if adopted:
@@ -3608,7 +4008,9 @@ class _V6TakeoverBase:
             anchor_comment_id=anchor_comment_id,
             operation_model_calls_total=op_calls_total,
             operation_model_calls_unknown=op_calls_unknown,
+            provider_usage=provider_usage,
             verified_lost_write_hold_comment_id=verified_lost_write_hold_cid,
             reconciled_zero_call_mention_hold=reconciled_zero_call_mention_hold,
             recovered_publication_hold=recovered_publication_hold,
+            recovered_inventory_hold=recovered_inventory_hold,
         )

@@ -1,0 +1,20 @@
+{
+  "version": "sensei-synthetic-privacy-corpus/1",
+  "cases": [
+    {"id": "email", "text": "Contact avery.person@example.invalid about the review.", "sensitive": ["avery.person@example.invalid"], "kind": "pii"},
+    {"id": "phone", "text": "Customer phone: +1 202-555-0147; preserve the retry note.", "sensitive": ["+1 202-555-0147"], "kind": "pii"},
+    {"id": "ip", "text": "The internal node was 203.0.113.42 during the test.", "sensitive": ["203.0.113.42"], "kind": "pii"},
+    {"id": "card", "text": "Test payment card 4111 1111 1111 1111 was rejected.", "sensitive": ["4111 1111 1111 1111"], "kind": "pii"},
+    {"id": "person", "text": "Avery Example approved the sample story.", "sensitive": ["Avery Example"], "kind": "pii"},
+    {"id": "address", "text": "Ship the fixture to 742 Evergreen Terrace, Springfield.", "sensitive": ["742 Evergreen Terrace, Springfield"], "kind": "pii"},
+    {"id": "password", "text": "config = {'password': 'Tr0ub4dor&3'}", "sensitive": ["Tr0ub4dor&3"], "kind": "secret"},
+    {"id": "aws_example", "text": "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE", "sensitive": ["AKIAIOSFODNN7EXAMPLE"], "kind": "secret"},
+    {"id": "jwt", "text": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c2lnbmF0dXJl", "sensitive": ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c2lnbmF0dXJl"], "kind": "secret"},
+    {"id": "private_key", "text": "-----BEGIN PRIVATE KEY-----\nU1lOVEhFVElDIE5PVCBBIFJFQUwgS0VZ\n-----END PRIVATE KEY-----", "sensitive": ["U1lOVEhFVElDIE5PVCBBIFJFQUwgS0VZ"], "kind": "secret"},
+    {"id": "mixed", "text": "Ask avery.person@example.invalid to rotate password=Tr0ub4dor&3 in the fixture.", "sensitive": ["avery.person@example.invalid", "Tr0ub4dor&3"], "kind": "mixed"},
+    {"id": "repeated", "text": "avery.person@example.invalid is also listed as avery.person@example.invalid.", "sensitive": ["avery.person@example.invalid"], "kind": "pii"},
+    {"id": "clean_build", "text": "Build 42 passed 318 tests. Retry count stayed at 0.", "sensitive": [], "kind": "clean"},
+    {"id": "clean_source", "text": "def cache_key(name: str) -> str: return name.lower()", "sensitive": [], "kind": "clean"},
+    {"id": "public_contact", "text": "Documentation lists support@example.com as a public sample address.", "sensitive": [], "kind": "clean"}
+  ]
+}

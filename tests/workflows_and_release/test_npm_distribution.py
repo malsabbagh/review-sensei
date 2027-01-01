@@ -3,14 +3,18 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
 import unittest
+from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,6 +39,32 @@ SMOKE = load_script("standalone_smoke.py")
 
 
 class ManifestTests(unittest.TestCase):
+    def test_standalone_private_digest_worker_dispatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = Path(temporary) / "synthetic-cli"
+            executable.write_bytes(b"synthetic executable bytes")
+            command = [
+                sys.executable,
+                str(ROOT / "packaging/standalone/entrypoint.py"),
+                "--_review_sensei_digest_worker",
+                str(executable),
+                sha256(executable.read_bytes()).hexdigest(),
+                "1024",
+                "64",
+                repr(monotonic() + 10),
+            ]
+            environment = {"PATH": os.defpath, "PYTHONPATH": str(ROOT / "src")}
+            result = subprocess.run(
+                command,
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b"")
+
     def test_launcher_manifest_has_exact_target_set(self):
         manifest = json.loads(
             (ROOT / "packages/npm/cli/package.json").read_text(encoding="utf-8")

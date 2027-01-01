@@ -3,9 +3,6 @@ from unittest.mock import patch
 
 from review_sensei.errors import ReviewInputError
 from review_sensei.provider_config import (
-    DEFAULT_CLOUD_MODEL,
-    DEFAULT_LOCAL_MODEL,
-    DEFAULT_OPENROUTER_MODEL,
     DEFAULT_OPENROUTER_UPSTREAM,
     HOSTED_OPENROUTER_DEFAULTS,
     hosted_openrouter_upstream,
@@ -16,6 +13,10 @@ from review_sensei.provider_config import (
     validate_hosted_workflow_model,
     validate_resolved_hosted_job_model,
 )
+
+DEFAULT_CLOUD_MODEL = "deepseek-v4.1-flash:cloud"
+DEFAULT_LOCAL_MODEL = "qwen3.5:4b"
+DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash"
 
 
 class HostedWorkflowModelValidationTests(unittest.TestCase):
@@ -46,19 +47,12 @@ class HostedWorkflowModelValidationTests(unittest.TestCase):
                 model="qwen3.5:4b",
             )
 
-    def test_empty_openrouter_model_validates_default(self) -> None:
-        validate_hosted_workflow_model(
-            provider_mode="openrouter",
-            workflow_mode="automatic",
-            model="",
-        )
+    def test_empty_openrouter_route_does_not_select_a_validation_model(self) -> None:
         self.assertEqual(
             resolve_hosted_workflow_model(
-                provider_mode="openrouter",
-                workflow_mode="automatic",
-                model="",
+                provider_mode="openrouter", workflow_mode="", model=""
             ),
-            DEFAULT_OPENROUTER_MODEL,
+            "",
         )
 
     def test_empty_workflow_mode_is_allowed_for_explicit_provider(self) -> None:
@@ -244,15 +238,10 @@ class HostedWorkflowModelValidationTests(unittest.TestCase):
             ),
             DEFAULT_LOCAL_MODEL,
         )
-        self.assertEqual(
-            resolve_hosted_job_model(
-                provider_mode="openrouter",
-                workflow_mode="",
-                caller_model="",
-                reviewsensei_model="",
-            ),
-            DEFAULT_OPENROUTER_MODEL,
-        )
+        with self.assertRaisesRegex(
+            ReviewInputError, "configure an explicit hosted model"
+        ):
+            resolve_hosted_job_model(provider_mode="openrouter", workflow_mode="")
 
     def test_resolved_openrouter_rejects_ollama_shared_model(self) -> None:
         with self.assertRaisesRegex(ReviewInputError, "vendor/model slug"):
@@ -298,7 +287,7 @@ class HostedWorkflowModelValidationTests(unittest.TestCase):
 
     def test_resolved_fails_when_model_cannot_be_resolved(self) -> None:
         with self.assertRaisesRegex(
-            ReviewInputError, "hosted job model could not be resolved"
+            ReviewInputError, "configure an explicit hosted model"
         ):
             validate_resolved_hosted_job_model(
                 provider_mode="cloud-ollama",

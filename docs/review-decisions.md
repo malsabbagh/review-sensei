@@ -190,6 +190,7 @@ makes better verdicts.
 
 | `decision.provider` | Operation | Model example | Wire contract |
 | --- | --- | --- | --- |
+| `ollama-cli` | `ollama run` with `--ask`, `--choice` and `--format json` | `clef:cloud` (unqualified on the observed wire) | Standalone on POSIX. A native verdict must report the registered model. Use the separate `cloud-ollama` API route for an independently configured Clef Decision. |
 | `cloud-ollama` | `POST https://ollama.com/v1/systemone` | `clef` | Structured `state` and keyed `questions`; returns keyed choice answers. No upstream router. |
 | `openrouter` | `POST https://openrouter.ai/api/v1/systemone` | `typesafe/jev-1.13` | System One plus explicit upstream and privacy policy. |
 | `openai` | `POST https://api.openai.com/v1/decisions` | `gpt-6-luna` | User `input_json` plus a list of named choice questions; answers and probabilities are lists. No chat, Responses API, or generated-JSON fallback. |
@@ -227,12 +228,18 @@ ZDR routing flags are not a promise about other services.
 Core CLI deployments can explicitly configure hybrid review and decision routing.
 A named local-only review profile rejects remote decisions. On the hosted v6
 workflow **the single review credential is not shared across providers**. A remote
-decision route requires the matching review backend (`cloud-ollama`, `openrouter`,
-or `openai-compatible` on api.openai.com), the provider's HTTPS origin, and
-the same explicitly named credential. A different provider, custom origin or
+decision route requires the matching review backend, the provider's HTTPS
+origin and the same explicitly named credential. OpenAI Decision accepts
+`openai` and the first-party `openai-compatible` route on api.openai.com.
+Ollama Cloud and OpenRouter retain their own routes. A different provider, custom origin or
 different credential variable is refused rather than silently rerouted. Local
-hosted decisions still require the local runner. No new workflow secrets,
-permissions, or repository defaults are introduced.
+hosted decisions still require the local runner. A hosted Chat gateway
+cannot use its dedicated key to enable first-party Decision.
+
+The [hosted role inspection](validation/hosted-decision-roles.md) exercises
+one proposed split using synthetic transports. The command reports a hold for
+Ollama Cloud Review with OpenRouter Decision. Live use needs a separately
+authorized canary and a reviewed change to the workflow.
 
 `plan`, `doctor`, and `host-plan` display the decision settings without inference
 or secret values. Installed older runners reject the new configuration; a source
@@ -388,3 +395,192 @@ See [ADR 0124](adr/archive/0124-review-engine-decision-providers.md) and the
 [Ollama generate](https://docs.ollama.com/api/generate), [Ollama Cloud decision API](https://docs.ollama.com/capabilities/decision),
 [OpenRouter System One](https://openrouter.ai/docs/api/api-reference/systemone/submit-a-system-one-request),
 and [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions).
+
+## One provider default and per-role selection
+
+Use `routing.default_profile` to select a common provider. Review and Decision
+choose their models independently. Existing configurations can omit `routing`.
+Decision requires `decision.enabled: true`, and a remote Decision route also
+requires `decision.allow_remote: true`.
+
+```yaml
+schema: 1
+routing:
+  default_profile: cloud-ollama
+decision:
+  enabled: true
+  allow_remote: true
+```
+
+The example uses the packaged DeepSeek Review model and the Clef Decision
+model. Both use `OLLAMA_API_KEY`. These are the defaults for each profile
+when the corresponding role is enabled.
+
+| Profile | Review model | Decision model | Default credential |
+| --- | --- | --- | --- |
+| `local-ollama` | `qwen3.5:4b` | `qwen3.5:4b` | None |
+| `cloud-ollama` | `deepseek-v4.1-flash:cloud` | `clef` | `OLLAMA_API_KEY` |
+| `openrouter` | `deepseek/deepseek-v4.1-flash` | Set explicitly | `OPENROUTER_API_KEY` |
+| `openai-compatible` | `gpt-4o-mini` | Set explicitly | `OPENAI_API_KEY` |
+| `gemini` | `gemini-3.8-flash` | Set explicitly | `GEMINI_API_KEY` |
+
+To change a single role, set `routing.review.profile` or
+`routing.decision.profile`. Each accepts its own model through
+`routing.review.model` or `routing.decision.model`. A Review model override
+leaves the Decision model unchanged, even on local Ollama. Remove
+`routing.decision` when you disable Decision. A shared default can remain.
+
+Legacy `inference.backend` and `decision.provider` selections override the
+shared default. Explicit settings for the same role must agree, including
+`inference.model` and `decision.model` with their corresponding routing fields.
+An empty legacy selector counts as omitted. Review command-line and
+environment overrides apply only to Review.
+
+For an independent Decision route in the core CLI, use
+`routing.decision.profile: openrouter`, select a supported Decision model
+and set `decision.upstream_provider`. In the example above, this would use
+`OPENROUTER_API_KEY` for Decision while Review keeps `OLLAMA_API_KEY`.
+Use a dedicated credential variable for a routed custom Review gateway.
+Two origins cannot share a credential name. **Hosted v6 requires remote
+Decision requests to use the Review provider's approved HTTPS origin and
+credential.** Local Decision needs the local runner. Gemini is available in
+the core CLI. Hosted v6 stops incompatible plans before inference.
+
+## Optional Code routing
+
+Ordinary reviews work with no coding harness installed. The default is off.
+This example keeps one backend and three distinct models. The Code model
+must already be configured and qualified for the selected coding harness.
+
+```yaml
+schema: 1
+routing:
+  default_profile: cloud-ollama
+  code:
+    model: code:cloud
+decision:
+  enabled: true
+  allow_remote: true
+integrations:
+  autofix:
+    enabled: true
+    mode: propose
+```
+
+When specifying `routing.code` or an autofix mode, set
+`integrations.autofix.enabled` explicitly. Use `false` to validate a dormant
+route without starting Code. A pinned default-branch policy that cannot be
+decoded as UTF-8 or parsed stops admission with `autofix_policy_parse_failed`.
+Both CLI and hosted admission require the pinned mode to equal the operator's
+enrolled mode. A mismatch in either direction returns `autofix_disabled`,
+as does a disabled policy. A change to the pinned bytes or commit returns
+`autofix_policy_changed` before parsing.
+
+Set `routing.code.profile` to a named provider or to an independently
+configured harness such as `codex` or `claude-code`. A profile override wins
+over Code's existing configured default. Code's default wins over
+`routing.default_profile`. With no selection, only a single configured
+profile is unambiguous. Choose an explicit profile when prompted by
+`autofix_choose_routing_code_profile`. An unavailable choice stays on hold.
+A model-only override constrains that same selection. It never copies the
+Review model, retries a different account or changes Decision.
+
+`doctor` and `plan` report the repository request without starting Code or
+reading its credentials. A dedicated preflight must also match the installed
+[capabilities](../src/review_sensei/schemas/autofix-capabilities.schema.json)
+to a fresh operator enrollment. The enrolled digest covers Code's adapter
+settings, including endpoint and runtime limits. A qualified Ollama Cloud
+adapter can share the common provider. A generic OpenAI-compatible endpoint
+does not select a native ChatGPT account. Unknown transports, ambiguous
+proxy destinations and unqualified combinations stay unavailable.
+Review, Decision and Code never exchange tokens.
+
+An incompatible capability document header or profile list type returns
+`autofix_code_runtime_incompatible` before any profile is examined. A malformed
+profile returns `autofix_code_capabilities_invalid`. Every profile must include
+`reason`. Set it to `null` for an available profile and a reason code otherwise.
+
+A null effort is valid in a capability listing. Selecting that profile stops
+with `autofix_code_effort_unsupported` before authorization. The `keyed` flag
+indicates support for operation replay and recovery. Synthetic fixtures also
+require it. They use the `codex` fixture with `synthetic-model`, a null backend,
+`native-only` context and `high` effort. Their separate grant requires synthetic
+authentication, local inference and no network egress, including on hosted
+runners. Fixture results cannot qualify an operator account.
+
+`propose` requests a private preview. `explicit` additionally permits
+considering a separate confirmation. `apply` permits evaluating a separately
+qualified delegation. Neither mode authorizes writing by itself. Setting
+`enabled: false` stops new work and leaves historical evidence intact.
+See [ADR 0156](adr/0156-code-role-routing.md).
+
+### Standalone Ollama CLI review and Decision
+
+Select the review and Decision transports independently. This example shows the
+inputs used to inspect the DeepSeek and Clef Cloud routes. The Clef CLI route
+holds its Decision when the daemon registers a revision and the reply names
+only the base alias.
+
+```yaml
+schema: 1
+inference:
+  backend: ollama-cli
+  model: deepseek-v4.1-flash:1214-cloud
+decision:
+  enabled: true
+  provider: ollama-cli
+  model: clef:cloud
+  allow_remote: true
+```
+
+```sh
+review-sensei config show --config review.yml --explain
+review-sensei plan --config review.yml --diff input.patch --json
+review-sensei --config review.yml --diff input.patch --format json
+```
+
+The first two commands resolve the requested routes without inference. The
+review command preflights the executable, daemon and model before dispatch.
+The daemon owns Cloud sign-in. Use an explicit Cloud model tag for remote
+inference. Local Decision uses the same CLI provider with a locally provisioned
+Decision model and the default `allow_remote: false`. CLI configuration has no
+HTTP endpoint or API-key fields.
+
+Generative Ollama CLI output omits the daemon's stop reason. The review
+service keeps an otherwise complete result partial whenever its discovery or
+verification uses that output. The standalone JSON result and the structured
+`--outcome` record `provider_completion: unqualified`.
+Findings and native Decision receipts remain available. The review exits with
+code 2, or code 1 with operational exit semantics. Local analysis checkpoints
+retain the findings, Decision receipt and completion limitation together.
+A restart can report the retained result with zero inference calls. Routes and
+publication artifacts requiring authoritative completion metadata reject the
+native CLI before dispatch.
+
+The CLI asks native questions about the supplied state, with one ordered
+`--ask` and its `--choice` flags per question. ReviewSensei checks the typed
+answer inventory, probabilities, confidence, reported token usage, and the
+model identifier registered in the daemon. The reply must report that exact
+identifier. For an untagged local selection, the CLI uses the `:latest` tag.
+The receipt keeps the configured alias as the requested model and records the
+daemon's registered identifier as the observed model.
+Ollama's documented `clef:cloud` response reports `clef`. When the daemon
+registers `clef:27b`, that alias reply leaves the Decision incomplete with
+`invalid_response`. Attempt telemetry can record the observed alias and
+validated usage from a held reply. The Decision receipt requires a successfully
+matched wire identifier. Proof of an immutable serving revision requires
+separate provider evidence. Ollama documents a native alias smoke on synthetic
+state at 0.40.6 or newer:
+
+```sh
+ollama run clef:cloud --ask 'Does the evidence support the finding?' \
+  --choice supported --choice unsupported --format json < synthetic-state.json
+```
+
+To use the direct System One API, explicitly configure the `cloud-ollama`
+Decision block above with its own model and credential reference. The primary
+review configuration can use `ollama-cli`. Native CLI Decision is a standalone
+route. Hosted and shadow qualification are separate.
+
+[Ollama CLI reference](https://docs.ollama.com/cli) ·
+[Clef Cloud model card](https://ollama.com/library/clef:cloud)

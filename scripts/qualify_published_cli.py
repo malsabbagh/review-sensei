@@ -116,6 +116,10 @@ def operation_fixture(checkout, suites, mode):
             (
                 "__init__.py",
                 "github/__init__.py",
+                "support/__init__.py",
+                "support/framed_response.py",
+                "support/v6_decision_fixture.py",
+                "support/v6_fixture_identity.py",
                 "packaging_guard.py",
                 "published_cli/v6_operations.py",
                 "published_cli/v6_workflow_smoke.py",

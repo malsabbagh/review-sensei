@@ -36,7 +36,9 @@ class ReviewQualityConfigurationTests(unittest.TestCase):
         for quality in ("current", "balanced", "high-signal"):
             with self.subTest(quality=quality):
                 configuration = parse_configuration_text(
-                    "schema: 1\nreview:\n  quality: " + quality + "\n",
+                    "schema: 1\nreview:\n  quality: "
+                    + quality
+                    + "\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\n",
                     source="trusted.yml",
                 )
                 self.assertEqual(configuration.review.quality, quality)

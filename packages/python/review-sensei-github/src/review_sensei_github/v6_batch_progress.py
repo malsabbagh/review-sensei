@@ -302,6 +302,8 @@ def run_batch_pass(
         if window.deadline_ms != window.accounting.deadline_ms:
             raise BatchProgressError(0)
         window.accounting.usage.apply(tracker)
+    elif counters.provider_calls:
+        tracker.retain_unattributed_spend()
     if (
         tracker.structural_retries > budget.primary_output_retry_limit
         or tracker.transport_retries > budget.max_retry_attempts

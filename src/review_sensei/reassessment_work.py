@@ -8,12 +8,14 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from .assessment_queue import AssessmentQueue
+from .bounded_evidence import canonical_bytes
 from .budgets import ProviderCapabilities, ReviewWorkBudgets, provider_output_tokens
 from .errors import ReviewInputError
 from .evidence import EvidenceBundle, evidence_digest
 from .execution import WorkCheckpointStore, WorkExecution, execute_plan
 from .human_assessment import (
     MAX_HUMAN_SOURCE_BYTES,
+    HumanAssessmentDecision,
     HumanAssessmentReply,
     HumanAssessmentService,
     HumanAssessmentValidationError,
@@ -30,6 +32,7 @@ from .planning import (
     plan_work,
 )
 from .providers.base import ReviewProvider
+from .stage_limits import provider_stage_limits
 from .validation import DEFAULT_REVIEW_LIMITS, validate_bounded_text
 
 if TYPE_CHECKING:
@@ -157,7 +160,11 @@ def reassess(
             targets = selected_targets
     if bundle.snapshot.base_sha != pending.base_sha or not bundle.snapshot.head_sha:
         raise ReviewInputError("human assessment exact snapshot is missing")
-    tracker = tracker or ResourceBudgetTracker(ResourceBudget.create())
+    tracker = tracker or ResourceBudgetTracker(
+        ResourceBudget.create(
+            max_prompt_bytes=work_budgets.prompt_resource_limit(DEFAULT_REVIEW_LIMITS)
+        )
+    )
     if capabilities is not None:
         selected_model = (
             model if getattr(provider, "allow_model_override", True) else None
@@ -169,6 +176,9 @@ def reassess(
         mode="reassessment",
         capabilities=capabilities,
         output_tokens=provider_output_tokens(provider),
+        context_output_reserve_tokens=provider_stage_limits(
+            provider
+        ).context_output_reserve_tokens,
     )
     records = bundle.by_path()
     latest_pending = pending
@@ -219,9 +229,40 @@ def reassess(
 
     def render(batch: WorkBatch) -> ProviderRequest:
         assert bundle.snapshot.head_sha is not None
-        return HumanAssessmentService._request(
+        current = inventory(batch)
+        # The shortest resolved response still needs every ID, citation path,
+        # and nonempty evidence field. These sizing placeholders never go on wire.
+        minimum_bytes = len(
+            canonical_bytes(
+                {
+                    "body": "x",
+                    "assessments": [
+                        HumanAssessmentDecision(
+                            item.fingerprint,
+                            "addressed",
+                            "x",
+                            "x",
+                            "x",
+                            tuple(
+                                (path, "x")
+                                for path in item.evidence_paths
+                                if path != item.path
+                            ),
+                        ).to_dict()
+                        for item in current.pending
+                    ],
+                }
+            )
+        )
+        if minimum_bytes > min(
+            budgets.batch_output_bytes, budgets.max_total_output_bytes
+        ):
+            raise ReviewInputError(
+                "assessment response cannot fit", diagnostic="assessment_output_budget"
+            )
+        request = HumanAssessmentService._request(
             head_sha=bundle.snapshot.head_sha,
-            pending=inventory(batch),
+            pending=current,
             source_body=source_body,
             diff_context=batch.diff_context,
             model=model,
@@ -231,6 +272,7 @@ def reassess(
             allow_context_requests=True,
             **feedback_options,
         )
+        return replace(request, minimum_response_bytes=minimum_bytes)
 
     def validate(response: ProviderResponse, batch: WorkBatch) -> HumanAssessmentReply:
         return HumanAssessmentService._parse(

@@ -1,13 +1,13 @@
 {
   "schema_version": "1.0",
   "repository": "malsabbagh/review-sensei",
-  "tag": "v0.9.6",
-  "version": "0.9.6",
-  "source_sha": "1bf6fbc50a7aead0c69443245b3c597c27b9e907",
-  "tag_object_sha": "2d7cfa43377ad50a7c045fd028afaf278392bb1f",
-  "release_run_id": 50758485812,
+  "tag": "v0.9.11",
+  "version": "0.9.11",
+  "source_sha": "59cf44a6f81f4acc7562854a38fc4ac82219684d",
+  "tag_object_sha": "307a4bec7198756554afa93a6d5d82d8cc06b2ab",
+  "release_run_id": 51727592400,
   "build_run_attempt": 1,
-  "source_docs": "https://github.com/malsabbagh/review-sensei/tree/1bf6fbc50a7aead0c69443245b3c597c27b9e907/docs",
-  "source_examples": "https://github.com/malsabbagh/review-sensei/tree/1bf6fbc50a7aead0c69443245b3c597c27b9e907/examples",
-  "workflow_channel": "v5"
+  "source_docs": "https://github.com/malsabbagh/review-sensei/tree/59cf44a6f81f4acc7562854a38fc4ac82219684d/docs",
+  "source_examples": "https://github.com/malsabbagh/review-sensei/tree/59cf44a6f81f4acc7562854a38fc4ac82219684d/examples",
+  "workflow_channel": "v6-stable"
 }

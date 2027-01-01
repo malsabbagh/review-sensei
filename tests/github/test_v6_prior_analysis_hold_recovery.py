@@ -194,6 +194,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         fresh_pull_request_review: bool = True,
         allow_same_head_rescan: bool = False,
         allow_same_head_review_remaining: bool = False,
+        expected_bot_login: str | None = BOT_LOGIN,
+        expected_bot_user_id: int | None = BOT_USER_ID,
     ) -> TakeoverReconciliationResult:
         ro_client = DualCredentialGitHubClient(
             workflow_token_transport=_ScriptedTransport(pr.handle_wf),
@@ -217,14 +219,661 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             old_generation=old_generation,
             old_lease_epoch=old_lease_epoch,
             expected_app_id=APP_ID,
-            expected_bot_login=BOT_LOGIN,
-            expected_bot_user_id=BOT_USER_ID,
+            expected_bot_login=expected_bot_login,
+            expected_bot_user_id=expected_bot_user_id,
             operation_id=operation_id,
             current_head_sha=current_head_sha,
             fresh_pull_request_review=fresh_pull_request_review,
             allow_same_head_rescan=allow_same_head_rescan,
             allow_same_head_review_remaining=allow_same_head_review_remaining,
         )
+
+    def test_historical_zero_call_mention_hold_survives_an_orphaned_generation(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_engine import _CollectedLedger
+
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        mention_op = f"v6:{REPO_ID}:{PR_NUMBER}:issue_reply:501"
+        hold_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=mention_op,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        hold = DurableHoldRecord(
+            record_id=f"hold:{mention_op}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            operation_id=mention_op,
+            pr_head_sha=HEAD_A,
+            reason_code="v6_reassessment_target_not_pending",
+            missing_evidence=("retained_mention_result",),
+            held_at="2026-10-09T00:00:01Z",
+            resolved_by_record_id=None,
+        )
+        later_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish",
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_B,
+        )
+        ledger = _CollectedLedger(
+            owners=(hold_owner, later_owner),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(hold,),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=12,
+            comment_ids_by_record_id={
+                hold_owner.record_id: 10,
+                hold.record_id: 11,
+                later_owner.record_id: 12,
+            },
+            owner_comment_ids_by_generation={1: 10, 2: 12},
+        )
+        current_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:503"
+
+        def settled(
+            candidate: _CollectedLedger,
+            candidate_hold: DurableHoldRecord,
+            *,
+            generation: int = 3,
+        ) -> bool:
+            return candidate.prior_analysis_hold(
+                candidate_hold,
+                slot_key=slot_key,
+                generation=generation,
+                head_sha=HEAD_B,
+                operation_id=current_op,
+                fresh_pull_request_review=False,
+            )
+
+        # Generation 3 was reserved but never wrote an owner marker. The
+        # generation 2 owner still proves that the zero-call hold was passed.
+        self.assertTrue(settled(ledger, hold))
+        next_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:502",
+            generation=3,
+            lease_epoch=3,
+            pr_head_sha=HEAD_B,
+        )
+        continuous = replace(ledger, owners=(hold_owner, later_owner, next_owner))
+        self.assertTrue(settled(continuous, hold, generation=4))
+        gap = replace(ledger, owners=(hold_owner, next_owner))
+        self.assertFalse(settled(gap, hold, generation=4))
+        other_slot = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER + 1,
+        )
+        foreign_latest = replace(
+            ledger,
+            owners=(hold_owner, later_owner, replace(next_owner, slot_key=other_slot)),
+        )
+        self.assertFalse(settled(foreign_latest, hold, generation=4))
+        self.assertFalse(settled(replace(ledger, owners=(hold_owner,)), hold))
+        self.assertFalse(
+            settled(
+                replace(
+                    ledger, owners=(hold_owner, replace(later_owner, generation=4))
+                ),
+                hold,
+            )
+        )
+        self.assertFalse(
+            settled(
+                replace(
+                    ledger,
+                    owners=(
+                        hold_owner,
+                        replace(
+                            later_owner,
+                            slot_key=other_slot,
+                        ),
+                    ),
+                ),
+                hold,
+            )
+        )
+        self.assertFalse(
+            settled(
+                replace(
+                    ledger,
+                    owners=(hold_owner, replace(later_owner, operation_id=current_op)),
+                ),
+                hold,
+            )
+        )
+        self.assertFalse(
+            settled(
+                replace(
+                    ledger,
+                    intents=(
+                        WriteIntentRecord(
+                            record_id=f"intent:{mention_op}:1",
+                            operation_id=mention_op,
+                            effect_kind="issue_reply",
+                            payload_sha256="a" * 64,
+                            pr_head_sha=HEAD_A,
+                            writer_epoch=1,
+                            generation=1,
+                            target_location=f"/repos/acme/widgets/issues/{PR_NUMBER}/comments",
+                            target_digest="b" * 64,
+                        ),
+                    ),
+                ),
+                hold,
+            )
+        )
+        unknown = replace(
+            hold,
+            missing_evidence=("retained_mention_result:after_provider_calls:unknown",),
+        )
+        self.assertFalse(settled(replace(ledger, holds=(unknown,)), unknown))
+
+        pr = _SimulatedPRSurface(head_sha=HEAD_B)
+        for record in (hold_owner, hold, later_owner):
+            pr.add_comment(format_v6_record_marker(record), is_app=True)
+        recon = self._reconcile_takeover(
+            pr,
+            slot_key=slot_key,
+            operation_id=current_op,
+            old_generation=3,
+            old_lease_epoch=3,
+            fresh_pull_request_review=False,
+        )
+        self.assertIsNone(recon.blocker)
+        pr_without_successor = _SimulatedPRSurface(head_sha=HEAD_B)
+        for record in (hold_owner, hold):
+            pr_without_successor.add_comment(
+                format_v6_record_marker(record), is_app=True
+            )
+        blocked = self._reconcile_takeover(
+            pr_without_successor,
+            slot_key=slot_key,
+            operation_id=current_op,
+            old_generation=3,
+            old_lease_epoch=3,
+            fresh_pull_request_review=False,
+        )
+        self.assertEqual(blocked.blocker, "unresolved_durable_hold")
+        pr_with_gap = _SimulatedPRSurface(head_sha=HEAD_B)
+        for record in (hold_owner, hold, next_owner):
+            pr_with_gap.add_comment(format_v6_record_marker(record), is_app=True)
+        blocked_gap = self._reconcile_takeover(
+            pr_with_gap,
+            slot_key=slot_key,
+            operation_id=current_op,
+            old_generation=4,
+            old_lease_epoch=4,
+            fresh_pull_request_review=False,
+        )
+        self.assertEqual(blocked_gap.blocker, "unresolved_durable_hold")
+
+    def test_internal_ownerless_gap_requires_receipted_review_reentry(self) -> None:
+        from review_sensei_github.v6_recovery_engine import (
+            _CollectedLedger,
+            _effect_tag,
+            _NativeReviewWriter,
+        )
+
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        mention_op = f"v6:{REPO_ID}:{PR_NUMBER}:issue_reply:501"
+        hold_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=mention_op,
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        hold = DurableHoldRecord(
+            record_id=f"hold:{mention_op}:1:1",
+            slot_key=slot_key,
+            generation=1,
+            lease_epoch=1,
+            operation_id=mention_op,
+            pr_head_sha=HEAD_A,
+            reason_code="v6_reassessment_target_not_pending",
+            missing_evidence=("retained_mention_result",),
+            held_at="2026-12-01T08:00:00Z",
+        )
+        owner2 = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:command:502",
+            generation=2,
+            lease_epoch=2,
+            pr_head_sha=HEAD_A,
+        )
+        review_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish"
+        owner4 = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=review_op,
+            generation=4,
+            lease_epoch=4,
+            pr_head_sha=HEAD_B,
+        )
+        intent4 = WriteIntentRecord(
+            record_id=f"intent:{review_op}:4",
+            operation_id=review_op,
+            writer_epoch=4,
+            generation=4,
+            pr_head_sha=HEAD_B,
+            effect_kind="pr_review_publish",
+            payload_sha256="a" * 64,
+            target_digest="b" * 64,
+        )
+        receipt4 = CompletionReceiptRecord(
+            record_id=f"receipt:{review_op}:4",
+            operation_id=review_op,
+            writer_epoch=4,
+            github_effect_id=6004,
+            payload_sha256="a" * 64,
+            completed_at="2026-12-01T08:01:00Z",
+        )
+        ledger = _CollectedLedger(
+            owners=(hold_owner, owner2, owner4),
+            intents=(intent4,),
+            receipts=(receipt4,),
+            non_submissions=(),
+            holds=(hold,),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={
+                intent4: _NativeReviewWriter(APP_ID, BOT_USER_ID, BOT_LOGIN)
+            },
+            anchor_comment_id=42,
+            comment_ids_by_record_id={
+                hold_owner.record_id: 10,
+                hold.record_id: 11,
+                owner2.record_id: 20,
+                owner4.record_id: 40,
+                intent4.record_id: 41,
+                receipt4.record_id: 42,
+            },
+            owner_comment_ids_by_generation={1: 10, 2: 20, 4: 40},
+        )
+        review_payload = _SimulatedPRSurface(head_sha=HEAD_B).add_review(
+            f"Review body\n\n{_effect_tag(review_op, intent4.payload_sha256)}",
+            commit_id=HEAD_B,
+            review_id=receipt4.github_effect_id,
+        )
+        native_review = PaginatedRecord(
+            record_id=receipt4.github_effect_id,
+            content_sha256=canonical_sha256(review_payload),
+            payload=review_payload,
+        )
+
+        def settled(
+            candidate: _CollectedLedger,
+            generation: int = 5,
+            native_reviews: tuple[PaginatedRecord, ...] = (native_review,),
+            expected_bot_login: str | None = BOT_LOGIN,
+            expected_bot_user_id: int | None = BOT_USER_ID,
+        ) -> bool:
+            return candidate.prior_analysis_hold(
+                hold,
+                slot_key=slot_key,
+                generation=generation,
+                head_sha=HEAD_B,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:503",
+                fresh_pull_request_review=False,
+                native_reviews=native_reviews,
+                expected_app_id=APP_ID,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
+            )
+
+        # The generation-3 owner is absent, but generation 4 has an ordered,
+        # authenticated review intent and completion receipt after re-entry.
+        self.assertTrue(settled(ledger))
+        self.assertTrue(
+            settled(ledger, expected_bot_login=None, expected_bot_user_id=None)
+        )
+        self.assertFalse(
+            settled(
+                replace(ledger, review_writers={}),
+                expected_bot_login=None,
+                expected_bot_user_id=None,
+            )
+        )
+        self.assertFalse(settled(ledger, expected_bot_login="other[bot]"))
+        self.assertFalse(settled(ledger, expected_bot_login=BOT_LOGIN.swapcase()))
+        self.assertFalse(settled(ledger, expected_bot_user_id=BOT_USER_ID + 1))
+        self.assertFalse(settled(ledger, native_reviews=()))
+        foreign_review_payload = copy.deepcopy(review_payload)
+        foreign_review_payload["user"]["id"] = BOT_USER_ID + 1
+        self.assertFalse(
+            settled(
+                ledger,
+                native_reviews=(
+                    PaginatedRecord(
+                        record_id=receipt4.github_effect_id,
+                        content_sha256=canonical_sha256(foreign_review_payload),
+                        payload=foreign_review_payload,
+                    ),
+                ),
+            )
+        )
+        self.assertFalse(settled(replace(ledger, receipts=())))
+        self.assertFalse(
+            settled(replace(ledger, receipts=(replace(receipt4, writer_epoch=3),)))
+        )
+        self.assertFalse(
+            settled(
+                replace(ledger, receipts=(replace(receipt4, github_effect_id=6005),))
+            )
+        )
+        self.assertFalse(
+            settled(
+                replace(ledger, receipts=(replace(receipt4, payload_sha256="c" * 64),))
+            )
+        )
+        self.assertFalse(
+            settled(
+                replace(
+                    ledger,
+                    comment_ids_by_record_id={
+                        **ledger.comment_ids_by_record_id,
+                        receipt4.record_id: 39,
+                    },
+                )
+            )
+        )
+        gap_intent = replace(
+            intent4,
+            record_id="intent:gap:3",
+            operation_id="gap",
+            generation=3,
+            writer_epoch=3,
+        )
+        self.assertFalse(settled(replace(ledger, intents=(intent4, gap_intent))))
+        self.assertFalse(
+            settled(
+                replace(
+                    ledger,
+                    holds=(hold, replace(hold, record_id="hold:gap:3", generation=3)),
+                )
+            )
+        )
+        owner6 = replace(owner4, record_id="owner:later:6", generation=6, lease_epoch=6)
+        self.assertFalse(
+            settled(replace(ledger, owners=(*ledger.owners, owner6)), generation=7)
+        )
+
+        def takeover(
+            *,
+            native_review: bool,
+            intent_is_app: bool = True,
+            expected_bot_login: str | None = None,
+            expected_bot_user_id: int | None = None,
+        ) -> TakeoverReconciliationResult:
+            pr = _SimulatedPRSurface(head_sha=HEAD_B)
+            for record in (hold_owner, hold, owner2, owner4):
+                pr.add_comment(format_v6_record_marker(record), is_app=True)
+            pr.add_comment(format_v6_record_marker(intent4), is_app=intent_is_app)
+            if native_review:
+                pr.add_review(
+                    f"Review body\n\n{_effect_tag(review_op, intent4.payload_sha256)}",
+                    commit_id=HEAD_B,
+                    review_id=receipt4.github_effect_id,
+                )
+            pr.add_comment(format_v6_record_marker(receipt4), is_app=True)
+            return self._reconcile_takeover(
+                pr,
+                slot_key=slot_key,
+                operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:rescan:503",
+                old_generation=4,
+                old_lease_epoch=4,
+                fresh_pull_request_review=False,
+                expected_bot_login=expected_bot_login,
+                expected_bot_user_id=expected_bot_user_id,
+            )
+
+        self.assertIsNone(takeover(native_review=True).blocker)
+        without_native_review = takeover(native_review=False)
+        self.assertIsNotNone(without_native_review.blocker, without_native_review)
+        self.assertEqual(
+            takeover(native_review=True, intent_is_app=False).blocker,
+            "unresolved_durable_hold",
+        )
+        self.assertEqual(
+            takeover(native_review=True, expected_bot_login="other[bot]").blocker,
+            "corrupted_app_ledger_marker",
+        )
+        self.assertEqual(
+            takeover(
+                native_review=True, expected_bot_login=BOT_LOGIN.swapcase()
+            ).blocker,
+            "corrupted_app_ledger_marker",
+        )
+        self.assertEqual(
+            takeover(native_review=True, expected_bot_user_id=BOT_USER_ID + 1).blocker,
+            "corrupted_app_ledger_marker",
+        )
+
+        # Even without an owner marker, a genuine App ledger record with the
+        # wrong configured actor cannot disappear from takeover evidence.
+        non_owner_pr = _SimulatedPRSurface(head_sha=HEAD_B)
+        non_owner_pr.add_comment(format_v6_record_marker(hold), is_app=True)
+        self.assertEqual(
+            self._reconcile_takeover(
+                non_owner_pr,
+                slot_key=slot_key,
+                old_generation=4,
+                old_lease_epoch=4,
+                expected_bot_login=None,
+                expected_bot_user_id=BOT_USER_ID + 1,
+            ).blocker,
+            "corrupted_app_ledger_marker",
+        )
+        spoofed_pr = _SimulatedPRSurface(head_sha=HEAD_B)
+        spoofed_pr.add_comment(format_v6_record_marker(hold), is_app=False)
+        self.assertNotEqual(
+            self._reconcile_takeover(
+                spoofed_pr,
+                slot_key=slot_key,
+                old_generation=4,
+                old_lease_epoch=4,
+                expected_bot_login=None,
+                expected_bot_user_id=BOT_USER_ID + 1,
+            ).blocker,
+            "corrupted_app_ledger_marker",
+        )
+
+    def test_token_cleared_ownerless_holds_use_inherited_owner(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_recovery_engine import RecoveryHold
+
+        now = 1_764_200_000.0
+        live_head = "c" * 40
+        slot_key = build_v6_slot_key(
+            host="github.com",
+            app_id=APP_ID,
+            installation_id=INSTALLATION_ID,
+            base_repo_id=REPO_ID,
+            pr_number=PR_NUMBER,
+        )
+        pr = _SimulatedPRSurface(head_sha=live_head)
+        prior_owner = _make_owner_record(
+            slot_key=slot_key,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish",
+            generation=1,
+            lease_epoch=1,
+            pr_head_sha=HEAD_A,
+        )
+        prior_cid = pr.add_comment(format_v6_record_marker(prior_owner), is_app=True)[
+            "id"
+        ]
+
+        class _OwnerlessContinuityStore(_SimulatedCoordinatorStore):
+            owner_record_sha256: str | None = None
+
+            def opener(self, request: Any, timeout: float | None = None) -> Any:
+                import json
+                from urllib.parse import urlsplit
+
+                if urlsplit(request.full_url).path == "/github/v6/lease/status":
+                    response = super().opener(request, timeout=timeout)
+                    body = json.loads(response.read())
+                    body["owner_record_sha256"] = self.owner_record_sha256
+                    return self._json(response.status, body)
+                if urlsplit(request.full_url).path == "/github/v6/lease/resolve-hold":
+                    payload = json.loads(request.data.decode("utf-8"))
+                    self.calls.append(("/github/v6/lease/resolve-hold", payload))
+                    self.state = "RECONCILING"
+                    return self._json(
+                        200,
+                        {
+                            "slot_key": self.slot_key,
+                            "state": self.state,
+                            "generation": self.generation,
+                            "lease_epoch": self.lease_epoch,
+                        },
+                    )
+                return super().opener(request, timeout=timeout)
+
+        prior_sha = canonical_sha256(record_to_dict(prior_owner))
+
+        def make_store_and_runner(
+            reason: str,
+            *,
+            token_cleared: bool = True,
+            owner_cid: int | None = prior_cid,
+            owner_sha: str | None = prior_sha,
+            lease_epoch: int = 2,
+        ) -> tuple[_OwnerlessContinuityStore, V6PilotRunner]:
+            store = _OwnerlessContinuityStore(clock=lambda: now, pr=pr)
+            store.state = "HOLD"
+            store.last_reason_code = reason
+            store.token_cleared = token_cleared
+            store.generation = 2
+            store.lease_epoch = lease_epoch
+            store.owner_head_sha = HEAD_B
+            store.live_head_sha = live_head
+            store.owner_comment_id = owner_cid
+            store.owner_record_sha256 = owner_sha
+            runner = V6PilotRunner(
+                coordinator=V6CoordinatorClient(
+                    base_url="https://coordinator.invalid",
+                    oidc_token_provider=lambda: "fixture",
+                    opener=store.opener,
+                    clock=lambda: now,
+                ),
+                workflow_token_transport=_ScriptedTransport(pr.handle_wf),
+                app_transport_factory=lambda _g: _ScriptedTransport(pr.handle_app),
+                clock=lambda: now,
+            )
+            return store, runner
+
+        config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            head_sha=live_head,
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:{live_head[:12]}:pr_review_publish",
+            workflow_sha=WORKFLOW_SHA,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            event=GitHubEventKind.PULL_REQUEST,
+            analyze_fresh_pr=True,
+            workflow_operation=WorkflowOperation(live_head, "review", lambda: None),
+        )
+        for reason in (
+            "v6_lease_slot_continuity_unproved",
+            "v6_lease_hold",
+        ):
+            with self.subTest(reason=reason):
+                store, runner = make_store_and_runner(reason)
+                with patch.object(
+                    V6RecoveryEngine,
+                    "recover_and_publish",
+                    return_value=RecoveryHold(
+                        operation_id=config.operation_id,
+                        blocker="stop_after_takeover",
+                        missing_evidence=("fixture",),
+                    ),
+                ):
+                    result = runner.run(config)
+                self.assertEqual(result.status, "hold")
+                resolve = [
+                    payload
+                    for path, payload in store.calls
+                    if path == "/github/v6/lease/resolve-hold"
+                ]
+                self.assertEqual(len(resolve), 1)
+                self.assertNotIn("hold_record_comment_id", resolve[0])
+                self.assertEqual(resolve[0]["anchor_comment_id"], prior_cid)
+                complete = [
+                    payload
+                    for path, payload in store.calls
+                    if path == "/github/v6/lease/complete-reconcile"
+                ]
+                self.assertTrue(complete)
+                self.assertIsNone(
+                    complete[0]["reconciliation_evidence"].get("old_owner_comment_id")
+                )
+                self.assertNotIn("anchor_comment_id", complete[0])
+
+        # Missing clearance, anchor, or matching owner hash stays held.
+        for reason in (
+            "v6_lease_slot_continuity_unproved",
+            "v6_lease_hold",
+        ):
+            for token_cleared, owner_cid, owner_sha, lease_epoch in [
+                (False, prior_cid, prior_sha, 2),
+                (True, None, prior_sha, 2),
+                (True, prior_cid, "a" * 64, 2),
+                (True, prior_cid, prior_sha, 1),
+            ]:
+                with self.subTest(
+                    reason=reason,
+                    owner_cid=owner_cid,
+                    owner_sha=owner_sha,
+                    lease_epoch=lease_epoch,
+                ):
+                    denied, denied_runner = make_store_and_runner(
+                        reason,
+                        token_cleared=token_cleared,
+                        owner_cid=owner_cid,
+                        owner_sha=owner_sha,
+                        lease_epoch=lease_epoch,
+                    )
+                    denied_runner.run(config)
+                    self.assertFalse(
+                        any(
+                            path == "/github/v6/lease/resolve-hold"
+                            for path, _ in denied.calls
+                        )
+                    )
 
     def test_v6_batch_continuation_unverified_zero_call_hold_clears_on_new_head(
         self,
@@ -317,6 +966,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
             clock=lambda: now,
         )
         config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -1150,6 +1801,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
 
         remaining_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:1002"
         config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -1365,6 +2018,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
 
         rescan_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:1003"
         config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -1668,6 +2323,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
 
         cmd_op = f"v6:{REPO_ID}:{PR_NUMBER}:command:2001"
         cmd_config = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -2279,6 +2936,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         op1 = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_A[:12]}:pr_review_publish"
         step_summaries: list[str] = []
         cfg1 = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -2369,6 +3028,8 @@ class PriorAnalysisHoldRecoveryTests(unittest.TestCase):
         pr.run_attempt = 1
         op2 = f"v6:{REPO_ID}:{PR_NUMBER}:remaining:5001"
         cfg2 = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -2721,6 +3382,8 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             clock=lambda: now,
         )
         rescan_cfg = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -2984,6 +3647,8 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             clock=lambda: now,
         )
         rescan_b_cfg = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -3432,6 +4097,8 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
                 clock=lambda: 1_700_000_000.0,
             )
             cmd_cfg = V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,

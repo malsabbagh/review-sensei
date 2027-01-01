@@ -23,7 +23,7 @@ are denied for the shared scenarios. The supported finite configuration matrix i
 | `OllamaCloud` | `cloud-ollama`, packaged `deepseek-v4.1-flash:cloud` default | Packaged Ollama HTTPS endpoint; selected `OLLAMA_API_KEY` |
 | `OllamaCloudGLM` | `cloud-ollama`, explicit `glm-5.3:cloud` YAML | Same cloud endpoint and selected credential |
 | `OpenAIHTTPS` | `openai-compatible`, packaged `gpt-4o-mini` default | Packaged OpenAI HTTPS endpoint and selected `OPENAI_API_KEY` |
-| `OpenAICustomHTTPS` | `openai-compatible`, packaged model default | Explicit permitted custom HTTPS endpoint and selected `CUSTOM_OPENAI_KEY`, distinct from ambient `OPENAI_API_KEY`; removing endpoint permission refuses before transport |
+| `OpenAICustomHTTPS` | `openai-compatible`, explicit fixture model | The CLI and hosted preview use the declared `OPENAI_COMPATIBLE_API_KEY` for an explicitly permitted HTTPS gateway. Removing endpoint permission stops the request before transport. |
 | `OpenRouterStrictRouting` | `openrouter`, packaged DeepSeek default | Packaged HTTPS endpoint, selected `OPENROUTER_API_KEY`, unchanged strict `morph` policy |
 
 Both approved cloud slugs run every common lifecycle method, not only a settings

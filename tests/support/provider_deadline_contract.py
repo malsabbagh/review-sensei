@@ -329,10 +329,10 @@ class ProviderDeadlineContractTests(unittest.TestCase):
 
             kwargs = {"timeout_seconds": 0.25}
             if name == "ollama":
-                provider = OllamaProvider(opener=opener, **kwargs)
+                provider = OllamaProvider(opener=opener, model="qwen3.5:4b", **kwargs)
             elif name == "openai":
                 provider = OpenAICompatibleProvider(
-                    api_key="synthetic", opener=opener, **kwargs
+                    api_key="synthetic", opener=opener, model="gpt-4o-mini", **kwargs
                 )
             else:
                 provider = OpenRouterProvider(
@@ -370,10 +370,15 @@ class ProviderDeadlineContractTests(unittest.TestCase):
     def test_adapter_timeout_range_is_validated_before_request_clamping(self):
         def construct(name, timeout, opener):
             if name == "ollama":
-                return OllamaProvider(timeout_seconds=timeout, opener=opener)
+                return OllamaProvider(
+                    model="qwen3.5:4b", timeout_seconds=timeout, opener=opener
+                )
             if name == "openai":
                 return OpenAICompatibleProvider(
-                    api_key="synthetic", timeout_seconds=timeout, opener=opener
+                    model="gpt-4o-mini",
+                    api_key="synthetic",
+                    timeout_seconds=timeout,
+                    opener=opener,
                 )
             return OpenRouterProvider(
                 api_key="synthetic",
@@ -428,7 +433,7 @@ class ProviderDeadlineContractTests(unittest.TestCase):
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
 
         server = _NumericLoopbackHTTPServer(("127.0.0.1", 0), Handler)
@@ -444,7 +449,9 @@ class ProviderDeadlineContractTests(unittest.TestCase):
 
     def test_real_ollama_socket_obeys_remaining_review_deadline(self):
         with self.blocked_transport() as (endpoint, entered):
-            provider = OllamaProvider(base_url=endpoint, timeout_seconds=10)
+            provider = OllamaProvider(
+                model="qwen3.5:4b", base_url=endpoint, timeout_seconds=10
+            )
             service = ReviewService(provider)
             tracker = ResourceBudgetTracker(ResourceBudget.create(timeout_ms=150))
             opener = provider._safe_opener
@@ -507,9 +514,12 @@ class ProviderDeadlineContractTests(unittest.TestCase):
                     raise TimeoutError("synthetic socket timeout")
 
                 service = ReviewService(
-                    OllamaProvider(timeout_seconds=10, opener=opener)
+                    OllamaProvider(
+                        model="qwen3.5:4b", timeout_seconds=10, opener=opener
+                    )
                 )
-                run = service.run(ReviewRequest(diff=DIFF), tracker=tracker)
+                with patch("review_sensei.request_packing.monotonic", clock):
+                    run = service.run(ReviewRequest(diff=DIFF), tracker=tracker)
                 self.assert_pending(run, "legacy", diagnostic)
                 self.assertEqual(calls, [1.0])
                 self.assertEqual(run.outcome.provider_calls, 1)
@@ -528,9 +538,10 @@ class ProviderDeadlineContractTests(unittest.TestCase):
         )
         # Select exactly the package whose import the caller's lane verified.
         # Isolated Python ignores host PYTHONPATH and user site packages.
-        bootstrap = bootstrap_prefix + (
-            "import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); "
-            "runpy.run_module('review_sensei',run_name='__main__')"
+        bootstrap = (
+            "import runpy,sys; sys.path.insert(0,sys.argv.pop(1))\n"
+            + bootstrap_prefix
+            + "runpy.run_module('review_sensei',run_name='__main__')"
         )
         environment = {"HOME": str(root), "PATH": os.environ.get("PATH", "")}
         for name in ("SYSTEMROOT", "TMPDIR"):
@@ -540,6 +551,7 @@ class ProviderDeadlineContractTests(unittest.TestCase):
             [
                 sys.executable,
                 "-I",
+                "-B",
                 "-c",
                 bootstrap,
                 str(Path(review_sensei.__file__).resolve().parent.parent),
@@ -569,13 +581,40 @@ class ProviderDeadlineContractTests(unittest.TestCase):
         )
 
     def test_fresh_cli_uses_total_deadline_with_longer_transport_limit(self):
+        self.check_fresh_cli_timeout("10")
+
+    def test_fresh_cli_early_timeout_retains_the_response_reservation(self):
+        self.check_fresh_cli_timeout("0.2", expect_early=True)
+
+    def check_fresh_cli_timeout(self, timeout_seconds, *, expect_early=False):
+        # The socket timer can fire before the review deadline. Observe the
+        # real retry decision, without waiting or writing on the timed path.
+        observer = """
+import atexit, json
+from pathlib import Path
+from review_sensei.outcomes import ResourceBudgetTracker
+original = ResourceBudgetTracker.admit_transport_retry
+def observe(tracker, *args, **kwargs):
+    remaining = tracker.remaining_seconds()
+    reason = original(tracker, *args, **kwargs)
+    if reason is None:
+        evidence = [remaining, tracker.response_bytes_reserved]
+        atexit.register(Path("retry.json").write_text, json.dumps(evidence))
+    return reason
+ResourceBudgetTracker.admit_transport_retry = observe
+"""
         with (
             tempfile.TemporaryDirectory() as directory,
             self.blocked_transport() as (endpoint, entered),
         ):
             root = Path(directory)
             started = time.monotonic()
-            process = self.cli_process(endpoint, root)
+            process = self.cli_process(
+                endpoint,
+                root,
+                timeout_seconds=timeout_seconds,
+                bootstrap_prefix=observer,
+            )
             self.addCleanup(lambda: process.kill() if process.poll() is None else None)
             stdout, stderr = process.communicate(timeout=6)
             self.assertTrue(entered.is_set())
@@ -583,29 +622,63 @@ class ProviderDeadlineContractTests(unittest.TestCase):
             self.assertEqual(process.returncode, 2, stderr.decode())
             result = json.loads(stdout)
             self.assertEqual(result["review_status"], "partial")
-            self.assertIn("deadline_exceeded", result["summary"])
             outcome = json.loads((root / "outcome.json").read_text())
             self.assertEqual(outcome["status"], "partial")
             self.assertIn("partial_coverage", outcome["diagnostic"])
+            self.assertEqual(outcome["provider_calls"], 1)
+            self.assertEqual(outcome["retry_attempts"], 0)
+            self.assertEqual(outcome["response_bytes"], 0)
+            if expect_early or "provider_failed" in result["summary"]:
+                self.assertIn("provider_failed", result["summary"])
+                self.assertNotIn("deadline_exceeded", result["summary"])
+                remaining, reserved = json.loads((root / "retry.json").read_text())
+                self.assertGreater(remaining, 0)
+                self.assertEqual(reserved, ReviewWorkBudgets().max_total_output_bytes)
+            else:
+                self.assertIn("deadline_exceeded", result["summary"])
+                self.assertGreaterEqual(outcome["elapsed_ms"], 1000)
 
     @unittest.skipUnless(os.name == "posix", "POSIX signal delivery")
     def test_fresh_cli_cancels_cleanly_at_response_initialization_boundaries(self):
         for signum in (signal.SIGINT, signal.SIGTERM):
-            for initialized in (False, True):
+            for target, initialized, worker in (
+                ("http.client.HTTPResponse", False, False),
+                ("http.client.HTTPResponse", True, False),
+                ("socket.SocketIO", False, False),
+                ("socket.SocketIO", False, True),
+            ):
                 # Deliver a real signal at the otherwise nondeterministic
-                # HTTPResponse construction window, in the fresh CLI only.
+                # response and inner socket construction boundaries.
                 initialize = "    original(self, *args, **kwargs)\n"
+                delivery = f"    os.kill(os.getpid(), {int(signum)})\n"
+                if worker:
+                    # CPython runs the handler on the main thread even when
+                    # the OS delivers the signal to a different thread.
+                    delivery = (
+                        "    def deliver():\n"
+                        f"        signal.pthread_sigmask(signal.SIG_UNBLOCK, {{{int(signum)}}})\n"
+                        f"        signal.raise_signal({int(signum)})\n"
+                        "    sender=threading.Thread(target=deliver)\n"
+                        "    sender.start()\n"
+                        "    sender.join()\n"
+                    )
                 bootstrap_prefix = (
-                    "import http.client,os,signal\n"
-                    "original=http.client.HTTPResponse.__init__\n"
+                    "import http.client,os,signal,socket,threading\n"
+                    f"original={target}.__init__\n"
                     "def interrupt(self,*args,**kwargs):\n"
+                    f"    {target}.__init__=original\n"
                     + (initialize if initialized else "")
-                    + f"    os.kill(os.getpid(), {int(signum)})\n"
+                    + delivery
                     + ("" if initialized else initialize)
-                    + "http.client.HTTPResponse.__init__=interrupt\n"
+                    + f"{target}.__init__=interrupt\n"
                 )
                 with (
-                    self.subTest(signal=signum, initialized=initialized),
+                    self.subTest(
+                        signal=signum,
+                        target=target,
+                        initialized=initialized,
+                        worker=worker,
+                    ),
                     tempfile.TemporaryDirectory() as directory,
                     self.blocked_transport() as (endpoint, entered),
                 ):

@@ -1,0 +1,75 @@
+{
+  "approved_by": "Architecture Board",
+  "exceptions": [],
+  "modules": [],
+  "project_id": "payments",
+  "repositories": [
+    {
+      "default_ref": "refs/heads/main",
+      "repo_id": "client"
+    },
+    {
+      "default_ref": "refs/heads/main",
+      "repo_id": "gateway"
+    },
+    {
+      "default_ref": "refs/heads/main",
+      "repo_id": "service"
+    }
+  ],
+  "revision": "r6-v1",
+  "rules": [
+    {
+      "document": {
+        "commit": "812edaa373788729b7ecdbc2b594341ef3be423d",
+        "path": "docs/resilience.md",
+        "repo_id": "gateway",
+        "sha256": "d38a19a90f09879c3c0b25066714329cf7042f6c0d303f9b2d5a28f8d52a03e9"
+      },
+      "expected": "At most 3 total attempts per request across gateway -> service -> client for POST /v1/payments -> ledger-api; only gateway may retry with backoff and jitter.",
+      "kind": "retry_amplification",
+      "peer": "service",
+      "repo_id": "gateway",
+      "retry_policy": {
+        "dependency": "ledger-api",
+        "id": "RESILIENCE-001",
+        "max_retry_layers": 1,
+        "max_total_attempts": 3,
+        "operation": "POST /v1/payments",
+        "path": [
+          {
+            "default_unit": "retries",
+            "entry": "handle_payment",
+            "layer": "gateway",
+            "module": "gateway/handler.py",
+            "repo_id": "gateway"
+          },
+          {
+            "default_unit": "retries",
+            "entry": "charge_ledger",
+            "layer": "service",
+            "module": "service/billing.py",
+            "repo_id": "service"
+          },
+          {
+            "default_unit": "retries",
+            "entry": "post_ledger",
+            "layer": "client",
+            "module": "client/ledger.py",
+            "repo_id": "client"
+          }
+        ],
+        "require_backoff": true,
+        "require_jitter": true,
+        "retry_owner": "gateway",
+        "unit": "attempts_per_request"
+      },
+      "rule_id": "RESILIENCE-001",
+      "scope": [
+        "gateway/handler.py"
+      ],
+      "target": "ledger-api"
+    }
+  ],
+  "schema": "architecture-baseline/v1"
+}

@@ -3,6 +3,7 @@
 import io
 import json
 import unittest
+from unittest.mock import patch
 
 from review_sensei.conversation import ConversationService
 from review_sensei.errors import ProviderError, ReviewFormatError, ReviewInputError
@@ -98,9 +99,10 @@ class ConversationDeadlineContractTests(unittest.TestCase):
                         **common,
                     )
                 budget = tracker(clock)
-                reply = ConversationService(provider).reply(
-                    ConversationContext(), tracker=budget
-                )
+                with patch("review_sensei.request_packing.monotonic", clock):
+                    reply = ConversationService(provider).reply(
+                        ConversationContext(), tracker=budget
+                    )
                 self.assertEqual(reply.body, "ok")
                 self.assertEqual(len(calls), 2)
                 self.assertAlmostEqual(calls[0][0], 1.0)
@@ -111,7 +113,11 @@ class ConversationDeadlineContractTests(unittest.TestCase):
                     self.assertEqual(
                         payload["options"]["num_predict"]
                         if kind == "ollama"
-                        else payload["max_tokens"],
+                        else payload[
+                            "max_completion_tokens"
+                            if kind == "openai-compatible"
+                            else "max_tokens"
+                        ],
                         256,
                     )
 

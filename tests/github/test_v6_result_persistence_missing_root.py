@@ -228,7 +228,7 @@ def test_legacy_missing_root_rescan_unblocks_and_next_head_runs(hosted):
 def test_changed_policy_scope_rescan_supersedes_witnessed_hold(hosted):
     hold, _, saved_batch = _lose_entire_aggregate(hosted)
     (hosted.tmp / ".reviewsensei.yml").write_text(
-        "schema: 1\ngithub:\n  writes: true\n  reviews: advisory\n",
+        "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: true\n  reviews: advisory\n",
         encoding="utf-8",
     )
     with patch.object(

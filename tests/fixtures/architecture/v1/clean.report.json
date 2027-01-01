@@ -1,0 +1,43 @@
+{
+  "analyzer_version": "1.0.0",
+  "baseline_digest": "30c518fa15a4822011f5ee302f53221cd9cbed65267755ba2a79851f5ff4f748",
+  "baseline_revision": "r1",
+  "conclusion": "aligned",
+  "coverage": [
+    {
+      "evidence": [
+        {
+          "blob": "65664bf42dfc319bed893923732d980af38e3a0f",
+          "end_line": 1,
+          "line": 1,
+          "path": "core/service.py",
+          "repo_id": "app"
+        }
+      ],
+      "kind": "module",
+      "reason": "",
+      "repo_id": "app",
+      "rule_id": "core",
+      "scope": "core/service.py",
+      "status": "assessed"
+    }
+  ],
+  "evaluated_at": "2026-01-01T00:00:00Z",
+  "execution": "completed",
+  "findings": [],
+  "inventory_digest": "dacfced9aeba924256553a7ba3ca5804a24a85f30183393d7c5992d638ea4046",
+  "mode": "full",
+  "profile": "static-v1",
+  "project_id": "demo",
+  "repo_id": "app",
+  "report_digest": "5f03b2aadaa3459efe9714e20961d9ddd80b1124f907552f776e2a0af6901849",
+  "request_digest": "ed3149e651c0f30c3e2efc179483a9816f826a8ec09daa6b769811029e86e885",
+  "schema": "architecture-report/v1",
+  "snapshot": [
+    {
+      "commit": "692413aea6678bddafb0c8cde89234cc2587c002",
+      "repo_id": "app",
+      "tree": "5bdac3ba4fea670877de3d72d45b19dd7477458b"
+    }
+  ]
+}

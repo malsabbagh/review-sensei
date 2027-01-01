@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkerEnv } from "../src/env";
 import {
   GitHubApi,
+  MAX_NATIVE_GITHUB_BODY_BYTES,
   publicWorkflowTokenCacheSnapshotForTesting,
   resetPublicWorkflowTokenCacheForTesting,
 } from "../src/github-api";
@@ -275,6 +276,11 @@ describe("GitHubApi public workflow resolution", () => {
     const client = api();
     const request = vi.spyOn(client, "request");
 
+    // The historical coordinator forwarded branch-shaped refs to this
+    // single-segment tag resolver. It never resolved a branch head.
+    await expect(client.publicWorkflowRuntimeShas("refs/heads/main")).rejects.toThrow(
+      "github_workflow_tag_invalid",
+    );
     await expect(client.publicWorkflowSha("refs/tags/v4")).rejects.toThrow(
       "github_workflow_tag_invalid",
     );
@@ -1248,6 +1254,39 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
 
     request.mockResolvedValueOnce({ status: 404, data: null });
     await expect(client.pullRequestBinding("acme/widgets", 42, "read-tok")).resolves.toBeNull();
+
+    for (const draft of [false, true]) {
+      request.mockResolvedValueOnce({
+        status: 200,
+        data: {
+          state: "open",
+          draft,
+          head: { sha: SHA, repo: { id: 200, fork: true } },
+          base: { repo: { id: 100, fork: false } },
+        },
+      });
+      await expect(client.pullRequestBinding("acme/widgets", 42, "read-tok")).resolves.toEqual({
+        head_sha: SHA,
+        base_repo_id: 100,
+        state: "open",
+        draft,
+        head_repo_id: 200,
+        is_fork_pr: true,
+      });
+    }
+
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        state: "open",
+        draft: "yes",
+        head: { sha: SHA, repo: { id: 200, fork: true } },
+        base: { repo: { id: 100, fork: false } },
+      },
+    });
+    await expect(client.pullRequestBinding("acme/widgets", 42, "read-tok")).rejects.toThrow(
+      "github_pull_request_response_invalid",
+    );
   });
 
   it("resolves workflowRunAttempt directly and with /actions/runs fallback", async () => {
@@ -2107,5 +2146,322 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
     await expect(client.appBotLogin()).resolves.toBe("reviewsensei[bot]");
     await expect(client.appBotLogin()).resolves.toBe("reviewsensei[bot]");
     expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows native GitHub bodies over 64 KiB up to MAX_NATIVE_GITHUB_BODY_BYTES while keeping 4 KiB command default", async () => {
+    const client = api();
+    const request = vi.spyOn(client, "request");
+    const issueUrl = "https://api.example.test/repos/acme/widgets/issues/42";
+    const prUrl = "https://api.example.test/repos/acme/widgets/pulls/42";
+    const largeBody = "—".repeat(22_700); // 68,100 UTF-8 bytes (> 65,536, < 512 KiB)
+    const oversizedBody = "a".repeat(MAX_NATIVE_GITHUB_BODY_BYTES + 1);
+
+    // Default inbound command lookup keeps its 4 KiB limit.
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 1,
+        body: "x".repeat(4 * 1024 + 1),
+        author_association: "OWNER",
+        issue_url: issueUrl,
+        user: { login: "octocat", type: "User" },
+      },
+    });
+    await expect(client.issueComment("acme/widgets", 42, 1, "read-tok")).rejects.toThrow(
+      "github_issue_comment_response_invalid",
+    );
+
+    // Native issue comment read with MAX_NATIVE_GITHUB_BODY_BYTES accepts > 64 KiB.
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 2,
+        body: largeBody,
+        author_association: "NONE",
+        issue_url: issueUrl,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+      },
+    });
+    const comment = await client.issueComment(
+      "acme/widgets",
+      42,
+      2,
+      "read-tok",
+      MAX_NATIVE_GITHUB_BODY_BYTES,
+    );
+    expect(comment?.body).toBe(largeBody);
+
+    // issueCommentsSince default accepts > 64 KiB.
+    request.mockResolvedValueOnce({
+      status: 200,
+      hasNextPage: false,
+      data: [
+        {
+          id: 2,
+          body: largeBody,
+          author_association: "NONE",
+          issue_url: issueUrl,
+          user: { login: "reviewsensei[bot]", type: "Bot" },
+        },
+      ],
+    });
+    const page = await client.issueCommentsSince(
+      "acme/widgets",
+      42,
+      "2026-12-31T00:00:00Z",
+      "read-tok",
+    );
+    expect(page.comments).toHaveLength(1);
+    expect(page.comments[0]?.body).toBe(largeBody);
+
+    // pullRequestReview and pullRequestReviewComment accept > 64 KiB and reject > MAX_NATIVE_GITHUB_BODY_BYTES.
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 10,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        commit_id: SHA,
+        body: largeBody,
+        state: "COMMENTED",
+        pull_request_url: prUrl,
+      },
+    });
+    const review = await client.pullRequestReview("acme/widgets", 42, 10, "read-tok");
+    expect(review?.body).toBe(largeBody);
+
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 11,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        commit_id: SHA,
+        body: oversizedBody,
+        state: "COMMENTED",
+        pull_request_url: prUrl,
+      },
+    });
+    await expect(
+      client.pullRequestReview("acme/widgets", 42, 11, "read-tok"),
+    ).rejects.toThrow("github_pull_request_review_response_invalid");
+
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 20,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        commit_id: SHA,
+        original_commit_id: SHA,
+        body: largeBody,
+        pull_request_url: prUrl,
+      },
+    });
+    const inline = await client.pullRequestReviewComment(
+      "acme/widgets",
+      42,
+      20,
+      "read-tok",
+    );
+    expect(inline?.body).toBe(largeBody);
+
+    request.mockResolvedValueOnce({
+      status: 200,
+      data: {
+        id: 21,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        commit_id: SHA,
+        original_commit_id: SHA,
+        body: oversizedBody,
+        pull_request_url: prUrl,
+      },
+    });
+    await expect(
+      client.pullRequestReviewComment("acme/widgets", 42, 21, "read-tok"),
+    ).rejects.toThrow("github_pull_request_comment_response_invalid");
+  });
+
+  it("recovers oversized issueCommentsSince pages via fetch-level step-down and stays truncated on budget exhaustion", async () => {
+    const client = api();
+    const issueUrl = "https://api.example.test/repos/acme/widgets/issues/42";
+    const largeBody = "—".repeat(22_700); // 68,100 UTF-8 bytes each; 8 items exceed 512 KiB
+    const comments = Array.from({ length: 8 }, (_, idx) => ({
+      id: idx + 1,
+      body: largeBody,
+      author_association: "NONE",
+      issue_url: issueUrl,
+      user: { login: "reviewsensei[bot]", type: "Bot" },
+    }));
+
+    const servePages = (items: typeof comments, observedPerPage: number[]) =>
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        const perPage = Number(url.searchParams.get("per_page") ?? "100");
+        const pageNum = Number(url.searchParams.get("page") ?? "1");
+        observedPerPage.push(perPage);
+        const start = (pageNum - 1) * perPage;
+        const slice = items.slice(start, start + perPage);
+        const headers = new Headers({ "content-type": "application/json" });
+        if (start + perPage < items.length) {
+          const nextUrl = new URL(url.toString());
+          nextUrl.searchParams.set("page", String(pageNum + 1));
+          headers.set("link", `<${nextUrl.toString()}>; rel="next"`);
+        }
+        return new Response(JSON.stringify(slice), { status: 200, headers });
+      });
+
+    const observedPerPage: number[] = [];
+    const fetchMock = servePages(comments, observedPerPage);
+    try {
+      const recovered = await client.issueCommentsSince(
+        "acme/widgets",
+        42,
+        "2026-12-31T00:00:00Z",
+        "read-tok",
+        { maxRequests: 34 },
+      );
+      expect(recovered.truncated).toBe(false);
+      expect(recovered.incomplete).toBe(false);
+      expect(recovered.nextPage).toBeNull();
+      expect(recovered.pageSize).toBe(5);
+      expect(recovered.comments).toHaveLength(8);
+      expect(recovered.comments.every((c) => c.body === largeBody)).toBe(true);
+      expect(observedPerPage).toContain(100);
+      expect(observedPerPage).toContain(12);
+      expect(observedPerPage).toContain(5);
+    } finally {
+      fetchMock.mockRestore();
+    }
+
+    const boundedObserved: number[] = [];
+    const boundedFetch = servePages(comments, boundedObserved);
+    try {
+      const exhausted = await client.issueCommentsSince(
+        "acme/widgets",
+        42,
+        "2026-12-31T00:00:00Z",
+        "read-tok",
+        { maxRequests: 3 },
+      );
+      expect(exhausted.truncated).toBe(true);
+      expect(exhausted.incomplete).toBe(true);
+      expect(boundedFetch).toHaveBeenCalledTimes(3);
+    } finally {
+      boundedFetch.mockRestore();
+    }
+  });
+
+  it("recovers oversized pullRequestReviews and pullRequestReviewComments pages via fetch-level step-down and fails closed on exhaustion", async () => {
+    const client = api();
+    const prUrl = "https://api.example.test/repos/acme/widgets/pulls/42";
+    const largeBody = "—".repeat(22_700); // 68,100 UTF-8 bytes each; 8 items exceed 512 KiB
+    const body120k = "a".repeat(120_000); // 120,000 bytes each; 5 exceed 512 KiB, 4 fit
+    const body200k = "b".repeat(200_000); // 200,000 bytes each; 4 exceed 512 KiB, 2 fit
+    const makeReviews = (count: number, body = largeBody) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: idx + 1,
+        commit_id: SHA,
+        body,
+        state: "COMMENTED",
+        pull_request_url: prUrl,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        performed_via_github_app: { id: 12345 },
+      }));
+    const makeInlineComments = (count: number, body = largeBody) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: idx + 1,
+        commit_id: SHA,
+        original_commit_id: SHA,
+        body,
+        pull_request_url: prUrl,
+        user: { login: "reviewsensei[bot]", type: "Bot" },
+        performed_via_github_app: { id: 12345 },
+      }));
+
+    const servePages = <T,>(items: T[], observedPerPage: number[]) =>
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        const perPage = Number(url.searchParams.get("per_page") ?? "100");
+        const pageNum = Number(url.searchParams.get("page") ?? "1");
+        observedPerPage.push(perPage);
+        const start = (pageNum - 1) * perPage;
+        const slice = items.slice(start, start + perPage);
+        const headers = new Headers({ "content-type": "application/json" });
+        const links: string[] = [];
+        if (start + perPage < items.length) {
+          const nextUrl = new URL(url.toString());
+          nextUrl.searchParams.set("page", String(pageNum + 1));
+          links.push(`<${nextUrl.toString()}>; rel="next"`);
+        }
+        if (pageNum > 1) {
+          const prevUrl = new URL(url.toString());
+          prevUrl.searchParams.set("page", String(pageNum - 1));
+          links.push(`<${prevUrl.toString()}>; rel="prev"`);
+        }
+        if (links.length > 0) {
+          headers.set("link", links.join(", "));
+        }
+        return new Response(JSON.stringify(slice), { status: 200, headers });
+      });
+
+    const reviewPerPage: number[] = [];
+    const reviewFetch = servePages(makeReviews(8), reviewPerPage);
+    try {
+      const res = await client.pullRequestReviews("acme/widgets", 42, "read-tok");
+      expect(res.complete).toBe(true);
+      expect(res.reviews).toHaveLength(8);
+      expect(res.reviews.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(res.reviews.every((r) => r.body === largeBody)).toBe(true);
+      expect(reviewPerPage).toEqual([100, 12, 4, 4]);
+    } finally {
+      reviewFetch.mockRestore();
+    }
+
+    const review120kPerPage: number[] = [];
+    const review120kFetch = servePages(makeReviews(8, body120k), review120kPerPage);
+    try {
+      const res = await client.pullRequestReviews("acme/widgets", 42, "read-tok");
+      expect(res.complete).toBe(true);
+      expect(res.reviews).toHaveLength(8);
+      expect(res.reviews.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(res.reviews.every((r) => r.body === body120k)).toBe(true);
+      expect(review120kPerPage).toEqual([100, 12, 4, 4]);
+    } finally {
+      review120kFetch.mockRestore();
+    }
+
+    const review200kPerPage: number[] = [];
+    const review200kFetch = servePages(makeReviews(8, body200k), review200kPerPage);
+    try {
+      const res = await client.pullRequestReviews("acme/widgets", 42, "read-tok");
+      expect(res.complete).toBe(true);
+      expect(res.reviews).toHaveLength(8);
+      expect(res.reviews.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(res.reviews.every((r) => r.body === body200k)).toBe(true);
+      expect(review200kPerPage).toEqual([100, 12, 4, 2, 2, 2, 2]);
+    } finally {
+      review200kFetch.mockRestore();
+    }
+
+    const inlinePerPage: number[] = [];
+    const inlineFetch = servePages(makeInlineComments(8), inlinePerPage);
+    try {
+      const res = await client.pullRequestReviewComments("acme/widgets", 42, "read-tok");
+      expect(res.complete).toBe(true);
+      expect(res.comments).toHaveLength(8);
+      expect(res.comments.map((c) => c.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(res.comments.every((c) => c.body === largeBody)).toBe(true);
+      expect(inlinePerPage).toEqual([100, 12, 4, 4]);
+    } finally {
+      inlineFetch.mockRestore();
+    }
+
+    const exhaustedPerPage: number[] = [];
+    const exhaustedFetch = servePages(makeReviews(45), exhaustedPerPage);
+    try {
+      const res = await client.pullRequestReviews("acme/widgets", 42, "read-tok");
+      expect(res).toEqual({ reviews: [], complete: false });
+      expect(exhaustedFetch).toHaveBeenCalledTimes(10);
+    } finally {
+      exhaustedFetch.mockRestore();
+    }
   });
 });

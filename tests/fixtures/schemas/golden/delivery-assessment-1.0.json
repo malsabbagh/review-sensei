@@ -1,0 +1,66 @@
+{
+  "schema": "sensei.review.delivery-assessment/1.0",
+  "subject": {
+    "repository": "acme/titles",
+    "base_sha": "1111111111111111111111111111111111111111",
+    "merge_base_sha": "1111111111111111111111111111111111111111",
+    "head_sha": "2222222222222222222222222222222222222222",
+    "head_tree_sha": "3333333333333333333333333333333333333333",
+    "diff_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "inventory_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "contract_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "assessment_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "native_review": {
+    "review_id": "rev-1",
+    "check_run_id": 42,
+    "verdict": "approved",
+    "coverage_complete": true,
+    "result_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  },
+  "ci_receipts": [
+    {
+      "receipt_id": "ci-unit",
+      "source": "native_ci",
+      "status": "supported",
+      "head_sha": "2222222222222222222222222222222222222222",
+      "conclusion": "success",
+      "evidence_ref": "ci:ci-unit",
+      "reason": "Native CI check completed with success at exact head."
+    }
+  ],
+  "qa_receipts": [],
+  "pstack_receipts": [],
+  "requirements": [
+    {
+      "requirement_id": "REQ-1",
+      "status": "supported",
+      "diff_paths": ["src/titles.py"],
+      "evidence_refs": ["diff:src/titles.py", "ci:ci-unit"],
+      "reason": "Required paths modified and required checks supported."
+    }
+  ],
+  "claims": [],
+  "mandatory_checks": [
+    {
+      "check_id": "ci-unit",
+      "source": "native_ci",
+      "status": "supported",
+      "receipt_ref": "ci:ci-unit",
+      "reason": "Native CI check completed with success at exact head."
+    }
+  ],
+  "scope": {
+    "status": "supported",
+    "in_scope_paths": ["src/titles.py"],
+    "out_of_scope_entries": [],
+    "non_goal_violations": [],
+    "uncommitted_entries": []
+  },
+  "findings": [],
+  "verdict": "supported",
+  "approval_eligible": true,
+  "limitations": [
+    "Deterministic delivery-integrity assessment verifies declared structural scope, exact-subject receipt binding, and explicit claim consistency; it cannot guarantee detection of all semantic defects or undeclared behaviors."
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "schema": "sensei.review.integrity-input/1.0",
+  "contract_id": "contract-titles-1",
+  "revision": 1,
+  "subject": {
+    "repository": "acme/titles",
+    "base_sha": "1111111111111111111111111111111111111111",
+    "merge_base_sha": "1111111111111111111111111111111111111111",
+    "head_sha": "2222222222222222222222222222222222222222"
+  },
+  "requirements": [],
+  "non_goals": [],
+  "allowed_paths": ["src/titles.py"],
+  "allowed_change_kinds": ["M"],
+  "allow_mode_changes": false,
+  "allow_type_changes": false,
+  "mandatory_checks": [],
+  "allowed_effects": [],
+  "method_pin": {
+    "tool": "pstack",
+    "skill": "prove-it-works",
+    "version": "1.0.0",
+    "role": "execute"
+  }
+}

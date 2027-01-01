@@ -1322,6 +1322,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             },
         )
         cfg = V6PilotRunConfig(
+            provider="local-ollama",
+            model="qwen3.5:4b",
             owner=OWNER,
             repo=REPO,
             repository_id=REPO_ID,
@@ -3056,10 +3058,12 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
 
         try:
             # Case 1: Real OpenAICompatibleProvider + real ReviewService (default stages):
-            # Attempt 1 fails transiently (HTTP 503 -> retry), Attempt 2 fails non-transiently (HTTP 400).
+            # This adapter uses a local opener. A first-party 429 permits
+            # one retry, and the 400 then stops it. The distinct one-charge
+            # 503 restart case is in test_v6_informational_responses.py.
             transport_calls_1 = 0
 
-            def _opener_503_then_400(
+            def _opener_429_then_400(
                 http_request: Any, *, timeout: float, context: Any
             ) -> Any:
                 nonlocal transport_calls_1
@@ -3069,10 +3073,10 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     hdrs["Retry-After"] = "0"
                     err = HTTPError(
                         http_request.full_url,
-                        503,
-                        "Service Unavailable",
+                        429,
+                        "Too Many Requests",
                         hdrs,
-                        io.BytesIO(b"unavailable"),
+                        io.BytesIO(b"rate limited"),
                     )
                     opened_errors.append(err)
                     raise err
@@ -3090,7 +3094,7 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 base_url="https://api.openai.com/v1",
                 model="gpt-4o-mini",
                 api_key="sk-test-fake-key",
-                opener=_opener_503_then_400,
+                opener=_opener_429_then_400,
             )
             real_service_1 = ReviewService(real_provider_1, stages=DEFAULT_STAGES)
 
@@ -3189,7 +3193,7 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 tmpdir = Path(tmpdir_s)
                 transport_calls_1p = 0
 
-                def _opener_503_then_400_pilot(
+                def _opener_429_then_400_pilot(
                     http_request: Any, *, timeout: float, context: Any
                 ) -> Any:
                     nonlocal transport_calls_1p
@@ -3199,10 +3203,10 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                         hdrs["Retry-After"] = "0"
                         err = HTTPError(
                             http_request.full_url,
-                            503,
-                            "Service Unavailable",
+                            429,
+                            "Too Many Requests",
                             hdrs,
-                            io.BytesIO(b"unavailable"),
+                            io.BytesIO(b"rate limited"),
                         )
                         opened_errors.append(err)
                         raise err
@@ -3221,7 +3225,7 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                         base_url="https://api.openai.com/v1",
                         model="gpt-4o-mini",
                         api_key="sk-test-fake-key",
-                        opener=_opener_503_then_400_pilot,
+                        opener=_opener_429_then_400_pilot,
                     ),
                     stages=DEFAULT_STAGES,
                 )
@@ -3246,6 +3250,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     broker_fence_verifier=_fence_verifier,
                 ).run(
                     V6PilotRunConfig(
+                        provider="local-ollama",
+                        model="qwen3.5:4b",
                         owner=OWNER,
                         repo=REPO,
                         repository_id=REPO_ID,
@@ -3292,6 +3298,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     broker_fence_verifier=_fence_verifier,
                 ).run(
                     V6PilotRunConfig(
+                        provider="local-ollama",
+                        model="qwen3.5:4b",
                         owner=OWNER,
                         repo=REPO,
                         repository_id=REPO_ID,
@@ -3324,17 +3332,17 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             # holds fail-closed without recording 0 or guessing; fresh process holds with 0 extra calls.
             transport_calls_2 = 0
 
-            def _opener_503(http_request: Any, *, timeout: float, context: Any) -> Any:
+            def _opener_429(http_request: Any, *, timeout: float, context: Any) -> Any:
                 nonlocal transport_calls_2
                 transport_calls_2 += 1
                 hdrs = Message()
                 hdrs["Retry-After"] = "1"
                 err = HTTPError(
                     http_request.full_url,
-                    503,
-                    "Service Unavailable",
+                    429,
+                    "Too Many Requests",
                     hdrs,
-                    io.BytesIO(b"unavailable"),
+                    io.BytesIO(b"rate limited"),
                 )
                 opened_errors.append(err)
                 raise err
@@ -3343,7 +3351,7 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 base_url="https://api.openai.com/v1",
                 model="gpt-4o-mini",
                 api_key="sk-test-fake-key",
-                opener=_opener_503,
+                opener=_opener_429,
             )
             real_service_2 = ReviewService(real_provider_2, stages=DEFAULT_STAGES)
 
@@ -3455,7 +3463,7 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 tmpdir = Path(tmpdir_s)
                 transport_calls_2p = 0
 
-                def _opener_503_pilot(
+                def _opener_429_pilot(
                     http_request: Any, *, timeout: float, context: Any
                 ) -> Any:
                     nonlocal transport_calls_2p
@@ -3464,10 +3472,10 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     hdrs["Retry-After"] = "1"
                     err = HTTPError(
                         http_request.full_url,
-                        503,
-                        "Service Unavailable",
+                        429,
+                        "Too Many Requests",
                         hdrs,
-                        io.BytesIO(b"unavailable"),
+                        io.BytesIO(b"rate limited"),
                     )
                     opened_errors.append(err)
                     raise err
@@ -3477,7 +3485,7 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                         base_url="https://api.openai.com/v1",
                         model="gpt-4o-mini",
                         api_key="sk-test-fake-key",
-                        opener=_opener_503_pilot,
+                        opener=_opener_429_pilot,
                     ),
                     stages=DEFAULT_STAGES,
                 )
@@ -3506,6 +3514,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                         broker_fence_verifier=_fence_verifier,
                     ).run(
                         V6PilotRunConfig(
+                            provider="local-ollama",
+                            model="qwen3.5:4b",
                             owner=OWNER,
                             repo=REPO,
                             repository_id=REPO_ID,
@@ -3542,6 +3552,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     broker_fence_verifier=_fence_verifier,
                 ).run(
                     V6PilotRunConfig(
+                        provider="local-ollama",
+                        model="qwen3.5:4b",
                         owner=OWNER,
                         repo=REPO,
                         repository_id=REPO_ID,
@@ -3896,6 +3908,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                         broker_fence_verifier=_fence_verifier,
                     ).run(
                         V6PilotRunConfig(
+                            provider="local-ollama",
+                            model="qwen3.5:4b",
                             owner=OWNER,
                             repo=REPO,
                             repository_id=REPO_ID,
@@ -3934,6 +3948,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                     broker_fence_verifier=_fence_verifier,
                 ).run(
                     V6PilotRunConfig(
+                        provider="local-ollama",
+                        model="qwen3.5:4b",
                         owner=OWNER,
                         repo=REPO,
                         repository_id=REPO_ID,
@@ -4004,6 +4020,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             sleeper=lambda _s: None,
         ).run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,
@@ -4199,6 +4217,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 broker_fence_verifier=_fence_verifier,
             ).run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -4341,6 +4361,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 broker_fence_verifier=_fence_verifier,
             ).run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -4896,6 +4918,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
                 broker_fence_verifier=_fence_verifier,
             ).run(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -4921,6 +4945,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
         with self.assertRaises(ReviewInputError):
             _build_fresh_analysis_context_loader(
                 V6PilotRunConfig(
+                    provider="local-ollama",
+                    model="qwen3.5:4b",
                     owner=OWNER,
                     repo=REPO,
                     repository_id=REPO_ID,
@@ -5244,6 +5270,8 @@ class V6RestartableBatchingAndDeliveryTests(unittest.TestCase):
             broker_fence_verifier=_fence_verifier,
         ).run(
             V6PilotRunConfig(
+                provider="local-ollama",
+                model="qwen3.5:4b",
                 owner=OWNER,
                 repo=REPO,
                 repository_id=REPO_ID,

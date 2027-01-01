@@ -27,9 +27,14 @@ from review_sensei.review_decision_contract import (
     ReviewDecisionQuestion,
     ReviewDecisionRequest,
 )
+from review_sensei.sanitization import sanitization_scope
 
 from .v6_exception_policy import verified_open_link_claims
-from .v6_finding_history import PriorFinding, PriorFindingResolution
+from .v6_finding_history import (
+    PriorFinding,
+    PriorFindingResolution,
+    exact_prior_thread_key,
+)
 
 if TYPE_CHECKING:
     from .v6_fresh_analysis import V6FreshAnalysisContext, V6PlannedBatch
@@ -122,7 +127,7 @@ def _association_batches(
                     ReviewDecisionQuestion(
                         key,
                         key,
-                        f"Do new_finding and {key} concern the same operation, failure condition and consequence? Select its code witness from new_finding.witnesses only if it demonstrates that shared failure. Select distinct_operations for different defects or uncertain otherwise.",
+                        f"Do new_finding and {key} share the same operation, failure, and consequence (not just path/line)? Select its witness from new_finding.witnesses if shown, distinct_operations if clearly different, or uncertain if unshown code/callee leaves it unclear.",
                         (*witnesses, "distinct_operations", "uncertain"),
                     )
                     for key in subjects
@@ -169,6 +174,15 @@ def assess_associations(
     prior = context.prior_findings
     if not prior or not result.comments:
         return dict(verified), 0
+    exact_verified = {
+        key: verified[key]
+        for pf in prior
+        if (key := exact_prior_thread_key(pf, context.head_sha)) is not None
+        and key in verified
+    }
+    exact_fixed_keys = {
+        key for key, res in exact_verified.items() if res.status == "fixed"
+    }
     # An unresolved comparison can contradict a proposed fix. It never hides
     # either original obligation or a new finding from the review.
     retained = {
@@ -180,6 +194,7 @@ def assess_associations(
         )
         for pf in prior
     }
+    retained.update(exact_verified)
     # Exhaustive matching still compares competitors; link-only mode cannot
     # settle old findings or use a partial-primary/legacy/unknown receipt.
     partial_claims = (
@@ -192,6 +207,8 @@ def assess_associations(
     )
     settings = getattr(context.service, "decision_configuration", None)
     provider = getattr(context.service, "decision_provider", None)
+    if equivalence := getattr(context, "equivalence", None):
+        settings, provider = equivalence
     if (
         (result.review_status != "complete" and not partial_claims)
         or not isinstance(settings, DecisionConfiguration)
@@ -260,6 +277,7 @@ def assess_associations(
     assessed_publications = Counter[str]()
     links: dict[str, list[PriorFindingResolution]] = defaultdict(list)
     claimed = Counter[str]()
+    contradicted_exact: set[str] = set()
     for comment in result.comments:
         if work.calls >= settings.max_calls or work.call_limit_reached(
             decision_api=True
@@ -282,57 +300,68 @@ def assess_associations(
         }
         if not witnesses:
             continue
-        for subjects, request, packed in _association_batches(
-            context, comment, new_id, excerpt, witnesses, provider, work
+        with sanitization_scope(
+            task_id=f"v6-equivalence:{context.head_sha}",
+            surface="decision",
         ):
-            before = work.calls
-            try:
-                response = dispatch_decision(
-                    provider,
-                    request,
-                    work,
-                    plan=packed,
-                    require_wire=context.request_window_bytes is not None,
-                    # Association evidence requires one actual debit below.
-                    allow_cache=False,
-                )
-                response.validate(request)
-                if (
-                    work.calls != before + 1
-                    or response.actual_model == context.model_name
-                ):
-                    break
-            except (ReviewSenseiError, OSError, TypeError, ValueError):
-                continue
-            for answer in response.answers:
-                pf = subjects[answer.name]
-                if answer.choice == "uncertain":
-                    continue
-                # Each question identifies a publication, not just a concern digest.
-                # A digest collision cannot be a link target, but either original
-                # can contradict a proposed link to a different thread.
-                assessed_publications[new_id] += 1
-                if answer.choice != "distinct_operations":
-                    claimed[new_id] += 1
-                if old_counts[pf.fingerprint] != 1:
-                    continue
-                assessed_old[pf.fingerprint].add(new_id)
-                if answer.choice == "distinct_operations":
-                    distinct[pf.fingerprint].add(new_id)
-                else:
-                    links[pf.fingerprint].append(
-                        PriorFindingResolution(
-                            pf.fingerprint,
-                            context.head_sha,
-                            "still_present",
-                            f"The current operation {witnesses[answer.choice]!r} exhibits the reported failure: {comment.body}",
-                            comment.path,
-                            excerpt,
-                            new_id,
-                        )
+            for subjects, request, packed in _association_batches(
+                context, comment, new_id, excerpt, witnesses, provider, work
+            ):
+                before = work.calls
+                try:
+                    response = dispatch_decision(
+                        provider,
+                        request,
+                        work,
+                        plan=packed,
+                        require_wire=context.request_window_bytes is not None,
+                        # Association evidence requires one actual debit below.
+                        allow_cache=False,
                     )
+                    response.validate(request)
+                    if (
+                        work.calls != before + 1
+                        or response.actual_model == context.model_name
+                    ):
+                        break
+                except (ReviewSenseiError, OSError, TypeError, ValueError):
+                    continue
+                for answer in response.answers:
+                    pf = subjects[answer.name]
+                    if answer.choice == "uncertain":
+                        continue
+                    # Each question identifies a publication, not just a concern digest.
+                    # A digest collision cannot be a link target, but either original
+                    # can contradict a proposed link to a different thread.
+                    assessed_publications[new_id] += 1
+                    if answer.choice != "distinct_operations":
+                        claimed[new_id] += 1
+                        exact_key = exact_prior_thread_key(pf, context.head_sha)
+                        if exact_key is not None and exact_key in exact_fixed_keys:
+                            contradicted_exact.add(exact_key)
+                            retained.pop(exact_key, None)
+                    if old_counts[pf.fingerprint] != 1:
+                        continue
+                    assessed_old[pf.fingerprint].add(new_id)
+                    if answer.choice == "distinct_operations":
+                        distinct[pf.fingerprint].add(new_id)
+                    else:
+                        links[pf.fingerprint].append(
+                            PriorFindingResolution(
+                                pf.fingerprint,
+                                context.head_sha,
+                                "still_present",
+                                f"The current operation {witnesses[answer.choice]!r} exhibits the reported failure: {comment.body}",
+                                comment.path,
+                                excerpt,
+                                new_id,
+                            )
+                        )
     for pf in targets:
         fp = pf.fingerprint
+        exact_key = exact_prior_thread_key(pf, context.head_sha)
+        if exact_key in exact_fixed_keys and exact_key not in contradicted_exact:
+            continue
         # A distinct comparison cannot settle a retained obligation on a partial review.
         if (
             not partial_claims

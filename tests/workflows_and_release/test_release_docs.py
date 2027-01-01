@@ -567,8 +567,7 @@ class ReleaseDocsBuildTests(unittest.TestCase):
         )
         self.assertIn("@reviewsensei/cli@0.6.17", onboarding)
         self.assertIn("review-sensei-v6.yml@v6-stable", onboarding)
-        self.assertIn("review-sensei-v6.yml@v6</code>", onboarding)
-        self.assertIn("review-sensei-run.yml@v5", onboarding)
+        self.assertIn("operations-and-migration.md", onboarding)
         self.assertIn("@v6-stable", home)
         releases = (self.bundle / "site/releases/index.html").read_text(
             encoding="utf-8"

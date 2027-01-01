@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 _APP = "reviewsensei[bot]"
 _LOGIN = re.compile(r"[A-Za-z0-9-]{1,39}")
+_REPO_SLUG = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 _CONTRIBUTOR_ROLES = ("admin", "maintain", "write")
 
 
@@ -50,7 +51,12 @@ class V6FeedbackSourceReader:
         )
 
     def _verify_snapshot(
-        self, *, token: str, repository_id: int, selector: FeedbackSelector
+        self,
+        *,
+        token: str,
+        repository_id: int,
+        selector: FeedbackSelector,
+        allow_fork_head: bool = False,
     ) -> None:
         status, pr = self._get(
             selector=selector, suffix=f"/pulls/{selector.pull_request}", token=token
@@ -64,6 +70,7 @@ class V6FeedbackSourceReader:
             or pr.get("draft") is not False
         ):
             raise FeedbackAdmissionError("feedback_snapshot_invalid")
+        permit_fork = allow_fork_head and selector.trigger.kind == "issue"
         for side, sha in (("head", selector.head_sha), ("base", selector.base_sha)):
             ref = pr.get(side)
             identity = ref.get("repo") if isinstance(ref, Mapping) else None
@@ -72,11 +79,19 @@ class V6FeedbackSourceReader:
                 or ref.get("sha") != sha
                 or not isinstance(identity, Mapping)
                 or type(identity.get("id")) is not int
-                or identity["id"] != repository_id
-                or identity.get("full_name") != selector.repository
-                or identity.get("fork") is not False
+                or identity["id"] < 1
+                or not isinstance(identity.get("full_name"), str)
+                or _REPO_SLUG.fullmatch(identity["full_name"]) is None
+                or not isinstance(identity.get("fork"), bool)
             ):
                 raise FeedbackAdmissionError("feedback_snapshot_invalid")
+            if side == "base" or not permit_fork:
+                if (
+                    identity["id"] != repository_id
+                    or identity["full_name"] != selector.repository
+                    or identity["fork"] is not False
+                ):
+                    raise FeedbackAdmissionError("feedback_snapshot_invalid")
 
     def _verify_author(
         self, *, token: str, selector: FeedbackSelector, source: FeedbackSource
@@ -132,6 +147,7 @@ class V6FeedbackSourceReader:
         repository_id: int,
         operation: WorkflowOperation,
         selector: FeedbackSelector,
+        allow_fork_head: bool = False,
     ) -> FeedbackSelection:
         """Load all selected comments in host order, or return no selection."""
         if (
@@ -147,7 +163,10 @@ class V6FeedbackSourceReader:
             raise FeedbackAdmissionError("feedback_snapshot_invalid")
         try:
             self._verify_snapshot(
-                token=token, repository_id=repository_id, selector=selector
+                token=token,
+                repository_id=repository_id,
+                selector=selector,
+                allow_fork_head=allow_fork_head,
             )
             sources: list[FeedbackSource] = []
             total_bytes = 0
@@ -204,7 +223,10 @@ class V6FeedbackSourceReader:
             for source in authors.values():
                 self._verify_author(token=token, selector=selector, source=source)
             self._verify_snapshot(
-                token=token, repository_id=repository_id, selector=selector
+                token=token,
+                repository_id=repository_id,
+                selector=selector,
+                allow_fork_head=allow_fork_head,
             )
         except GitHubHTTPRateLimitError:
             # A v6 host must retain the original throttle observation.
@@ -229,6 +251,7 @@ class V6FeedbackSourceReader:
         operation: WorkflowOperation,
         selector: FeedbackSelector,
         feedback: FeedbackSelection,
+        allow_fork_head: bool = False,
     ) -> None:
         """Recheck a previously loaded selection before using its result."""
         current = self.load(
@@ -236,6 +259,7 @@ class V6FeedbackSourceReader:
             repository_id=repository_id,
             operation=operation,
             selector=selector,
+            allow_fork_head=allow_fork_head,
         )
         if current != feedback:
             raise FeedbackAdmissionError("feedback_source_changed")

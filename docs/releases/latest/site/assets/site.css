@@ -82,7 +82,7 @@ button,input{font:inherit}
 .data-table th,.data-table td{padding:10px 12px;border:1px solid #272c32;text-align:left;vertical-align:top}
 .data-table th{background:#111419;color:#dedad1;font-weight:700}
 .data-table td{color:#969b96}
-.footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#70756f;font-size:12px}
+.footer{border-top:1px solid #24282d;padding:28px 0 40px;color:#8a8f89;font-size:12px}
 .footer-inner{display:flex;justify-content:space-between;gap:20px;align-items:center;flex-wrap:wrap}
 .footer-links{display:flex;gap:18px;flex-wrap:wrap}
 .footer-links a:focus-visible{outline:2px solid var(--red-soft);outline-offset:2px;border-radius:4px}

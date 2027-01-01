@@ -1,0 +1,11 @@
+{
+  "schema": "sensei.review.stage-overlay/1.0",
+  "id": "security-check",
+  "action": "insert",
+  "target": "default-review",
+  "position": "after",
+  "name": "Security Follow-Up",
+  "category_ids": ["security"],
+  "outputs": ["comments"],
+  "prompt_template": "Check security focus items:\n{review_categories}\n{review_context}\n{diff}\n"
+}

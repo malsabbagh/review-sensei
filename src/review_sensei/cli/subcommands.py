@@ -34,20 +34,23 @@ from ..learnings import (
     load_repository_learnings,
     summarize_learning_feedback,
 )
+from ..llm_routing import LLMRouteError, parse_invocation_provider_options
 from ..outcomes import (
     ResourceBudget,
     RunOutcome,
 )
-from ..providers.profiles import get_provider_profile
 from ..service import ReviewRun
 from ..validation import read_bounded_utf8
 from ..work_recovery import WorkRecoveryStore
 from .inference_config import (
     _facade,
-    _provider_settings_from_args,
-    _resolve_api_key,
+    _plan_primary_stage_routes,
+    apply_profile_limits,
+    invocation_limits,
+    resolve_review_inference,
 )
 from .parsers import (
+    _assess_delivery_parser,
     _config_parser,
     _doctor_parser,
     _evaluate_convergence_parser,
@@ -67,6 +70,10 @@ def _run_evaluate(args: argparse.Namespace, *, argv: list[str]) -> int:
     )
 
     if args.mode == "fixture":
+        if set(invocation_limits(args)) - {"timeout_seconds"}:
+            raise ReviewInputError("operational stage controls require --mode live")
+        if args.reasoning is not None or args.provider_options is not None:
+            raise ReviewInputError("reasoning options require --mode live")
         if args.allow_live_model:
             raise ReviewInputError("--allow-live-model is only valid with --mode live")
         if args.allow_data_egress:
@@ -105,34 +112,18 @@ def _run_evaluate(args: argparse.Namespace, *, argv: list[str]) -> int:
         if not args.provider_version:
             raise ReviewInputError("--mode live requires --provider-version")
         _facade()._validate_live_profile_gates(args, argv)
-        if args.profile:
-            profile = get_provider_profile(args.profile)
-            scope = "loopback" if profile.endpoint_scope == "local" else "remote"
-            live_model = profile.model
-        else:
-            scope = endpoint_scope(args.base_url)
-            live_model = args.model
-        if scope == "remote" and not args.allow_data_egress:
-            raise ReviewInputError(
-                "--mode live with a remote endpoint requires --allow-data-egress"
-            )
+        settings, _key = resolve_review_inference(args, argv, stage="evaluation")
+        assert args.base_url is not None and settings.model is not None
+        scope = endpoint_scope(args.base_url)
+        if settings.name == "fixture":
+            raise ReviewInputError("--mode live requires a live provider")
         corpus = load_corpus(args.corpus)
-        provider = (
-            _facade()
-            .default_registry()
-            .create(
-                _provider_settings_from_args(
-                    args,
-                    api_key=_resolve_api_key(args, argv=argv),
-                    argv=argv,
-                )
-            )
-        )
+        provider = _facade().default_registry().create(settings)
         report = evaluate_live(
             corpus,
             provider,
             provider_version=args.provider_version,
-            model=provider.model or live_model,
+            model=provider.model or settings.model,
             endpoint_scope=scope,
         )
     rendered = json.dumps(report, indent=2) + "\n"
@@ -275,6 +266,7 @@ def _run_doctor_command(arguments: list[str]) -> int:
         report = run_doctor(
             config=args.config,
             stages_dir=args.stages_dir,
+            stage_overlays_dir=args.stage_overlays_dir,
             categories_dir=args.categories_dir,
             context_root=args.context_root,
             include_network=args.network,
@@ -290,6 +282,7 @@ def _run_doctor_command(arguments: list[str]) -> int:
             allow_data_egress=args.allow_data_egress,
             session_ledger=args.session_ledger,
             pull_request=args.pull_request,
+            include_session=args.include_session,
         )
         sys.stdout.write(render_diagnostic(report, as_json=args.as_json))
         return (
@@ -626,15 +619,77 @@ def _run_config_command(arguments: list[str]) -> int:
             customization_directories,
             load_configuration,
             render_configuration,
+            render_route_options,
             resolve_inference,
             retired_environment_remedies,
         )
+        from ..local_decision_route import resolve_local_decision_route
+        from ..providers.profiles import get_provider_profile
+        from ..stages import load_stages_with_overlays
 
-        configuration = load_configuration(args.config)
+        configuration = load_configuration(args.config, include_shared_routing=True)
+        decision, decision_model = resolve_local_decision_route(
+            configuration, environ=os.environ
+        )
+        configuration = replace(configuration, decision=decision)
+        options = (
+            parse_invocation_provider_options(args.provider_options)
+            if args.provider_options is not None
+            else None
+        )
+        profile = get_provider_profile(args.profile) if args.profile else None
+        if profile and args.provider and not profile.accepts_provider(args.provider):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "provider does not match the qualified profile",
+            )
         resolved = resolve_inference(
             configuration,
-            cli_provider=args.provider,
+            cli_provider=profile.backend if profile else args.provider,
             cli_model=args.model,
+            cli_reasoning=args.reasoning,
+            cli_provider_options=options,
+            cli_limits=invocation_limits(args),
+        )
+        if profile is not None:
+            resolved = apply_profile_limits(resolved, profile)
+        if (
+            profile
+            and profile.endpoint_scope == "local"
+            and decision.enabled
+            and decision.provider != "ollama"
+        ):
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "a local-only review profile cannot enable remote decisions",
+            )
+        if profile and resolved.model != profile.model:
+            raise LLMRouteError(
+                "llm_route_incompatible",
+                "selected model is not qualified for the profile",
+            )
+        if args.categories_dir and not (args.stages_dir or args.stage_overlays_dir):
+            raise ReviewInputError(
+                "--categories-dir requires --stages-dir or --stage-overlays-dir"
+            )
+        stages = load_stages_with_overlays(
+            stages_dir=args.stages_dir,
+            stage_overlays_dir=args.stage_overlays_dir,
+            categories_dir=args.categories_dir,
+        )
+        routes = _plan_primary_stage_routes(
+            configuration,
+            stages=stages if stages is not None else _facade().DEFAULT_STAGES,
+            backend=resolved.backend,
+            model=resolved.model,
+            explicit_provider=args.provider,
+            explicit_model=args.model,
+            explicit_reasoning=args.reasoning,
+            explicit_options=options,
+            explicit_limits=invocation_limits(args),
+            primary_limits=resolved.limits,
+            run_profile=args.profile,
+            endpoint=resolved.base_url,
         )
         retired = retired_environment_remedies(
             os.environ, include_provider_overrides=False
@@ -652,7 +707,7 @@ def _run_config_command(arguments: list[str]) -> int:
         if args.command == "validate":
             print(
                 "configuration valid: "
-                f"{configuration.source or 'none (packaged defaults)'} "
+                f"{configuration.source or 'none (environment or explicit input)'} "
                 f"(schema {configuration.schema}); backend {resolved.backend}; "
                 f"model {resolved.model}"
             )
@@ -665,6 +720,24 @@ def _run_config_command(arguments: list[str]) -> int:
                 customization=customization,
             )
         )
+        if args.explain:
+            from ..providers.native_cli import NATIVE_CLI_BACKENDS, NativeCLIBinding
+
+            if resolved.backend in NATIVE_CLI_BACKENDS:
+                print(
+                    f"native CLI host binding: {NativeCLIBinding.preview(resolved.backend, os.environ)}"
+                )
+        if args.explain and decision_model is not None:
+            print(f"decision model: {decision_model.value} [{decision_model.detail}]")
+        for name, route in routes.items():
+            detail = f" [{route.source_of('model').detail}]" if args.explain else ""
+            print(
+                f"discovery {json.dumps(name)}: {route.backend} / {route.model}{detail}"
+            )
+            for line in render_route_options(
+                route, explain=args.explain, configuration=configuration
+            ):
+                print(line)
         return 0
     except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
         _print_offline_error(exc)
@@ -714,12 +787,325 @@ def _run_envelope_command(arguments: list[str]) -> int:
         return 2
 
 
+def _run_assess_delivery_command(arguments: list[str]) -> int:
+    import hashlib
+
+    from ..delivery_integrity import (
+        assess_delivery_integrity,
+        build_delivery_integrity_receipt,
+        build_git_diff_tree_inventory,
+        render_delivery_assessment,
+        replay_delivery_integrity_assessment,
+    )
+
+    max_json_bytes = 4 * 1024 * 1024
+    parser = _assess_delivery_parser()
+    args = parser.parse_args(arguments)
+
+    def _read_bounded_bytes(path: Path, *, label: str) -> bytes:
+        try:
+            with path.open("rb") as handle:
+                raw = handle.read(max_json_bytes + 1)
+        except OSError as exc:
+            raise ReviewInputError(
+                f"failed to read {label} ({type(exc).__name__})"
+            ) from exc
+        if len(raw) > max_json_bytes:
+            raise ReviewInputError(
+                f"{label} exceeds maximum JSON input size ({max_json_bytes} bytes)"
+            )
+        return raw
+
+    def _load_json_with_bytes(path: Path, *, label: str) -> tuple[Any, bytes]:
+        raw = _read_bounded_bytes(path, label=label)
+        try:
+            text = raw.decode("utf-8")
+            parsed = json.loads(text)
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ReviewInputError(
+                f"failed to parse {label} as UTF-8 JSON ({type(exc).__name__})"
+            ) from exc
+        return parsed, raw
+
+    def _load_json(path: Path, *, label: str) -> Any:
+        parsed, _ = _load_json_with_bytes(path, label=label)
+        return parsed
+
+    try:
+        inventory = build_git_diff_tree_inventory(
+            args.repo,
+            base_sha=args.base,
+            head_sha=args.head,
+            include_working_tree=bool(args.include_working_tree),
+        )
+
+        contract = _load_json(args.contract, label="contract")
+        if not isinstance(contract, dict):
+            raise ReviewInputError("contract must be a JSON object")
+
+        claims_list: list[Mapping[str, Any]] = []
+        if args.claims is not None:
+            raw_claims = _load_json(args.claims, label="claims")
+            if isinstance(raw_claims, list):
+                claims_list = raw_claims
+            elif isinstance(raw_claims, dict) and isinstance(
+                raw_claims.get("claims"), list
+            ):
+                claims_list = raw_claims["claims"]
+            else:
+                raise ReviewInputError(
+                    "claims must be a JSON array or an object with a 'claims' array"
+                )
+
+        ci_list = [
+            _load_json(path, label="ci-receipt") for path in (args.ci_receipts or [])
+        ]
+        qa_list: list[Mapping[str, Any]] = []
+        if args.qa_export is not None:
+            export_doc, export_raw = _load_json_with_bytes(
+                args.qa_export, label="qa-export"
+            )
+            export_raw_sha256 = hashlib.sha256(export_raw).hexdigest()
+            report_doc = (
+                _load_json(args.qa_report, label="qa-report")
+                if args.qa_report is not None
+                else None
+            )
+            build_receipt = (
+                _load_json(args.build_receipt, label="build-receipt")
+                if args.build_receipt is not None
+                else None
+            )
+            qa_list.append(
+                {
+                    "export_doc": export_doc,
+                    "report_doc": report_doc,
+                    "build_receipt": build_receipt,
+                    "raw_export_sha256": export_raw_sha256,
+                    "expected_export_sha256": args.qa_export_sha256,
+                }
+            )
+        review_doc = (
+            _load_json(args.review_receipt, label="review-receipt")
+            if args.review_receipt is not None
+            else None
+        )
+        pstack_list = [
+            _load_json(path, label="pstack-receipt")
+            for path in (args.pstack_receipts or [])
+        ]
+
+        assessment = assess_delivery_integrity(
+            contract=contract,
+            inventory=inventory,
+            claims=claims_list,
+            ci_receipts=ci_list,
+            qa_receipts=qa_list,
+            review_receipt=review_doc,
+            pstack_receipts=pstack_list,
+        )
+
+        if args.prior_receipt is not None:
+            prior = _load_json(args.prior_receipt, label="prior-receipt")
+            replay_delivery_integrity_assessment(
+                assessment,
+                prior,
+                expected_head_sha=inventory["head_sha"],
+            )
+
+        receipt = build_delivery_integrity_receipt(
+            assessment,
+            operation_id=f"assess-delivery:{inventory['head_sha']}",
+            attempt_id="replayed" if args.prior_receipt is not None else "attempt-1",
+        )
+        if args.prior_receipt is not None:
+            receipt["status"] = "replayed"
+        if args.receipt_output is not None:
+            args.receipt_output.parent.mkdir(parents=True, exist_ok=True)
+            args.receipt_output.write_text(
+                json.dumps(receipt, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+
+        rendered = render_delivery_assessment(assessment, fmt=args.format)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(rendered, encoding="utf-8")
+        else:
+            sys.stdout.write(rendered)
+
+        if assessment["verdict"] == "supported" and assessment["approval_eligible"]:
+            return 0
+        if assessment["verdict"] == "changes_requested":
+            return 1
+        return 2
+    except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
+        if args.format == "json":
+            from ..delivery_integrity import _safe_token
+
+            sys.stderr.write(
+                json.dumps(
+                    {"ok": False, "error": _safe_token(str(exc), max_len=256)},
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+        else:
+            _print_offline_error(exc)
+        return 2
+
+
+def _run_workspace_command(argv: list[str]) -> int:
+    from ..workspace_checkpoint import (
+        WorkspaceContractError,
+        adopt_local_session,
+        export_read_only_bundle,
+        inspect_workspace_run,
+        resolve_sensei_root,
+        review_sensei_capability_matrix,
+        rollback_workspace_adoption,
+        verify_read_only_export,
+        write_derived_status_views,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="review-sensei workspace",
+        description="Inspect and manage ReviewSensei durable workspace v1 projections.",
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    p_resolve = sub.add_parser("resolve")
+    p_resolve.add_argument("--sensei-dir", action="append", default=None)
+    p_resolve.add_argument("--config", type=Path, default=None)
+
+    sub.add_parser("capabilities")
+
+    p_adopt = sub.add_parser("adopt")
+    p_adopt.add_argument("--sensei-dir", action="append", default=None)
+    p_adopt.add_argument("--config", type=Path, default=None)
+    p_adopt.add_argument("--workspace-id", default=None)
+    p_adopt.add_argument("--ledger-root", type=Path, required=True)
+    p_adopt.add_argument("--repository", required=True)
+    p_adopt.add_argument("--pull-request", type=int, required=True)
+    p_adopt.add_argument("--head-sha", required=True)
+    p_adopt.add_argument("--base-sha", default=None)
+    p_adopt.add_argument("--native-run-id", default=None)
+    p_adopt.add_argument("--story-id", default=None)
+
+    p_rollback = sub.add_parser("rollback")
+    p_rollback.add_argument("--sensei-dir", action="append", default=None)
+    p_rollback.add_argument("--config", type=Path, default=None)
+    p_rollback.add_argument("--run-namespace", required=True)
+
+    p_inspect = sub.add_parser("inspect")
+    p_inspect.add_argument("--sensei-dir", action="append", default=None)
+    p_inspect.add_argument("--config", type=Path, default=None)
+    p_inspect.add_argument("--run-namespace", required=True)
+
+    p_rebuild = sub.add_parser("rebuild-status")
+    p_rebuild.add_argument("--sensei-dir", action="append", default=None)
+    p_rebuild.add_argument("--config", type=Path, default=None)
+
+    p_export = sub.add_parser("export-readonly")
+    p_export.add_argument("--sensei-dir", action="append", default=None)
+    p_export.add_argument("--config", type=Path, default=None)
+    p_export.add_argument("--run-namespace", required=True)
+    p_export.add_argument("--output-dir", type=Path, required=True)
+
+    p_verify = sub.add_parser("verify-export")
+    p_verify.add_argument("--bundle-dir", type=Path, required=True)
+
+    p_transport = sub.add_parser("inspect-transport", allow_abbrev=False)
+    for option in (
+        "journal",
+        "dispatch-grant",
+        "snapshot",
+        "snapshot-grant",
+        "selection",
+    ):
+        p_transport.add_argument("--" + option, type=Path, required=True)
+    p_transport.add_argument("--selection-digest", required=True)
+    p_transport.add_argument("--approved-policy", required=True)
+    p_transport.add_argument("--repo", action="append", default=[], metavar="ID=DIR")
+
+    try:
+        args = parser.parse_args(argv)
+        if args.action == "capabilities":
+            payload: Any = review_sensei_capability_matrix()
+        elif args.action == "verify-export":
+            payload = verify_read_only_export(args.bundle_dir)
+        elif args.action == "inspect-transport":
+            from .transport_checkpoint import inspect_transport
+
+            return inspect_transport(args)
+        else:
+            resolved = resolve_sensei_root(
+                explicit_roots=args.sensei_dir,
+                env=os.environ,
+                config_path=args.config,
+                check_filesystem=True,
+            )
+            if args.action == "resolve":
+                payload = resolved
+            else:
+                if not resolved["configured"] or resolved["root"] is None:
+                    raise WorkspaceContractError(
+                        "invalid_workspace_root",
+                        "No workspace root configured; pass --sensei-dir, SENSEI_DIR, or workspace.root.",
+                    )
+                root = resolved["root"]
+                if args.action == "adopt":
+                    payload = adopt_local_session(
+                        root,
+                        ledger_root=args.ledger_root,
+                        repository=args.repository,
+                        pull_request=args.pull_request,
+                        head_sha=args.head_sha,
+                        base_sha=args.base_sha,
+                        workspace_id=args.workspace_id,
+                        native_run_id=args.native_run_id,
+                        story_id=args.story_id,
+                    )
+                elif args.action == "rollback":
+                    payload = rollback_workspace_adoption(root, args.run_namespace)
+                elif args.action == "inspect":
+                    payload = inspect_workspace_run(root, args.run_namespace)
+                elif args.action == "rebuild-status":
+                    payload = write_derived_status_views(root)
+                elif args.action == "export-readonly":
+                    payload = export_read_only_bundle(
+                        root, args.run_namespace, args.output_dir
+                    )
+                else:
+                    raise WorkspaceContractError(
+                        "invalid_workspace_contract",
+                        f"Unsupported workspace action: {args.action}",
+                    )
+        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        return 0
+    except WorkspaceContractError as exc:
+        sys.stderr.write(
+            json.dumps(
+                {"ok": False, "code": exc.code, "error": str(exc)}, sort_keys=True
+            )
+            + "\n"
+        )
+        return 2
+    except (OSError, ValueError, TypeError, ReviewSenseiError) as exc:
+        sys.stderr.write(
+            json.dumps({"ok": False, "error": str(exc)}, sort_keys=True) + "\n"
+        )
+        return 2
+
+
 _OFFLINE_COMMANDS = {
     "doctor": _run_doctor_command,
     "plan": _run_plan_command,
     "learnings": _run_learnings_command,
     "evaluate-convergence": _run_evaluate_convergence_command,
     "envelope": _run_envelope_command,
+    "assess-delivery": _run_assess_delivery_command,
+    "workspace": _run_workspace_command,
 }
 
 
@@ -885,7 +1271,7 @@ def _run_review_provider(
 
 
 _MOVED_TO_GITHUB_CLI = frozenset(
-    {"github", "host-plan", "resolve-hosted-openrouter", "setup"}
+    {"github", "host-plan", "resolve-hosted-openrouter", "setup", "autofix"}
 )
 
 
@@ -927,6 +1313,22 @@ def _delegate_moved_command(args_list: list[str]) -> int:
         forwarded = forwarded[1:]
     if not forwarded:
         forwarded = ["--help"]
+    if forwarded[0] == "autofix":
+        # Never import a GitHub adapter from the invoking checkout. Only
+        # this optional feature requires the matching installed wheels.
+        reader = "REVIEWSENSEI_AUTOFIX_READ_TOKEN"
+        env = {"PATH": os.defpath}
+        if reader in os.environ:
+            env[reader] = os.environ[reader]
+        return int(
+            _facade()
+            .subprocess.run(
+                [sys.executable, "-I", "-B", "-m", "review_sensei_github", *forwarded],
+                check=False,
+                env=env,
+            )
+            .returncode
+        )
     # Always a subprocess. An in-process call would depend on whether some
     # earlier import had already loaded the hosted CLI, and patches in the
     # parent would not apply to a child the same way.
@@ -968,7 +1370,9 @@ def _sigterm_as_keyboard_interrupt():
     """
 
     import signal
-    from contextlib import contextmanager
+    from contextlib import ExitStack, contextmanager
+
+    from .._cancellation import request_interrupt
 
     @contextmanager
     def _manager():
@@ -977,16 +1381,19 @@ def _sigterm_as_keyboard_interrupt():
             return
 
         def _raise_interrupt(signum, frame):
-            raise KeyboardInterrupt
+            request_interrupt()
 
-        try:
-            previous = signal.signal(signal.SIGTERM, _raise_interrupt)
-        except (ValueError, OSError):
+        with ExitStack() as restore:
+            try:
+                previous = signal.signal(signal.SIGTERM, _raise_interrupt)
+                restore.callback(signal.signal, signal.SIGTERM, previous)
+                # Preserve an embedding caller's ignored or custom SIGINT.
+                if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+                    previous = signal.signal(signal.SIGINT, _raise_interrupt)
+                    restore.callback(signal.signal, signal.SIGINT, previous)
+            except (ValueError, OSError):
+                # Signal registration is unavailable outside the main thread.
+                restore.close()
             yield
-            return
-        try:
-            yield
-        finally:
-            signal.signal(signal.SIGTERM, previous)
 
     return _manager()

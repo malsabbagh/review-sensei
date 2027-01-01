@@ -597,13 +597,32 @@ class ReviewDecisionCliTests(IsolatedWorkingDirectoryMixin, unittest.TestCase):
                     )
                 document = json.loads(stdout)
                 if command == "doctor":
-                    # This offline fixture has no automated-review session ledger.
-                    self.assertEqual(status, 2, stderr)
+                    # Default doctor reports local workstation readiness.
+                    self.assertEqual(status, 0, stderr)
+                    self.assertEqual(document["status"], "pass")
+                    self.assertNotIn(
+                        "automation-admission",
+                        [check["name"] for check in document["checks"]],
+                    )
+                    with patch(
+                        "review_sensei.cli.default_decision_registry",
+                        side_effect=AssertionError(
+                            "display must not construct an adapter"
+                        ),
+                    ):
+                        session_status, session_out, session_err = self.invoke(
+                            [*arguments, "--session"],
+                            environment={
+                                "DECISION_TEST_KEY": "synthetic-display-secret"
+                            },
+                        )
+                    self.assertEqual(session_status, 2, session_err)
+                    session_doc = json.loads(session_out)
                     self.assertIn(
                         "automation-admission",
                         [
                             check["name"]
-                            for check in document["checks"]
+                            for check in session_doc["checks"]
                             if check["status"] == "action"
                         ],
                     )

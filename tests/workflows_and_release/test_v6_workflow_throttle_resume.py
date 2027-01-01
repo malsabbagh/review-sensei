@@ -566,7 +566,7 @@ class WorkflowThrottleResumeTests(_Wave2BHarness):
     def test_trusted_policy_disabling_writes_at_wake_skips_before_claim(self):
         self._reserve_after_first_output()
         self.at_wake = lambda: (self.tmp / ".reviewsensei.yml").write_text(
-            "schema: 1\ngithub:\n  writes: false\n  automatic_reviews: true\n",
+            "schema: 1\ninference:\n  backend: local-ollama\n  model: qwen3.5:4b\ngithub:\n  writes: false\n  automatic_reviews: true\n",
             encoding="utf-8",
         )
         rc, outcome = self._invoke_cli("pull_request")

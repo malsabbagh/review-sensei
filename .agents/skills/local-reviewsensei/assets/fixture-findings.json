@@ -1,0 +1,22 @@
+{
+  "summary": "Synthetic review of the two-file, three-hunk staged change.",
+  "comments": [
+    {
+      "path": "calc.py",
+      "line": 2,
+      "body": "total() starts at 1 instead of 0 and overcounts by one.",
+      "severity": "high",
+      "category": "correctness",
+      "blocking": true
+    },
+    {
+      "path": "limits.py",
+      "line": 1,
+      "body": "Consider documenting the unit for LIMIT.",
+      "severity": "low",
+      "category": "maintainability",
+      "blocking": false
+    }
+  ],
+  "learning_proposals": []
+}

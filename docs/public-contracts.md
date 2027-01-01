@@ -691,9 +691,11 @@ read bounded response bodies, and must sanitize transport errors before they
 reach the review service. Timeout and network failures should raise
 `ProviderError(transient=True)`.
 
-The built-in `openai-compatible` adapter targets an explicit HTTPS
-`/v1/chat/completions` endpoint and requires a non-empty API key; it has no
-provider fallback. The built-in `openrouter` adapter targets the allowlisted
+The `openai` selector fixes Chat Completions to the first-party HTTPS
+endpoint. The `openai-compatible` selector also supports an explicitly
+authorized [gateway](explicit-llm-routing.md#choosing-a-chat-endpoint).
+Both require a key and reject redirects and incomplete generations.
+The built-in `openrouter` adapter targets the allowlisted
 `https://openrouter.ai/api/v1` Chat Completions endpoint, requires
 `OPENROUTER_API_KEY` (resolved only at the CLI boundary), and applies a typed
 `OpenRouterRoutingPolicy` (upstream provider slug, no fallbacks, deny data
@@ -742,6 +744,10 @@ openers are test/transport seams and are responsible for preserving the same
 no-redirect policy. Ollama local and Cloud profiles are independent paths; the
 Cloud profile is the explicit Ollama egress option.
 
+## Architecture audit v1
+
+The [advisory exchange](architecture-audit.md) defines the pinned baseline, request, report, standalone command and replay contract. The plan and execution receipt are diagnostic sidecars. Neither has PR authority.
+
 ## CLI Contract
 
 The command is `review-sensei`. Supported flags are:
@@ -751,7 +757,7 @@ The command is `review-sensei`. Supported flags are:
 | `--version` | none | Print the installed ReviewSensei version and exit |
 | `--diff` | none | Required unified diff file path |
 | `--profile` | none | Named provider profile (`local-private`, `fast-triage`, `deep-verification`, `openrouter-sonnet`, `openrouter-gpt`). A profile selects its own provider, model, endpoint, credential, and timeout, so `--profile` alone is a complete invocation; an explicit `--provider` is optional and must match it when supplied |
-| `--provider` | `REVIEWSENSEI_PROVIDER` | Canonical backends are `local-ollama`, `cloud-ollama`, `openai-compatible`, `openrouter`, `gemini` (core CLI), and `fixture` |
+| `--provider` | `REVIEWSENSEI_PROVIDER` | Canonical backends are `local-ollama`, `cloud-ollama`, `openai`, `openai-compatible`, `openrouter`, `gemini` (core CLI), and `fixture` |
 | `--base-url` | none | Explicit endpoint override. A non-allowlisted OpenAI-compatible endpoint requires an explicit CLI opt-in or permission bound to the same URL in YAML; no environment variable can move a review endpoint |
 | `--allow-custom-endpoint` | none | Allow an `openai-compatible` base URL outside `api.openai.com`; CLI opt-in authorizes the invocation URL; YAML permission authorizes only its declared `base_url`. Never valid with `--profile` |
 | `--model` | `REVIEWSENSEI_MODEL` | Explicit model override validated against the selected backend |
@@ -779,6 +785,7 @@ The command is `review-sensei`. Supported flags are:
 | `--no-learning-proposals` | none | Do not request durable learning proposals |
 | `--orchestrate-large-changes` | none | Opt in to bounded chunk orchestration under the total-work budget |
 | `--review-mode` | `REVIEWSENSEI_REVIEW_MODE` | Review-convergence mode for doctor/plan/github: `merge-focused` (default), `advisory`, or `strict`. Explicit historical `legacy` configuration must migrate to `merge-focused` before inference or writes; resolution raises `ReviewModeRetiredError` (a `ReviewInputError` subclass) at flag/env resolution time, before `run_doctor`, `build_plan`, or inference work begins. |
+| `--session` / `--ci` | none | For `doctor`, check session-backed PR automation admission (`automation-admission`). Enabled automatically when `--session-ledger` or `REVIEWSENSEI_SESSION_LEDGER` is set. Without these flags, `doctor` checks local workstation readiness only and exits `0` when configured checks pass |
 | `--session-ledger` | `REVIEWSENSEI_SESSION_LEDGER` | Local directory for the C3 durable session ledger (doctor/plan display; `github review` write-through). The GitHub review flag does not affect `reply` or other GitHub subcommands. Requires repository and pull-request identity |
  | none | `REVIEWSENSEI_REVIEW_SHADOW` | Observation-only operator mode (`advisory`, `merge-focused`, or `strict`). Never changes GitHub publication; `legacy` is rejected |
 | `--categories-dir` | `REVIEWSENSEI_CATEGORIES_DIR` | Review category directory |
@@ -970,10 +977,14 @@ unchanged.
 
 Doctor and plan also report the resolved review-convergence policy
 (`merge-focused` by default via `REVIEWSENSEI_REVIEW_MODE` / `--review-mode`).
-When `--session-ledger` or `REVIEWSENSEI_SESSION_LEDGER` is set with a
-repository and pull-request identity, they also report the C3 session
-counters or an explicit missing/expired/tampered status. Doctor and plan
-never write the ledger.
+By default, `review-sensei doctor` checks local workstation readiness and exits
+`0` when package, packaged-asset, provider, and directory checks pass. Pass
+`--session` or `--ci` (or set `--session-ledger` / `REVIEWSENSEI_SESSION_LEDGER`)
+to evaluate the `automation-admission` session-ledger check, which exits `2`
+when no ready session ledger exists. When `--session-ledger` or
+`REVIEWSENSEI_SESSION_LEDGER` is set with a repository and pull-request
+identity, doctor and plan also report the C3 session counters or an explicit
+missing/expired/tampered status. Doctor and plan never write the ledger.
 `legacy` remains compatible with ADR 0032/0035 publication; when a session
 ledger is configured, publication may initialize a display-only record but
 never reserves or counts a round.
@@ -1074,9 +1085,9 @@ The operator subcommands keep their own codes:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | `doctor` configured checks passed; `plan` ready; `learnings` diagnostics/feedback rendered; `evaluate-convergence` replayed |
+| `0` | `doctor` configured checks passed (local workstation checks by default, plus session admission with `--session` / `--ci` / `--session-ledger`); `plan` ready; `learnings` diagnostics/feedback rendered; `evaluate-convergence` replayed |
 | `1` | Input, validation, provider, formatting, or filesystem failure |
-| `2` | `doctor` action required or diagnostic validation error; `plan` validation error |
+| `2` | `doctor` action required (including missing/unready session ledger under `--session` / `--ci`) or diagnostic validation error; `plan` validation error |
 | `3` | `doctor` requested probe unverifiable with current permissions; `plan` incomplete (no diff) |
 
 ## Error Categories
@@ -1349,19 +1360,23 @@ text, but the full command parser and broker reject it before any command write.
 The canonical handle's `(?ai:...)` scope changes only letter matching, not these
 boundaries: ASCII case variants qualify, Unicode lookalikes do not.
 
-Explicit issue-comment reanalysis is a separate whole-body grammar:
-`@reviewsensei rescan`, optionally followed by `commit <7-40 hex SHA>`.
-The canonical case variants and lowercase `@sensei` alias are accepted, as are
-standalone `re-scan` and `re scan` spellings. The command mention must start at
-index 0; leading whitespace is rejected. Tokens use ASCII spaces or tabs.
-Trailing whitespace, including CR/LF, is accepted and counts toward the 4096
-UTF-8 byte limit. Narratives, quoted/fenced examples, trailing text,
-and malformed selectors remain discussion. A valid selector must match the
-current head; it never silently falls back to another snapshot. The stdlib
-resolver and embedded current-caller fallbacks apply the same grammar and reject
-oversized command-shaped bodies before hosted analysis. Hosted authorization
-retains independent freshness, actor, permission, replay and budget checks and
-reports size/syntax refusal separately from unauthorized or edited identity.
+A standalone issue comment can request a full review with
+`@reviewsensei review` or its alias `@reviewsensei rescan`, optionally followed
+by `commit <7-40 hex SHA>`. The canonical handle is ASCII case-insensitive,
+and the lowercase `@sensei` alias is accepted. Full-review commands also accept
+the standalone `re-scan` and `re scan` spellings. The mention must start at
+index 0, and tokens use ASCII spaces or tabs. Trailing ASCII spaces, tabs, CR
+and LF count toward the 4,096 UTF-8 byte limit. Narratives, quoted or fenced
+examples, trailing prose and malformed selectors remain discussion. A valid
+selector must match the current head. The Worker’s read-only authorizer accepts
+the full-review spellings above and enforces the 4,096-byte command limit.
+The v6 trigger separately routes `review remaining` to the bounded continuation
+workflow. It reports a size error for oversized comments that satisfy the
+standalone analysis grammar within GitHub’s comment size ceiling. Comments with
+Unicode padding or trailing prose remain discussion, as do oversized `review
+pause` and `review status` commands. The Worker returns a denied read-only
+authorization for over-limit comments. Hosted authorization retains independent
+freshness, actor, permission, replay and budget checks.
 See [the user actions](installation.md#discuss-verify-or-request-fresh-analysis).
 
 Conversation replies require a standalone case-insensitive `@reviewsensei` mention

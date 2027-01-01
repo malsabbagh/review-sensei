@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -20,16 +21,18 @@ REPOSITORY_ID = 1492927857
 WORKFLOW = ".github/workflows/review-sensei-review.yml"
 CALLEE = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml"
 APP = "reviewsensei[bot]"
+APP_USER_ID = 317764649
 STABLE_TAG = "v6-stable"
+MAX_REVIEW_PAGES = 20
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 
 
-def api(path: str):
+def api(path: str, *, timeout: float = 30):
     result = subprocess.run(
         ["gh", "api", f"repos/{REPOSITORY}/{path}", "--hostname", "github.com"],
         capture_output=True,
         check=True,
-        timeout=30,
+        timeout=timeout,
     )
     if len(result.stdout) > 512 * 1024:
         raise ValueError("canary API response exceeds the evidence bound")
@@ -40,19 +43,95 @@ def github_time(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def validate_native_review(reviews, sha, expected, started, completed):
-    if not isinstance(reviews, list) or len(reviews) >= 100:
+def list_pr_reviews(pr_number: int, *, max_pages: int = MAX_REVIEW_PAGES) -> list[dict]:
+    if type(pr_number) is not int or pr_number < 1 or max_pages < 1:
+        raise ValueError("positive canary PR number and page limit required")
+    reviews: list[dict] = []
+    for page_num in range(1, max_pages + 1):
+        path = f"pulls/{pr_number}/reviews?per_page=100"
+        if page_num > 1:
+            path += f"&page={page_num}"
+        page = api(path)
+        if (
+            not isinstance(page, list)
+            or len(page) > 100
+            or not all(isinstance(item, dict) for item in page)
+        ):
+            raise ValueError("canary review evidence is incomplete")
+        reviews.extend(page)
+        if len(page) < 100:
+            return reviews
+    raise ValueError("canary review evidence is incomplete")
+
+
+def approval_marker_head(pr_number: int, review: dict) -> str:
+    """Verify the original approval payload, independently of its current verdict."""
+    user = review.get("user")
+    submitted = review.get("submitted_at")
+    body = review.get("body")
+    if (
+        not isinstance(user, dict)
+        or user.get("login") != APP
+        or user.get("type") != "Bot"
+        or type(user.get("id")) is not int
+        or user["id"] != APP_USER_ID
+        or type(review.get("id")) is not int
+        or review["id"] < 1
+        or review.get("state") not in ("APPROVED", "DISMISSED")
+        or not isinstance(submitted, str)
+        or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", submitted
+        )
+        or not isinstance(body, str)
+    ):
+        raise ValueError("invalid canary approval identity")
+    github_time(submitted)
+    # Mirror v6_post_delivery._approval_payload. The untagged payload binds
+    # the full commit, while the operation binds the repository and PR.
+    marker = re.search(r":([0-9a-f]{40}):approval sha256=", body)
+    if not marker:
+        raise ValueError("missing canary approval marker")
+    head = marker[1]
+    text = f"✅ **ReviewSensei approved** commit `{head[:12]}`."
+    payload = {"commit_id": head, "event": "APPROVE", "body": text}
+    wire = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    digest = hashlib.sha256(wire.encode("utf-8")).hexdigest()
+    operation = f"v6:{REPOSITORY_ID}:{pr_number}:{head}:approval"
+    if (
+        body
+        != f"{text}\n\n<!-- reviewsensei:v6:effect op={operation} sha256={digest} -->"
+    ):
+        raise ValueError("invalid canary approval marker")
+    return head
+
+
+def validate_native_review(pr_number: int, sha, expected, started, completed):
+    """Fetch all pages here so a caller cannot supply a truncated slice."""
+    reviews = list_pr_reviews(pr_number)
+    if not isinstance(reviews, list) or not all(
+        isinstance(item, dict) for item in reviews
+    ):
         raise ValueError("canary review evidence is incomplete")
     candidates = [
         review
         for review in reviews
-        if review.get("user", {}).get("login") == APP
-        and review.get("user", {}).get("type") == "Bot"
+        if isinstance(review, dict)
+        and isinstance(review.get("user"), dict)
+        and review["user"].get("login") == APP
+        and review["user"].get("type") == "Bot"
         and review.get("commit_id") == sha
         and review.get("submitted_at")
     ]
     if not candidates:
         raise ValueError("no exact-head App review in canary")
+    for candidate in candidates:
+        if (
+            candidate.get("state") == "APPROVED"
+            and approval_marker_head(pr_number, candidate) != sha
+        ):
+            raise ValueError("canary approval targets another head")
     review = max(candidates, key=lambda item: (item["submitted_at"], item["id"]))
     if review["state"] != expected or not (
         github_time(started)
@@ -162,9 +241,12 @@ def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplie
     workflow_sha = validate_caller(run, receipt["source"], tag, tag_object)
     if read_run_receipt(run) != receipt:
         raise ValueError("canary package provenance differs from qualified publication")
-    reviews_path = f"{pr_path}/reviews?per_page=100"
     original_review = validate_native_review(
-        api(reviews_path), head, expected, run["run_started_at"], run["updated_at"]
+        pr_number,
+        head,
+        expected,
+        run["run_started_at"],
+        run["updated_at"],
     )
     current = api(f"actions/runs/{run_id}")
     if any(
@@ -189,7 +271,11 @@ def verify_case(pr_number, run_id, expected, receipt, tag, tag_object, multiplie
     # PR readiness and a native App review can change independently of the
     # completed Actions run, even when the PR commit remains the same.
     current_review = validate_native_review(
-        api(reviews_path), head, expected, run["run_started_at"], run["updated_at"]
+        pr_number,
+        head,
+        expected,
+        run["run_started_at"],
+        run["updated_at"],
     )
     if current_review != original_review:
         raise ValueError("canary App review changed while qualifying")

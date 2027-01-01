@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from .budgets import MAX_TOTAL_OUTPUT_BYTES
+from .budgets import MAX_TOTAL_OUTPUT_BYTES, provider_output_tokens
 from .context import finding_lifecycle_for_comment
 from .decision_configuration import DecisionConfiguration
 from .decision_diagnostics import (
@@ -60,6 +60,8 @@ from .review_verification import (
     execute_verification,
     plan_verification_batches,
 )
+from .sanitization import sanitization_surface
+from .stage_limits import output_limit
 from .validation import DEFAULT_REVIEW_LIMITS, utf8_size
 
 if TYPE_CHECKING:
@@ -79,7 +81,7 @@ _QUESTIONS = (
     ),
     (
         "evidence",
-        "Assess supplied evidence, abstaining when missing. Assessment is not proof.",
+        "Does supplied evidence show the claimed defect? Pick supported if excerpts show it, contradicted if they disprove it, or insufficient_evidence if needed code/context is missing.",
         ("supported", "contradicted", "insufficient_evidence"),
     ),
     (
@@ -276,24 +278,6 @@ def _packets(
     )
 
 
-def _shares_authenticated_evidence(batch: Sequence[Mapping[str, Any]]) -> bool:
-    """Return True when every candidate in a multi-candidate batch shares >=1 hunk."""
-    if len(batch) < 2:
-        return False
-    hashes = Counter(
-        (packet["original"]["path"], e["sha256"])
-        for packet in batch
-        for e in packet["evidence"]
-    )
-    return all(
-        any(
-            hashes[packet["original"]["path"], e["sha256"]] > 1
-            for e in packet["evidence"]
-        )
-        for packet in batch
-    )
-
-
 def _unique_evidence_bytes(batch: Sequence[Mapping[str, Any]]) -> int:
     seen: dict[tuple[str, str], str] = {}
     for packet in batch:
@@ -417,12 +401,6 @@ def _plan_request(
         return None, DecisionReason.PACKET
     state = _decision_state(batch, context)
     state_bytes = len(state.encode("utf-8"))
-    if (
-        len(batch) > 1
-        and state_bytes > MAX_PACKET_BYTES
-        and not _shares_authenticated_evidence(batch)
-    ):
-        return None, DecisionReason.PACKET
     if state_bytes > route_limit:
         return None, DecisionReason.PACKET
     questions = tuple(
@@ -532,7 +510,7 @@ def verification_request(
     prompt_cap: int,
     max_response_bytes: int,
     request: ReviewRequest | None = None,
-    output_tokens: int = 1024,
+    output_tokens: int | None = None,
 ) -> ProviderRequest:
     return ProviderRequest(
         prompt=prompt,
@@ -541,7 +519,7 @@ def verification_request(
         else provider.model,
         max_prompt_bytes=prompt_cap,
         max_response_bytes=max_response_bytes,
-        max_output_tokens=output_tokens,
+        max_output_tokens=output_limit(provider_output_tokens(provider), output_tokens),
         limits=request.limits if request is not None else DEFAULT_REVIEW_LIMITS,
     )
 
@@ -659,9 +637,15 @@ def dispatch_exception_batch(
             raise ReviewInputError("decision candidate is not eligible for redispatch")
     refused = None
     try:
-        response = dispatch_decision(
-            provider, decision_request, work, plan=plan, allow_cache=False
-        )
+        with sanitization_surface("decision"):
+            response = dispatch_decision(
+                provider,
+                decision_request,
+                work,
+                plan=plan,
+                allow_cache=False,
+                evidence_followup=new_evidence,
+            )
         response.validate(decision_request)
     except (DecisionAnswerError, DecisionUnavailable) as exc:
         reason = exc.reason.value
@@ -743,7 +727,8 @@ def _verify_exception_once(
                 "not whether nearby code looks correct. Independently assess the claim's "
                 "quantifier and whether the witnesses establish its full scope. Local lines "
                 "do not establish what all callers do or whether some other path exists. "
-                "Return exactly outcome (contradicted|supported|insufficient_evidence), "
+                "Return a JSON object with exactly these fields: "
+                "outcome (contradicted|supported|insufficient_evidence), "
                 "claim_digest, quantifier (single_statement|single_path|cross_caller|unknown), "
                 "path_check (contradiction_established|not_established), scope_check "
                 "(complete|incomplete), witness_ids (exact provided IDs). Never invent a witness."
@@ -773,9 +758,11 @@ def _verify_exception_once(
             ),
             max_response_bytes=min(request.limits.max_provider_response_bytes, 8192),
             request=request,
-            output_tokens=512,
         )
-        raw = verify_primary(review_provider, verify_request, work, allow_cache=False)
+        with sanitization_surface("evidence_followup"):
+            raw = verify_primary(
+                review_provider, verify_request, work, allow_cache=False
+            )
         answer = strict_json(raw)
         proof = verify_claim_answer(
             answer,
@@ -1178,9 +1165,10 @@ def run_decisions(
         for packet in batch:
             candidate_provenance[packet["candidate_id"]]["dispatched"] = True
         try:
-            response = dispatch_decision(
-                provider, decision_request, work, plan=packed, allow_cache=True
-            )
+            with sanitization_surface("decision"):
+                response = dispatch_decision(
+                    provider, decision_request, work, plan=packed, allow_cache=True
+                )
             response.validate(decision_request)
         except (DecisionAnswerError, DecisionUnavailable) as exc:
             reasons[exc.reason.value] += len(batch)
@@ -1233,6 +1221,7 @@ def run_decisions(
         )
     verification_start = work.calls
     verification_did_not_fit = 0
+    verification_deadline_held = 0
     verification_budget_held = 0
     prompt_context = build_verification_prompt_context(context)
     prompt_cap = min(request.limits.max_prompt_bytes, tracker.budget.max_prompt_bytes)
@@ -1249,6 +1238,8 @@ def run_decisions(
             apply_verification_hold(item, records)
             if item.reason is DecisionReason.PACKET:
                 verification_did_not_fit += 1
+            elif item.reason is DecisionReason.DEADLINE:
+                verification_deadline_held += 1
             else:
                 verification_budget_held += 1
         else:
@@ -1379,6 +1370,11 @@ def run_decisions(
         summary += (
             f" Complete verification evidence did not fit for "
             f"{verification_did_not_fit} candidate(s)."
+        )
+    if verification_deadline_held:
+        summary += (
+            f" Remaining verification deadline expired before checking "
+            f"{verification_deadline_held} candidate(s)."
         )
     if verification_budget_held:
         summary += (

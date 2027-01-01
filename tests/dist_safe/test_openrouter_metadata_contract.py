@@ -292,7 +292,7 @@ class InstalledOpenRouterMetadataContractTests(unittest.TestCase):
             config = root / ".reviewsensei.yml"
             diff = root / "change.patch"
             config.write_text(
-                "schema: 1\ninference:\n  backend: openrouter\nadvanced:\n  routing:\n    upstream_provider: morph/variant\n  egress:\n    allow_data_egress: true\n",
+                "schema: 1\ninference:\n  backend: openrouter\n  model: deepseek/deepseek-v4.1-flash\nadvanced:\n  routing:\n    upstream_provider: morph/variant\n  egress:\n    allow_data_egress: true\n",
                 encoding="utf-8",
             )
             diff.write_text(

@@ -53,6 +53,7 @@ MENTION_PATTERN = re.compile(
 )
 AUTHORIZED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 GIT_SHA_HEX = re.compile(r"^[a-f0-9]{40}$")
+_REPO_SLUG = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 DIFF_HUNK_HEADER = re.compile(
     r"^@@ -(?P<old_start>\d+)(?:,(?P<old_count>\d+))? "
     r"\+(?P<new_start>\d+)(?:,(?P<new_count>\d+))? @@"
@@ -450,6 +451,7 @@ class ConversationPublisher:
         source_body_sha256: str | None = None,
         repository_id: int | None = None,
         source_actor_id: int | None = None,
+        allow_fork_head: bool = False,
     ) -> PreparedConversation | ReplyResult:
         """Authorize and bound a mention before any provider invocation."""
         return self._prepare_context(
@@ -466,6 +468,7 @@ class ConversationPublisher:
             source_body_sha256=source_body_sha256,
             repository_id=repository_id,
             source_actor_id=source_actor_id,
+            allow_fork_head=allow_fork_head,
         )
 
     def prepare_selected_assessment_context(
@@ -517,6 +520,7 @@ class ConversationPublisher:
         source_body_sha256: str | None = None,
         repository_id: int | None = None,
         source_actor_id: int | None = None,
+        allow_fork_head: bool = False,
     ) -> PreparedConversation | ReplyResult:
         """Authorize a mention, optionally deferring generic context evidence.
 
@@ -619,19 +623,36 @@ class ConversationPublisher:
             raise GitHubConversationError("reply preflight repository was invalid")
         head_fork = head_repo.get("fork")
         base_fork = base_repo.get("fork")
-        if not isinstance(head_fork, bool) or not isinstance(base_fork, bool):
-            raise GitHubConversationError("reply preflight repository was invalid")
+        head_repo_id = head_repo.get("id")
+        head_full_name = head_repo.get("full_name")
         if (
-            head_fork
-            or head_repo.get("full_name") != repository
-            or base_fork
-            or base_repo.get("full_name") != repository
+            not isinstance(head_fork, bool)
+            or not isinstance(base_fork, bool)
+            or not isinstance(head_full_name, str)
+            or _REPO_SLUG.fullmatch(head_full_name) is None
+            or (
+                (
+                    repository_id is not None
+                    or allow_fork_head
+                    or head_repo_id is not None
+                )
+                and (type(head_repo_id) is not int or head_repo_id < 1)
+            )
         ):
+            raise GitHubConversationError("reply preflight repository was invalid")
+        if base_fork or base_repo.get("full_name") != repository:
             return ReplyResult(status="skipped_fork")
         if repository_id is not None and (
             type(base_repo.get("id")) is not int or base_repo["id"] != repository_id
         ):
             raise GitHubConversationError("reply preflight repository id mismatched")
+        is_fork_head = (
+            head_fork
+            or head_full_name != repository
+            or (repository_id is not None and head_repo_id != repository_id)
+        )
+        if is_fork_head and not (allow_fork_head and source_kind == "issue"):
+            return ReplyResult(status="skipped_fork")
 
         resolved_root = source_comment_id
         if source_kind == "inline":

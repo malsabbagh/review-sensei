@@ -1462,6 +1462,9 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
 
         self.assertIn("> [!TIP]", V6_RESPONSE_INSTRUCTIONS)
         self.assertIn("<summary>Command rules</summary>", V6_RESPONSE_INSTRUCTIONS)
+        self.assertIn("100 IDs", V6_RESPONSE_INSTRUCTIONS)
+        self.assertIn("16,384 UTF-8 bytes", V6_RESPONSE_INSTRUCTIONS)
+        self.assertIn("4,096 UTF-8 bytes", V6_RESPONSE_INSTRUCTIONS)
         self.assertNotIn("@reviewsensei review remaining", V6_RESPONSE_INSTRUCTIONS)
         self.assertFalse(issue_comment_requests_rescan(V6_RESPONSE_INSTRUCTIONS))
         self.assertFalse(issue_comment_requests_remaining(V6_RESPONSE_INSTRUCTIONS))

@@ -1,9 +1,10 @@
 import {
-  generateOnboardingReceipt, readV6Onboarding, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
+  generateOnboardingReceipt, readV6Onboarding, requireV6Admission, v6OnboardingFencesV5, V6_STABLE_CANARY_ID, V6_STABLE_CANARY_REPOSITORY,
 } from "../src/v6-onboarding";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import contract from "../../../src/review_sensei/schemas/v6-coordinator-contract.json";
+import reviewCommandParity from "../../../tests/fixtures/issue-review-command-parity.json";
 import type { WorkerEnv } from "../src/env";
 import {
   GitHubApi,
@@ -14,7 +15,6 @@ import {
   type LivePullRequestReview,
   type LivePullRequestReviewComment,
   type PullRequestBinding,
-  type PublicWorkflowRuntimeShas,
   type RevocationResult,
   type WorkflowRunAttemptInfo,
 } from "../src/github-api";
@@ -56,6 +56,7 @@ const SIGNING_KEY = "test-v6-signing-key-material-32-bytes";
 const WORKFLOW_SHA = "a".repeat(40);
 const HEAD_SHA_1 = "1".repeat(40);
 const HEAD_SHA_2 = "2".repeat(40);
+const HEAD_SHA_3 = "3".repeat(40);
 const PILOT_REPO = "acme/pilot-repo";
 const NON_PILOT_REPO = "acme/regular-repo";
 const WORKFLOW_REF =
@@ -139,10 +140,6 @@ class FakeV6Provider implements V6ProviderAdapter {
   };
 
   claimsByToken = new Map<string, OidcClaims>();
-  runtimeShas: PublicWorkflowRuntimeShas = {
-    commitSha: WORKFLOW_SHA,
-    refSha: WORKFLOW_SHA,
-  };
   installationId: number | null = 67890;
   repoInfo: { id: number; fork: boolean; default_branch?: string } | null = { id: 987654321, fork: false, default_branch: "main" };
   prBindings = new Map<number, PullRequestBinding | null>();
@@ -162,6 +159,8 @@ class FakeV6Provider implements V6ProviderAdapter {
   mintedPermissionsHistory: Array<Record<string, "read" | "write">> = [];
   commentCreatedAtMs = new Map<number, number>();
   botLogin = "reviewsensei[bot]";
+  maintainerActorResult: boolean | Error = true;
+  verifyReadOnlyRescanResult = true;
   mintQueue: Array<() => Promise<{ token: string; permissions: Record<string, string>; expiresAt: string; expiresAtMs: number }>> = [];
   revokeQueue: Array<(token: string) => Promise<RevocationResult>> = [];
   prReadHook: ((pr: number) => Promise<void>) | undefined;
@@ -197,12 +196,19 @@ class FakeV6Provider implements V6ProviderAdapter {
     return found;
   }
 
-  async workflowRuntimeShas(): Promise<PublicWorkflowRuntimeShas> {
-    return this.runtimeShas;
-  }
-
   async appBotLogin(): Promise<string> {
     return this.botLogin;
+  }
+
+  async verifyMaintainerActor(): Promise<boolean> {
+    if (this.maintainerActorResult instanceof Error) {
+      throw this.maintainerActorResult;
+    }
+    return this.maintainerActorResult;
+  }
+
+  async verifyReadOnlyRescan(): Promise<boolean> {
+    return this.verifyReadOnlyRescanResult;
   }
 
   async installationFor(): Promise<number | null> {
@@ -622,6 +628,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       head_sha: HEAD_SHA_1,
       base_repo_id: 987654321,
       state: "open",
+      draft: false,
       head_repo_id: 555555,
       is_fork_pr: true,
     });
@@ -1004,8 +1011,9 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
 
   it("validates a live unedited maintainer command instead of trusting its supplied ID", async () => {
     const claims = makeClaims({ event_name: "issue_comment" });
+    const { head_sha, cases, padded_cases } = reviewCommandParity;
     const source = { author_id: claims.actor_id, author: claims.actor,
-      body: `@reviewsensei rescan commit ${HEAD_SHA_1}` };
+      body: `@reviewsensei rescan commit ${head_sha}` };
     const feedbackComment = vi.fn(async () => source);
     const actorRepositoryPermission = vi.fn(async () => ({
       repository_permission: "write", repository_role: "write",
@@ -1013,14 +1021,23 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const provider = new GitHubV6ProviderAdapter({
       feedbackComment, actorRepositoryPermission,
     } as unknown as GitHubApi);
-    const verify = () => provider.verifyReadOnlyRescan(claims, 42, HEAD_SHA_1, 312, "read-token");
+    const verify = () => provider.verifyReadOnlyRescan(claims, 42, head_sha, 312, "read-token");
     expect(await verify()).toBe(true);
     expect(feedbackComment).toHaveBeenCalledWith(claims.repository, 42, "issue", 312, "read-token", true);
+    const paddedCases = padded_cases.map(({ body, characters, fill, suffix = "", full_review }) => ({
+      body: body.padEnd(characters - suffix.length, fill) + suffix,
+      full_review,
+    }));
+    for (const { body, full_review } of [...cases, ...paddedCases]) {
+      feedbackComment.mockResolvedValueOnce({ ...source, body });
+      expect(await verify(), JSON.stringify(body.slice(0, 80))).toBe(full_review);
+    }
+
     for (const invalid of [
       { ...source, author_id: claims.actor_id + 1 },
       { ...source, author: "different-actor" },
       { ...source, body: `@reviewsensei rescan commit ${HEAD_SHA_2}` },
-      { ...source, body: "@reviewsensei review remaining" },
+      { ...source, body: `@reviewsensei review commit ${HEAD_SHA_2}` },
     ]) {
       feedbackComment.mockResolvedValueOnce(invalid);
       expect(await verify()).toBe(false);
@@ -3270,13 +3287,80 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     }
   });
 
-  it("admits the promoted stable smoke test only for the exact canary PR before general activation", async () => {
+  it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"])("continues to reject branch refs in %s", async key => {
+    const ref = WORKFLOW_REF.split("@")[0] + "@refs/heads/main";
+    const { engine, env, provider } = createHarness({ V6_PILOT_WORKFLOW_REF: undefined, [key]: ref });
+    const oidc_token = provider.registerOidc("branch", makeClaims({ job_workflow_ref: ref }));
+    expect((await engine.handleStatus(env, { oidc_token, pull_request: 42 })).status).toBe(403);
+    expect(provider.calls.mints).toBe(0);
+  });
+
+  it("keeps explicit workflow commit pins exact even when a signed SHA has valid syntax", async () => {
+    const ref = WORKFLOW_REF.split("@")[0] + "@" + WORKFLOW_SHA;
+    const { engine, env, provider } = createHarness({ V6_PILOT_WORKFLOW_REF: ref });
+    for (const [sha, status] of [["d".repeat(40), 403], [WORKFLOW_SHA, 200]] as const) {
+      const oidc_token = provider.registerOidc(sha, makeClaims({ job_workflow_ref: ref, job_workflow_sha: sha }));
+      const result = await engine.handleStatus(env, { oidc_token, pull_request: 42 });
+      expect(result.status).toBe(status);
+    }
+  });
+
+  it.each(["v6", "v6-stable"])("keeps an in-flight %s lease usable after a promotion", async tag => {
+    const { engine, env, provider } = createHarness({
+      V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
+      V6_WORKFLOW_TAG: "v6",
+    });
+    const claims = makeClaims({
+      job_workflow_ref: WORKFLOW_REF.replace("v6-pilot", tag),
+      job_workflow_sha: "7".repeat(40),
+    });
+    const oidc_token = provider.registerOidc("original", claims);
+    const acquired = await engine.handleAcquire(env, {
+      oidc_token, pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+    });
+    expect(acquired.status).toBe(200);
+    // Another run can already be using a different commit at this exact ref.
+    const successor = provider.registerOidc("new", { ...claims, run_id: "50000", job_workflow_sha: "8".repeat(40) });
+    expect((await engine.handleStatus(env, { oidc_token: successor, pull_request: 42 })).status).toBe(200);
+    const { slot_key, generation, lease_epoch, reservation_id } = acquired.body;
+    const release = await engine.handleRelease(env, { oidc_token, slot_key, generation, lease_epoch, reservation_id });
+    expect(release.status).toBe(200);
+  });
+
+  it.each(["v6", "v6-stable"])("blocks a withdrawn %s SHA and admits a healthy revision", async tag => {
+    const { engine, env, provider } = createHarness({
+      V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
+      V6_WORKFLOW_TAG: "v6", REVOKED_V6_WORKFLOW_SHAS: WORKFLOW_SHA.toUpperCase(),
+    });
+    const claims = makeClaims({ job_workflow_ref: WORKFLOW_REF.replace("v6-pilot", tag) });
+    const request = {
+      oidc_token: provider.registerOidc("withdrawn", claims),
+      pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
+    };
+    expect((await engine.handleAcquire(env, request)).status).toBe(403);
+    expect(provider.calls.mints).toBe(0);
+    const oidc_token = provider.registerOidc("healthy", { ...claims, run_id: "50000", job_workflow_sha: "8".repeat(40) });
+    expect((await engine.handleAcquire(env, { ...request, oidc_token })).status).toBe(200);
+  });
+
+  it.each(["V6_WORKFLOW_REF", "V6_PILOT_WORKFLOW_REF"])("admits an explicit stable %s without an extra flag", async key => {
+    const stable = WORKFLOW_REF.replace("v6-pilot", "v6-stable");
+    const { env, engine, provider } = createHarness({
+      V6_PILOT_WORKFLOW_REF: undefined, [key]: stable,
+    });
+    const oidc_token = provider.registerOidc("explicit", makeClaims({ job_workflow_ref: stable }));
+    const result = await engine.handleStatus(env, { oidc_token, pull_request: 42 });
+    expect(result.status).toBe(200);
+  });
+
+  it("admits ordinary v6-stable runs and scopes immutable release qualification to the canary", async () => {
     const repository = V6_STABLE_CANARY_REPOSITORY;
     const refSha = "e".repeat(40);
     const caller = `${repository}/.github/workflows/review-sensei-review.yml@refs/pull/42/merge`;
     const stable = "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6-stable";
+    const release = stable.replace("v6-stable", "v1.2.3");
     const acquire = async (
-      changes: Partial<OidcClaims> = {}, settings: Partial<WorkerEnv> = {}, tagObject = refSha,
+      changes: Partial<OidcClaims> = {}, settings: Partial<WorkerEnv> = {},
     ) => {
       const { engine, env, provider } = createHarness({
         V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
@@ -3284,65 +3368,58 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
       });
       const claims = makeClaims({
         repository, repository_id: V6_STABLE_CANARY_ID, repository_owner: "malsabbagh",
-        workflow_ref: caller, job_workflow_ref: stable, job_workflow_sha: refSha, ...changes,
+        workflow_ref: caller, job_workflow_ref: release, job_workflow_sha: refSha, ...changes,
       });
       provider.repoInfo = { id: claims.repository_id, fork: false, default_branch: "main" };
       provider.prBindings.set(42, {
         head_sha: HEAD_SHA_1, base_repo_id: claims.repository_id, state: "open",
         head_repo_id: claims.repository_id, is_fork_pr: false,
       });
-      provider.runtimeShas = { commitSha: WORKFLOW_SHA, refSha: tagObject };
       const result = await engine.handleAcquire(env, {
         oidc_token: provider.registerOidc("canary", claims),
         pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
       });
       if (result.status === 200) {
         // Later lease operations identify the PR by its slot, not pull_request.
-        const release = await engine.handleRelease(env, {
+        const releaseResult = await engine.handleRelease(env, {
           oidc_token: "canary", slot_key: result.body.slot_key, generation: result.body.generation,
           lease_epoch: result.body.lease_epoch, reservation_id: result.body.reservation_id,
         });
-        expect(release.status).toBe(200);
+        expect(releaseResult.status).toBe(200);
       } else {
         expect(provider.calls.mints).toBe(0);
       }
       return result.status;
     };
-    expect(await acquire()).toBe(200);
-    expect(await acquire({ job_workflow_sha: WORKFLOW_SHA })).toBe(200);
-    expect(await acquire({ job_workflow_sha: WORKFLOW_SHA }, {}, WORKFLOW_SHA)).toBe(403);
-    for (const flag of [undefined, "false", "TRUE", "1"]) {
-      expect(await acquire({}, { V6_STABLE_QUALIFICATION_ENABLED: flag })).toBe(403);
-    }
     const ordinary = {
       repository: "malsabbagh/ordinary", repository_id: 1234,
       workflow_ref: caller.replace(repository, "malsabbagh/ordinary"),
+      job_workflow_ref: stable,
     };
-    expect(await acquire(ordinary, { V6_STABLE_ENABLED: "true" })).toBe(200);
-    expect(await acquire({}, { V6_PILOT_REPOSITORIES: repository })).toBe(403);
+    expect(await acquire(ordinary, { V6_STABLE_QUALIFICATION_ENABLED: undefined })).toBe(200);
+    expect(await acquire(ordinary, { V6_PILOT_REPOSITORIES: ordinary.repository })).toBe(403);
+    expect(await acquire({ ...ordinary, job_workflow_sha: "invalid" })).toBe(403);
+    expect(await acquire()).toBe(200);
+    expect(await acquire({ job_workflow_sha: WORKFLOW_SHA })).toBe(200);
+    expect(await acquire({}, { REVOKED_V6_WORKFLOW_SHAS: refSha })).toBe(403);
+    for (const flag of [undefined, "false", "TRUE", "1"]) {
+      expect(await acquire({}, { V6_STABLE_QUALIFICATION_ENABLED: flag })).toBe(403);
+    }
     for (const changes of [
-      ordinary,
-      { ...ordinary, repository_id: V6_STABLE_CANARY_ID },
+      { ...ordinary, job_workflow_ref: release },
       { repository_id: V6_STABLE_CANARY_ID + 1 },
-      { event_name: "issue_comment" },
-      { workflow_ref: caller.replace("review-sensei-review", "other") },
-      { ref: "refs/pull/43/merge", workflow_ref: caller.replace("/42/", "/43/") },
-      { job_workflow_ref: stable.replace("refs/tags/", "refs/heads/") },
-      { job_workflow_sha: "f".repeat(40) },
+      { job_workflow_ref: release.replace("refs/tags/", "refs/heads/") },
+      { job_workflow_sha: "invalid" },
     ]) expect(await acquire(changes)).toBe(403);
   });
 
-  it("accepts review-sensei-v6-pilot.yml@refs/tags/<tag> under V6_PILOT_WORKFLOW_TAG when runtime SHA matches", async () => {
+  it("accepts review-sensei-v6-pilot.yml@refs/tags/<tag> under V6_PILOT_WORKFLOW_TAG from verified claims", async () => {
     const tag = "v6-pilot-rc1";
     const pilotWorkflowRef = `malsabbagh/review-sensei/.github/workflows/review-sensei-v6-pilot.yml@refs/tags/${tag}`;
     const { env, engine, provider } = createHarness({
       V6_PILOT_WORKFLOW_REF: undefined,
       V6_PILOT_WORKFLOW_TAG: tag,
     });
-    provider.runtimeShas = {
-      commitSha: WORKFLOW_SHA,
-      refSha: WORKFLOW_SHA,
-    };
     provider.registerOidc(
       "oidc-pilot-tag",
       makeClaims({
@@ -3362,14 +3439,14 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     expect(acq.status).toBe(200);
     expect(acq.body.state).toBe("ACTIVE");
 
-    // Mismatched runtime SHA must still be rejected.
+    // Malformed workflow identity must still be rejected.
     provider.registerOidc(
       "oidc-pilot-bad-sha",
       makeClaims({
         run_id: "20002",
         run_attempt: "1",
         job_workflow_ref: pilotWorkflowRef,
-        job_workflow_sha: "f".repeat(40),
+        job_workflow_sha: "malformed",
       }),
     );
     const badSha = await engine.handleStatus(env, {
@@ -3468,7 +3545,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
         repository: NON_PILOT_REPO,
         repository_owner: "acme",
         job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
-        job_workflow_sha: "f".repeat(40),
+        job_workflow_sha: "malformed",
       }),
     );
     expect(
@@ -3606,6 +3683,107 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
   });
 
 
+  it("keeps legacy receipts valid when stable enrollment pins a different release", async () => {
+    const { env } = createHarness();
+    const source = { installationId: 12, repositoryId: 101, repository: "acme/source" };
+    const stable = { installationId: 34, repositoryId: 102, repository: "acme/stable" };
+    const policy = {
+      app_id: 12345, start_at: "2026-11-01T00:00:00Z",
+      tag_object: "e".repeat(40), source_sha: WORKFLOW_SHA, activations: [],
+    };
+    const stable_release = { tag_object: "9".repeat(40), source_sha: "8".repeat(40) };
+    // Generated with aeb8213c4's receipt implementation and SIGNING_KEY.
+    const original = "ELSW_lIctdr2vgRqbdw-y2MrE1XRmSp_cf4vBF2FFqc";
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...policy, stable_release });
+    const added = await generateOnboardingReceipt(env, readV6Onboarding(env)!, stable, "v6-stable");
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({
+      ...policy, stable_release,
+      activations: [source, stable].map(({ installationId, repositoryId, repository }, i) => ({
+        installation_id: installationId, repository_id: repositoryId, repository,
+        receipt: [original, added][i], fenced_at: "2026-11-02T00:00:00Z",
+      })),
+    });
+    for (const [identity, tag, pin, other] of [
+      [source, "v6", policy, stable_release],
+      [stable, "v6-stable", stable_release, policy],
+    ] as const) {
+      const claims = makeClaims({
+        repository: identity.repository, repository_id: identity.repositoryId,
+        workflow_ref: identity.repository + "/.github/workflows/review-sensei-review.yml@refs/pull/42/merge",
+        job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/" + tag,
+        job_workflow_sha: pin.source_sha,
+      });
+      const now = Date.parse("2026-11-02T02:00:00Z");
+      await expect(v6OnboardingFencesV5(env, identity.repositoryId)).resolves.toBe(true);
+      await expect(requireV6Admission(env, claims, now)).resolves.toMatchObject({ installationId: identity.installationId });
+      await expect(requireV6Admission(env, { ...claims, job_workflow_sha: other.source_sha }, now))
+        .rejects.toThrow("v6_lease_unauthorized_tuple");
+      if (tag === "v6-stable") {
+        const rotated = { tag_object: "5".repeat(40), source_sha: "6".repeat(40) };
+        const config = JSON.parse(env.V6_NEW_INSTALL_ONBOARDING!);
+        env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...config, stable_release: rotated });
+        await expect(v6OnboardingFencesV5(env, identity.repositoryId)).resolves.toBe(true);
+        await expect(requireV6Admission(env, claims, now)).rejects.toThrow("v6_lease_unauthorized_tuple");
+        await expect(requireV6Admission(env, { ...claims, job_workflow_sha: rotated.source_sha }, now))
+          .resolves.toMatchObject({ installationId: identity.installationId });
+        delete config.stable_release;
+        env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(config);
+        await expect(v6OnboardingFencesV5(env, identity.repositoryId)).resolves.toBe(true);
+        await expect(requireV6Admission(env, claims, now)).rejects.toThrow("v6_lease_unauthorized_tuple");
+      }
+    }
+  });
+
+  it("drains an enrolled writer before rotating the stable release and admits only the promoted SHA", async () => {
+    const { env, engine, provider, clock, store } = createHarness({
+      V6_PILOT_REPOSITORIES: undefined, V6_PILOT_WORKFLOW_REF: undefined,
+    });
+    const identity = { installationId: 67890, repositoryId: 987654321, repository: PILOT_REPO };
+    const policy = {
+      app_id: 12345, start_at: "2026-11-01T00:00:00Z", tag_object: "e".repeat(40), source_sha: WORKFLOW_SHA,
+      stable_release: { tag_object: "9".repeat(40), source_sha: "8".repeat(40) },
+    };
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...policy, activations: [] });
+    const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity, "v6-stable");
+    const activations = [{
+      installation_id: identity.installationId, repository_id: identity.repositoryId,
+      repository: identity.repository, receipt, fenced_at: "2026-11-02T00:00:00Z",
+    }];
+    env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({ ...policy, activations });
+    clock.now = Date.parse("2026-11-02T01:02:00Z");
+    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, created_at: "2026-11-02T01:00:01Z" });
+    const claims = makeClaims({
+      workflow_ref: PILOT_REPO + "/.github/workflows/review-sensei-review.yml@refs/pull/42/merge",
+      job_workflow_ref: WORKFLOW_REF.replace("v6-pilot", "v6-stable"),
+      job_workflow_sha: policy.stable_release.source_sha,
+    });
+    const oidc_token = provider.registerOidc("enrolled", claims);
+    const request = { oidc_token, pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"] };
+    const acquired = await engine.handleAcquire(env, request);
+    expect(acquired.status).toBe(200);
+    const { slot_key, generation, lease_epoch, reservation_id } = acquired.body;
+    const drain = { ...env, V6_ROLLBACK_REPOSITORIES: PILOT_REPO };
+    expect((await engine.handleAcquire(drain, request)).status).toBe(403);
+    const release = { oidc_token, slot_key, generation, lease_epoch, reservation_id };
+    const stable_release = { tag_object: "6".repeat(40), source_sha: "7".repeat(40) };
+    const rotated = { ...env, V6_NEW_INSTALL_ONBOARDING: JSON.stringify({ ...policy, stable_release, activations }) };
+    // Premature rotation fails closed. Restore the original pin under the
+    // acquisition hold to settle the exact reservation before promotion.
+    expect((await engine.handleRelease(rotated, release)).status).toBe(403);
+    expect((await engine.handleRelease(drain, release)).status).toBe(200);
+    const settled = await engine.handleCompleteReconcile(drain, {
+      oidc_token, slot_key, generation, reconciliation_outcome: "clean_receipts",
+      reconciliation_evidence: { old_generation: generation, intent_resolutions: [] },
+    });
+    expect(settled.status).toBe(200);
+    expect((await store.getSlot(String(slot_key)))?.state).toBe("IDLE");
+    expect((await engine.handleAcquire(rotated, request)).status).toBe(403);
+    const successor = provider.registerOidc("promoted", {
+      ...claims, run_id: "50000", job_workflow_sha: stable_release.source_sha,
+    });
+    expect((await engine.handleAcquire(rotated, { ...request, oidc_token: successor })).status).toBe(200);
+  });
+
   it("independently requires the activated enrollment, installation, and exact signed v6 ref", async () => {
     const { env, clock, engine, provider } = createHarness({
       V6_PILOT_REPOSITORIES: undefined,
@@ -3620,7 +3798,7 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     };
     const identity = { installationId: 67890, repositoryId: 987654321, repository: PILOT_REPO };
     env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(approvedConfiguration);
-    const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity);
+    const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity, "v6");
     env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({
       ...approvedConfiguration,
       activations: [{
@@ -3636,10 +3814,12 @@ describe("v6 PR coordinator Phase 4 matrix", () => {
     const request = {
       oidc_token: "onboarded-workflow", pull_request: 42, head_sha: HEAD_SHA_1, capabilities: ["review_publish"],
     };
-    // Same peeled commit with a different object is a different release identity.
-    provider.runtimeShas = { commitSha: WORKFLOW_SHA, refSha: "d".repeat(40) };
-    expect((await engine.handleAcquire(env, request)).status).toBe(403);
-    provider.runtimeShas.refSha = "e".repeat(40);
+    provider.registerOidc("wrong-enrollment-sha", makeClaims({
+      workflow_ref: PILOT_REPO + "/.github/workflows/review-sensei-review.yml@refs/pull/42/merge",
+      job_workflow_ref: "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@refs/tags/v6",
+      job_workflow_sha: "d".repeat(40),
+    }));
+    expect((await engine.handleAcquire(env, { ...request, oidc_token: "wrong-enrollment-sha" })).status).toBe(403);
     provider.installationId = 67891;
     expect((await engine.handleAcquire(env, request)).status).toBe(403);
     provider.installationId = 67890;
@@ -6826,6 +7006,62 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     expect(await parseAndVerifyPrLedgerMarker(captioned + "\n" + validMarker)).toBeNull();
     expect(await parseAndVerifyPrLedgerMarker(captioned + "x".repeat(65536))).toBeNull();
 
+    // Coordinator native comment readbacks allow > 64 KiB bodies (e.g. a 68 KB
+    // status reply with trailing effect marker) while ledger marker parsing
+    // keeps its 65,536-byte limit above.
+    const largeStatusBody =
+      "### ReviewSensei v6 Status\n" +
+      "—".repeat(22_700) +
+      "\n\n<!-- reviewsensei:v6:effect op=v6:987654321:42:command:1 sha256=" +
+      "c".repeat(64) +
+      " -->";
+    expect(new TextEncoder().encode(largeStatusBody).byteLength).toBeGreaterThan(65_536);
+    const fakeGitHub = {
+      issueComment: vi.fn(async () => ({
+        id: 8267304701,
+        body: largeStatusBody,
+        login: "reviewsensei[bot]",
+        userType: "Bot",
+        association: "NONE",
+      })),
+      issueCommentsSince: vi.fn(async () => ({
+        comments: [
+          {
+            id: 8267304701,
+            body: largeStatusBody,
+            login: "reviewsensei[bot]",
+            userType: "Bot",
+            association: "NONE",
+          },
+        ],
+        truncated: false,
+      })),
+    } as unknown as GitHubApi;
+    const adapter = new GitHubV6ProviderAdapter(fakeGitHub);
+    const singleComment = await adapter.issueComment(PILOT_REPO, 42, 8267304701, "tok");
+    expect(singleComment?.body).toBe(largeStatusBody);
+    expect(fakeGitHub.issueComment).toHaveBeenCalledWith(
+      PILOT_REPO,
+      42,
+      8267304701,
+      "tok",
+      512 * 1024,
+    );
+    const scannedPage = await adapter.issueCommentsSince(
+      PILOT_REPO,
+      42,
+      "2026-12-31T00:00:00Z",
+      "tok",
+    );
+    expect(scannedPage.comments).toHaveLength(1);
+    expect(fakeGitHub.issueCommentsSince).toHaveBeenCalledWith(
+      PILOT_REPO,
+      42,
+      "2026-12-31T00:00:00Z",
+      "tok",
+      { maxBodyBytes: 512 * 1024 },
+    );
+
     const invalidUnescapedOpen = `<!-- reviewsensei:v6:record sha256=${ledgerSha} payload={"summary":"<!-- x"} -->`;
     const invalidUnescapedClose = `<!-- reviewsensei:v6:record sha256=${ledgerSha} payload={"summary":"x -->"} -->`;
     expect(await parseAndVerifyPrLedgerMarker(invalidUnescapedOpen)).toBeNull();
@@ -6918,7 +7154,7 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       };
       const identity = { installationId: 67890, repositoryId: 987654321, repository: PILOT_REPO };
       env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify(approvedConfiguration);
-      const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity);
+      const receipt = await generateOnboardingReceipt(env, readV6Onboarding(env)!, identity, "v6");
       env.V6_NEW_INSTALL_ONBOARDING = JSON.stringify({
         ...approvedConfiguration,
         activations: [
@@ -6932,7 +7168,6 @@ describe("v6 resumable Gate 2 reconciliation", () => {
         ],
       });
       clock.now = Date.parse("2026-11-02T01:02:00Z");
-      provider.runtimeShas = { commitSha: WORKFLOW_SHA, refSha: "e".repeat(40) };
       provider.prBindings.set(42, {
         ...provider.prBindings.get(42)!,
         created_at: "2026-11-02T01:00:01Z",
@@ -8542,6 +8777,205 @@ describe("v6 resumable Gate 2 reconciliation", () => {
     }
   });
 
+  it("reconciles a cleared ownerless continuity HOLD through its inherited owner", async () => {
+    const { env, clock, engine, provider, store, slotKey42 } = createHarness();
+    const crypto = new V6EscrowCrypto(SIGNING_KEY);
+    const first = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+      operation_id: "op-continuity-prior",
+    });
+    expect(first.status).toBe(200);
+    const priorOwnerId = 9941;
+    provider.comments.set(priorOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:owner:v1",
+      record_id: "owner:op-continuity-prior:1:1",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: first.body.reservation_id,
+      operation_id: "op-continuity-prior",
+      run_id: "10001",
+      run_attempt: 1,
+      pr_head_sha: HEAD_SHA_1,
+      workflow_sha: WORKFLOW_SHA,
+      acquired_at: new Date(clock.now).toISOString(),
+      expires_at: new Date(clock.now + 3_600_000).toISOString(),
+      coordinator_attestation_mac: first.body.coordinator_attestation_mac,
+    }));
+    expect((await engine.handleRelease(env, {
+      oidc_token: "oidc-run-1", slot_key: slotKey42,
+      generation: 1, lease_epoch: 1, reservation_id: first.body.reservation_id,
+    })).status).toBe(200);
+    expect((await engine.handleCompleteReconcile(env, {
+      oidc_token: "oidc-run-1", slot_key: slotKey42, generation: 1,
+      reconciliation_outcome: "clean_receipts",
+      reconciliation_evidence: {
+        old_generation: 1, old_owner_comment_id: priorOwnerId, intent_resolutions: [],
+      },
+      anchor_comment_id: priorOwnerId, head_sha: HEAD_SHA_1,
+    })).status).toBe(200);
+
+    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_2 });
+    const second = await engine.handleAcquire(env, {
+      oidc_token: "oidc-run-1", pull_request: 42, head_sha: HEAD_SHA_2,
+      capabilities: ["review_publish"], operation_id: "op-continuity-ownerless",
+      predecessor_anchor_comment_id: priorOwnerId,
+    });
+    expect(second.status).toBe(200);
+    const held = {
+      ...(await store.getSlot(slotKey42))!,
+      state: "HOLD" as const,
+      reservation_id: null,
+      token_cleared: true,
+      encrypted_escrow: null,
+      token_expires_at_ms: null,
+      last_reason_code: "v6_lease_slot_continuity_unproved" as const,
+    };
+    expect(held.owner_comment_id).toBe(priorOwnerId);
+    expect(held.owner_record_sha256).not.toBeNull();
+    // The inherited owner reviewed generation 1 at HEAD_SHA_1. Generation 2
+    // acquired HEAD_SHA_2 but wrote no owner; the live PR has moved again.
+    expect(held.owner_head_sha).toBe(HEAD_SHA_2);
+    provider.prBindings.set(42, { ...provider.prBindings.get(42)!, head_sha: HEAD_SHA_3 });
+    const resolve = (anchorCommentId = priorOwnerId) => engine.handleResolveHold(env, {
+      oidc_token: "oidc-run-2", slot_key: slotKey42, generation: 2,
+      resolution_kind: "enter_reconcile", anchor_comment_id: anchorCommentId,
+    });
+
+    const ownerlessHoldReasons = [
+      "v6_lease_slot_continuity_unproved",
+      "v6_lease_hold",
+    ] as const;
+    for (const lastReason of ownerlessHoldReasons) {
+      for (const invalid of [
+        { ...held, last_reason_code: lastReason, token_cleared: false },
+        { ...held, last_reason_code: lastReason, reservation_id: second.body.reservation_id },
+        { ...held, last_reason_code: lastReason, encrypted_escrow: "unverified-escrow" },
+        { ...held, last_reason_code: lastReason, owner_comment_id: priorOwnerId + 10 },
+        { ...held, last_reason_code: lastReason, owner_record_sha256: "a".repeat(64) },
+        { ...held, last_reason_code: lastReason, lease_epoch: 1 },
+        { ...held, last_reason_code: lastReason, owner_head_sha: null },
+      ]) {
+        await store.putSlot(invalid);
+        const refused = await resolve();
+        expect(refused.status).toBe(409);
+        expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+      }
+    }
+
+    await store.putSlot({ ...held, last_reason_code: "v6_lease_reconciliation_evidence_invalid" });
+    expect((await resolve()).status).toBe(409);
+
+    const priorOwnerComment = provider.comments.get(priorOwnerId)!;
+    provider.comments.set(priorOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:hold:v1",
+      record_id: "hold:instead-of-prior-owner",
+      slot_key: slotKey42,
+      generation: 1,
+      lease_epoch: 1,
+      operation_id: "op-continuity-prior",
+      pr_head_sha: HEAD_SHA_1,
+      reason_code: "v6_lease_slot_continuity_unproved",
+      missing_evidence: ["owner_marker"],
+      held_at: new Date(clock.now).toISOString(),
+      resolved_by_record_id: null,
+    }));
+    await store.putSlot(held);
+    expect((await resolve()).status).toBe(409);
+    expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    provider.comments.set(priorOwnerId, priorOwnerComment);
+
+    const currentOwnerId = 9942;
+    provider.comments.set(currentOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:owner:v1",
+      record_id: "owner:op-continuity-ownerless:2:2",
+      slot_key: slotKey42,
+      generation: 2,
+      lease_epoch: 2,
+      reservation_id: second.body.reservation_id,
+      operation_id: "op-continuity-ownerless",
+      run_id: "10001",
+      run_attempt: 1,
+      pr_head_sha: HEAD_SHA_2,
+      workflow_sha: WORKFLOW_SHA,
+      acquired_at: new Date(clock.now).toISOString(),
+      expires_at: new Date(clock.now + 3_600_000).toISOString(),
+      coordinator_attestation_mac: second.body.coordinator_attestation_mac,
+    }));
+    const otherSlotKey = buildCanonicalSlotKey({
+      host: "github.com", appId: 12345, installationId: 67890,
+      baseRepoId: 987654321, pullRequest: 43,
+    });
+    const otherSlotOwnerId = 9943;
+    provider.comments.set(otherSlotOwnerId, await buildLedgerComment(crypto, {
+      schema: "reviewsensei:v6:owner:v1",
+      record_id: "owner:op-continuity-prior:1:other-slot",
+      slot_key: otherSlotKey,
+      generation: 1,
+      lease_epoch: 1,
+      reservation_id: first.body.reservation_id,
+      operation_id: "op-continuity-prior",
+      run_id: "10001",
+      run_attempt: 1,
+      pr_head_sha: HEAD_SHA_1,
+      workflow_sha: WORKFLOW_SHA,
+      acquired_at: new Date(clock.now).toISOString(),
+      expires_at: new Date(clock.now + 3_600_000).toISOString(),
+      coordinator_attestation_mac: await crypto.signOwnerAttestation({
+        version: 1,
+        slot_key: otherSlotKey,
+        generation: 1,
+        lease_epoch: 1,
+        reservation_id: first.body.reservation_id,
+        operation_id: "op-continuity-prior",
+        run_id: "10001",
+        run_attempt: 1,
+        pr_head_sha: HEAD_SHA_1,
+        workflow_sha: WORKFLOW_SHA,
+      }),
+    }));
+    for (const invalidOwnerId of [currentOwnerId, otherSlotOwnerId]) {
+      await store.putSlot({ ...held, owner_comment_id: invalidOwnerId });
+      expect((await resolve(invalidOwnerId)).status).toBe(409);
+      expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
+    }
+
+    await store.putSlot(held);
+    const livePr = provider.prBindings.get(42)!;
+    provider.prBindings.set(42, { ...livePr, base_repo_id: 123 });
+    expect((await resolve()).status).toBe(409);
+    provider.prBindings.set(42, livePr);
+    provider.prBindings.set(42, { ...livePr, head_sha: HEAD_SHA_2 });
+    expect((await resolve()).status).toBe(409);
+    provider.prBindings.set(42, livePr);
+
+    for (const lastReason of ownerlessHoldReasons) {
+      await store.putSlot({ ...held, last_reason_code: lastReason });
+      provider.prBindings.set(42, { ...livePr, head_sha: HEAD_SHA_2 });
+      expect((await resolve()).status).toBe(409);
+      provider.prBindings.set(42, livePr);
+      const entered = await resolve();
+      expect(entered.status).toBe(200);
+      expect(entered.body.state).toBe("RECONCILING");
+      const reconciling = (await store.getSlot(slotKey42))!;
+      expect(reconciling.owner_comment_id).toBe(priorOwnerId);
+      expect(reconciling.acquired_at_ms).toBe(held.acquired_at_ms);
+      const completed = await engine.handleCompleteReconcile(env, {
+        oidc_token: "oidc-run-2", slot_key: slotKey42, generation: 2,
+        reconciliation_outcome: "clean_receipts",
+        reconciliation_evidence: {
+          old_generation: 2, old_owner_comment_id: null, intent_resolutions: [],
+        },
+        head_sha: HEAD_SHA_2,
+      });
+      expect(completed.status).toBe(200);
+      expect(completed.body.state).toBe("IDLE");
+    }
+  });
+
   it("recovers ownerless v6_lease_reconciliation_evidence_invalid HOLD via intent-anchored enter_reconcile and rejects invalid cases", async () => {
     const crypto = new V6EscrowCrypto(SIGNING_KEY);
     const setupOwnerlessHold = async (
@@ -8774,5 +9208,297 @@ describe("v6 resumable Gate 2 reconciliation", () => {
       expect(sameGenOwner.status).toBe(409);
       expect((await store.getSlot(slotKey42))?.state).toBe("HOLD");
     }
+  });
+});
+
+describe("v6 maintainer-triggered fork PR reviews", () => {
+  it("allows fork PR acquire, status, and rescan claim only for maintainer default-branch triggers", async () => {
+    const { env, engine, provider, store, slotKey42 } = createHarness();
+    provider.prBindings.set(42, {
+      head_sha: HEAD_SHA_1,
+      base_repo_id: 987654321,
+      state: "open",
+      draft: false,
+      head_repo_id: 555555,
+      is_fork_pr: true,
+    });
+    provider.registerOidc(
+      "oidc-comment-main",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/main",
+        workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/heads/main`,
+        run_id: "20001",
+      }),
+    );
+    provider.registerOidc(
+      "oidc-dispatch-main",
+      makeClaims({
+        event_name: "workflow_dispatch",
+        ref: "refs/heads/main",
+        workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/heads/main`,
+        run_id: "20002",
+      }),
+    );
+    provider.registerOidc(
+      "oidc-comment-nondefault",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/other",
+        workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/heads/other`,
+        run_id: "20003",
+      }),
+    );
+    provider.registerOidc(
+      "oidc-inline-fork",
+      makeClaims({
+        event_name: "pull_request_review_comment",
+        ref: "refs/pull/42/merge",
+        workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/pull/42/merge`,
+        run_id: "20004",
+      }),
+    );
+
+    // Non-maintainer denied with 0 mints.
+    provider.maintainerActorResult = false;
+    const nonMaintainer = await engine.handleAcquire(env, {
+      oidc_token: "oidc-comment-main",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(nonMaintainer.status).toBe(403);
+    expect(nonMaintainer.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+
+    // Permission lookup error fails closed with 0 mints.
+    provider.maintainerActorResult = new Error("github_actor_permission_invalid");
+    const lookupError = await engine.handleAcquire(env, {
+      oidc_token: "oidc-dispatch-main",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(lookupError.status).toBe(403);
+    expect(lookupError.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+
+    provider.maintainerActorResult = true;
+
+    // Non-default branch ref denied.
+    const nonDefault = await engine.handleAcquire(env, {
+      oidc_token: "oidc-comment-nondefault",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(nonDefault.status).toBe(403);
+
+    // Inline pull_request_review_comment denied even for maintainer.
+    const inlineFork = await engine.handleAcquire(env, {
+      oidc_token: "oidc-inline-fork",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(inlineFork.status).toBe(403);
+    expect(provider.calls.mints).toBe(0);
+
+    // Base repo itself is a fork -> still denied even on maintainer issue_comment/workflow_dispatch.
+    provider.repoInfo = { id: 987654321, fork: true, default_branch: "main" };
+    const forkBase = await engine.handleAcquire(env, {
+      oidc_token: "oidc-comment-main",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(forkBase.status).toBe(403);
+    expect(provider.calls.mints).toBe(0);
+    provider.repoInfo = { id: 987654321, fork: false, default_branch: "main" };
+
+    // Maintainer status check with analysis_head_sha allowed on issue_comment and workflow_dispatch.
+    for (const token of ["oidc-comment-main", "oidc-dispatch-main"]) {
+      const statusOk = await engine.handleStatus(env, {
+        oidc_token: token,
+        pull_request: 42,
+        slot_key: slotKey42,
+        analysis_head_sha: HEAD_SHA_1,
+      });
+      expect(statusOk.status).toBe(200);
+      expect(statusOk.body.analysis_head_sha).toBe(HEAD_SHA_1);
+    }
+
+    // Maintainer issue_comment acquire with write scope succeeds on a fresh fork PR slot.
+    const acquired = await engine.handleAcquire(env, {
+      oidc_token: "oidc-comment-main",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(acquired.status, JSON.stringify(acquired.body)).toBe(200);
+    expect(provider.calls.mints).toBe(1);
+
+    const releaseRes = await engine.handleRelease(env, {
+      oidc_token: "oidc-comment-main",
+      slot_key: slotKey42,
+      generation: acquired.body.generation,
+      lease_epoch: acquired.body.lease_epoch,
+      reservation_id: acquired.body.reservation_id,
+    });
+    expect(releaseRes.status, JSON.stringify(releaseRes.body)).toBe(200);
+    const curSlot = await store.getSlot(slotKey42);
+    await store.putSlot({
+      ...curSlot!,
+      state: "HOLD",
+      last_reason_code: "v6_lease_hold",
+      owner_head_sha: HEAD_SHA_1,
+      token_cleared: true,
+      encrypted_escrow: null,
+    });
+
+    // Maintainer issue_comment rescan claim succeeds on a held fork PR slot.
+    const rescanOidc = provider.registerOidc(
+      "oidc-comment-rescan",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/main",
+        workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/heads/main`,
+        run_id: "20005",
+      }),
+    );
+    const rescanClaim = await engine.handleClaimAnalysis(env, {
+      oidc_token: rescanOidc,
+      slot_key: slotKey42,
+      generation: curSlot!.generation,
+      lease_epoch: curSlot!.lease_epoch,
+      head_sha: HEAD_SHA_1,
+      rescan_comment_id: 5001,
+    });
+    expect(rescanClaim.status, `${JSON.stringify(curSlot)} -> ${JSON.stringify(rescanClaim.body)}`).toBe(200);
+    expect(rescanClaim.body).toMatchObject({ claimed: true, analysis_run_id: "20005" });
+
+    // Draft and unknown-draft fork PRs fail closed in acquire, status, and rescan claim.
+    for (const draftValue of [true, undefined] as const) {
+      provider.prBindings.set(42, {
+        head_sha: HEAD_SHA_1,
+        base_repo_id: 987654321,
+        state: "open",
+        ...(draftValue === undefined ? {} : { draft: draftValue }),
+        head_repo_id: 555555,
+        is_fork_pr: true,
+      });
+      for (const oidcToken of ["oidc-comment-main", "oidc-dispatch-main"]) {
+        const draftStatus = await engine.handleStatus(env, {
+          oidc_token: oidcToken,
+          pull_request: 42,
+          slot_key: slotKey42,
+          analysis_head_sha: HEAD_SHA_1,
+        });
+        expect(draftStatus.status).toBe(403);
+        expect(draftStatus.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+      }
+      const draftClaim = await engine.handleClaimAnalysis(env, {
+        oidc_token: rescanOidc,
+        slot_key: slotKey42,
+        generation: curSlot!.generation,
+        lease_epoch: curSlot!.lease_epoch,
+        head_sha: HEAD_SHA_1,
+        rescan_comment_id: 5002,
+      });
+      expect(draftClaim.status).toBe(403);
+      expect(draftClaim.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+
+      await store.putSlot({ ...curSlot!, state: "IDLE", last_reason_code: null });
+      const draftAcquire = await engine.handleAcquire(env, {
+        oidc_token: "oidc-dispatch-main",
+        pull_request: 42,
+        head_sha: HEAD_SHA_1,
+        capabilities: ["review_publish"],
+      });
+      expect(draftAcquire.status).toBe(403);
+      expect(draftAcquire.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+      await store.putSlot({ ...curSlot!, state: "HOLD", last_reason_code: "v6_lease_hold", token_cleared: true, encrypted_escrow: null });
+    }
+
+    // Restore valid non-draft fork PR for workflow_ref prefix & stale-head checks.
+    provider.prBindings.set(42, {
+      head_sha: HEAD_SHA_1,
+      base_repo_id: 987654321,
+      state: "open",
+      draft: false,
+      head_repo_id: 555555,
+      is_fork_pr: true,
+    });
+    await store.putSlot({ ...curSlot!, state: "IDLE", last_reason_code: null });
+
+    provider.registerOidc(
+      "oidc-foreign-workflow",
+      makeClaims({
+        event_name: "issue_comment",
+        ref: "refs/heads/main",
+        workflow_ref: "other/repo/.github/workflows/caller.yml@refs/heads/main",
+        run_id: "20006",
+      }),
+    );
+    const foreignWf = await engine.handleAcquire(env, {
+      oidc_token: "oidc-foreign-workflow",
+      pull_request: 42,
+      head_sha: HEAD_SHA_1,
+      capabilities: ["review_publish"],
+    });
+    expect(foreignWf.status).toBe(403);
+    expect(foreignWf.body.diagnostic).toMatchObject({ code: "v6_lease_unauthorized_tuple" });
+
+    // Stale head_sha on a maintainer-triggered fork PR is rejected with 409 v6_lease_head_changed.
+    const mintsBeforeStale = provider.calls.mints;
+    const staleHead = await engine.handleAcquire(env, {
+      oidc_token: "oidc-dispatch-main",
+      pull_request: 42,
+      head_sha: HEAD_SHA_2,
+      capabilities: ["review_publish"],
+    });
+    expect(staleHead.status).toBe(409);
+    expect(staleHead.body.diagnostic).toMatchObject({ code: "v6_lease_head_changed" });
+    expect(provider.calls.mints).toBe(mintsBeforeStale);
+  });
+
+  it("binds GitHubV6ProviderAdapter.verifyMaintainerActor strictly to actor_id and actor permission", async () => {
+    const claims = makeClaims({
+      event_name: "issue_comment",
+      ref: "refs/heads/main",
+      workflow_ref: `${PILOT_REPO}/.github/workflows/caller.yml@refs/heads/main`,
+    });
+    const actorRepositoryPermission = vi.fn(async () => ({
+      repository_permission: "write",
+      repository_role: "write",
+    }));
+    const provider = new GitHubV6ProviderAdapter({
+      actorRepositoryPermission,
+    } as unknown as GitHubApi);
+
+    expect(await provider.verifyMaintainerActor(claims, "read-token")).toBe(true);
+    expect(actorRepositoryPermission).toHaveBeenCalledWith(
+      claims.repository,
+      "read-token",
+      claims.actor_id,
+      claims.actor,
+    );
+
+    for (const [permission, role, expected] of [
+      ["admin", "admin", true],
+      ["write", "write", true],
+      ["read", "maintain", true],
+      ["read", "read", false],
+      ["none", "none", false],
+    ] as const) {
+      actorRepositoryPermission.mockResolvedValueOnce({
+        repository_permission: permission,
+        repository_role: role,
+      });
+      expect(await provider.verifyMaintainerActor(claims, "read-token")).toBe(expected);
+    }
+
+    actorRepositoryPermission.mockRejectedValueOnce(new Error("github_actor_permission_invalid"));
+    await expect(provider.verifyMaintainerActor(claims, "read-token")).rejects.toThrow(
+      "github_actor_permission_invalid",
+    );
   });
 });

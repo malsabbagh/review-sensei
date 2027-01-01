@@ -1,6 +1,109 @@
 # Architecture
 
+## Explicit Review routes
+
+[ADR 0169](adr/0169-explicit-inference-routes.md) describes how each enabled
+stage selects a provider and model. The [local CLI](explicit-llm-routing.md#openai-and-compatible-services-in-the-local-cli)
+keeps `openai` and `openai-compatible` distinct while sharing the Chat
+Completions adapter. The first-party selector fixes the destination. A
+compatible route can bind a custom HTTPS endpoint in trusted policy.
+The [hosted planner](explicit-llm-routing.md#choosing-a-chat-endpoint)
+binds the selector, endpoint and credential reference before the runner
+reads a key. The first-party and gateway credentials are separate. Native
+Decision uses its own protocol. Both hosted Chat routes validate an explicit
+normal stop, the exact requested model and bounded, consistent usage before
+review text can enter verdict processing. Local compatibility mode permits
+omitted metadata.
+
+## Standalone architecture evidence
+
+[ADR 0168](adr/0168-advisory-architecture-audit.md) isolates the opt-in audit from PR delivery. Its core maps immutable Git objects and approved scoped rules to advisory evidence. Manager owns scheduling, QA owns independent assurance and Code owns explicitly authorized candidate work.
+
+[ADR 0177](adr/0177-offline-knowledge-snapshots.md) defines an optional local reader for independently granted knowledge projections. Native policy and verdicts remain under ReviewSensei's pinned-source audit.
+
+[ADR 0179](adr/0179-opt-in-native-transport-intents.md) defines explicit local primary request admission, atomic native claims and usage reconciliation. The host owns credentials and effect recovery.
+
+## Optional PR repair exchange
+
+[ADR 0155](adr/0155-pr-autofix-exchange.md) proposes a direct,
+[versioned exchange](autofix-exchange.md) with standalone CodeSensei.
+Core owns closed documents and suggestion validation. A trusted adapter
+owns live evidence, permission checks and the private seal. Code owns
+the keyed operation and independent candidate materialization. Neither
+a proposal nor a verification result can authorize a branch update or
+native review. Ordinary review needs no coding runtime.
+
+### PR repair admission
+
+The [admission adapter](autofix-admission.md) reads GitHub without writing.
+It reconstructs the native v6 review and exact active finding.
+The core receives frozen scope,
+live evidence identities and role configuration. It derives the request
+key without an SDK, a GitHub token or a dependency on CodeSensei.
+
+[ADR 0156](adr/0156-code-role-routing.md) keeps the optional Code route
+independent of Review and Decision. Opting in activates checks of installed
+capabilities and the operator grant for the selected profile. Ordinary
+review skips these checks.
+
+[ADR 0158](adr/0158-installed-autofix-preview.md) defines the private
+[preview and inspection commands](autofix-preview.md). The operator keeps
+one durable record per repository, PR, head and finding. Lost responses
+lead to reads against that operation.
+
+[ADR 0159](adr/0159-hosted-autofix-preview.md) reserves [autofix commands](autofix-hosted-ingress.md)
+before conversation and review. An explicitly selected synthetic entrypoint
+binds current admission to an [authenticated controller](autofix-host-runtime.md).
+
+[ADR 0161](adr/0161-explicit-autofix-publication.md) separates a fresh
+[human confirmation](autofix-publication.md) from the [independent publisher](autofix-publisher-control.md).
+CodeSensei owns the conditional update. ReviewSensei stores its receipt.
+
+[Proposed ADR 0160](adr/0160-autofix-status-observer.md) defines the
+[observer](autofix-status.md). It reads the signed publisher
+receipt, current PR, native reviews and required CI independently.
+
+[ADR 0162](adr/0162-autofix-delegation.md) describes [delegated repair](autofix-delegation.md).
+The hosted adapter binds a fresh human request to a prequalified scope,
+checks the [owner decision](autofix-delegation-control.md) before each
+effect, and shares the explicit publisher's operation record.
+
+## Interrupted inventory reads
+
+[ADR 0163](adr/0163-interrupted-inventory-recovery.md) proposes a narrow way to
+verify the previous writer when a blob read stopped before planning.
+The runner accounts for earlier results, confirms the original
+action-required check and verifies zero calls for the interrupted
+operation. The new head needs the coordinator's attestation of the
+previous owner and a fresh check of the evidence under a new lease.
+For a later review stored in parts, the runner checks the saved manifest
+against that review's own plan and confirms the review and check receipts.
+The original records remain the source for call accounting.
+Ambiguous replies and read-only summaries never authorize publication.
+
 ## v6 GitHub review inputs
+
+The [hosted v6 routing candidate](explicit-llm-routing.md#hosted-v6-candidate)
+loads native policy, shared routes and registered stages from one trusted
+revision. The workflow planner and runner use the same resolver. It admits
+the complete set of roles before looking up a provider credential. The
+workflow digest binds the revision and the resolved routes, including each
+model, reasoning setting, capability catalog, endpoint, upstream and symbolic
+key. Recovery includes those bindings in the configuration identity and
+keeps the detached shadow study separate. Remote Decision uses its native
+protocol with the same HTTPS origin and key as Review.
+The signed channel and its permission matrix are unchanged.
+
+With [delivery integrity](adr/0166-delivery-integrity-assessment.md) enabled,
+the review envelope binds the contract, inventory, claims and independent
+receipts. The runner compares a fresh observation with that digest before
+reusing the verdict. Write reconciliation and call accounting remain separate
+from this decision.
+
+Proposed [ADR 0167](adr/0167-bounded-maintainer-state-records.md) describes
+incremental maintainer command records under the PR marker ceiling. The
+authenticated reader folds them with older cumulative snapshots, including
+the full reasons. Decisions from absent historical records are unavailable.
 
 The batch plan partitions reviewable hunks and fragments into provider batches.
 It identifies unsupported text ranges separately on the PR. Each completed
@@ -15,6 +118,19 @@ separate evidence contracts. `primary_diff_planner` partitions the PR diff,
 `planning.plan_work` schedules intra-batch work, and `review_decision` groups
 candidates. All use the selected adapter's encoder to measure requests.
 `review_sensei.request_packing` binds the body and route before transport.
+`review_sensei.sanitization` enforces local, offline, fail-closed
+sanitize-and-continue pseudonymization (`sanitize_primary_request`,
+`sanitize_decision_request`, `sanitize_autofix_context`), allowlisted
+stage-input projection (`project_stage_input`), and closed
+`sensei.review.stage-receipt/1.0` receipts (`build_stage_receipt`) before wire
+encoding, cache-key calculation, and provider dispatch. Outer hosts (such as
+Daybreak) may compose additional `LocalTextSanitizer` implementations via
+`sanitization_scope`. See [ADR 0165](adr/0165-local-model-bound-sanitization.md).
+A host may also bind an optional task-local structured privacy adapter. Request
+packing measures its immutable projection, then the HTTP adapter independently
+verifies the final body, destination, non-authentication headers and current
+grant. [ADR 0178](adr/0178-opt-in-outbound-privacy.md)
+
 `review-sensei-github` owns PR verification, trusted policy and inventory,
 final host instructions, single-writer fencing, ledger persistence, restart
 accounting and approval eligibility. [ADR 0147](adr/0147-serialized-review-request-admission.md)
@@ -35,6 +151,17 @@ Accounted partial batches save that coverage and their findings in the PR ledger
 Restart verifies both the plan and the core request before charging
 the remaining hunks to an authorized window.
 See [ADR 0144](adr/0144-github-governed-recovery.md) and [data handling](data-handling.md#storage-and-logging).
+
+A hosted workspace projection records delivery separately from the current
+ReviewSensei verdict. A matching intent and receipt, or a matching native
+effect after a lost acknowledgment, can confirm a write. A comment, a finding
+review, an approval receipt or saved check and review IDs alone cannot establish
+current approval. Conflicting evidence holds for native reconciliation. Replay
+inspects the confirmed effect. The native coordinator controls all writes.
+After lease release, an opted-in runner reconstructs batch and finding
+identities from authenticated PR comments. It compares the current review
+and check with their separate receipts between two reads of the PR subject
+and coordinator state. See the [operator procedure](approval-recovery.md#inspect-a-hosted-workspace).
 
 ## Quarantined review lineage
 
@@ -157,7 +284,22 @@ approval bounds, see [Review pipelines and customization](review-pipelines.md).
 That guide is a fixed snapshot of `a598d4a` (0.6.18), not a live mirror of this
 architecture page. Refresh ownership and validation steps live in the guide itself.
 
+## Stage budgets and work admission
+
+[Proposed ADR 0171](adr/0171-explicit-stage-budgets.md) separates a
+generation request from qualified context headroom and local response
+accounting. Ordinary stage limits inherit field by field. The review tracker
+carries the original deadline, actual call charges and unknown response
+reservations across packed work. See [operational allowances](explicit-llm-routing.md#operational-allowances)
+and [work planning](shared-review-work.md#planning-and-response-space).
+
 ## Provider wire encoding
+
+[ADR 0175](adr/0175-standalone-native-cli-review.md) adds standalone native
+CLI process bindings to the ReviewProvider seam. Existing review result
+validators, local replay and work limits apply. Native launches are not
+evidence of a measured upstream request or charge. Hosted/Decision parity
+and live account isolation are separate qualifications.
 
 Built-in LLM and Decision adapters expose a pure encoded request with the
 effective route, model and exact UTF-8 POST body. The transport uses those bytes;
@@ -330,10 +472,11 @@ Deterministic, provider-independent CI gates Ruff format/lint, mypy, compileall,
 `Required checks` status used by branch protection. The optional downstream
 canary workflow is operator-gated and is excluded from that aggregate.
 
-The source repository handles job retries after approval in a trusted
-default-branch workflow. Requesting an Actions rerun is distinct from
-granting approval or editing an App check. The reusable runner independently
-reads and verifies the verdict. See ADR 0151 in the [ADR index](adr/README.md).
+The source repository requests job retries after approval from a trusted
+default-branch workflow. A same-repository PR can target any branch. The
+requester and pinned runner independently verify the PR number, head commit,
+base branch name, base commit and App verdict. Neither grants approval or
+edits the App check. See ADR 0151 in the [ADR index](adr/README.md).
 
 The public JSON schemas are structural contracts only. They reject malformed
 shapes and unknown fields, but runtime loaders (`ReviewCategory`, `Stage`, and
@@ -366,6 +509,12 @@ Reference: [ADR 0136](adr/0136-event-routing-convergence-and-queue-boundaries.md
 
 src/review_sensei/workflow.py owns portable manual GitHub Actions. Before git it validates untrusted base_ref/head_ref/head_repository/review_sensei_version/diff limits. It fetches explicit refs with list argv, resolves verified base/head commit OIDs, checks merge base and writes bounded triple-dot diffs without head checkout/execution. Installed `review-sensei prepare-diff` exposes it without consumer Code Sensei source.
 
+Generated-mirror verification pins the generator and its repository dependencies
+to the trusted policy commit. A local, digest-pinned Linux container receives
+declared canonical data and generates fresh scratch outputs for the base, head
+and synthetic merge. A missing prerequisite withholds the attestation and
+leaves the files in ordinary review. See [ADR 0164](adr/0164-generated-mirror-isolation.md).
+
 The generated caller is a read-only bootstrap, granting only `contents: read`, `pull-requests: read`, `issues: read` and `id-token: write`. It routes only on event shape and sends event context to the configured public reusable tag. Backend, model, endpoint, credential reference, runner and GitHub policy come only from its resolved trusted configuration commit, never caller inputs. The reusable workflow resolves one plan from the package, then runs the backend on the runner kind that plan requires: cloud backends on GitHub-hosted compute, local backends on the operator's self-hosted runner (labelled ollama in the example), which must have Ollama and the selected model provisioned before dispatch. Provider egress is explicit
 opt-in through the canonical `inference.backend` field (or the optional
 `REVIEWSENSEI_PROVIDER` Actions variable); the local backend uses
@@ -378,6 +527,12 @@ requested `review-sensei==X.Y.Z` package from PyPI into a separate
 unavailable, it installs the same version from the executing workflow commit
 SHA in the public GitHub repository; other PyPI failures remain fatal. The
 install step verifies the package metadata and dependency set before review.
+
+[Proposed ADR 0157](adr/0157-hosted-decision-role-isolation.md) separates
+offline role inspection from live v6 admission. The planner resolves credential
+names without reading their values. Live remote Decision still requires the
+Review credential on the same HTTPS origin. The isolated inspection command
+cannot grant access or produce workflow outputs.
 
 ## GitHub App setup migration boundary
 
@@ -767,21 +922,19 @@ customer setup-v4 caller (operator-managed @v5 tag; all five opt-ins false)
        -> typed result/reply validation
        -> Actions OIDC assertion
           -> Cloudflare POST /github/token
-             -> exact @v5 ref + tag-resolved runtime SHA + installation resolution + metadata-scoped repository/fork checks
+             -> exact @v5 ref + OIDC workflow SHA + installation resolution + metadata-scoped repository/fork checks
              -> hashed replay/rate Durable Object claim
              -> one least-privileged capability token
        -> App-authored exact-head review (COMMENT or eligible APPROVE), learning PR, or authorized reply
           -> temporary eyes reaction around each authorized provider turn
 ```
 
-The generated setup PR is limited to the workflow caller, uninstall workflow,
-and config file. The operator-managed v5 tag is validated during
-installation/reconciliation and remains in the generated caller; the broker
-resolves the tag at capability exchange time and checks the runtime SHA. The workflow may receive the existing customer-owned OLLAMA_API_KEY only through a literal name-only secret mapping. The setup App does not access that value. The Worker does not receive source, diffs, prompts, review output, reply content, provider credentials, or installation-token values for persistence; its ledger retains only hashed identities and bounded counters. Current, custom, malformed, and
-future clients are no-write cases. A byte-exact managed v3 workflow or managed
-v4 workflow following another valid public tag is stale and is migrated; absent
-and legacy/v2 clients are also reconciled through at most one reviewable
-setup-v5 PR per selected repository.
+The App proposes only the stable caller, cleanup workflow and configuration.
+The broker verifies GitHub's signed workflow ref and SHA. It never resolves live tags.
+Setup uses provider secrets by name only and never reads their values.
+The Worker must never persist source, diffs, prompts, review output, reply content, provider credentials, or installation-token values.
+The broker ledger retains only hashed identities and bounded counters.
+Existing source callers keep `@v6`. See [ADR 0176](adr/0176-stable-setup-and-oidc.md).
 
 The generated caller is invocation-only: backend, model, endpoint, credential, and every `github.*` policy resolve from `.reviewsensei.yml` on the trusted policy commit, with REVIEWSENSEI_PROVIDER and REVIEWSENSEI_MODEL as the only product overrides. Local, cloud, and OpenRouter runtime jobs expose the
 same operation matrix—automatic/manual review, review and learning publication,
@@ -792,8 +945,7 @@ uses the hosted OpenRouter lane for allowlisted models. Hosted reusable jobs
 default to GitHub; an operator may select one validated trusted Linux label
 through hosted_runner (ADR 0062), including read-only bootstrap. Local Ollama retains its existing label array. Backend, model and policy still
 resolve from trusted configuration, not this infrastructure input.
-Older setup-v4 callers remain recognized as managed content and migrate through
-the existing reviewable setup PR path.
+Ordinary setup recognizes older setup-v4 callers and leaves them in place for manual migration.
 
 Independent retained TrustedOpenRouterQualification evidence gates OpenRouter approval. Evaluation/runtime digests differ; profile/caller/old not-required proves nothing. Facts v2 keep provider provenance/bounded exact-head/result receipts. All finalizers require matching App-owned eligibility readback and configured authority rechecks. Legacy facts parse without exemption; other providers' new reviews retain policy.
 Default CLI/hosted composition withholds until a trusted host explicitly wires
@@ -819,9 +971,18 @@ Routing success is not a review or approval eligibility result.
 
 The v6 review job reports successful execution after it verifies the exact-head
 finding review, the App's check and any policy-selected approval. Its recorded
-`published_review_verdict` is 0 for clean and 1 for required fixes. The latter
-accompanies a submitted change request and a failing `ReviewSensei` check.
-The local CLI also returns 2 for holds or errors.
+`published_review_verdict` is 0 for clean, 1 for `auto-approve` required fixes
+with a submitted change request and failing `ReviewSensei` check, and 2 for
+either a verified reportable comment-bearing outcome (such as a
+partial/incomplete review, human decision gate including open inline human
+threads via `approval_human_thread_open`, withheld approval, or
+`blocking`/`advisory` required fixes) paired with the policy-appropriate
+`ReviewSensei` check, or a partial review with accepted coverage uncertainty /
+mixed coverage paired with a verified native `APPROVED` verdict, a live
+`COMMENTED` finding review, and a `success` check. Operational or integrity
+failures (provider crash, stale head, missing/denied review or check write, or
+unverified readback) leave `published_review_verdict` unset and fail the
+Actions job. The local CLI keeps its 0/1/2 exit-code contract.
 
 The automatic-review and GitHub-writes caller path defaults to automatic
 approval. Review publication is one exact-head review, and
@@ -987,6 +1148,11 @@ Unified review derives the default Decision allowance from the same
 configured provider call limit as primary analysis. The Decision pass uses the
 original run tracker and deadline. Effective limits enter the Decision policy
 identity used for continuation and recovery. [ADR 0124](adr/archive/0124-review-engine-decision-providers.md)
+Standalone `ollama-cli` review and native Decision independently select their
+models. The CLI transport uses the selected executable and loopback daemon.
+Decision validates System One probabilities and binds the returned model to the
+request. Hosted V6 uses its existing API routes. See
+[ADR 0174](adr/0174-configurable-ollama-cli-routing.md).
 
 Closed context requests permit one host-validated joint or discovery wave using
 the same planner and tracker. Broader discovery uses configured full-review policy and its normal publisher; the merged eligibility retains exact prior findings, blockers, coverage and qualification. Source reply, latest authority
@@ -1192,3 +1358,19 @@ On failure, revoke own grant only; preserve shared epochs.
 Partial epochs stay held, not reset. Independent-process tests cover winner
 preservation and post-persistence failure, not deployed all-writer containment.
 The contained-writer candidate remains disabled. See [ADR 0132](adr/archive/0132-writer-fencing-and-unstarted-action-recovery.md).
+
+### Deterministic delivery-integrity assessment
+
+Optional delivery-integrity assessment evaluates an explicit
+`sensei.review.integrity-input/1.0` contract against an exact base/head-pinned
+Git diff-tree inventory (`sensei.review.diff-tree-inventory/1.0`), untrusted
+claims, and independently verified native CI, QA `verify-export`
+(`sensei.qa/2.0` + `sensei.code.build-receipt/1.0`), native ReviewSensei
+(`sensei.review/1.0`), and optional passive P-Stack `prove-it-works` receipts.
+The assessment emits `sensei.review.delivery-assessment/1.0` and
+`sensei.review.stage-receipt/1.0` with zero network calls, zero model calls,
+and zero cross-package execution into Code or QA. Approval eligibility
+requires `verdict == "supported"`, zero blocking findings, and a verified
+native ReviewSensei review receipt distinct from CI. See
+[delivery integrity documentation](delivery-integrity.md) and
+[ADR 0166](adr/0166-delivery-integrity-assessment.md).

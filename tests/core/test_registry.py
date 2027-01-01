@@ -75,7 +75,9 @@ class ProviderRegistryTests(unittest.TestCase):
         registry = ProviderRegistry()
         registry.register("fake", lambda settings: FakeProvider())
 
-        provider = registry.create(ProviderSettings(name="FAKE"))
+        provider = registry.create(
+            ProviderSettings(model="mock-route-model", name="FAKE")
+        )
 
         self.assertIsInstance(provider, FakeProvider)
 
@@ -84,28 +86,34 @@ class ProviderRegistryTests(unittest.TestCase):
         registry.register("invalid", lambda settings: InvalidProvider())
 
         with self.assertRaisesRegex(ProviderError, "complete"):
-            registry.create(ProviderSettings(name="invalid"))
+            registry.create(ProviderSettings(model="mock-route-model", name="invalid"))
 
     def test_registry_rejects_provider_missing_name_attribute(self):
         registry = ProviderRegistry()
         registry.register("missing-name", lambda settings: MissingNameProvider())
 
         with self.assertRaisesRegex(ProviderError, "name, model, and complete"):
-            registry.create(ProviderSettings(name="missing-name"))
+            registry.create(
+                ProviderSettings(model="mock-route-model", name="missing-name")
+            )
 
     def test_registry_rejects_provider_when_name_property_raises(self):
         registry = ProviderRegistry()
         registry.register("broken-name", lambda settings: BrokenNameProvider())
 
         with self.assertRaisesRegex(ProviderError, "name could not be read"):
-            registry.create(ProviderSettings(name="broken-name"))
+            registry.create(
+                ProviderSettings(model="mock-route-model", name="broken-name")
+            )
 
     def test_registry_rejects_provider_when_complete_property_raises(self):
         registry = ProviderRegistry()
         registry.register("broken-complete", lambda settings: BrokenCompleteProvider())
 
         with self.assertRaisesRegex(ProviderError, "complete could not be read"):
-            registry.create(ProviderSettings(name="broken-complete"))
+            registry.create(
+                ProviderSettings(model="mock-route-model", name="broken-complete")
+            )
 
     def test_registry_accepts_complete_property_that_returns_callable(self):
         registry = ProviderRegistry()
@@ -113,7 +121,9 @@ class ProviderRegistryTests(unittest.TestCase):
             "property-complete", lambda settings: PropertyCompleteProvider()
         )
 
-        provider = registry.create(ProviderSettings(name="property-complete"))
+        provider = registry.create(
+            ProviderSettings(model="mock-route-model", name="property-complete")
+        )
         self.assertEqual(provider.name, "property-complete")
 
     def test_unknown_provider_fails_with_available_names(self):
@@ -121,7 +131,7 @@ class ProviderRegistryTests(unittest.TestCase):
         registry.register("fake", lambda settings: FakeProvider())
 
         with self.assertRaisesRegex(ProviderError, "Available providers: fake"):
-            registry.create(ProviderSettings(name="missing"))
+            registry.create(ProviderSettings(model="mock-route-model", name="missing"))
 
     def test_profiles_are_deterministic_and_local_profile_has_no_credential(self):
         self.assertEqual(
@@ -136,7 +146,7 @@ class ProviderRegistryTests(unittest.TestCase):
         )
         self.assertEqual(get_provider_profile("local").name, "local-private")
         self.assertEqual(get_provider_profile("local/private").name, "local-private")
-        settings = ProviderSettings.for_profile("local/private")
+        settings = ProviderSettings.for_profile("local/private", model="qwen3.5:4b")
         provider = default_registry().create(settings)
         self.assertEqual(provider.name, "ollama")
         self.assertIsNone(settings.api_key)
@@ -155,20 +165,25 @@ class ProviderRegistryTests(unittest.TestCase):
 
     def test_credentialed_profile_requires_explicit_key(self):
         with self.assertRaisesRegex(ProviderError, "requires an explicit API key"):
-            ProviderSettings.for_profile("fast-triage")
-        settings = ProviderSettings.for_profile("fast-triage", api_key="test")
+            ProviderSettings.for_profile("fast-triage", model="gpt-4o-mini")
+        settings = ProviderSettings.for_profile(
+            "fast-triage", model="gpt-4o-mini", api_key="test"
+        )
         self.assertEqual(settings.name, "openai-compatible")
         self.assertEqual(settings.model, "gpt-4o-mini")
 
     def test_local_profile_rejects_credential_forwarding(self):
         with self.assertRaisesRegex(ProviderError, "does not accept an API key"):
-            ProviderSettings.for_profile("local-private", api_key="secret")
+            ProviderSettings.for_profile(
+                "local-private", model="qwen3.5:4b", api_key="secret"
+            )
 
     def test_named_profile_rejects_endpoint_and_model_overrides(self):
         registry = default_registry()
         with self.assertRaisesRegex(ProviderError, "does not accept an API key"):
             registry.create(
                 ProviderSettings(
+                    model="qwen3.5:4b",
                     name="ollama",
                     profile="local-private",
                     api_key="secret",
@@ -177,6 +192,7 @@ class ProviderRegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ProviderError, "requires an explicit API key"):
             registry.create(
                 ProviderSettings(
+                    model="gpt-4o-mini",
                     name="openai-compatible",
                     profile="fast-triage",
                 )
@@ -184,6 +200,7 @@ class ProviderRegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ProviderError, "endpoint cannot be overridden"):
             registry.create(
                 ProviderSettings(
+                    model="deepseek-v4.1-flash:cloud",
                     name="ollama",
                     profile="deep-verification",
                     base_url="https://attacker.example/api",
@@ -202,7 +219,9 @@ class ProviderRegistryTests(unittest.TestCase):
 
     def test_profile_locks_model_and_output_budget(self):
         provider = default_registry().create(
-            ProviderSettings.for_profile("deep-verification", api_key="secret")
+            ProviderSettings.for_profile(
+                "deep-verification", model="deepseek-v4.1-flash:cloud", api_key="secret"
+            )
         )
         self.assertEqual(provider.model, "deepseek-v4.1-flash:cloud")
         self.assertEqual(provider.max_output_tokens, 8192)
@@ -213,6 +232,7 @@ class ProviderRegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(ProviderError, "timeout cannot be overridden"):
             default_registry().create(
                 ProviderSettings(
+                    model="gpt-4o-mini",
                     name="openai-compatible",
                     profile="fast-triage",
                     api_key="secret",
@@ -224,6 +244,7 @@ class ProviderRegistryTests(unittest.TestCase):
         ):
             default_registry().create(
                 ProviderSettings(
+                    model="deepseek-v4.1-flash:cloud",
                     name="ollama",
                     profile="deep-verification",
                     api_key="secret",
@@ -233,6 +254,7 @@ class ProviderRegistryTests(unittest.TestCase):
 
     def test_profile_with_omitted_values_uses_canonical_budget(self):
         settings = ProviderSettings(
+            model="gpt-4o-mini",
             name="openai-compatible",
             profile="fast-triage",
             api_key="secret",
@@ -242,13 +264,16 @@ class ProviderRegistryTests(unittest.TestCase):
         self.assertEqual(provider.max_output_tokens, 2048)
 
     def test_unprofiled_ollama_keeps_unbounded_output_budget(self):
-        provider = default_registry().create(ProviderSettings(name="ollama"))
+        provider = default_registry().create(
+            ProviderSettings(model="qwen3.5:4b", name="ollama")
+        )
         self.assertIsNone(provider.max_output_tokens)
 
     def test_custom_endpoint_requires_explicit_registry_opt_in(self):
         with self.assertRaisesRegex(ValueError, "not allowlisted"):
             default_registry().create(
                 ProviderSettings(
+                    model="gpt-4o-mini",
                     name="openai-compatible",
                     base_url="https://example.test/v1",
                     api_key="secret",
@@ -288,6 +313,7 @@ class ProviderRegistryTests(unittest.TestCase):
         ):
             default_registry().create(
                 ProviderSettings(
+                    model="gpt-4o-mini",
                     name="openai-compatible",
                     profile="fast-triage",
                     api_key="secret",
@@ -297,9 +323,13 @@ class ProviderRegistryTests(unittest.TestCase):
 
     def test_openrouter_profile_requires_explicit_key_and_policy(self):
         with self.assertRaisesRegex(ProviderError, "requires an explicit API key"):
-            ProviderSettings.for_profile("openrouter-sonnet")
+            ProviderSettings.for_profile(
+                "openrouter-sonnet", model="anthropic/claude-3.5-sonnet"
+            )
         settings = ProviderSettings.for_profile(
-            "openrouter-sonnet", api_key="router-secret"
+            "openrouter-sonnet",
+            model="anthropic/claude-3.5-sonnet",
+            api_key="router-secret",
         )
         self.assertEqual(settings.name, "openrouter")
         self.assertEqual(settings.model, "anthropic/claude-3.5-sonnet")
@@ -317,6 +347,7 @@ class ProviderRegistryTests(unittest.TestCase):
         ):
             default_registry().create(
                 ProviderSettings(
+                    model="anthropic/claude-3.5-sonnet",
                     name="openrouter",
                     profile="openrouter-sonnet",
                     api_key="secret",

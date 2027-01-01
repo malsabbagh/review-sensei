@@ -1,0 +1,31 @@
+{
+  "pull_request": {
+    "number": 42,
+    "draft": false,
+    "head": {"sha": "1111111111111111111111111111111111111111", "ref": "feature/defect"},
+    "base": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "ref": "main"}
+  },
+  "caller": {
+    "path": ".github/workflows/review-sensei-review.yml",
+    "uses": "malsabbagh/review-sensei/.github/workflows/review-sensei-v6.yml@v6-stable",
+    "resolved_workflow_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "check_runs": [
+    {
+      "id": 5001,
+      "name": "ReviewSensei",
+      "head_sha": "1111111111111111111111111111111111111111",
+      "status": "completed",
+      "conclusion": "failure",
+      "title": "Required fixes remain",
+      "app_slug": "reviewsensei"
+    }
+  ],
+  "reviews": [],
+  "workflow_runs": [
+    {"id": 8001, "status": "completed", "conclusion": "failure", "head_sha": "1111111111111111111111111111111111111111"}
+  ],
+  "open_blocking": ["RS-ABC123"],
+  "pending_text_files": [],
+  "hold": null
+}

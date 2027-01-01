@@ -451,6 +451,7 @@ class GitHubHttp:
         monotonic: Callable[[], float] = time.monotonic,
         expected_items: int | None = None,
         before_read: Callable[[], float] | None = None,
+        require_http_200: bool = False,
     ) -> list[Any]:
         return self._paginate(
             path=path,
@@ -461,6 +462,7 @@ class GitHubHttp:
             monotonic=monotonic,
             expected_items=expected_items,
             before_read=before_read,
+            require_http_200=require_http_200,
         )
 
     def _paginate(
@@ -474,6 +476,7 @@ class GitHubHttp:
         monotonic: Callable[[], float] = time.monotonic,
         expected_items: int | None = None,
         before_read: Callable[[], float] | None = None,
+        require_http_200: bool = False,
     ) -> list[Any]:
         """Return at most ``MAX_PAGINATION_ITEMS`` list entries.
 
@@ -607,7 +610,7 @@ class GitHubHttp:
                     http_status=403,
                     failed_lookup=f"GET {lookup_path}",
                 )
-            if status < 200 or status >= 300:
+            if status < 200 or status >= 300 or (require_http_200 and status != 200):
                 raise GitHubHTTPError(
                     "GitHub pagination request was rejected", http_status=status
                 )

@@ -14,6 +14,11 @@ from review_sensei_github.v6_credential_matrix import (
     RepositoryVisibility,
 )
 from review_sensei_github.v6_maintainer_commands import (
+    V6MaintainerDisposition,
+    _apply_maintainer_state_record,
+    _build_next_state_record,
+    _extract_verified_records,
+    _fold_maintainer_state,
     execute_v6_maintainer_command,
     format_maintainer_state_comment,
     latest_v6_batch_plan,
@@ -25,6 +30,7 @@ from review_sensei_github.v6_recovery_engine import (
 )
 from review_sensei_github.v6_recovery_ledger import (
     MAINTAINER_STATE_SCHEMA,
+    MAX_MARKER_ENCODED_BYTES,
     VALID_V6_RECORD_SCHEMAS,
     AdvisoryProgressHint,
     BatchAttemptRecord,
@@ -163,6 +169,102 @@ class _RecordingTransport:
 
 
 class V6MaintainerLedgerRecordTests(unittest.TestCase):
+    def test_command_after_near_limit_snapshot_persists_only_its_delta(self) -> None:
+        old_dispositions = tuple(
+            {
+                "fingerprint": f"{index:064x}",
+                "action": "accept-risk",
+                "reason": "reviewed " + "x" * 450,
+                "actor": "alice",
+                "head_sha": HEAD_A,
+                "recorded_at": "2026-12-25T00:00:00Z",
+            }
+            for index in range(95)
+        )
+        legacy_snapshot = MaintainerStateRecord(
+            record_id="old",
+            operation_id="old",
+            pr_head_sha=HEAD_A,
+            dispositions=old_dispositions,
+            actor="alice",
+            updated_at="2026-12-25T00:00:00Z",
+        )
+        old_body = format_maintainer_state_comment(legacy_snapshot)
+        self.assertGreater(len(old_body.encode()), MAX_MARKER_ENCODED_BYTES - 256)
+
+        old_entries = _extract_verified_records(
+            [_app_comment(old_body, comment_id=1)],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        previous = _fold_maintainer_state(old_entries, head_sha=HEAD_A)
+        next_disposition = V6MaintainerDisposition(
+            fingerprint=f"{95:064x}",
+            action="accept-risk",
+            reason="individually reviewed new finding",
+            actor="alice",
+            head_sha=HEAD_A,
+            recorded_at="2026-12-25T00:01:00Z",
+        )
+        with self.assertRaises(V6LedgerIntegrityError) as oversized:
+            format_v6_record_marker(
+                replace(
+                    legacy_snapshot,
+                    dispositions=(*old_dispositions, next_disposition.to_dict()),
+                )
+            )
+        self.assertEqual(oversized.exception.diagnostic, "v6_marker_too_large")
+        delta = _build_next_state_record(
+            previous_state=previous,
+            operation_id="new",
+            head_sha=HEAD_A,
+            paused=True,
+            extra_dispositions=(next_disposition,),
+            extra_coverage_token=HEAD_A,
+            extra_media_token=f"{HEAD_A}:{INV_SHA_1}",
+            extra_reassessed_fingerprints=("f" * 64,),
+            actor="alice",
+            updated_at="2026-12-25T00:01:00Z",
+        )
+        updated = _apply_maintainer_state_record(previous, delta)
+        self.assertEqual(len(delta.dispositions), 1)
+        self.assertEqual(len(updated.dispositions), 96)
+        new_body = format_maintainer_state_comment(delta)
+        self.assertLess(len(new_body.encode()), MAX_MARKER_ENCODED_BYTES)
+
+        new_entries = _extract_verified_records(
+            [_app_comment(new_body, comment_id=2)],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        cold = _fold_maintainer_state([*old_entries, *new_entries], head_sha=HEAD_A)
+        self.assertEqual(updated, cold)
+        self.assertTrue(cold.paused)
+        self.assertEqual(len(cold.dispositions), 96)
+        self.assertEqual(cold.dispositions[0].reason, "reviewed " + "x" * 450)
+        self.assertEqual(cold.dispositions[-1], next_disposition)
+        self.assertEqual(cold.accepted_coverage, (HEAD_A,))
+        self.assertEqual(cold.accepted_media, (f"{HEAD_A}:{INV_SHA_1}",))
+        self.assertEqual(cold.reassessed_fingerprints_for_head(HEAD_A), {"f" * 64})
+        # An absent historical comment cannot be replaced by an empty delta.
+        self.assertEqual(
+            len(_fold_maintainer_state(new_entries, head_sha=HEAD_A).dispositions),
+            1,
+        )
+        with self.assertRaises(ReviewInputError):
+            _apply_maintainer_state_record(replace(previous, head_sha=HEAD_B), delta)
+        with self.assertRaises(ReviewInputError):
+            _build_next_state_record(
+                previous_state=replace(previous, head_sha=HEAD_B),
+                operation_id="wrong-head",
+                head_sha=HEAD_A,
+                paused=False,
+                actor="alice",
+                updated_at="2026-12-25T00:02:00Z",
+            )
+
     def test_maintainer_state_record_roundtrip_and_reconciliation(self) -> None:
         self.assertIn(MAINTAINER_STATE_SCHEMA, VALID_V6_RECORD_SCHEMAS)
         rec = MaintainerStateRecord(
@@ -1461,6 +1563,48 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
         self.assertIsNone(res_dup.state_record)
         self.assertTrue(res_dup.should_refresh_check)
         self.assertTrue(res_dup.should_recheck_approval)
+
+        # A later command reads the App history, changes one decision, and
+        # persists a delta. A cold status read still has both decisions.
+        res_change = execute_v6_maintainer_command(
+            body=f"@sensei dismiss {fp1} --reason independently checked",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=comments_after_override,
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+            now_epoch=1_764_200_200.0,
+        )
+        self.assertTrue(res_change.applied, res_change)
+        self.assertIsNotNone(res_change.state_record)
+        self.assertEqual(len(res_change.state_record.dispositions), 1)
+        status_after_change = execute_v6_maintainer_command(
+            body="@reviewsensei review status",
+            actor="alice",
+            actor_association="OWNER",
+            actor_user_type="User",
+            head_sha=HEAD_A,
+            comments=[
+                *comments_after_override,
+                _app_comment(res_change.state_comment_body or "", comment_id=3),
+            ],
+            expected_app_id=APP_ID,
+            expected_bot_login=BOT_LOGIN,
+            expected_bot_user_id=BOT_USER_ID,
+        )
+        self.assertEqual(
+            {
+                d.fingerprint: d.action
+                for d in status_after_change.updated_state.dispositions
+            },
+            {
+                res_override.resolved_fingerprints[0]: "dismiss",
+                res_override.resolved_fingerprints[1]: "accept-risk",
+            },
+        )
 
         # 2. `dismiss <fp> --reason ...`, `defer <fp> --reason ...`, `accept-risk <fp> --reason ...`
         for cmd_text, expected_action in (
@@ -3459,12 +3603,189 @@ class V6MaintainerCommandExecutionTests(unittest.TestCase):
                 "status": "incomplete",
                 "primary_complete": True,
                 "partial_reasons": ["budget_exhausted"],
+                "candidates": [{"status": "unprocessed"}],
             },
         )
         reply = _format_status_reply(snapshot=snap, state=V6MaintainerState())
         self.assertIn("Decision triage**: incomplete (`primary_complete=true`", reply)
         self.assertIn(f"@reviewsensei review remaining commit {HEAD_A}", reply)
         self.assertIn("@reviewsensei accept-coverage-uncertainty --reason", reply)
+
+        # Human-reviewed candidates have no Decision work for review remaining.
+        assessed = replace(
+            snap,
+            latest_decision_pass={
+                "status": "incomplete",
+                "primary_complete": True,
+                "partial_reasons": ["human_review_required"],
+                "candidates": [
+                    {"status": "assessed", "verification": "insufficient_evidence"},
+                    {"status": "assessed", "verification": "not_requested"},
+                ],
+            },
+        )
+        reply = _format_status_reply(snapshot=assessed, state=V6MaintainerState())
+        self.assertIn("Decision triage**: incomplete (`primary_complete=true`", reply)
+        self.assertNotIn("@reviewsensei review remaining", reply)
+        self.assertIn("@reviewsensei accept-coverage-uncertainty --reason", reply)
+
+    def test_status_reply_bounds_findings_and_dispositions_within_utf8_budget(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_finding_targets import FindingTarget
+        from review_sensei_github.v6_maintainer_commands import (
+            MAX_STATUS_REPLY_BYTES,
+            V6MaintainerDisposition,
+            V6MaintainerState,
+            _format_status_reply,
+            _LedgerHeadSnapshot,
+            _VerifiedFinding,
+        )
+
+        findings = []
+        targets = []
+        for idx in range(400):
+            inst = f"{idx:064x}"
+            target = FindingTarget(inst, frozenset({inst}))
+            targets.append(target)
+            findings.append(
+                _VerifiedFinding(
+                    target=target,
+                    path=f"src/module_{idx}.py",
+                    line=idx + 1,
+                    side="RIGHT",
+                    blocking=True,
+                    needs_human=False,
+                    head_sha=HEAD_A,
+                    body=(
+                        f"Finding {idx} — verify multi-byte boundary ⚠️ "
+                        + "detail " * 20
+                    ),
+                )
+            )
+        dispositions = tuple(
+            V6MaintainerDisposition(
+                fingerprint=f"{1000 + idx:064x}",
+                action="dismiss",
+                reason="Checked",
+                actor="octocat",
+                head_sha=HEAD_A,
+                recorded_at="2026-12-31T00:00:00Z",
+                finding_reference=f"RS-{idx:06X}",
+            )
+            for idx in range(25)
+        )
+        state = V6MaintainerState(head_sha=HEAD_A, dispositions=dispositions)
+        snap = _LedgerHeadSnapshot(
+            head_sha=HEAD_A,
+            findings_on_head=tuple(findings),
+            target_history=tuple(targets),
+            targets_other_heads=(),
+            has_complete_review=False,
+            inventory_sha256="a" * 64,
+            batch_plans=(),
+            completed_batch_ids=frozenset(),
+            non_text_changes=(
+                {
+                    "path": "assets/logo.png",
+                    "status": "binary",
+                    "disposition": "binary",
+                },
+            ),
+            batch_outputs=(),
+            progress_hints=(),
+            unresolved_records=(),
+            review_statuses=("partial",),
+            excluded_manifests=0,
+            excluded_plan_manifests=0,
+            latest_decision_pass={
+                "schema_version": "2.0",
+                "status": "incomplete",
+                "primary_complete": True,
+                "partial_reasons": ["budget_exhausted"],
+                "candidates": [{"status": "unprocessed"}],
+            },
+        )
+        reply = _format_status_reply(snapshot=snap, state=state)
+        self.assertLessEqual(len(reply.encode("utf-8")), MAX_STATUS_REPLY_BYTES)
+        self.assertIn("- **Open blocking findings**: 400", reply)
+        self.assertIn("- **Recorded dispositions**: 25", reply)
+        self.assertIn("(+5 more)", reply)
+        self.assertIn("more open findings omitted", reply)
+        self.assertIn("- **Batches**:", reply)
+        self.assertIn("- **Remaining files**:", reply)
+        self.assertIn("- **Next steps**:", reply)
+
+    def test_status_reply_preserves_recovery_instructions_when_non_finding_details_exceed_budget(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_maintainer_commands import (
+            MAX_STATUS_REPLY_BYTES,
+            V6MaintainerState,
+            _format_status_reply,
+            _LedgerHeadSnapshot,
+        )
+
+        # Construct non-finding details (remaining files + unsupported hunk guidance)
+        # that individually exceed MAX_STATUS_REPLY_BYTES with zero findings.
+        non_text_changes = tuple(
+            {
+                "path": f"src/deep_{idx}/" + ("segment_" * 750) + f"file_{idx}.py",
+                "status": "partial",
+                "disposition": "unsupported_hunk",
+                "unsupported_hunks": [
+                    {
+                        "old_start": 10 + idx,
+                        "old_count": 5,
+                        "new_start": 20 + idx,
+                        "new_count": 8,
+                    }
+                ],
+            }
+            for idx in range(10)
+        )
+        snap = _LedgerHeadSnapshot(
+            head_sha=HEAD_A,
+            findings_on_head=(),
+            target_history=(),
+            targets_other_heads=(),
+            has_complete_review=False,
+            inventory_sha256="b" * 64,
+            batch_plans=(),
+            completed_batch_ids=frozenset(),
+            non_text_changes=non_text_changes,
+            batch_outputs=(),
+            progress_hints=(),
+            unresolved_records=(),
+            review_statuses=("partial",),
+            excluded_manifests=2,
+            excluded_plan_manifests=1,
+            latest_decision_pass={
+                "schema_version": "2.0",
+                "status": "incomplete",
+                "primary_complete": True,
+                "partial_reasons": ["budget_exhausted"],
+                "candidates": [{"status": "unprocessed"}],
+            },
+        )
+        reply = _format_status_reply(snapshot=snap, state=V6MaintainerState())
+        self.assertLessEqual(len(reply.encode("utf-8")), MAX_STATUS_REPLY_BYTES)
+        self.assertIn(
+            "- **Decision triage**: incomplete (`primary_complete=true`; primary code review finished)",
+            reply,
+        )
+        self.assertIn(
+            f"- **Next steps**: Comment `@reviewsensei review remaining commit {HEAD_A}`",
+            reply,
+        )
+        rem_lines = [
+            line
+            for line in reply.splitlines()
+            if line.startswith("- **Remaining files**:")
+        ]
+        self.assertEqual(len(rem_lines), 1)
+        self.assertEqual(rem_lines[0].count("`") % 2, 0)
+        self.assertIn("...(truncated)", reply)
 
 
 if __name__ == "__main__":
