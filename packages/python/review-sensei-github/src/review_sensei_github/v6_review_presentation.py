@@ -170,7 +170,7 @@ def _decorate_saved_rows(review_body: str, envelope: Mapping[str, Any]) -> str:
 
 _REVIEW_NOTES_PREVIEW_CHARS = 600
 _REVIEW_NOTES_WORD_PREVIEW_CHARS = 500
-_CLOSING_DETAILS_RE = re.compile(r"</details", re.IGNORECASE)
+_UNESCAPED_HTML_START_RE = re.compile(r"(?P<bs>\\*)<(?=[/!?A-Za-z])")
 _ANY_FENCE_DELIMITER_RE = re.compile(r"`{3,}|~{3,}")
 _CONTAINER_LINE_RE = re.compile(r"^ {0,3}(?:>|[-+*]|\d{1,9}[.)])(?: |$)")
 _GUIDANCE_HEADING_PREFIX = "### Text requiring human assessment\n\n"
@@ -214,8 +214,14 @@ Post each command as a new, unedited **single-line standalone PR comment** (one 
 """
 
 
-def _neutralize_details_close(text: str) -> str:
-    return _CLOSING_DETAILS_RE.sub("&lt;/details", text)
+def _neutralize_raw_html(text: str) -> str:
+    """Escape unescaped HTML tag/comment openers while leaving \\< intact."""
+    return _UNESCAPED_HTML_START_RE.sub(
+        lambda m: (
+            m.group(0) if len(m.group("bs")) % 2 == 1 else f"{m.group('bs')}&lt;"
+        ),
+        text,
+    )
 
 
 def _quote_alert(alert: str, title: str, body: str) -> str:
@@ -286,7 +292,7 @@ def _preview_before_fence(text: str) -> str:
 
 
 def _format_review_notes(notes: str) -> str:
-    cleaned = _neutralize_details_close(notes.strip())
+    cleaned = _neutralize_raw_html(notes.strip())
     if not cleaned:
         return ""
     if len(cleaned) <= _REVIEW_NOTES_PREVIEW_CHARS:

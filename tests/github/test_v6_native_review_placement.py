@@ -1521,8 +1521,32 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         note_section = body.split("\n\n---\n\n")[0]
         self.assertNotIn("\n> [!CAUTION]", note_section)
         self.assertNotIn("\n### Fake heading", note_section)
-        self.assertNotIn("</details>", note_section)
-        self.assertIn("&lt;/details", note_section)
+        self.assertIn(r"\</details\>", note_section)
+        self.assertNotIn("<!--", note_section)
+
+        # Direct raw HTML (including unclosed HTML comments) in long notes is
+        # neutralized so </details>, required findings, and footer stay visible.
+        env = {ReviewStyle.STRUCTURED.value: "## ⚠️ Action needed · ReviewSensei"}
+        raw_comment_notes = (
+            "Summary intro.\n\n"
+            + ("Detail sentence. " * 40)
+            + "<!-- unclosed comment </details> <script>"
+        )
+        raw_rendered = github_review_body(
+            env, f"{raw_comment_notes}\n\n### Required fixes\n\nKeep."
+        )
+        before_close, after_close = raw_rendered.split("</details>", 1)
+        self.assertNotIn("<!--", before_close)
+        self.assertNotIn("<script>", before_close)
+        self.assertIn("&lt;!-- unclosed comment", before_close)
+        self.assertIn("&lt;/details>", before_close)
+        self.assertIn("&lt;script>", before_close)
+        self.assertIn("### 🔴 Required fixes", after_close)
+        self.assertIn(V6_RESPONSE_INSTRUCTIONS, after_close)
+
+        # Also verify an even backslash run before <!-- is still neutralized.
+        even_bs = github_review_body(env, r"\\<!-- hidden")
+        self.assertIn(r"\\&lt;!-- hidden", even_bs)
 
     def test_v3_response_instructions_contract(self):
         from review_sensei_github.trigger import (
