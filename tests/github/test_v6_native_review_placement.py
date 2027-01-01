@@ -1442,16 +1442,15 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertNotIn("\\…", preview_block)
         self.assertIn(single_para, single_rendered.split("<details>")[1])
 
-        # A fenced code block containing a blank line is never split between preview and fold.
+        # A fenced code block containing a blank line is never split into preview.
         fenced_short = "```python\nline_one()\n\nline_two()\n```"
         follow_up = "Follow-up note. " * 40
         fenced_notes = f"{fenced_short}\n\n{follow_up}".strip()
         fenced_rendered = github_review_body(env, fenced_notes)
         fenced_preview, fenced_fold = fenced_rendered.split("<details>", 1)
-        self.assertIn("> ```python", fenced_preview)
-        self.assertIn("> line_two()", fenced_preview)
-        self.assertIn("> ```", fenced_preview)
-        self.assertNotIn("```", fenced_fold)
+        self.assertNotIn("```", fenced_preview)
+        self.assertIn("Long review notes are folded below.", fenced_preview)
+        self.assertIn(fenced_short, fenced_fold)
         self.assertIn(follow_up.strip(), fenced_fold)
 
         # An oversized fenced block stays completely intact inside the fold.
@@ -1461,6 +1460,38 @@ class V6NativeReviewPlacementTests(unittest.TestCase):
         self.assertNotIn("~~~", long_preview)
         self.assertIn("Long review notes are folded below.", long_preview)
         self.assertIn(fenced_long, long_fold)
+
+        # A list-nested fence with a blank line is never split across preview/fold.
+        list_fenced = "- ```python\n  line_one()\n\n  line_two()\n  ```"
+        list_notes = f"{list_fenced}\n\n{follow_up}".strip()
+        list_rendered = github_review_body(env, list_notes)
+        list_preview, list_fold = list_rendered.split("<details>", 1)
+        self.assertNotIn("```", list_preview)
+        self.assertIn("Long review notes are folded below.", list_preview)
+        self.assertIn(list_fenced, list_fold)
+        self.assertIn(follow_up.strip(), list_fold)
+
+        # Unclosed fences in long notes cannot swallow </details> or findings.
+        finding = ReviewComment("rows.py", 1, "Keep the row.", blocking=True)
+        unclosed_tilde = "~~~python\n" + ("value = 1\n" * 80)
+        tilde_rows, _ = _review_result_to_unresolved_payload(
+            ReviewResult(unclosed_tilde, (finding,), "fixture"),
+            diff_sha256="e" * 64,
+        )
+        tilde_body, _, _ = self.publish_saved(tilde_rows[0])
+        tilde_before, tilde_after = tilde_body.split("</details>", 1)
+        self.assertTrue(tilde_before.rstrip().endswith("```"))
+        self.assertIn("### 🔴 Required fixes", tilde_after)
+        self.assertIn(V6_RESPONSE_INSTRUCTIONS, tilde_after)
+
+        unclosed_nested = "- ```python\n" + ("  value = 1\n" * 80)
+        nested_rendered = github_review_body(
+            env, f"{unclosed_nested}\n\n### Required fixes\n\nKeep."
+        )
+        nested_before, nested_after = nested_rendered.split("</details>", 1)
+        self.assertTrue(nested_before.rstrip().endswith("~~~"))
+        self.assertIn("### 🔴 Required fixes", nested_after)
+        self.assertIn(V6_RESPONSE_INSTRUCTIONS, nested_after)
 
     def test_v3_review_notes_neutralize_provider_alerts_and_details_close(self):
         injected = "Opening line.\n\n> [!CAUTION]\n### Fake heading\n</details>\n---"

@@ -171,7 +171,10 @@ def _decorate_saved_rows(review_body: str, envelope: Mapping[str, Any]) -> str:
 _REVIEW_NOTES_PREVIEW_CHARS = 600
 _REVIEW_NOTES_WORD_PREVIEW_CHARS = 500
 _CLOSING_DETAILS_RE = re.compile(r"</details", re.IGNORECASE)
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})(?P<info>.*)$")
+_ANY_FENCE_DELIMITER_RE = re.compile(r"`{3,}|~{3,}")
+_CONTAINER_FENCE_OPEN_RE = re.compile(
+    r"^(?P<prefix> *(?:(?:>|[-+*]|\d{1,9}[.)]) +)*)(?P<fence>`{3,}|~{3,})(?P<info>.*)$"
+)
 _GUIDANCE_HEADING_PREFIX = "### Text requiring human assessment\n\n"
 _SECTION_HEADING_ICONS = {
     "### Required fixes": "### 🔴 Required fixes",
@@ -238,59 +241,58 @@ def _preview_single_paragraph(
     return f"{preview}…"
 
 
-def _is_closing_fence(line: str, fence_char: str, fence_len: int) -> bool:
-    stripped = line.lstrip(" ")
-    if len(line) - len(stripped) > 3:
-        return False
-    run_len = len(stripped) - len(stripped.lstrip(fence_char))
-    return run_len >= fence_len and stripped[run_len:].strip() == ""
-
-
-def _split_first_block_outside_fence(text: str) -> tuple[str, str] | None:
-    """Split on the first blank line that is outside any Markdown code fence."""
-    lines = text.split("\n")
-    open_fence: tuple[str, int] | None = None
-    saw_content = False
-    for index, line in enumerate(lines):
+def _has_unclosed_fence(text: str) -> bool:
+    """Detect any unclosed CommonMark fence, including list/quote-nested openers."""
+    open_fence: tuple[str, int, int] | None = None
+    for line in text.split("\n"):
         if open_fence is None:
-            if line.strip() == "":
-                if saw_content:
-                    first = "\n".join(lines[:index]).rstrip()
-                    rest = "\n".join(lines[index:]).lstrip("\n")
-                    if first and rest.strip():
-                        return first, rest
-                    return None
-                continue
-            saw_content = True
-            match = _FENCE_OPEN_RE.match(line)
+            match = _CONTAINER_FENCE_OPEN_RE.match(line)
             if match is not None:
                 fence = match.group("fence")
                 info = match.group("info")
                 # CommonMark: backtick fence info strings cannot contain backticks.
                 if fence[0] != "`" or "`" not in info:
-                    open_fence = (fence[0], len(fence))
-        elif _is_closing_fence(line, open_fence[0], open_fence[1]):
-            open_fence = None
-    return None
+                    open_fence = (fence[0], len(fence), len(match.group("prefix")))
+        else:
+            fence_char, fence_len, opener_col = open_fence
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if indent <= opener_col + 3:
+                run_len = len(stripped) - len(stripped.lstrip(fence_char))
+                if run_len >= fence_len and stripped[run_len:].strip() == "":
+                    open_fence = None
+    return open_fence is not None
+
+
+def _wrap_literal_fence(text: str) -> str:
+    """Wrap text in a closed outer fence strictly longer than inner runs."""
+    candidates: list[str] = []
+    for ch in ("`", "~"):
+        longest = max(
+            (len(m.group()) for m in re.finditer(re.escape(ch) + "+", text)),
+            default=0,
+        )
+        fence = ch * max(3, longest + 1)
+        candidates.append(f"{fence}\n{text}\n{fence}")
+    return min(candidates, key=len)
+
+
+def _safe_folded_markdown(text: str) -> str:
+    return _wrap_literal_fence(text) if _has_unclosed_fence(text) else text
 
 
 def _preview_before_fence(text: str) -> str:
-    """Build a safe preview that never includes a fenced code block line."""
-    lines = text.split("\n")
+    """Build a safe plain preview strictly before any fence delimiter line."""
     prefix_lines: list[str] = []
     has_fence = False
-    for line in lines:
-        match = _FENCE_OPEN_RE.match(line)
-        if match is not None:
-            fence = match.group("fence")
-            info = match.group("info")
-            if fence[0] != "`" or "`" not in info:
-                has_fence = True
-                break
+    for line in text.split("\n"):
+        if _ANY_FENCE_DELIMITER_RE.search(line):
+            has_fence = True
+            break
         prefix_lines.append(line)
     if not has_fence:
-        return _preview_single_paragraph(text)
-    prefix = "\n".join(prefix_lines).strip()
+        return _preview_single_paragraph(" ".join(text.split()))
+    prefix = " ".join("\n".join(prefix_lines).split())
     if prefix:
         return _preview_single_paragraph(prefix)
     return "Long review notes are folded below."
@@ -302,11 +304,16 @@ def _format_review_notes(notes: str) -> str:
         return ""
     if len(cleaned) <= _REVIEW_NOTES_PREVIEW_CHARS:
         return _quote_alert("NOTE", "Review notes", cleaned)
-    split = _split_first_block_outside_fence(cleaned)
-    if split is not None and len(split[0]) <= _REVIEW_NOTES_PREVIEW_CHARS:
-        preview, folded = split
+    first, sep, rest = cleaned.partition("\n\n")
+    if (
+        sep
+        and first
+        and len(first) <= _REVIEW_NOTES_PREVIEW_CHARS
+        and not _ANY_FENCE_DELIMITER_RE.search(first)
+    ):
+        preview, folded = first, _safe_folded_markdown(rest)
     else:
-        preview, folded = _preview_before_fence(cleaned), cleaned
+        preview, folded = _preview_before_fence(cleaned), _safe_folded_markdown(cleaned)
     return (
         f"{_quote_alert('NOTE', 'Review notes', preview)}\n\n"
         f"<details>\n<summary>Read full review notes</summary>\n\n{folded}\n\n</details>"
