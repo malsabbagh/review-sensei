@@ -4572,6 +4572,8 @@ def _seed_deferred_parts_for_review(
     op,
     head,
     batch_id,
+    include_origin=True,
+    include_window=True,
     include_outcome=True,
     corrupt_outcome=False,
     reverse_order=False,
@@ -4641,10 +4643,13 @@ def _seed_deferred_parts_for_review(
         },
         binding="3" * 64 if corrupt_outcome else intent_binding,
     )
+    prefix_recs = ([origin] if include_origin else []) + (
+        [window] if include_window else []
+    )
     if reverse_order:
-        recs = [origin, window, outcome, intent]
+        recs = [*prefix_recs, outcome, intent]
     else:
-        recs = [origin, window, intent] + ([outcome] if include_outcome else [])
+        recs = [*prefix_recs, intent] + ([outcome] if include_outcome else [])
     if not before_result:
         for rec in recs:
             h.pr.add_comment(format_v6_record_comment(rec))
@@ -4674,6 +4679,8 @@ def _seed_deferred_parts_for_review(
     "case",
     [
         "valid",
+        "missing_origin",
+        "missing_window",
         "unconfirmed_intent",
         "orphan_outcome",
         "reversed_order",
@@ -4690,6 +4697,8 @@ def test_preplan_hold_after_review_with_deferred_decision_parts(hosted, case):
         op=plan.operation_id,
         head=plan.pr_head_sha,
         batch_id=batch_id,
+        include_origin=case != "missing_origin",
+        include_window=case != "missing_window",
         include_outcome=case != "unconfirmed_intent",
         corrupt_outcome=case == "orphan_outcome",
         reverse_order=case == "reversed_order",
@@ -4739,6 +4748,68 @@ def test_prior_ownerless_hold_rejects_command_only_successor(hosted):
     h.store.owner_head_sha = head_c
     h.store.owner_comment_id = prev_owner_row["id"]
     h.store.owner_record_sha256 = canonical_sha256(record_to_dict(prev_owner))
+    h.store.calls.clear()
+    _assert_blocked(h, head=NEW)
+
+
+def test_prior_ownerless_hold_rejects_intervening_app_marker(hosted):
+    """RS-852EF1: an intervening App marker between an older ownerless hold and successor stays blocked."""
+    h = hosted
+    hold2 = _make_ownerless_preplan_hold(h)
+    rc3, res3, _, _ = _run(h, "b" * 40, blocking=True)
+    assert (rc3, res3["status"]) == (0, "completed"), res3
+    # Splice an intervening App marker comment directly between gen 2's hold and gen 3's owner.
+    prev_owner = _records(h, OwnerMarkerRecord)[0][1]
+    intervening = MaintainerStateRecord(
+        record_id=f"maintainer-state:{prev_owner.operation_id}:{'b' * 12}",
+        operation_id=prev_owner.operation_id,
+        pr_head_sha=prev_owner.pr_head_sha,
+        paused=False,
+        dispositions=(),
+        actor="reviewsensei[bot]",
+        updated_at="2025-11-29T01:33:20Z",
+    )
+    hold2_idx = next(
+        i
+        for i, c in enumerate(h.pr.comments)
+        if any(
+            isinstance(r, DurableHoldRecord) and r.record_id == hold2.record_id
+            for r in extract_v6_record_markers(c["body"])
+        )
+    )
+    tail = h.pr.comments[hold2_idx + 1 :]
+    h.pr.comments = h.pr.comments[: hold2_idx + 1]
+    h.pr.add_comment(format_v6_record_comment(intervening))
+    for old_comment in tail:
+        new_row = h.pr.add_comment(old_comment["body"])
+        if h.store.owner_comment_id == old_comment["id"]:
+            h.store.owner_comment_id = new_row["id"]
+    # Add gen 4's pre-plan hold so gen 2 is verified inside the older-history prefix.
+    prev_owner_row, latest_owner = _records(h, OwnerMarkerRecord)[-1]
+    gen = latest_owner.generation + 1
+    epoch = latest_owner.lease_epoch + 1
+    head_c = "c" * 40
+    op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{head_c[:12]}:pr_review_publish"
+    hold4 = DurableHoldRecord(
+        record_id=f"hold:{op}:{gen}:{epoch}",
+        slot_key=h.store.slot_key,
+        generation=gen,
+        lease_epoch=epoch,
+        operation_id=op,
+        pr_head_sha=head_c,
+        reason_code=INTERRUPTED[0],
+        missing_evidence=(INTERRUPTED[1],),
+        held_at="2025-11-29T01:33:20Z",
+        resolved_by_record_id=None,
+    )
+    h.pr.add_comment(format_v6_record_comment(hold4))
+    h.store.state = "RECONCILING"
+    h.store.token_cleared = True
+    h.store.generation = gen
+    h.store.lease_epoch = epoch
+    h.store.owner_head_sha = head_c
+    h.store.owner_comment_id = prev_owner_row["id"]
+    h.store.owner_record_sha256 = canonical_sha256(record_to_dict(latest_owner))
     h.store.calls.clear()
     _assert_blocked(h, head=NEW)
 
@@ -4862,7 +4933,9 @@ def test_preplan_hold_after_superseded_deferred_decision_hold(hosted, case):
         _assert_blocked(h, head=NEW)
 
 
-@pytest.mark.parametrize("case", ["valid", "missing_receipt", "wrong_effect_id"])
+@pytest.mark.parametrize(
+    "case", ["valid", "missing_receipt", "wrong_effect_id", "tampered_body"]
+)
 def test_preplan_hold_after_command_owner_with_approval(hosted, case):
     h = hosted
     head_a = "a" * 40
@@ -4874,9 +4947,12 @@ def test_preplan_hold_after_command_owner_with_approval(hosted, case):
     bot_user = dict(cmd_owner_row["user"])
     app_id = cmd_owner_row["performed_via_github_app"]["id"]
     approval_op = f"v6:{workflow.REPO_ID}:{workflow.PR_NUMBER}:{head_a}:approval"
-    approval_body = f"Approved `{head_a[:12]}`."
     approval_digest = canonical_sha256(
-        {"head_sha": head_a, "state": "APPROVED", "body": approval_body}
+        {"head_sha": head_a, "state": "APPROVED", "op": approval_op}
+    )
+    approval_body = (
+        f"Approved `{head_a[:12]}`.\n\n"
+        f"<!-- reviewsensei:v6:effect op={approval_op} sha256={approval_digest} -->"
     )
     approval_intent = WriteIntentRecord(
         record_id=f"intent:{approval_op}:{cmd_owner.lease_epoch}",
@@ -4884,7 +4960,9 @@ def test_preplan_hold_after_command_owner_with_approval(hosted, case):
         pr_head_sha=head_a,
         effect_kind="pr_approval_publish",
         target_location=f"/repos/{h.slug}/pulls/{workflow.PR_NUMBER}/reviews",
-        target_digest=canonical_sha256({"body": approval_body}),
+        target_digest=canonical_sha256(
+            {"event": "APPROVE", "commit_id": head_a, "body": approval_body}
+        ),
         payload_sha256=approval_digest,
         writer_epoch=cmd_owner.lease_epoch,
         generation=cmd_owner.generation,
@@ -4908,7 +4986,9 @@ def test_preplan_hold_after_command_owner_with_approval(hosted, case):
             "performed_via_github_app": {"id": app_id},
             "commit_id": head_a,
             "state": "DISMISSED",
-            "body": approval_body,
+            "body": f"Tampered.\n\n{approval_body}"
+            if case == "tampered_body"
+            else approval_body,
         }
     )
     _held(h)

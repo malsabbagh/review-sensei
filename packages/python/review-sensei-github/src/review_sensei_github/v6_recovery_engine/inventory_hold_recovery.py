@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -90,6 +90,9 @@ class _VerifiedHistory:
     prior_reply_ops: frozenset[str]
     prior_interaction_check_keys: frozenset[tuple[int, int, str]]
     prior_interaction_check_receipt_effects: Mapping[tuple[int, str], int]
+    approval_intents_by_effect_id: Mapping[int, WriteIntentRecord] = field(
+        default_factory=dict
+    )
     historical_check_runs: tuple[Mapping[str, Any], ...] = ()
 
 
@@ -282,7 +285,8 @@ def _verify_deferred_decision_parts(
     intents_by_key: dict[tuple[str, int, str], tuple[int, Any]] = {}
     outcomes_by_key: dict[tuple[str, int, str], tuple[int, Any]] = {}
     seen_singleton_ids: set[str] = set()
-    origin_output_by_batch: dict[str, tuple[str, str]] = {}
+    origin_by_batch: dict[str, tuple[int, str, str]] = {}
+    window_by_batch: dict[str, tuple[int, str, str]] = {}
     part_outputs: list[tuple[str, str, str]] = []
     for part in deferred:
         payload = part.part_payload
@@ -328,7 +332,14 @@ def _verify_deferred_decision_parts(
                 return False
             seen_singleton_ids.add(expected_id)
             if kind == "origin":
-                origin_output_by_batch[batch_id] = (
+                origin_by_batch[batch_id] = (
+                    part_cid,
+                    payload["originating_output_record_id"],
+                    payload["originating_output_sha256"],
+                )
+            else:
+                window_by_batch[batch_id] = (
+                    part_cid,
                     payload["originating_output_record_id"],
                     payload["originating_output_sha256"],
                 )
@@ -342,9 +353,35 @@ def _verify_deferred_decision_parts(
             if key is None or key in outcomes_by_key:
                 return False
             outcomes_by_key[key] = (part_cid, part)
+    for batch_id, (window_cid, win_out_id, win_out_sha) in window_by_batch.items():
+        origin_entry = origin_by_batch.get(batch_id)
+        if origin_entry is None:
+            return False
+        origin_cid, orig_out_id, orig_out_sha = origin_entry
+        if not origin_cid < window_cid or (win_out_id, win_out_sha) != (
+            orig_out_id,
+            orig_out_sha,
+        ):
+            return False
     for batch_id, orig_out_id, orig_out_sha in part_outputs:
-        expected_out = origin_output_by_batch.get(batch_id)
-        if expected_out is not None and expected_out != (orig_out_id, orig_out_sha):
+        origin_entry = origin_by_batch.get(batch_id)
+        if origin_entry is None or origin_entry[1:] != (orig_out_id, orig_out_sha):
+            return False
+    for key, (intent_cid, intent) in intents_by_key.items():
+        batch_id = intent.part_payload["originating_batch_id"]
+        origin_entry = origin_by_batch.get(batch_id)
+        window_entry = window_by_batch.get(batch_id)
+        if origin_entry is None or window_entry is None:
+            return False
+        intent_out = (
+            intent.part_payload["originating_output_record_id"],
+            intent.part_payload["originating_output_sha256"],
+        )
+        if (
+            not origin_entry[0] < window_entry[0] < intent_cid
+            or intent_out != origin_entry[1:]
+            or intent_out != window_entry[1:]
+        ):
             return False
     for key, (outcome_cid, outcome) in outcomes_by_key.items():
         intent_entry = intents_by_key.get(key)
@@ -1333,6 +1370,7 @@ def _published_history(
     prior_reply_ops: set[str] = set()
     inline_reply_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
     issue_reply_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
+    approval_intents_by_effect_id: dict[int, WriteIntentRecord] = {}
     inline_target_re = re.compile(
         rf"/repos/{re.escape(request.owner)}/{re.escape(request.repo)}"
         rf"/pulls/{request.pull_request}/comments/[1-9][0-9]*/replies"
@@ -1506,8 +1544,12 @@ def _published_history(
                     upper_bound_cid is not None
                     and not approval_receipt_cid < upper_bound_cid
                 )
+                or approval_receipt.github_effect_id in approval_intents_by_effect_id
             ):
                 return None
+            approval_intents_by_effect_id[approval_receipt.github_effect_id] = (
+                approval_intent
+            )
         if chk_effect_id is not None and owner.generation < target_generation:
             prior_interaction_check_keys.add(
                 (owner.generation, owner.lease_epoch, check_op)
@@ -1703,6 +1745,12 @@ def _published_history(
             or prior_hold_cid is None
             or successor_cid is None
             or not prior_hold_cid < successor_cid
+            or prior_hold_cid not in marker_ids
+            or marker_ids[
+                marker_ids.index(prior_hold_cid) + 1 : marker_ids.index(prior_hold_cid)
+                + 2
+            ]
+            != (successor_cid,)
         ):
             return None
         try:
@@ -1744,6 +1792,7 @@ def _published_history(
         prior_reply_ops=frozenset(prior_reply_ops),
         prior_interaction_check_keys=frozenset(prior_interaction_check_keys),
         prior_interaction_check_receipt_effects=prior_interaction_check_receipt_effects,
+        approval_intents_by_effect_id=approval_intents_by_effect_id,
         historical_check_runs=tuple(
             sorted(
                 historical_check_runs,
@@ -1913,6 +1962,36 @@ def _verify_actor_and_native_effects(
             and payload.get("commit_id") == expected_head
             and expected_head != head
         ):
+            approval_intent = history.approval_intents_by_effect_id.get(rid)
+            if approval_intent is not None:
+                body = payload.get("body")
+                pr_url = payload.get("pull_request_url")
+                if (
+                    payload.get("state") not in {"APPROVED", "DISMISSED"}
+                    or payload.get("commit_id") != approval_intent.pr_head_sha
+                    or not isinstance(body, str)
+                    or not body.endswith(
+                        _effect_tag(
+                            approval_intent.operation_id,
+                            approval_intent.payload_sha256,
+                        )
+                    )
+                    or canonical_sha256(
+                        {
+                            "event": "APPROVE",
+                            "commit_id": approval_intent.pr_head_sha,
+                            "body": body,
+                        }
+                    )
+                    != approval_intent.target_digest
+                    or (
+                        isinstance(pr_url, str)
+                        and not pr_url.endswith(
+                            f"/repos/{request.owner}/{request.repo}/pulls/{request.pull_request}"
+                        )
+                    )
+                ):
+                    continue
             verified_published_review_ids.add(rid)
     if verified_published_review_ids != set(history.published_review_heads):
         return None
