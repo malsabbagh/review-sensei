@@ -2541,6 +2541,20 @@ class GitHubSetupClientTests(unittest.TestCase):
             res_stale_guard.missing_capabilities,
         )
 
+        # Outer guard in resolve_issue_comment still checking _COMMAND_BODY_LIMIT must stay stale.
+        stale_outer_guard = compliant.replace(
+            'len(body.encode("utf-8")) <= _MAINTAINER_COMMAND_BODY_LIMIT',
+            'len(body.encode("utf-8")) <= _COMMAND_BODY_LIMIT',
+            1,
+        )
+        self.assertNotEqual(stale_outer_guard, compliant)
+        res_stale_outer = inspect_local_trigger_override(stale_outer_guard)
+        self.assertFalse(res_stale_outer.is_current)
+        self.assertIn(
+            "maintainer_command_body_limit_16384",
+            res_stale_outer.missing_capabilities,
+        )
+
         policy = json.loads(
             (repository_root / ".github/protection-policy.json").read_text(
                 encoding="utf-8"

@@ -3651,7 +3651,15 @@ def inspect_local_trigger_override(content: str) -> TriggerOverrideDriftReport:
         )
         is not None
     )
-    if not (limit_defined and guard_uses_limit):
+    resolve_uses_limit = (
+        re.search(
+            r"def resolve_issue_comment\b.*?len\(body\.encode\(\"utf-8\"\)\)\s*<=\s*_MAINTAINER_COMMAND_BODY_LIMIT\b.*?_is_maintainer_command\(body\)",
+            content,
+            re.DOTALL,
+        )
+        is not None
+    )
+    if not (limit_defined and guard_uses_limit and resolve_uses_limit):
         missing.append("maintainer_command_body_limit_16384")
     return TriggerOverrideDriftReport(
         is_current=not missing,
