@@ -1781,7 +1781,7 @@ export class GitHubApi {
   ): Promise<{ items: T[]; complete: boolean }> {
     const maxRequests = 10;
     let requests = 0;
-    for (const size of [100, 12, 5, 1]) {
+    for (const size of [100, 12, 4, 2, 1]) {
       const items: T[] = [];
       const seenIds = new Set<number>();
       let hitTooLarge = false;

@@ -2353,22 +2353,24 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
     const client = api();
     const prUrl = "https://api.example.test/repos/acme/widgets/pulls/42";
     const largeBody = "—".repeat(22_700); // 68,100 UTF-8 bytes each; 8 items exceed 512 KiB
-    const makeReviews = (count: number) =>
+    const body120k = "a".repeat(120_000); // 120,000 bytes each; 5 exceed 512 KiB, 4 fit
+    const body200k = "b".repeat(200_000); // 200,000 bytes each; 4 exceed 512 KiB, 2 fit
+    const makeReviews = (count: number, body = largeBody) =>
       Array.from({ length: count }, (_, idx) => ({
         id: idx + 1,
         commit_id: SHA,
-        body: largeBody,
+        body,
         state: "COMMENTED",
         pull_request_url: prUrl,
         user: { login: "reviewsensei[bot]", type: "Bot" },
         performed_via_github_app: { id: 12345 },
       }));
-    const makeInlineComments = (count: number) =>
+    const makeInlineComments = (count: number, body = largeBody) =>
       Array.from({ length: count }, (_, idx) => ({
         id: idx + 1,
         commit_id: SHA,
         original_commit_id: SHA,
-        body: largeBody,
+        body,
         pull_request_url: prUrl,
         user: { login: "reviewsensei[bot]", type: "Bot" },
         performed_via_github_app: { id: 12345 },
@@ -2383,10 +2385,19 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
         const start = (pageNum - 1) * perPage;
         const slice = items.slice(start, start + perPage);
         const headers = new Headers({ "content-type": "application/json" });
+        const links: string[] = [];
         if (start + perPage < items.length) {
           const nextUrl = new URL(url.toString());
           nextUrl.searchParams.set("page", String(pageNum + 1));
-          headers.set("link", `<${nextUrl.toString()}>; rel="next"`);
+          links.push(`<${nextUrl.toString()}>; rel="next"`);
+        }
+        if (pageNum > 1) {
+          const prevUrl = new URL(url.toString());
+          prevUrl.searchParams.set("page", String(pageNum - 1));
+          links.push(`<${prevUrl.toString()}>; rel="prev"`);
+        }
+        if (links.length > 0) {
+          headers.set("link", links.join(", "));
         }
         return new Response(JSON.stringify(slice), { status: 200, headers });
       });
@@ -2399,9 +2410,35 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
       expect(res.reviews).toHaveLength(8);
       expect(res.reviews.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
       expect(res.reviews.every((r) => r.body === largeBody)).toBe(true);
-      expect(reviewPerPage).toEqual([100, 12, 5, 5]);
+      expect(reviewPerPage).toEqual([100, 12, 4, 4]);
     } finally {
       reviewFetch.mockRestore();
+    }
+
+    const review120kPerPage: number[] = [];
+    const review120kFetch = servePages(makeReviews(8, body120k), review120kPerPage);
+    try {
+      const res = await client.pullRequestReviews("acme/widgets", 42, "read-tok");
+      expect(res.complete).toBe(true);
+      expect(res.reviews).toHaveLength(8);
+      expect(res.reviews.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(res.reviews.every((r) => r.body === body120k)).toBe(true);
+      expect(review120kPerPage).toEqual([100, 12, 4, 4]);
+    } finally {
+      review120kFetch.mockRestore();
+    }
+
+    const review200kPerPage: number[] = [];
+    const review200kFetch = servePages(makeReviews(8, body200k), review200kPerPage);
+    try {
+      const res = await client.pullRequestReviews("acme/widgets", 42, "read-tok");
+      expect(res.complete).toBe(true);
+      expect(res.reviews).toHaveLength(8);
+      expect(res.reviews.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+      expect(res.reviews.every((r) => r.body === body200k)).toBe(true);
+      expect(review200kPerPage).toEqual([100, 12, 4, 2, 2, 2, 2]);
+    } finally {
+      review200kFetch.mockRestore();
     }
 
     const inlinePerPage: number[] = [];
@@ -2412,7 +2449,7 @@ describe("GitHubApi v6 coordinator read and revocation helpers", () => {
       expect(res.comments).toHaveLength(8);
       expect(res.comments.map((c) => c.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
       expect(res.comments.every((c) => c.body === largeBody)).toBe(true);
-      expect(inlinePerPage).toEqual([100, 12, 5, 5]);
+      expect(inlinePerPage).toEqual([100, 12, 4, 4]);
     } finally {
       inlineFetch.mockRestore();
     }
