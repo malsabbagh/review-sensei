@@ -909,6 +909,18 @@ class V6PilotRunOutcome:
             )
 
 
+_NON_PASSING_PAUSE_CHECK_CONCLUSIONS = frozenset(
+    {"action_required", "failure", "timed_out", "cancelled"}
+)
+
+
+def _has_confirmed_non_passing_pause_check(outcome: V6PilotRunOutcome) -> bool:
+    return (
+        outcome.check_run_id is not None
+        and outcome.check_conclusion in _NON_PASSING_PAUSE_CHECK_CONCLUSIONS
+    )
+
+
 class V6PilotRunner:
     """Coordinates v6 lease acquisition, takeover reconciliation, and PR recovery."""
 
@@ -1072,16 +1084,25 @@ class V6PilotRunner:
                         )
                 except (OverflowError, OSError, ValueError):
                     resume_line = ""
-                check_note = (
-                    "No ReviewSensei check run was published for this pause.\n\n"
-                    if outcome.check_run_id is None
-                    else ""
-                )
+                confirmed_pause_check = _has_confirmed_non_passing_pause_check(outcome)
+                if confirmed_pause_check:
+                    check_note = ""
+                elif outcome.check_run_id is None:
+                    check_note = (
+                        "No ReviewSensei check run was published for this pause.\n\n"
+                    )
+                else:
+                    check_note = (
+                        "ReviewSensei could not confirm a non-passing check run "
+                        "for this pause.\n\n"
+                    )
                 retry_instruction = (
-                    "Wait until the retry window passes, then re-run failed jobs or "
-                    "comment `@reviewsensei review`.\n"
-                    if outcome.check_run_id is None
-                    else "Wait until the retry window passes, then comment `@reviewsensei review`.\n"
+                    "Wait until the retry window passes, then comment `@reviewsensei review`.\n"
+                    if confirmed_pause_check
+                    else (
+                        "Wait until the retry window passes, then re-run failed jobs or "
+                        "comment `@reviewsensei review`.\n"
+                    )
                 )
                 write_v6_step_summary(
                     "### ReviewSensei: GitHub throttle\n\n"
@@ -6209,6 +6230,6 @@ def run_v6_pilot_cli(argv: Sequence[str]) -> int:
         if outcome.status == "completed":
             return 0 if outcome.published_review_verdict in (0, 1, 2) else 1
         if outcome.status == "paused":
-            return 0 if outcome.check_run_id is not None else 1
+            return 0 if _has_confirmed_non_passing_pause_check(outcome) else 1
         return 0 if outcome.status in {"analyzed", "skipped"} else 1
     return 0 if outcome.status in {"analyzed", "completed", "paused", "skipped"} else 1
