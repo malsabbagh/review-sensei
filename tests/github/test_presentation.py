@@ -46,7 +46,7 @@ class ReviewActionGuidanceTests(unittest.TestCase):
             "does not request a fresh review",
             "@reviewsensei verify",
             "@reviewsensei rescan",
-            "4,096 UTF-8 bytes",
+            "16,384 UTF-8 bytes",
             "Editing a comment does not trigger",
             "existing review budgets",
             "required human decisions",

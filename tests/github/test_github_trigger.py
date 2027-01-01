@@ -76,13 +76,21 @@ def inline_resolver_script(text: str) -> str:
 
 
 INLINE_COMMAND_PREFILTER_START = (
+    'len(comment_body.encode("utf-8")) <= 16384 and re.search(r"'
+)
+
+
+LEGACY_INLINE_COMMAND_PREFILTER_START = (
     'len(comment_body.encode("utf-8")) <= 4096 and re.search(r"'
 )
 
 
 def inline_command_prefilter_paths(root: Path) -> set[str]:
     """Inventory source copies without traversing concurrent build output."""
-    marker = INLINE_COMMAND_PREFILTER_START.encode("utf-8")
+    markers = (
+        INLINE_COMMAND_PREFILTER_START.encode("utf-8"),
+        LEGACY_INLINE_COMMAND_PREFILTER_START.encode("utf-8"),
+    )
     pruned = {
         ".claude",
         ".git",
@@ -104,7 +112,8 @@ def inline_command_prefilter_paths(root: Path) -> set[str]:
             ]
         for name in files:
             path = Path(directory) / name
-            if marker in path.read_bytes():
+            data = path.read_bytes()
+            if any(marker in data for marker in markers):
                 found.add(path.relative_to(root).as_posix())
     return found
 
@@ -368,7 +377,7 @@ class GitHubTriggerTests(unittest.TestCase):
 
     def test_oversized_maintainer_command_does_not_reach_command_execution(self):
         resolution = resolve_issue_comment(
-            "@sensei review pause " + ("x" * 4096), _pull()
+            "@sensei review pause " + ("x" * 16384), _pull()
         )
         self.assertEqual(resolution.operation, "reply")
 
@@ -376,11 +385,11 @@ class GitHubTriggerTests(unittest.TestCase):
         self,
     ):
         # Ideographic spaces are whitespace to str.strip() at three bytes each,
-        # so this body stays command-shaped while passing 4096 bytes. A
+        # so this body stays command-shaped while passing 16384 bytes. A
         # character bound would route it to command instead of reply.
-        body = "@sensei" + "\N{IDEOGRAPHIC SPACE}" * 2000 + "review pause"
-        self.assertEqual(len(body), 2019)
-        self.assertEqual(len(body.encode("utf-8")), 6019)
+        body = "@sensei" + "\N{IDEOGRAPHIC SPACE}" * 6000 + "review pause"
+        self.assertEqual(len(body), 6019)
+        self.assertEqual(len(body.encode("utf-8")), 18019)
         self.assertEqual(resolve_issue_comment(body, _pull()).operation, "reply")
 
     def test_multibyte_command_reason_is_bounded_in_bytes(self):
@@ -392,19 +401,32 @@ class GitHubTriggerTests(unittest.TestCase):
         )
         self.assertEqual(resolution.operation, "reply")
 
-    def test_command_body_byte_boundary_is_inclusive_at_4096(self):
-        # 4077 ASCII spaces between @sensei and review pause keep the command
-        # standalone and ASCII-separated, putting the body on the 4096-byte ceiling.
-        padding = " " * 4077
+    def test_command_body_byte_boundary_is_inclusive_at_16384(self):
+        # 16365 ASCII spaces between @sensei and review pause keep the command
+        # standalone and ASCII-separated, putting the body on the 16384-byte ceiling.
+        padding = " " * 16365
         at_bound = "@sensei" + padding + "review pause"
-        self.assertEqual(len(at_bound.encode("utf-8")), 4096)
+        self.assertEqual(len(at_bound.encode("utf-8")), 16384)
         self.assertEqual(resolve_issue_comment(at_bound, _pull()).operation, "command")
 
-        # One extra ASCII space pushes the body to 4097 bytes, so the byte ceiling
+        # One extra ASCII space pushes the body to 16385 bytes, so the byte ceiling
         # routes it to reply.
         over_bound = "@sensei" + padding + " " + "review pause"
-        self.assertEqual(len(over_bound.encode("utf-8")), 4097)
+        self.assertEqual(len(over_bound.encode("utf-8")), 16385)
         self.assertEqual(resolve_issue_comment(over_bound, _pull()).operation, "reply")
+
+    def test_override_accepts_100_ids_and_rejects_101(self):
+        ids_100 = [f"RS-{i:06x}" for i in range(100)]
+        body_100 = "@reviewsensei override " + " ".join(ids_100) + ' --reason "batch verified"'
+        self.assertEqual(resolve_issue_comment(body_100, _pull()).operation, "command")
+        cmd = parse_maintainer_command(body_100, actor="alice")
+        self.assertIsNotNone(cmd)
+        self.assertEqual(len(cmd.finding_references), 100)
+
+        ids_101 = [f"RS-{i:06x}" for i in range(101)]
+        body_101 = "@reviewsensei override " + " ".join(ids_101) + ' --reason "too many"'
+        self.assertEqual(resolve_issue_comment(body_101, _pull()).operation, "reply")
+        self.assertIsNone(parse_maintainer_command(body_101, actor="alice"))
 
     def test_comment_mentions_sensei_matches_workflow_gate(self):
         self.assertTrue(comment_mentions_sensei("@sensei please re-scan"))
@@ -516,7 +538,7 @@ class GitHubTriggerTests(unittest.TestCase):
                     resolve_issue_comment(oversized, _pull())
 
         for discussion in (
-            "@reviewsensei review".ljust(4096) + " status",
+            "@reviewsensei review".ljust(16384) + " status",
             "Discussion ".ljust(4096, "x") + " @reviewsensei review",
             "@reviewsensei re  scan".ljust(4097),
             "@reviewsensei review".ljust(65_537),
