@@ -1440,6 +1440,7 @@ class PreparationWorkflowTests(unittest.TestCase):
             "package",
             "package-build",
             "package-verify",
+            "workers-qualification",
             "workers",
             "codeql",
             "npm",
@@ -1469,6 +1470,7 @@ class PreparationWorkflowTests(unittest.TestCase):
             "package-build",
             "package-verify",
             "package",
+            "workers-qualification",
             "workers",
             "codeql",
         ):

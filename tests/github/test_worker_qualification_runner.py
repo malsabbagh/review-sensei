@@ -199,13 +199,17 @@ class WorkerQualificationRunnerTests(unittest.TestCase):
                 RUNNER.parse_shard_spec(raw)
 
     def test_sharded_commands_partition_all_tests_disjointly_with_flags(self):
-        fake_ids = [f"tests.qualification.fake.Case.test_{i:02d}" for i in range(10)]
+        fake_by_module = {
+            modules[1]: [f"{modules[1]}.Case.test_{i:02d}" for i in range(10)]
+            for _name, modules, _env in RUNNER.QUALIFICATIONS
+        }
+        expected_ids = sorted(tid for ids in fake_by_module.values() for tid in ids)
         seen: list[str] = []
         for idx in range(1, 5):
             plan, selected = RUNNER.sharded_commands(
-                idx, 4, discover=lambda _module: fake_ids
+                idx, 4, discover=lambda module: fake_by_module[module]
             )
-            self.assertEqual(len(plan), 2)
+            self.assertEqual(len(plan), 2 * len(RUNNER.QUALIFICATIONS))
             batched: list[str] = []
             for _name, argv, env in plan:
                 self.assertEqual(
@@ -217,7 +221,7 @@ class WorkerQualificationRunnerTests(unittest.TestCase):
                 batched.extend(argv[5:-1])
             self.assertEqual(sorted(batched), sorted(selected))
             seen.extend(selected)
-        self.assertEqual(sorted(seen), sorted(fake_ids))
+        self.assertEqual(sorted(seen), expected_ids)
         self.assertEqual(len(seen), len(set(seen)))
 
 
