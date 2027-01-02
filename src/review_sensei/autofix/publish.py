@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import TypeGuard
 
 from ..errors import ReviewInputError
+from ..execution_ledger import record_publication
+from ..outbound_privacy import refuse_opaque_outbound
 from ..schemas import validate_public_document
 from .admission import Admission, CodeIdentity, refuse
 from .contract import (
@@ -388,6 +390,7 @@ def _invoke_authenticated(
     read_only: bool,
     now: int,
 ) -> Document:
+    refuse_opaque_outbound()
     started = time.monotonic()
     try:
         _check_installation(enrollment)
@@ -413,6 +416,7 @@ def _invoke_authenticated(
             argv.append("--json")
             if not read_only:
                 argv.append("--push")
+                record_publication(boundary="autofix.publish", detail="apply")
             raw = _run(argv, directory)
         return _result(
             parse_document(raw),

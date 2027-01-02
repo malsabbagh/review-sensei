@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 
 from ..core_snapshot import SnapshotAdmission, admit_snapshot
 from ..errors import EvidenceBudgetExhausted, ReviewSenseiError
+from ..execution_ledger import record_read_only_export
 from ..primary_diff_planner import build_group_keys, impact_diff_paths
 from ..validation import DEFAULT_TOTAL_WORK_BUDGET
 from .contract import Record, digest
@@ -1379,9 +1380,13 @@ def audit_impact(
     if expected != grant.get("repositories") or digest(q["baseline"]) != grant.get(
         "policy_digest"
     ):
+        record_read_only_export(boundary="architecture_audit.impact", detail="stale")
         return SnapshotAdmission("stale", "audit_pin_mismatch").summary()
     snapshot = admit_snapshot(raw, grant=grant, roots=roots)
     result = snapshot.summary()
+    record_read_only_export(
+        boundary="architecture_audit.impact", detail=str(result["status"])
+    )
     if snapshot.status != "verified":
         return result
     leads, unconfirmed = _verified_leads(native, snapshot, expected, roots)

@@ -21,6 +21,10 @@ from urllib.request import urlopen
 from uuid import uuid4
 
 from .errors import ProviderError, ReviewInputError
+from .execution_ledger import (
+    record_journal_maintenance,
+    record_unresolved_acknowledgement,
+)
 from .llm_routing import NativeTransportPolicy, RouteCompatibility, TransportRequest
 from .provider_usage import DispatchUsage, ProviderUsageObservation, usage_receipt
 
@@ -28,6 +32,10 @@ if TYPE_CHECKING:
     from .models import ProviderRequest
     from .providers.base import ReviewProvider
     from .request_packing import EncodedRequest
+    from .review_decision_contract import (
+        ReviewDecisionProvider,
+        ReviewDecisionRequest,
+    )
     from .workspace_checkpoint.contract import NativeEvidenceBinding
 
 _HEX = re.compile(r"[0-9a-f]{64}")
@@ -716,6 +724,7 @@ class DispatchJournal:
                 # If admission changed during the sync, roll back only SQLite.
                 # Keeping the synced witness holds the journal on the mismatch.
                 validate_admission()
+        record_journal_maintenance(boundary="dispatch_journal", detail="claim")
 
     @staticmethod
     def _read_debits(
@@ -773,7 +782,17 @@ class DispatchJournal:
                     checkpoint is None or not checkpoint[0],
                     "transport_checkpoint_missing",
                 )
+                record_journal_maintenance(
+                    boundary="dispatch_journal", detail="observe_unclaimed"
+                )
                 return "unclaimed", None
+            record_journal_maintenance(
+                boundary="dispatch_journal", detail=f"observe_{debit.state}"
+            )
+            if debit.state == "pending":
+                record_unresolved_acknowledgement(
+                    boundary="dispatch_journal.observe", detail="pending"
+                )
             return debit.state, debit.receipt
 
     def _settle(
@@ -872,6 +891,7 @@ class DispatchJournal:
                 self._check_continuity(
                     journal, inventory, next_inventory=next_inventory
                 )
+        record_journal_maintenance(boundary="dispatch_journal", detail="settle")
 
     def reconcile(
         self,
@@ -1018,6 +1038,93 @@ def _wire_options(
     return effective
 
 
+def _wire_options_decision(
+    provider: ReviewDecisionProvider, wire: EncodedRequest, transport: str
+) -> dict[str, str | int | bool]:
+    """Observe only the route controls of a supported, concrete HTTP Decision adapter."""
+    from .providers.decision import (
+        OllamaCloudDecisionProvider,
+        OllamaDecisionProvider,
+        OpenAIDecisionProvider,
+        OpenRouterDecisionProvider,
+        _DecisionHTTP,
+    )
+    from .providers.gemini_decision import GeminiDecisionProvider
+    from .providers.openrouter import OpenRouterRoutingPolicy
+    from .review_decision_contract import strict_json
+
+    denied = "transport_route_denied"
+    _require(
+        transport == "api"
+        and type(wire.body) is bytes
+        and 0 < len(wire.body) <= _MAX_BYTES
+        and getattr(provider, "name", None) == wire.provider
+        and type(provider)
+        in (
+            OllamaDecisionProvider,
+            GeminiDecisionProvider,
+            OpenAIDecisionProvider,
+            OpenRouterDecisionProvider,
+            OllamaCloudDecisionProvider,
+        ),
+        denied,
+    )
+    if isinstance(provider, _DecisionHTTP):
+        _require(provider._opener is None, denied)
+    try:
+        payload = strict_json(wire.body.decode("utf-8"))
+    except (UnicodeError, ReviewInputError):
+        raise ReviewInputError(denied, diagnostic=denied) from None
+    _require(type(payload) is dict, denied)
+    assert isinstance(payload, dict)
+    _require(payload.get("model") == wire.model, denied)
+    effective: dict[str, str | int | bool] = {"json_mode": True}
+    if type(provider) is OllamaDecisionProvider:
+        options = payload.get("options", {})
+        _require(
+            set(payload) == {"model", "stream", "format", "prompt", "options"}
+            and payload.get("stream") is False
+            and type(payload.get("format")) is dict
+            and type(payload.get("prompt")) is str
+            and type(options) is dict
+            and set(options) <= {"temperature", "num_predict"},
+            denied,
+        )
+    elif type(provider) is GeminiDecisionProvider:
+        _require(
+            set(payload) == {"model", "input", "questions"}
+            and type(payload.get("input")) is str
+            and type(payload.get("questions")) is dict,
+            denied,
+        )
+    elif type(provider) is OpenAIDecisionProvider:
+        _require(
+            set(payload) == {"model", "input", "questions"}
+            and type(payload.get("input")) is list
+            and type(payload.get("questions")) is list,
+            denied,
+        )
+    elif type(provider) is OpenRouterDecisionProvider:
+        routing = OpenRouterRoutingPolicy(
+            upstream_provider=provider.settings.upstream_provider or ""
+        )
+        _require(
+            set(payload) == {"model", "state", "questions", "provider"}
+            and payload.get("provider") == routing.to_request_provider()
+            and type(payload.get("questions")) is dict,
+            denied,
+        )
+        effective["upstream"] = routing.upstream_provider
+    else:
+        assert type(provider) is OllamaCloudDecisionProvider
+        _require(
+            set(payload) == {"model", "state", "questions"}
+            and type(payload.get("questions")) is dict,
+            denied,
+        )
+    return effective
+
+
 @dataclass(frozen=True)
 class AdaptedDispatch:
     """Explicit single-attempt context for a trusted embedding host.
@@ -1115,6 +1222,143 @@ class AdaptedDispatch:
             return MethodType(encoder, native)(request)
 
         return encode
+
+    @staticmethod
+    def _bind_native_decision_encoder(
+        provider: ReviewDecisionProvider,
+    ) -> Callable[[ReviewDecisionRequest], EncodedRequest]:
+        """Pin the native HTTP Decision encoder before acquiring dispatch/journal locks."""
+        from .providers.decision import (
+            OllamaCloudDecisionProvider,
+            OllamaDecisionProvider,
+            OpenAIDecisionProvider,
+            OpenRouterDecisionProvider,
+            _DecisionHTTP,
+        )
+        from .providers.gemini_decision import GeminiDecisionProvider
+
+        denied = "transport_route_denied"
+        provider_type = type(provider)
+        supported: dict[type, tuple[str, ...]] = {
+            GeminiDecisionProvider: ("serialize_request",),
+            OllamaDecisionProvider: ("serialize_request", "_payload", "_bind"),
+            OpenAIDecisionProvider: ("serialize_request", "_payload", "_bind"),
+            OpenRouterDecisionProvider: (
+                "serialize_request",
+                "_payload",
+                "_routing",
+                "_bind",
+            ),
+            OllamaCloudDecisionProvider: (
+                "serialize_request",
+                "_payload",
+                "_routing",
+                "_bind",
+            ),
+        }
+        _require(provider_type in supported, denied)
+        if isinstance(provider, _DecisionHTTP):
+            _require(provider._opener is None, denied)
+        encoder = getattr(provider_type, "encode_request", None)
+        hooks = ("encode_request", *supported[provider_type])
+        _require(
+            type(encoder) is FunctionType
+            and all(hook not in vars(provider) for hook in hooks),
+            denied,
+        )
+        assert isinstance(encoder, FunctionType)
+
+        def encode(request: ReviewDecisionRequest) -> EncodedRequest:
+            _require(
+                type(provider) is provider_type
+                and getattr(provider_type, "encode_request", None) is encoder,
+                denied,
+            )
+            settings = vars(provider).copy()
+            _require(all(hook not in settings for hook in hooks), denied)
+            if isinstance(provider, _DecisionHTTP):
+                _require(settings.get("_opener") is None, denied)
+            native = object.__new__(provider_type)
+            vars(native).update(settings)
+            return MethodType(encoder, native)(request)
+
+        return encode
+
+    def _claim_decision(
+        self,
+        wire: EncodedRequest,
+        *,
+        route_digest: str,
+        provider: ReviewDecisionProvider,
+        native_request: ReviewDecisionRequest,
+        encode_native: Callable[[ReviewDecisionRequest], EncodedRequest],
+        packet_digest: str,
+        response_bytes: int,
+        stage: str,
+        remaining_seconds: Callable[[], float],
+        original_body_sha256: str | None = None,
+    ) -> None:
+        _require(
+            (
+                self.grant.route_digest,
+                self.grant.packet_digest,
+                self.grant.response_bytes,
+                self.grant.stage,
+            )
+            == (route_digest, packet_digest, response_bytes, stage)
+            and (self.request.provider, self.request.model, self.policy.endpoint)
+            == (wire.provider, wire.model, wire.endpoint),
+            "transport_grant_changed",
+        )
+
+        self._require_local(remaining_seconds)
+        effective = _wire_options_decision(provider, wire, self.request.transport)
+        approved: dict[str, str | int | bool] = {
+            "json_mode": True,
+            **dict(self.request.options),
+        }
+        _require(
+            effective.keys() == approved.keys()
+            and all(
+                type(value) is type(approved[key]) and value == approved[key]
+                for key, value in effective.items()
+            ),
+            "transport_route_denied",
+        )
+        if self.policy.token_policy is not None:
+            _require(
+                self.policy.token_policy.fits(
+                    wire.body.decode("utf-8"), output_tokens=wire.output_tokens
+                ),
+                "transport_budget_exhausted",
+            )
+
+        def validate_admission() -> None:
+            self._require_local(remaining_seconds)
+            try:
+                observed = encode_native(native_request)
+            except (ProviderError, ReviewInputError, ValueError, TypeError):
+                raise ReviewInputError(
+                    "transport_route_denied", diagnostic="transport_route_denied"
+                ) from None
+            _require(
+                (observed.provider, observed.model, observed.endpoint)
+                == (wire.provider, wire.model, wire.endpoint)
+                and _wire_options_decision(provider, observed, self.request.transport)
+                == effective,
+                "transport_route_denied",
+            )
+            expected = (
+                wire.digest if original_body_sha256 is None else original_body_sha256
+            )
+            _require(observed.digest == expected, "request_admission_mismatch")
+            self._require_local(remaining_seconds)
+
+        self.journal._claim(
+            self.grant,
+            input_bytes=len(wire.body),
+            validate_admission=validate_admission,
+        )
 
     def claim(
         self,
