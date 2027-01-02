@@ -212,6 +212,110 @@ def _replay_preserves_batch_inputs(
     return True
 
 
+def _plan_matches_scope_bindings(
+    plan: BatchPlanRecord | BatchPlanManifestRecord,
+    *,
+    pr_head_sha: str,
+    base_sha: str | None = None,
+    merge_base_sha: str | None = None,
+    inventory_sha256: str | None = None,
+    policy_digest: str | None = None,
+    configuration_digest: str | None = None,
+) -> bool:
+    if plan.pr_head_sha != pr_head_sha:
+        return False
+    for field_name, expected in (
+        ("base_sha", base_sha),
+        ("merge_base_sha", merge_base_sha),
+        ("inventory_sha256", inventory_sha256),
+        ("policy_digest", policy_digest),
+        ("configuration_digest", configuration_digest),
+    ):
+        if expected is not None and getattr(plan, field_name) != expected:
+            return False
+    return True
+
+
+def _resolve_latest_plan_prior_mode(
+    collected: _CollectedLedger,
+    *,
+    pr_head_sha: str,
+    pull_request: int,
+    base_sha: str | None = None,
+    merge_base_sha: str | None = None,
+    inventory_sha256: str | None = None,
+    policy_digest: str | None = None,
+    configuration_digest: str | None = None,
+    allowed_operations: frozenset[str] | None = None,
+) -> tuple[str, str | None]:
+    """Return ``("prior" | "no_prior" | "ambiguous", latest_plan_record_id)``."""
+    head_plans: list[BatchPlanRecord | BatchPlanManifestRecord] = [
+        p
+        for p in collected.batch_plans
+        if (allowed_operations is None or p.operation_id in allowed_operations)
+        and _plan_matches_scope_bindings(
+            p,
+            pr_head_sha=pr_head_sha,
+            base_sha=base_sha,
+            merge_base_sha=merge_base_sha,
+            inventory_sha256=inventory_sha256,
+            policy_digest=policy_digest,
+            configuration_digest=configuration_digest,
+        )
+    ]
+    head_plans.extend(
+        m
+        for m in collected.batch_plan_manifests
+        if (allowed_operations is None or m.operation_id in allowed_operations)
+        and _plan_matches_scope_bindings(
+            m,
+            pr_head_sha=pr_head_sha,
+            base_sha=base_sha,
+            merge_base_sha=merge_base_sha,
+            inventory_sha256=inventory_sha256,
+            policy_digest=policy_digest,
+            configuration_digest=configuration_digest,
+        )
+    )
+    if not head_plans:
+        return "prior", None
+    comment_ids = collected.comment_ids_by_record_id
+    latest_plan = max(head_plans, key=lambda p: comment_ids.get(p.record_id, 0))
+    resolved: BatchPlanRecord
+    if isinstance(latest_plan, BatchPlanManifestRecord):
+        try:
+            resolved = _reconstruct_split_batch_plan(
+                manifest_rec=latest_plan,
+                plan_parts=collected.batch_plan_parts,
+            )
+        except ReviewInputError:
+            return "ambiguous", latest_plan.record_id
+    else:
+        resolved = latest_plan
+    if resolved.exclude_prior_findings is not None:
+        return (
+            "no_prior" if resolved.exclude_prior_findings else "prior",
+            latest_plan.record_id,
+        )
+    if f":{pull_request}:rescan:" not in resolved.operation_id:
+        return "prior", latest_plan.record_id
+    return "ambiguous", latest_plan.record_id
+
+
+def _plan_matches_prior_mode(
+    plan: BatchPlanRecord | BatchPlanManifestRecord,
+    *,
+    pull_request: int,
+    exclude_prior_findings: bool,
+) -> bool:
+    if plan.exclude_prior_findings is not None:
+        return plan.exclude_prior_findings is exclude_prior_findings
+    return (
+        not exclude_prior_findings
+        and f":{pull_request}:rescan:" not in plan.operation_id
+    )
+
+
 class _V6BatchRunnerMixin(_V6TakeoverBase):
     def _reconcile_unreconciled_detail_intents(
         self,
@@ -384,6 +488,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         operation_model_calls_total: int | None = None,
         operation_model_calls_unknown: bool = False,
         primary_call_budget: bool = False,
+        exclude_prior_findings: bool | None = None,
     ) -> tuple[BatchPlanRecord | None, RecoveryHold | None]:
         """Load, reconstruct, or persist the PR-resident batch plan (inline or split)."""
 
@@ -504,6 +609,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
             provider_call_reserve=context.provider_call_reserve
             if primary_call_budget
             else 0,
+            exclude_prior_findings=exclude_prior_findings,
             batches=tuple(b.to_plan_dict() for b in context.planned_batches),
             non_text_changes=context.non_text_changes,
         )
@@ -819,175 +925,309 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         known_op_calls: int | None = pause_accounting["op_calls_total"]
         op_calls_unknown = bool(pause_accounting["op_calls_unknown"])
 
-        context_loader = request.fresh_analysis_context_loader
-        if (
-            request.review_remaining
-            and request.fresh_analysis_context_loader_no_prior is not None
-        ):
-            head_plans: list[BatchPlanRecord | BatchPlanManifestRecord] = [
-                p
-                for p in collected.batch_plans
-                if p.pr_head_sha == request.ownership_proof.pr_head_sha
-            ]
-            head_plans.extend(
-                m
-                for m in collected.batch_plan_manifests
-                if m.pr_head_sha == request.ownership_proof.pr_head_sha
+        has_complete_request_bindings = all(
+            value is not None
+            for value in (
+                request.base_sha,
+                request.merge_base_sha,
+                request.inventory_sha256,
+                request.policy_digest,
+                request.configuration_digest,
             )
-            if head_plans:
-                latest_plan = max(
-                    head_plans,
-                    key=lambda p: collected.comment_ids_by_record_id.get(
-                        p.record_id, 0
-                    ),
+        )
+        use_no_prior = False
+        if request.review_remaining:
+            prior_mode, latest_plan_id = _resolve_latest_plan_prior_mode(
+                collected,
+                pr_head_sha=request.ownership_proof.pr_head_sha,
+                pull_request=request.pull_request,
+                base_sha=request.base_sha,
+                merge_base_sha=request.merge_base_sha,
+                inventory_sha256=request.inventory_sha256,
+                policy_digest=request.policy_digest,
+                configuration_digest=request.configuration_digest,
+            )
+            if has_complete_request_bindings and (
+                prior_mode == "ambiguous"
+                or (
+                    prior_mode == "no_prior"
+                    and request.fresh_analysis_context_loader_no_prior is None
                 )
-                if f":{request.pull_request}:rescan:" in latest_plan.operation_id:
-                    context_loader = request.fresh_analysis_context_loader_no_prior
-        assert context_loader is not None
-        try:
-            context = context_loader()
-        except (
-            GitHubHTTPRateLimitError,
-            _ThrottlePausedSignal,
-            StaleWriterOwnershipError,
-        ):
-            raise
-        except V6FreshAnalysisError as exc:
-            evidence = str(exc)
-            reported_calls: int | None = calls_started_this_run
-            if exc.diagnostic == SERVICE_SETUP_FAILURE:
-                reported_calls = exc.provider_calls
-                if reported_calls is None or known_op_calls is None:
-                    op_calls_unknown = True
-                else:
-                    known_op_calls += reported_calls
-                pause_accounting.update(
-                    run_calls=reported_calls or 0,
-                    op_calls_total=known_op_calls,
-                    op_calls_unknown=op_calls_unknown,
-                )
-                # The setup witness is reserved for the exact pre-dispatch
-                # rejection. Keep uncertain or charged work on hold.
-                if (
-                    evidence != SERVICE_SETUP_EVIDENCE
-                    or reported_calls != 0
-                    or op_calls_unknown
-                    or known_op_calls != 0
-                ):
-                    evidence = "unverified_service_setup"
-            return (
-                request,
-                None,
-                reported_calls or 0,
-                owners,
-                owner_cid,
-                unresolved_results,
-                result_parts,
-                result_manifests,
-                comment_ids_by_record_id,
-                self._finalize_hold(
-                    request=request,
-                    guard=guard,
-                    prior_hint=prior_hint,
-                    blocker=_normalize_hold_blocker(
-                        exc.diagnostic, default="v6_fresh_analysis_failed"
-                    ),
-                    missing_evidence=(evidence,),
-                    model_calls_started=reported_calls,
-                    operation_model_calls_total=(
-                        None if op_calls_unknown else known_op_calls
-                    ),
-                    operation_model_calls_unknown=op_calls_unknown,
-                ),
-            )
-        except ReviewSenseiError as exc:
-            raw_diag = getattr(exc, "diagnostic", None)
-            raw_message = str(exc)
-            safe_diag = (
-                raw_diag
-                if isinstance(raw_diag, str)
-                and (
-                    raw_diag in _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE
-                    or raw_diag
-                    in {
-                        INVENTORY_FAILURE,
-                        SERVICE_SETUP_FAILURE,
-                        PREPLAN_FAILURE,
-                        "v6_github_response_status",
-                        "v6_github_response_incomplete",
-                        "v6_github_response_media_type",
-                        "v6_github_response_encoding",
-                        "v6_github_response_too_large",
-                        "v6_transient_retries_exhausted",
-                        "v6_pr_metadata_invalid",
-                        "v6_pr_not_open",
-                        "v6_pr_head_mismatch",
-                        "v6_merge_base_ancestry_incomplete",
-                        "v6_empty_pr_diff",
-                        "v6_batch_partition_invalid",
-                        "v6_primary_wire_plan_unfit",
-                    }
-                )
-                else "unclassified_preplan_error"
-            )
-            _LOGGER.warning(
-                "pre-plan fresh analysis failed for %s: %s (classification=%s)",
-                request.operation_id,
-                type(exc).__name__,
-                safe_diag,
-            )
-            step_detail = (
-                f"Pre-plan failure classification: {safe_diag} ({type(exc).__name__})."
-            )
-            if (
-                calls_started_this_run == 0
-                and known_op_calls == 0
-                and not op_calls_unknown
             ):
-                if (
-                    raw_diag == INVENTORY_FAILURE
-                    and _INTERRUPTED_FETCH.fullmatch(raw_message) is not None
-                ):
-                    blocker = INVENTORY_FAILURE
-                    missing_evidence: tuple[str, ...] = (raw_message,)
-                elif (
-                    isinstance(raw_diag, str)
-                    and raw_diag in _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE
-                ):
-                    blocker = PREPLAN_FAILURE
-                    missing_evidence = (PREPLAN_FAILURE_EVIDENCE, raw_diag)
-                else:
-                    blocker = PREPLAN_FAILURE
-                    missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
-            else:
-                blocker = _normalize_hold_blocker(
-                    raw_diag, default="v6_fresh_analysis_failed"
+                evidence_kind = (
+                    "prior_findings_mode"
+                    if prior_mode == "ambiguous"
+                    else "prior_findings_loader_unavailable"
                 )
-                missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
-            return (
-                request,
-                None,
-                calls_started_this_run,
-                owners,
-                owner_cid,
-                unresolved_results,
-                result_parts,
-                result_manifests,
-                comment_ids_by_record_id,
-                self._finalize_hold(
-                    request=request,
-                    guard=guard,
-                    prior_hint=prior_hint,
-                    blocker=blocker,
-                    missing_evidence=missing_evidence,
-                    model_calls_started=calls_started_this_run,
-                    operation_model_calls_total=(
-                        None if op_calls_unknown else known_op_calls
+                return (
+                    request,
+                    None,
+                    0,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=replace(request, emit_durable_hold_on_pr=False),
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="v6_remaining_prior_mode_unverified",
+                        missing_evidence=(f"{evidence_kind}:{latest_plan_id}",),
+                        model_calls_started=0,
+                        operation_model_calls_total=(
+                            None if op_calls_unknown else known_op_calls
+                        ),
+                        operation_model_calls_unknown=op_calls_unknown,
                     ),
-                    operation_model_calls_unknown=op_calls_unknown,
-                    step_summary_detail=step_detail,
-                ),
+                )
+            use_no_prior = (
+                prior_mode == "no_prior"
+                and request.fresh_analysis_context_loader_no_prior is not None
             )
+        plan_excludes_prior_findings = bool(request.full_rescan or use_no_prior)
+        context_loader = (
+            request.fresh_analysis_context_loader_no_prior
+            if use_no_prior
+            else request.fresh_analysis_context_loader
+        )
+        assert context_loader is not None
+        context: V6FreshAnalysisContext | None = None
+        for _load_attempt in range(2):
+            try:
+                context = context_loader()
+            except (
+                GitHubHTTPRateLimitError,
+                _ThrottlePausedSignal,
+                StaleWriterOwnershipError,
+            ):
+                raise
+            except V6FreshAnalysisError as exc:
+                evidence = str(exc)
+                reported_calls: int | None = calls_started_this_run
+                if exc.diagnostic == SERVICE_SETUP_FAILURE:
+                    reported_calls = exc.provider_calls
+                    if reported_calls is None or known_op_calls is None:
+                        op_calls_unknown = True
+                    else:
+                        known_op_calls += reported_calls
+                    pause_accounting.update(
+                        run_calls=reported_calls or 0,
+                        op_calls_total=known_op_calls,
+                        op_calls_unknown=op_calls_unknown,
+                    )
+                    # The setup witness is reserved for the exact pre-dispatch
+                    # rejection. Keep uncertain or charged work on hold.
+                    if (
+                        evidence != SERVICE_SETUP_EVIDENCE
+                        or reported_calls != 0
+                        or op_calls_unknown
+                        or known_op_calls != 0
+                    ):
+                        evidence = "unverified_service_setup"
+                return (
+                    request,
+                    None,
+                    reported_calls or 0,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker=_normalize_hold_blocker(
+                            exc.diagnostic, default="v6_fresh_analysis_failed"
+                        ),
+                        missing_evidence=(evidence,),
+                        model_calls_started=reported_calls,
+                        operation_model_calls_total=(
+                            None if op_calls_unknown else known_op_calls
+                        ),
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
+            except ReviewSenseiError as exc:
+                raw_diag = getattr(exc, "diagnostic", None)
+                raw_message = str(exc)
+                safe_diag = (
+                    raw_diag
+                    if isinstance(raw_diag, str)
+                    and (
+                        raw_diag in _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE
+                        or raw_diag
+                        in {
+                            INVENTORY_FAILURE,
+                            SERVICE_SETUP_FAILURE,
+                            PREPLAN_FAILURE,
+                            "v6_github_response_status",
+                            "v6_github_response_incomplete",
+                            "v6_github_response_media_type",
+                            "v6_github_response_encoding",
+                            "v6_github_response_too_large",
+                            "v6_transient_retries_exhausted",
+                            "v6_pr_metadata_invalid",
+                            "v6_pr_not_open",
+                            "v6_pr_head_mismatch",
+                            "v6_merge_base_ancestry_incomplete",
+                            "v6_empty_pr_diff",
+                            "v6_batch_partition_invalid",
+                            "v6_primary_wire_plan_unfit",
+                        }
+                    )
+                    else "unclassified_preplan_error"
+                )
+                _LOGGER.warning(
+                    "pre-plan fresh analysis failed for %s: %s (classification=%s)",
+                    request.operation_id,
+                    type(exc).__name__,
+                    safe_diag,
+                )
+                step_detail = f"Pre-plan failure classification: {safe_diag} ({type(exc).__name__})."
+                if (
+                    calls_started_this_run == 0
+                    and known_op_calls == 0
+                    and not op_calls_unknown
+                ):
+                    if (
+                        raw_diag == INVENTORY_FAILURE
+                        and _INTERRUPTED_FETCH.fullmatch(raw_message) is not None
+                    ):
+                        blocker = INVENTORY_FAILURE
+                        missing_evidence: tuple[str, ...] = (raw_message,)
+                    elif (
+                        isinstance(raw_diag, str)
+                        and raw_diag in _ALLOWED_PREPLAN_DIAGNOSTIC_EVIDENCE
+                    ):
+                        blocker = PREPLAN_FAILURE
+                        missing_evidence = (PREPLAN_FAILURE_EVIDENCE, raw_diag)
+                    else:
+                        blocker = PREPLAN_FAILURE
+                        missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
+                else:
+                    blocker = _normalize_hold_blocker(
+                        raw_diag, default="v6_fresh_analysis_failed"
+                    )
+                    missing_evidence = (PREPLAN_FAILURE_EVIDENCE,)
+                return (
+                    request,
+                    None,
+                    calls_started_this_run,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=request,
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker=blocker,
+                        missing_evidence=missing_evidence,
+                        model_calls_started=calls_started_this_run,
+                        operation_model_calls_total=(
+                            None if op_calls_unknown else known_op_calls
+                        ),
+                        operation_model_calls_unknown=op_calls_unknown,
+                        step_summary_detail=step_detail,
+                    ),
+                )
+            if not request.review_remaining:
+                break
+            probe_window = _PriorBatchWindow(context.max_provider_calls, 0)
+            _retain_prior_window(
+                collected,
+                context,
+                request.operation_id,
+                probe_window,
+                review_remaining=True,
+            )
+            verified_mode, verified_plan_id = _resolve_latest_plan_prior_mode(
+                collected,
+                pr_head_sha=request.ownership_proof.pr_head_sha,
+                pull_request=request.pull_request,
+                base_sha=context.base_sha,
+                merge_base_sha=context.merge_base_sha,
+                inventory_sha256=context.inventory_sha256,
+                policy_digest=context.policy_digest,
+                configuration_digest=context.configuration_digest,
+                allowed_operations=probe_window.remaining_operations,
+            )
+            if verified_mode == "ambiguous" or (
+                verified_mode == "no_prior"
+                and request.fresh_analysis_context_loader_no_prior is None
+            ):
+                evidence_kind = (
+                    "prior_findings_mode"
+                    if verified_mode == "ambiguous"
+                    else "prior_findings_loader_unavailable"
+                )
+                return (
+                    request,
+                    None,
+                    0,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=replace(request, emit_durable_hold_on_pr=False),
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="v6_remaining_prior_mode_unverified",
+                        missing_evidence=(f"{evidence_kind}:{verified_plan_id}",),
+                        model_calls_started=0,
+                        operation_model_calls_total=(
+                            None if op_calls_unknown else known_op_calls
+                        ),
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
+            verified_no_prior = verified_mode == "no_prior"
+            if verified_no_prior == use_no_prior:
+                break
+            if _load_attempt == 1:
+                return (
+                    request,
+                    None,
+                    0,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=replace(request, emit_durable_hold_on_pr=False),
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="v6_remaining_prior_mode_unverified",
+                        missing_evidence=(
+                            f"prior_findings_mode_mismatch:{verified_plan_id}",
+                        ),
+                        model_calls_started=0,
+                        operation_model_calls_total=(
+                            None if op_calls_unknown else known_op_calls
+                        ),
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
+            use_no_prior = verified_no_prior
+            plan_excludes_prior_findings = bool(request.full_rescan or use_no_prior)
+            context_loader = (
+                request.fresh_analysis_context_loader_no_prior
+                if use_no_prior
+                else request.fresh_analysis_context_loader
+            )
+            assert context_loader is not None
+        assert context is not None
 
         scoped_request = replace(
             request,
@@ -1223,15 +1463,29 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     batch_plans=tuple(
                         p
                         for p in collected.batch_plans
-                        if prior_window.remaining_operations is None
-                        or p.operation_id in prior_window.remaining_operations
+                        if (
+                            prior_window.remaining_operations is None
+                            or p.operation_id in prior_window.remaining_operations
+                        )
+                        and _plan_matches_prior_mode(
+                            p,
+                            pull_request=scoped_request.pull_request,
+                            exclude_prior_findings=plan_excludes_prior_findings,
+                        )
                     ),
                     batch_plan_parts=collected.batch_plan_parts,
                     batch_plan_manifests=tuple(
                         m
                         for m in collected.batch_plan_manifests
-                        if prior_window.remaining_operations is None
-                        or m.operation_id in prior_window.remaining_operations
+                        if (
+                            prior_window.remaining_operations is None
+                            or m.operation_id in prior_window.remaining_operations
+                        )
+                        and _plan_matches_prior_mode(
+                            m,
+                            pull_request=scoped_request.pull_request,
+                            exclude_prior_findings=plan_excludes_prior_findings,
+                        )
                     ),
                     batch_outputs=collected.batch_outputs,
                     completion_receipts=collected.receipts,
@@ -1368,6 +1622,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     context.request_window_bytes is not None
                     and prior_window.primary_call_budget is not False
                 ),
+                exclude_prior_findings=plan_excludes_prior_findings,
             )
             if plan_hold is not None:
                 return (
@@ -1882,13 +2137,23 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         *(
                             p
                             for p in collected.batch_plans
-                            if allowed is None or p.operation_id in allowed
+                            if (allowed is None or p.operation_id in allowed)
+                            and _plan_matches_prior_mode(
+                                p,
+                                pull_request=scoped_request.pull_request,
+                                exclude_prior_findings=plan_excludes_prior_findings,
+                            )
                         ),
                     ),
                     batch_plan_manifests=tuple(
                         m
                         for m in collected.batch_plan_manifests
-                        if allowed is None or m.operation_id in allowed
+                        if (allowed is None or m.operation_id in allowed)
+                        and _plan_matches_prior_mode(
+                            m,
+                            pull_request=scoped_request.pull_request,
+                            exclude_prior_findings=plan_excludes_prior_findings,
+                        )
                     ),
                     batch_plan_parts=collected.batch_plan_parts,
                     batch_outputs=tuple(outputs_by_id.values()),

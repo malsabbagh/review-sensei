@@ -5200,6 +5200,45 @@ class V6PostDeliveryTests(unittest.TestCase):
             f"@reviewsensei review remaining commit {HEAD_A}", batch_hold.summary
         )
 
+        from review_sensei_github.v6_recovery_ledger import format_hold_guidance
+
+        no_retained_hold = _hold_check_outcome(
+            RecoveryHold(
+                operation_id="op-rem",
+                blocker="v6_remaining_requires_retained_coverage",
+                missing_evidence=("retained_batch_coverage",),
+            ),
+            policy="auto-approve",
+            head_sha=HEAD_A,
+        )
+        self.assertIn(f"@reviewsensei rescan commit {HEAD_A}", no_retained_hold.summary)
+        self.assertNotIn("@reviewsensei review remaining", no_retained_hold.summary)
+        guidance = format_hold_guidance(
+            "v6_remaining_requires_retained_coverage", pr_head_sha=HEAD_A
+        )
+        assert guidance is not None
+        self.assertIn(f"@reviewsensei rescan commit {HEAD_A[:12]}", guidance)
+        self.assertNotIn("@reviewsensei review remaining", guidance)
+
+        prior_mode_hold = _hold_check_outcome(
+            RecoveryHold(
+                operation_id="op-rem-mode",
+                blocker="v6_remaining_prior_mode_unverified",
+                missing_evidence=("prior_findings_mode:plan-1",),
+            ),
+            policy="auto-approve",
+            head_sha=HEAD_A,
+        )
+        self.assertIn(f"@reviewsensei rescan commit {HEAD_A}", prior_mode_hold.summary)
+        self.assertNotIn("@reviewsensei review remaining", prior_mode_hold.summary)
+        prior_mode_guidance = format_hold_guidance(
+            "v6_remaining_prior_mode_unverified", pr_head_sha=HEAD_A
+        )
+        assert prior_mode_guidance is not None
+        self.assertIn("prior-finding mode could not be verified", prior_mode_guidance)
+        self.assertIn(f"@reviewsensei rescan commit {HEAD_A[:12]}", prior_mode_guidance)
+        self.assertNotIn("@reviewsensei review remaining", prior_mode_guidance)
+
         reconcile_hold = _hold_check_outcome(
             RecoveryHold(
                 operation_id="op-rec",

@@ -3773,6 +3773,7 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             configuration_digest="3" * 64,
             max_provider_calls=4,
             batches=common_batches,
+            exclude_prior_findings=True,
         )
         normal_plan = BatchPlanRecord(
             record_id=f"batch-plan:{pr_op}:0",
@@ -3898,6 +3899,745 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         )
         assert hold_normal is not None
         self.assertEqual(hold_normal.blocker, "used_prior")
+
+    def test_chained_review_remaining_preserves_prior_findings_after_normal_pr_plan(
+        self,
+    ) -> None:
+        from dataclasses import replace
+
+        from review_sensei_github.v6_fresh_analysis import (
+            V6FreshAnalysisContext,
+            V6FreshAnalysisError,
+            V6PlannedBatch,
+        )
+        from review_sensei_github.v6_pagination import NoProgressGuard
+        from review_sensei_github.v6_recovery_engine import (
+            RecoveryRequest,
+            V6RecoveryEngine,
+            _CollectedLedger,
+        )
+        from review_sensei_github.v6_recovery_engine.batch_planning import (
+            _split_batch_plan_into_parts,
+        )
+        from review_sensei_github.v6_recovery_ledger import (
+            BatchPlanManifestRecord,
+            BatchPlanRecord,
+            WriterOwnershipProof,
+            extract_v6_record_markers,
+            format_v6_record_comment,
+        )
+        from review_sensei_github.v6_remaining_review import (
+            reconstruct_split_batch_plan,
+        )
+
+        from review_sensei.errors import ReviewInputError
+
+        pr_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish"
+        rem1_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9001"
+        rem2_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9002"
+        common_batches = (
+            {
+                "batch_id": "batch-000",
+                "diff_sha256": "0" * 64,
+                "primary_hunk_ids": ("a.py#h1",),
+            },
+        )
+
+        normal_plan = BatchPlanRecord(
+            record_id=f"batch-plan:{pr_op}:0",
+            operation_id=pr_op,
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            pr_head_sha=HEAD_B,
+            inventory_sha256="1" * 64,
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+            max_provider_calls=4,
+            batches=common_batches,
+            exclude_prior_findings=False,
+        )
+        rem1_continuation_plan = BatchPlanRecord(
+            record_id=f"batch-plan:{rem1_op}:0",
+            operation_id=rem1_op,
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            pr_head_sha=HEAD_B,
+            inventory_sha256="1" * 64,
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+            max_provider_calls=4,
+            batches=common_batches,
+            exclude_prior_findings=False,
+        )
+        # Same head, same batches, no completion receipt, but explicitly started as rescan.
+        rem1_same_content_rescan_plan = replace(
+            rem1_continuation_plan, exclude_prior_findings=True
+        )
+
+        def _fail_prior() -> Any:
+            raise V6FreshAnalysisError("used_prior", "used_prior")
+
+        def _fail_no_prior() -> Any:
+            raise V6FreshAnalysisError("used_no_prior", "used_no_prior")
+
+        pr_surface = _SimulatedPRSurface(head_sha=HEAD_B)
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_surface.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_surface.handle_app),
+                is_ghec=False,
+            ),
+            now_fn=lambda: 1_764_200_000.0,
+        )
+        req = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id=rem2_op,
+            ownership_proof=WriterOwnershipProof(
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id=rem2_op,
+                run_id=101,
+                run_attempt=1,
+                writer_epoch=5,
+                pr_head_sha=HEAD_B,
+                verified_by_broker=True,
+            ),
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=(),
+            emit_durable_hold_on_pr=False,
+            fresh_analysis_context_loader=_fail_prior,
+            fresh_analysis_context_loader_no_prior=_fail_no_prior,
+            review_remaining=True,
+        )
+
+        def _run_with_ledger(
+            plans: tuple[BatchPlanRecord, ...],
+            cids: dict[str, int],
+            manifests: tuple[BatchPlanManifestRecord, ...] = (),
+            plan_parts: tuple[Any, ...] = (),
+            request_override: RecoveryRequest | None = None,
+        ) -> str:
+            ledger = _CollectedLedger(
+                owners=(),
+                intents=(),
+                receipts=(),
+                non_submissions=(),
+                holds=(),
+                unresolved_results=(),
+                hints=(),
+                app_marker_comments=(),
+                review_writers={},
+                anchor_comment_id=None,
+                comment_ids_by_record_id=cids,
+                owner_comment_ids_by_generation={},
+                batch_plans=plans,
+                batch_plan_manifests=manifests,
+                batch_plan_parts=plan_parts,
+            )
+            effective_req = request_override or req
+            _, _, _, _, _, _, _, _, _, hold = (
+                engine._run_restartable_batch_analysis_impl(
+                    request=effective_req,
+                    guard=NoProgressGuard(operation_id=effective_req.operation_id),
+                    prior_hint=None,
+                    collected=ledger,
+                    owners=(),
+                    owner_cid=None,
+                    unresolved_results=(),
+                    result_parts=(),
+                    result_manifests=(),
+                    comment_ids_by_record_id=cids,
+                    pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+                )
+            )
+            assert hold is not None
+            return hold.blocker
+
+        # 1. Unfinished normal PR plan + 1st review remaining (exclude_prior_findings=False) -> keeps prior findings.
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan, rem1_continuation_plan),
+                {normal_plan.record_id: 100, rem1_continuation_plan.record_id: 200},
+            ),
+            "used_prior",
+        )
+        # 2. Unfinished normal PR plan (no receipt) + explicit same-content rescan (exclude_prior_findings=True) -> skips prior findings.
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan, rem1_same_content_rescan_plan),
+                {
+                    normal_plan.record_id: 100,
+                    rem1_same_content_rescan_plan.record_id: 200,
+                },
+            ),
+            "used_no_prior",
+        )
+
+        scoped_req = replace(
+            req,
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            inventory_sha256="1" * 64,
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+        )
+
+        # 2b. Flagless legacy :rescan: plan after a normal PR plan is ambiguous -> fail closed.
+        rem1_legacy_plan = replace(rem1_continuation_plan, exclude_prior_findings=None)
+        legacy_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={
+                normal_plan.record_id: 100,
+                rem1_legacy_plan.record_id: 200,
+            },
+            owner_comment_ids_by_generation={},
+            batch_plans=(normal_plan, rem1_legacy_plan),
+        )
+        _, _, _, _, _, _, _, _, _, legacy_hold = (
+            engine._run_restartable_batch_analysis_impl(
+                request=scoped_req,
+                guard=NoProgressGuard(operation_id=scoped_req.operation_id),
+                prior_hint=None,
+                collected=legacy_ledger,
+                owners=(),
+                owner_cid=None,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={
+                    normal_plan.record_id: 100,
+                    rem1_legacy_plan.record_id: 200,
+                },
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert legacy_hold is not None
+        self.assertEqual(legacy_hold.blocker, "v6_remaining_prior_mode_unverified")
+        self.assertEqual(
+            legacy_hold.missing_evidence,
+            (f"prior_findings_mode:{rem1_legacy_plan.record_id}",),
+        )
+
+        # 2c. Flagless legacy :rescan: plan with NO predecessor visible is still ambiguous -> fail closed.
+        lone_legacy_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={rem1_legacy_plan.record_id: 200},
+            owner_comment_ids_by_generation={},
+            batch_plans=(rem1_legacy_plan,),
+        )
+        _, _, _, _, _, _, _, _, _, lone_legacy_hold = (
+            engine._run_restartable_batch_analysis_impl(
+                request=scoped_req,
+                guard=NoProgressGuard(operation_id=scoped_req.operation_id),
+                prior_hint=None,
+                collected=lone_legacy_ledger,
+                owners=(),
+                owner_cid=None,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={rem1_legacy_plan.record_id: 200},
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert lone_legacy_hold is not None
+        self.assertEqual(lone_legacy_hold.blocker, "v6_remaining_prior_mode_unverified")
+        self.assertEqual(
+            lone_legacy_hold.missing_evidence,
+            (f"prior_findings_mode:{rem1_legacy_plan.record_id}",),
+        )
+
+        # 2d. Even without no-prior loader, hold on ambiguous legacy plan or explicit no-prior plan.
+        req_without_no_prior = replace(
+            scoped_req, fresh_analysis_context_loader_no_prior=None
+        )
+        _, _, _, _, _, _, _, _, _, no_loader_ambig_hold = (
+            engine._run_restartable_batch_analysis_impl(
+                request=req_without_no_prior,
+                guard=NoProgressGuard(operation_id=req.operation_id),
+                prior_hint=None,
+                collected=lone_legacy_ledger,
+                owners=(),
+                owner_cid=None,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={rem1_legacy_plan.record_id: 200},
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert no_loader_ambig_hold is not None
+        self.assertEqual(
+            no_loader_ambig_hold.blocker, "v6_remaining_prior_mode_unverified"
+        )
+        self.assertEqual(
+            no_loader_ambig_hold.missing_evidence,
+            (f"prior_findings_mode:{rem1_legacy_plan.record_id}",),
+        )
+        explicit_rescan_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={rem1_same_content_rescan_plan.record_id: 200},
+            owner_comment_ids_by_generation={},
+            batch_plans=(rem1_same_content_rescan_plan,),
+        )
+        _, _, _, _, _, _, _, _, _, no_loader_rescan_hold = (
+            engine._run_restartable_batch_analysis_impl(
+                request=req_without_no_prior,
+                guard=NoProgressGuard(operation_id=req.operation_id),
+                prior_hint=None,
+                collected=explicit_rescan_ledger,
+                owners=(),
+                owner_cid=None,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={rem1_same_content_rescan_plan.record_id: 200},
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert no_loader_rescan_hold is not None
+        self.assertEqual(
+            no_loader_rescan_hold.blocker, "v6_remaining_prior_mode_unverified"
+        )
+        self.assertEqual(
+            no_loader_rescan_hold.missing_evidence,
+            (
+                f"prior_findings_loader_unavailable:{rem1_same_content_rescan_plan.record_id}",
+            ),
+        )
+
+        # 3. Split manifest selection, marker round-trip, and mismatch rejection.
+        _, cont_parts, cont_manifest = _split_batch_plan_into_parts(
+            rem1_continuation_plan, input_digest="a" * 12
+        )
+        _, rescan_parts, rescan_manifest = _split_batch_plan_into_parts(
+            rem1_same_content_rescan_plan, input_digest="a" * 12
+        )
+        self.assertIs(cont_manifest.exclude_prior_findings, False)
+        self.assertIs(rescan_manifest.exclude_prior_findings, True)
+        self.assertEqual(
+            extract_v6_record_markers(format_v6_record_comment(cont_manifest)),
+            (cont_manifest,),
+        )
+        self.assertEqual(
+            extract_v6_record_markers(format_v6_record_comment(rescan_manifest)),
+            (rescan_manifest,),
+        )
+        self.assertEqual(
+            reconstruct_split_batch_plan(
+                manifest_rec=cont_manifest, plan_parts=cont_parts
+            ).exclude_prior_findings,
+            False,
+        )
+        self.assertEqual(
+            reconstruct_split_batch_plan(
+                manifest_rec=rescan_manifest, plan_parts=rescan_parts
+            ).exclude_prior_findings,
+            True,
+        )
+        with self.assertRaises(ReviewInputError):
+            reconstruct_split_batch_plan(
+                manifest_rec=replace(cont_manifest, exclude_prior_findings=True),
+                plan_parts=cont_parts,
+            )
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan,),
+                {normal_plan.record_id: 100, cont_manifest.record_id: 200},
+                manifests=(cont_manifest,),
+                plan_parts=cont_parts,
+            ),
+            "used_prior",
+        )
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan,),
+                {normal_plan.record_id: 100, rescan_manifest.record_id: 200},
+                manifests=(rescan_manifest,),
+                plan_parts=rescan_parts,
+            ),
+            "used_no_prior",
+        )
+        # Split manifest missing its parts must fail closed without invoking either loader.
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan,),
+                {normal_plan.record_id: 100, rescan_manifest.record_id: 200},
+                manifests=(rescan_manifest,),
+                plan_parts=(),
+                request_override=scoped_req,
+            ),
+            "v6_remaining_prior_mode_unverified",
+        )
+        # Newer plan with mismatched policy_digest must not override a scoped normal plan's mode.
+        mismatched_policy_rescan = replace(
+            rem1_same_content_rescan_plan, policy_digest="f" * 64
+        )
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan, mismatched_policy_rescan),
+                {
+                    normal_plan.record_id: 100,
+                    mismatched_policy_rescan.record_id: 200,
+                },
+                request_override=scoped_req,
+            ),
+            "used_prior",
+        )
+        # Coverage adoption must agree with the continuation's prior-finding mode.
+        from review_sensei_github.v6_recovery_engine.engine_batch_runner import (
+            _plan_matches_prior_mode,
+            _resolve_latest_plan_prior_mode,
+        )
+
+        # allowed_operations filters out newer opposite-mode plans outside the window.
+        self.assertEqual(
+            _resolve_latest_plan_prior_mode(
+                _CollectedLedger(
+                    owners=(),
+                    intents=(),
+                    receipts=(),
+                    non_submissions=(),
+                    holds=(),
+                    unresolved_results=(),
+                    hints=(),
+                    app_marker_comments=(),
+                    review_writers={},
+                    anchor_comment_id=None,
+                    comment_ids_by_record_id={
+                        normal_plan.record_id: 100,
+                        rem1_same_content_rescan_plan.record_id: 200,
+                    },
+                    owner_comment_ids_by_generation={},
+                    batch_plans=(normal_plan, rem1_same_content_rescan_plan),
+                ),
+                pr_head_sha=HEAD_B,
+                pull_request=PR_NUMBER,
+                allowed_operations=frozenset({normal_plan.operation_id}),
+            ),
+            ("prior", normal_plan.record_id),
+        )
+
+        self.assertFalse(
+            _plan_matches_prior_mode(
+                normal_plan, pull_request=PR_NUMBER, exclude_prior_findings=True
+            )
+        )
+        self.assertTrue(
+            _plan_matches_prior_mode(
+                rem1_same_content_rescan_plan,
+                pull_request=PR_NUMBER,
+                exclude_prior_findings=True,
+            )
+        )
+        self.assertFalse(
+            _plan_matches_prior_mode(
+                rem1_legacy_plan,
+                pull_request=PR_NUMBER,
+                exclude_prior_findings=False,
+            )
+        )
+
+        # 4. End-to-end runner plan persistence -> marker reload -> next review remaining.
+        class _StopAfterPlanCapture(RuntimeError):
+            pass
+
+        planned_batch = V6PlannedBatch(
+            batch_id="batch-000",
+            diff_text="diff --git a/a.py b/a.py\n",
+            diff_sha256="0" * 64,
+            paths=("a.py",),
+            primary_hunk_ids=("a.py#h1",),
+            parent_hunk_ids=("a.py#h1",),
+            prompt_bytes=100,
+        )
+        matching_normal_plan = replace(
+            normal_plan, batches=(planned_batch.to_plan_dict(),)
+        )
+        e2e_ctx = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            pr_title="Test PR",
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            head_sha=HEAD_B,
+            inventory_sha256="1" * 64,
+            inventory=(),
+            non_text_changes=(),
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+            max_provider_calls=4,
+            planned_batches=(planned_batch,),
+            discovery_hunk_records=(),
+            all_expected_hunk_ids=("a.py#h1",),
+            combined_diff_sha256="0" * 64,
+            has_unsupported=False,
+            sub_hunks_by_parent={},
+            provider_name="openai-compatible",
+            model_name="test-model",
+            service=None,
+        )
+        for full_rescan, expected_exclude, expected_next_loader in (
+            (False, False, "used_prior"),
+            (True, True, "used_no_prior"),
+        ):
+            op_id = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:{9100 + int(full_rescan)}"
+            runner_surface = _SimulatedPRSurface(head_sha=HEAD_B)
+            runner_engine = V6RecoveryEngine(
+                DualCredentialGitHubClient(
+                    workflow_token_transport=_ScriptedTransport(
+                        runner_surface.handle_wf
+                    ),
+                    broker_app_transport=_ScriptedTransport(runner_surface.handle_app),
+                    is_ghec=False,
+                ),
+                now_fn=lambda: 1_764_200_000.0,
+            )
+            run1_req = replace(
+                req,
+                operation_id=op_id,
+                ownership_proof=replace(req.ownership_proof, operation_id=op_id),
+                fresh_analysis_context_loader=lambda: e2e_ctx,
+                fresh_analysis_context_loader_no_prior=_fail_no_prior,
+                review_remaining=not full_rescan,
+                full_rescan=full_rescan,
+            )
+            run1_ledger = _CollectedLedger(
+                owners=(),
+                intents=(),
+                receipts=(),
+                non_submissions=(),
+                holds=(),
+                unresolved_results=(),
+                hints=(),
+                app_marker_comments=(),
+                review_writers={},
+                anchor_comment_id=None,
+                comment_ids_by_record_id={matching_normal_plan.record_id: 100},
+                owner_comment_ids_by_generation={},
+                batch_plans=(matching_normal_plan,),
+            )
+            captured_markers: list[str] = []
+
+            def _capture_marker_and_stop(**kwargs: Any) -> int:
+                captured_markers.append(format_v6_record_comment(kwargs["record"]))
+                raise _StopAfterPlanCapture
+
+            with (
+                unittest.mock.patch.object(
+                    runner_engine,
+                    "_post_ledger_marker_with_rescan",
+                    side_effect=_capture_marker_and_stop,
+                ),
+                self.assertRaises(_StopAfterPlanCapture),
+            ):
+                runner_engine._run_restartable_batch_analysis_impl(
+                    request=run1_req,
+                    guard=NoProgressGuard(operation_id=op_id),
+                    prior_hint=None,
+                    collected=run1_ledger,
+                    owners=(),
+                    owner_cid=10,
+                    unresolved_results=(),
+                    result_parts=(),
+                    result_manifests=(),
+                    comment_ids_by_record_id={matching_normal_plan.record_id: 100},
+                    pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+                )
+            self.assertEqual(len(captured_markers), 1)
+            (reloaded_plan,) = extract_v6_record_markers(captured_markers[0])
+            assert isinstance(reloaded_plan, BatchPlanRecord)
+            self.assertIs(reloaded_plan.exclude_prior_findings, expected_exclude)
+            self.assertEqual(
+                _run_with_ledger(
+                    (matching_normal_plan, reloaded_plan),
+                    {
+                        matching_normal_plan.record_id: 100,
+                        reloaded_plan.record_id: 200,
+                    },
+                ),
+                expected_next_loader,
+            )
+
+        # 5. Unset request bindings must resolve live scope before treating ambiguity as terminal.
+        mismatched_legacy = replace(
+            rem1_legacy_plan,
+            policy_digest="f" * 64,
+            batches=(planned_batch.to_plan_dict(),),
+        )
+        unset_surface = _SimulatedPRSurface(head_sha=HEAD_B)
+        unset_engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(unset_surface.handle_wf),
+                broker_app_transport=_ScriptedTransport(unset_surface.handle_app),
+                is_ghec=False,
+            ),
+            now_fn=lambda: 1_764_200_000.0,
+        )
+        unset_markers: list[str] = []
+
+        def _capture_unset(**kwargs: Any) -> int:
+            unset_markers.append(format_v6_record_comment(kwargs["record"]))
+            raise _StopAfterPlanCapture
+
+        unset_req = replace(
+            req,
+            base_sha=None,
+            merge_base_sha=None,
+            inventory_sha256=None,
+            policy_digest=None,
+            configuration_digest=None,
+            fresh_analysis_context_loader=lambda: e2e_ctx,
+            fresh_analysis_context_loader_no_prior=_fail_no_prior,
+        )
+        unset_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={
+                matching_normal_plan.record_id: 100,
+                mismatched_legacy.record_id: 200,
+            },
+            owner_comment_ids_by_generation={},
+            batch_plans=(matching_normal_plan, mismatched_legacy),
+        )
+        with (
+            unittest.mock.patch.object(
+                unset_engine,
+                "_post_ledger_marker_with_rescan",
+                side_effect=_capture_unset,
+            ),
+            self.assertRaises(_StopAfterPlanCapture),
+        ):
+            unset_engine._run_restartable_batch_analysis_impl(
+                request=unset_req,
+                guard=NoProgressGuard(operation_id=unset_req.operation_id),
+                prior_hint=None,
+                collected=unset_ledger,
+                owners=(),
+                owner_cid=10,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={
+                    matching_normal_plan.record_id: 100,
+                    mismatched_legacy.record_id: 200,
+                },
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        (unset_reloaded,) = extract_v6_record_markers(unset_markers[0])
+        assert isinstance(unset_reloaded, BatchPlanRecord)
+        self.assertIs(unset_reloaded.exclude_prior_findings, False)
+
+        # 6. Shifting scope bindings across two loads must hold instead of accepting mismatch.
+        prior_plan_for_4 = replace(
+            matching_normal_plan,
+            record_id=f"batch-plan:v6:{REPO_ID}:{PR_NUMBER}:p4:0",
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:p4",
+            policy_digest="4" * 64,
+            exclude_prior_findings=False,
+        )
+        no_prior_plan_for_2 = replace(
+            rem1_same_content_rescan_plan,
+            record_id=f"batch-plan:v6:{REPO_ID}:{PR_NUMBER}:np2:0",
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:np2",
+            policy_digest="2" * 64,
+            batches=(planned_batch.to_plan_dict(),),
+            exclude_prior_findings=True,
+        )
+        shift_ctx_4 = replace(e2e_ctx, policy_digest="4" * 64)
+        shift_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={
+                prior_plan_for_4.record_id: 100,
+                no_prior_plan_for_2.record_id: 200,
+            },
+            owner_comment_ids_by_generation={},
+            batch_plans=(prior_plan_for_4, no_prior_plan_for_2),
+        )
+        shift_req = replace(
+            req,
+            base_sha=None,
+            merge_base_sha=None,
+            inventory_sha256=None,
+            policy_digest=None,
+            configuration_digest=None,
+            fresh_analysis_context_loader=lambda: e2e_ctx,
+            fresh_analysis_context_loader_no_prior=lambda: shift_ctx_4,
+        )
+        _, _, _, _, _, _, _, _, _, shift_hold = (
+            unset_engine._run_restartable_batch_analysis_impl(
+                request=shift_req,
+                guard=NoProgressGuard(operation_id=shift_req.operation_id),
+                prior_hint=None,
+                collected=shift_ledger,
+                owners=(),
+                owner_cid=10,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={
+                    prior_plan_for_4.record_id: 100,
+                    no_prior_plan_for_2.record_id: 200,
+                },
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert shift_hold is not None
+        self.assertEqual(shift_hold.blocker, "v6_remaining_prior_mode_unverified")
+        self.assertEqual(
+            shift_hold.missing_evidence,
+            (f"prior_findings_mode_mismatch:{no_prior_plan_for_2.record_id}",),
+        )
 
     def test_zero_call_mention_binding_invalid_hold_is_reconcilable_and_fail_closed(
         self,

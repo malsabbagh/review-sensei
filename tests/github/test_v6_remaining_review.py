@@ -153,6 +153,7 @@ def _make_batch_plan(
     config_digest: str,
     batches: tuple[V6PlannedBatch, ...],
     max_provider_calls: int = 1,
+    exclude_prior_findings: bool | None = None,
 ) -> tuple[BatchPlanRecord, str, str]:
     input_digest = canonical_sha256(
         {
@@ -176,6 +177,7 @@ def _make_batch_plan(
         max_provider_calls=max_provider_calls,
         batches=tuple(b.to_plan_dict() for b in batches),
         non_text_changes=(),
+        exclude_prior_findings=exclude_prior_findings,
     )
     return plan_rec, canonical_sha256(record_to_dict(plan_rec)), input_digest
 
@@ -2659,6 +2661,7 @@ class V6RemainingReviewTests(unittest.TestCase):
                     config_digest=config_digest,
                     batches=old_batches,
                     max_provider_calls=4,
+                    exclude_prior_findings=False,
                 )
                 plan_cur, plan_cur_sha, _ = _make_batch_plan(
                     operation_id=op_cur,
@@ -2668,6 +2671,7 @@ class V6RemainingReviewTests(unittest.TestCase):
                     config_digest=config_digest,
                     batches=batches,
                     max_provider_calls=4,
+                    exclude_prior_findings=False,
                 )
                 owner_old = _make_owner_record(
                     slot_key=SLOT_REM,

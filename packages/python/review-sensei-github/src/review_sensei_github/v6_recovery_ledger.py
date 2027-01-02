@@ -816,6 +816,13 @@ def _validate_plan_call_budget(plan: BatchPlanRecord | BatchPlanManifestRecord) 
         raise ReviewInputError(
             "invalid primary call budget", diagnostic="v6_invalid_ledger_field"
         )
+    if (
+        plan.exclude_prior_findings is not None
+        and type(plan.exclude_prior_findings) is not bool
+    ):
+        raise ReviewInputError(
+            "invalid exclude_prior_findings", diagnostic="v6_invalid_ledger_field"
+        )
 
 
 @dataclass(frozen=True)
@@ -836,6 +843,7 @@ class BatchPlanRecord:
     schema: str = BATCH_PLAN_SCHEMA
     primary_call_budget: bool = False
     provider_call_reserve: int = 0
+    exclude_prior_findings: bool | None = None
 
     @property
     def effective_provider_calls(self) -> int:
@@ -1013,6 +1021,7 @@ class BatchPlanManifestRecord:
     schema: str = BATCH_PLAN_MANIFEST_SCHEMA
     primary_call_budget: bool = False
     provider_call_reserve: int = 0
+    exclude_prior_findings: bool | None = None
 
     @property
     def effective_provider_calls(self) -> int:
@@ -1627,6 +1636,8 @@ def _plan_call_fields(
         fields["primary_call_budget"] = True
     if plan.provider_call_reserve:
         fields["provider_call_reserve"] = plan.provider_call_reserve
+    if plan.exclude_prior_findings is not None:
+        fields["exclude_prior_findings"] = plan.exclude_prior_findings
     return fields
 
 
@@ -2338,12 +2349,22 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "batches",
                 "non_text_changes",
             }
-            if set(payload) - {
-                "primary_call_budget",
-                "provider_call_reserve",
-            } != expected_keys or (
-                "primary_call_budget" in payload
-                and payload["primary_call_budget"] is not True
+            if (
+                set(payload)
+                - {
+                    "primary_call_budget",
+                    "provider_call_reserve",
+                    "exclude_prior_findings",
+                }
+                != expected_keys
+                or (
+                    "primary_call_budget" in payload
+                    and payload["primary_call_budget"] is not True
+                )
+                or (
+                    "exclude_prior_findings" in payload
+                    and type(payload["exclude_prior_findings"]) is not bool
+                )
             ):
                 raise V6LedgerIntegrityError(
                     "BatchPlanRecord has unexpected or missing keys",
@@ -2380,6 +2401,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 max_provider_calls=_require_mapping_int(payload, "max_provider_calls"),
                 primary_call_budget=payload.get("primary_call_budget") is True,
                 provider_call_reserve=_read_plan_reserve(payload),
+                exclude_prior_findings=payload.get("exclude_prior_findings"),
                 batches=tuple(raw_batches),
                 non_text_changes=tuple(raw_non_text),
             )
@@ -2437,12 +2459,22 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "part_sha256s",
                 "batch_count",
             }
-            if set(payload) - {
-                "primary_call_budget",
-                "provider_call_reserve",
-            } != expected_keys or (
-                "primary_call_budget" in payload
-                and payload["primary_call_budget"] is not True
+            if (
+                set(payload)
+                - {
+                    "primary_call_budget",
+                    "provider_call_reserve",
+                    "exclude_prior_findings",
+                }
+                != expected_keys
+                or (
+                    "primary_call_budget" in payload
+                    and payload["primary_call_budget"] is not True
+                )
+                or (
+                    "exclude_prior_findings" in payload
+                    and type(payload["exclude_prior_findings"]) is not bool
+                )
             ):
                 raise V6LedgerIntegrityError(
                     "BatchPlanManifestRecord has unexpected or missing keys",
@@ -2479,6 +2511,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 max_provider_calls=_require_mapping_int(payload, "max_provider_calls"),
                 primary_call_budget=payload.get("primary_call_budget") is True,
                 provider_call_reserve=_read_plan_reserve(payload),
+                exclude_prior_findings=payload.get("exclude_prior_findings"),
                 plan_sha256=_require_mapping_str(payload, "plan_sha256"),
                 total_parts=_require_mapping_int(payload, "total_parts"),
                 part_record_ids=tuple(raw_part_ids),
@@ -2862,6 +2895,11 @@ _RESCAN_ONLY_ANALYSIS_HOLD_REASONS = {
     "v6_batch_continuation_unverified": "A saved batch checkpoint could not be verified.",
 }
 
+_RESCAN_GUIDANCE_ONLY_HOLD_REASONS = {
+    "v6_remaining_requires_retained_coverage": "No matching retained batch coverage was found on this commit.",
+    "v6_remaining_prior_mode_unverified": "The retained batch plan's prior-finding mode could not be verified on this commit.",
+}
+
 _HOLD_REASON_DESCRIPTIONS = {
     **PARTIAL_BATCH_REASONS,
     "review_provider_call_budget_exhausted": "The review provider call budget was exhausted.",
@@ -2875,6 +2913,7 @@ _HOLD_REASON_DESCRIPTIONS = {
     "v6_deferred_decision_budget_exhausted": "Deferred decision triage exhausted its call or byte budget with remaining candidates.",
     "v6_deferred_decision_deadline_exceeded": "Deferred decision triage reached the time limit with remaining candidates.",
     **_RESCAN_ONLY_ANALYSIS_HOLD_REASONS,
+    **_RESCAN_GUIDANCE_ONLY_HOLD_REASONS,
 }
 
 
@@ -2907,6 +2946,13 @@ def format_hold_guidance(
         )
     if reason_code in _RESCAN_ONLY_ANALYSIS_HOLD_REASONS:
         reason_text = _RESCAN_ONLY_ANALYSIS_HOLD_REASONS[reason_code]
+        cmd_suffix = f" commit {short_sha}" if short_sha else ""
+        return (
+            f"{reason_text} To start a fresh review on this commit, post "
+            f"`@reviewsensei rescan{cmd_suffix}`."
+        )
+    if reason_code in _RESCAN_GUIDANCE_ONLY_HOLD_REASONS:
+        reason_text = _RESCAN_GUIDANCE_ONLY_HOLD_REASONS[reason_code]
         cmd_suffix = f" commit {short_sha}" if short_sha else ""
         return (
             f"{reason_text} To start a fresh review on this commit, post "
