@@ -8,6 +8,7 @@ import tomllib
 import warnings
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -312,11 +313,32 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
         gaps.append("no_applicable_rules")
     if any(r["repo_id"] not in pins for r in base.get("repositories", [])):
         gaps.append("incomplete_snapshot")
+    pinned_listings: dict[str, dict[str, tuple[str, str]]] = {}
+
+    def _load_repo_listing(r_id: str) -> tuple[str, dict[str, tuple[str, str]] | None]:
+        root = roots.get(r_id)
+        if root is None or not root.is_dir():
+            return r_id, None
+        pin = pins[r_id]
+        try:
+            return r_id, entries(root, pin["commit"], pin["tree"])
+        except (KeyError, ValueError, OSError):
+            return r_id, None
+
+    pin_ids = list(pins)
+    if len(pin_ids) <= 1:
+        listed_pairs = [_load_repo_listing(r_id) for r_id in pin_ids]
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(pin_ids))) as pool:
+            listed_pairs = list(pool.map(_load_repo_listing, pin_ids))
+    for r_id, found in listed_pairs:
+        if found is not None:
+            pinned_listings[r_id] = found
+
     files = {}
-    try:
-        root = roots[repo]
-        listing = entries(root, pins[repo]["commit"], pins[repo]["tree"])
-    except (KeyError, ValueError, OSError):
+    if repo in pinned_listings:
+        listing = pinned_listings[repo]
+    else:
         gaps.append("subject_unavailable")
         listing = {}
     for path, (mode, oid) in listing.items():
@@ -325,11 +347,156 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
             s.reason = "symlink_or_submodule"
         else:
             s.reason = source_exclusion(path)
+
+    # Identify all read-only Git blob and policy-document reads upfront so
+    # independent repositories can be fetched concurrently. Keep bulk subject
+    # blob reads in a separate read_blobs budget from targeted contract and
+    # retry-layer evidence so unrelated subject files cannot starve required
+    # evidence. When a peer's full ls-tree failed (e.g. GitOutputLimit), fall
+    # back to pin-verified targeted entries for required paths.
     ids = sorted({s.oid for s in files.values() if not s.reason})
-    try:
-        blobs = read_blobs(roots[repo], ids) if ids else {}
-    except (ValueError, OSError):
-        blobs = {}
+    unique_docs: dict[str, Record] = {}
+    peer_targets: dict[str, tuple[str, str, str, str]] = {}
+    layer_pending: list[tuple[str, str, str, str]] = []
+    seen_layers: set[Key] = set()
+    obligations: list[tuple[str, str]] = []
+    targeted_fallback_cache: dict[tuple[str, str], tuple[str, str] | None] = {}
+
+    def _lookup_entry(r_id: str, target_path: str) -> tuple[str, str] | None:
+        full_listing = pinned_listings.get(r_id)
+        if full_listing is not None:
+            return full_listing.get(target_path)
+        cache_key = (r_id, target_path)
+        if cache_key in targeted_fallback_cache:
+            return targeted_fallback_cache[cache_key]
+        if r_id not in pins or r_id not in roots or not roots[r_id].is_dir():
+            targeted_fallback_cache[cache_key] = None
+            return None
+        pin = pins[r_id]
+        try:
+            found = entries(roots[r_id], pin["commit"], pin["tree"], target_path)
+        except (KeyError, ValueError, OSError):
+            targeted_fallback_cache[cache_key] = None
+            return None
+        entry = found.get(target_path)
+        targeted_fallback_cache[cache_key] = entry
+        return entry
+
+    for rid, rule in sorted(rules.items()):
+        doc = rule["document"]
+        unique_docs.setdefault(digest(doc), doc)
+        paths = set()
+        for pattern in rule["scope"]:
+            paths.update([p for p in files if matches(p, [pattern])] or [pattern])
+        obligations.extend((rid, p) for p in sorted(paths))
+        if rule["kind"] == "contract":
+            peer = rule["peer"]
+            target = rule["target"]
+            entry = _lookup_entry(peer, target)
+            if entry is not None:
+                mode, oid = entry
+                if mode in ("100644", "100755") and not _is_secret_like(Path(target)):
+                    peer_targets[rid] = (peer, target, mode, oid)
+        elif rule["kind"] == "retry_amplification":
+            for binding in rule["retry_policy"]["path"]:
+                b_repo = binding["repo_id"]
+                b_path = binding["module"]
+                if (b_repo, b_path) in seen_layers:
+                    continue
+                seen_layers.add((b_repo, b_path))
+                if b_repo == repo and b_path in files:
+                    continue
+                entry = _lookup_entry(b_repo, b_path)
+                if entry is None:
+                    continue
+                mode, oid = entry
+                layer_pending.append((b_repo, b_path, mode, oid))
+
+    targeted_blob_oids: dict[str, set[str]] = defaultdict(set)
+    for peer, _target, _mode, oid in peer_targets.values():
+        if peer in roots:
+            targeted_blob_oids[peer].add(oid)
+    for b_repo, b_path, mode, oid in layer_pending:
+        if (
+            b_repo in roots
+            and mode in ("100644", "100755")
+            and not _is_secret_like(Path(b_path))
+        ):
+            targeted_blob_oids[b_repo].add(oid)
+
+    def _fetch_blobs(
+        bucket: str, r_id: str, oids: list[str]
+    ) -> tuple[str, str, dict[str, bytes]]:
+        try:
+            return bucket, r_id, read_blobs(roots[r_id], oids) if oids else {}
+        except (KeyError, ValueError, OSError):
+            return bucket, r_id, {}
+
+    def _fetch_doc(doc_key: str, doc: Record) -> tuple[str, str]:
+        try:
+            return doc_key, policy_text(roots[doc["repo_id"]], doc)
+        except (ValueError, KeyError, OSError, ReviewSenseiError):
+            return doc_key, ""
+
+    blob_jobs: list[tuple[str, str, list[str]]] = []
+    if ids and repo in roots:
+        blob_jobs.append(("subject", repo, ids))
+    for r_id, oid_set in sorted(targeted_blob_oids.items()):
+        blob_jobs.append(("targeted", r_id, sorted(oid_set)))
+    doc_jobs = list(unique_docs.items())
+    subject_blobs: dict[str, bytes] = {}
+    targeted_blobs_by_repo: dict[str, dict[str, bytes]] = {}
+    documents: dict[str, str] = {}
+    total_jobs = len(blob_jobs) + len(doc_jobs)
+    if total_jobs <= 1:
+        for bucket, r_id, job_oids in blob_jobs:
+            _, _, fetched = _fetch_blobs(bucket, r_id, job_oids)
+            if bucket == "subject":
+                subject_blobs = fetched
+            else:
+                targeted_blobs_by_repo[r_id] = fetched
+        for doc_key, doc in doc_jobs:
+            _, text = _fetch_doc(doc_key, doc)
+            documents[doc_key] = text
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, total_jobs)) as pool:
+            blob_futures = [
+                pool.submit(_fetch_blobs, bucket, r_id, job_oids)
+                for bucket, r_id, job_oids in blob_jobs
+            ]
+            doc_futures = [
+                pool.submit(_fetch_doc, doc_key, doc) for doc_key, doc in doc_jobs
+            ]
+            for blob_fut in blob_futures:
+                bucket, r_id, fetched = blob_fut.result()
+                if bucket == "subject":
+                    subject_blobs = fetched
+                else:
+                    targeted_blobs_by_repo[r_id] = fetched
+            for doc_fut in doc_futures:
+                doc_key, text = doc_fut.result()
+                documents[doc_key] = text
+
+    # If bulk subject reads exhausted MAX_TOTAL and starved a subject-repo
+    # retry-layer module, fetch that targeted module in its own budget.
+    missing_subject_layers = sorted(
+        {
+            files[binding["module"]].oid
+            for rule in rules.values()
+            if rule["kind"] == "retry_amplification"
+            for binding in rule["retry_policy"]["path"]
+            if binding["repo_id"] == repo
+            and binding["module"] in files
+            and not files[binding["module"]].reason
+            and files[binding["module"]].oid not in subject_blobs
+        }
+    )
+    if missing_subject_layers and repo in roots:
+        _, _, recovered_layers = _fetch_blobs("targeted", repo, missing_subject_layers)
+        if recovered_layers:
+            subject_blobs = {**subject_blobs, **recovered_layers}
+
+    blobs = subject_blobs
     roots_set = {
         PurePosixPath(p).parent
         for p in files
@@ -369,10 +536,34 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
                 ),
             )
     resolve(files)
-    documents = {}
     peers = {}
+    for rid, (peer, target, mode, oid) in peer_targets.items():
+        raw = targeted_blobs_by_repo.get(peer, {}).get(oid)
+        if raw is not None and b"\0" not in raw:
+            try:
+                peers[rid] = Source(target, mode, oid, text=raw.decode())
+            except UnicodeError:
+                pass
     layer_files: dict[tuple[str, str], Source] = {}
-    present_repos: set[str] = set()
+    for rid, rule in sorted(rules.items()):
+        if rule["kind"] == "retry_amplification":
+            for binding in rule["retry_policy"]["path"]:
+                b_repo = binding["repo_id"]
+                b_path = binding["module"]
+                if b_repo == repo and b_path in files:
+                    layer_files.setdefault((b_repo, b_path), files[b_path])
+    for b_repo, b_path, mode, oid in layer_pending:
+        src = Source(b_path, mode, oid)
+        if mode not in ("100644", "100755"):
+            src.reason = "symlink_or_submodule"
+        elif _is_secret_like(Path(b_path)):
+            src.reason = "sensitive_path"
+        else:
+            inspect_source(
+                src, targeted_blobs_by_repo.get(b_repo, {}).get(oid), contract=False
+            )
+        layer_files[(b_repo, b_path)] = src
+    present_repos: set[str] = set(pinned_listings)
     layer_modules: dict[str, set[Key]] = defaultdict(set)
     retry_names = {
         name
@@ -392,73 +583,12 @@ def inventory(q: Record, roots: dict[str, Path]) -> Inventory:
         candidate_names.update(
             f"{prefix}.{name}" for prefix in prefixes for name in ("time", "random")
         )
-    for r_id, pin in pins.items():
-        if r_id in roots and roots[r_id].is_dir():
-            try:
-                pinned = entries(roots[r_id], pin["commit"], pin["tree"], path=None)
-                present_repos.add(r_id)
-                if candidate_names:
-                    for path in pinned:
-                        name = module_name(path)
-                        if name is not None and name in candidate_names:
-                            layer_modules[name].add((r_id, path))
-            except (KeyError, ValueError, OSError):
-                pass
-    obligations: list[tuple[str, str]] = []
-    for rid, rule in sorted(rules.items()):
-        doc = rule["document"]
-        key = digest(doc)
-        try:
-            if key not in documents:
-                documents[key] = policy_text(roots[doc["repo_id"]], doc)
-        except (ValueError, KeyError, OSError, ReviewSenseiError):
-            documents[key] = ""
-        paths = set()
-        for pattern in rule["scope"]:
-            paths.update([p for p in files if matches(p, [pattern])] or [pattern])
-        obligations.extend((rid, p) for p in sorted(paths))
-        if rule["kind"] == "contract":
-            peer = rule["peer"]
-            target = rule["target"]
-            try:
-                pin = pins[peer]
-                mode, oid = entries(roots[peer], pin["commit"], pin["tree"], target)[
-                    target
-                ]
-                if mode in ("100644", "100755") and not _is_secret_like(Path(target)):
-                    raw = read_blobs(roots[peer], [oid])[oid]
-                    if b"\0" not in raw:
-                        peers[rid] = Source(target, mode, oid, text=raw.decode())
-            except (KeyError, ValueError, OSError):
-                pass
-        elif rule["kind"] == "retry_amplification":
-            for binding in rule["retry_policy"]["path"]:
-                b_repo = binding["repo_id"]
-                b_path = binding["module"]
-                if (b_repo, b_path) in layer_files:
-                    continue
-                if b_repo == repo and b_path in files:
-                    layer_files[(b_repo, b_path)] = files[b_path]
-                    continue
-                if b_repo not in pins or b_repo not in roots:
-                    continue
-                try:
-                    pin = pins[b_repo]
-                    found = entries(roots[b_repo], pin["commit"], pin["tree"], b_path)
-                    if b_path not in found:
-                        continue
-                    mode, oid = found[b_path]
-                    src = Source(b_path, mode, oid)
-                    if mode not in ("100644", "100755"):
-                        src.reason = "symlink_or_submodule"
-                    elif _is_secret_like(Path(b_path)):
-                        src.reason = "sensitive_path"
-                    else:
-                        raw_map = read_blobs(roots[b_repo], [oid])
-                        inspect_source(src, raw_map.get(oid), contract=False)
-                    layer_files[(b_repo, b_path)] = src
-                except (KeyError, ValueError, OSError):
-                    pass
+    if candidate_names:
+        for r_id, pinned in pinned_listings.items():
+            for path in pinned:
+                name = module_name(path)
+                if name is not None and name in candidate_names:
+                    layer_modules[name].add((r_id, path))
     return Inventory(
         files,
         rules,
