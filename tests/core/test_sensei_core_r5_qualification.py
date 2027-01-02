@@ -1939,3 +1939,359 @@ def test_section8_isolated_scenario_state_and_rollback_measurement_parity(
     assert row_sum["restart_git_reads"] == 5
     assert row_sum["replay_unknown_commands"] == 0
     assert row_sum["restart_unknown_commands"] == 0
+
+
+def test_rs_7bf156_popen_executable_override_and_git_config_env_fail_closed(
+    tmp_path: Path,
+):
+    """RS-7BF156: Popen executable= overrides and git --config-env must never masquerade as git_read."""
+    import shutil
+
+    from tests.support.synthetic_knowledge import commit, init
+
+    repo = init(tmp_path / "repo")
+    commit(repo, {"checks/check_retry.py": "print('ok')\n"})
+    run_dir = tmp_path / "cell"
+    run_dir.mkdir()
+
+    # Classifier-level checks for --config-env (both forms) and executable overrides.
+    assert (
+        q5._classify_subprocess_command(
+            ["git", "--config-env=core.fsmonitor=EVIL", "status"]
+        )
+        == "unknown"
+    )
+    assert (
+        q5._classify_subprocess_command(
+            ["git", "--config-env", "core.fsmonitor=EVIL", "status"]
+        )
+        == "unknown"
+    )
+    assert (
+        q5._classify_subprocess_command(
+            ["git", "-c", "pass"], executable=sys.executable
+        )
+        == "test_execution"
+    )
+    assert (
+        q5._classify_subprocess_command(
+            ["git", "ls-tree", "HEAD"], executable="/bin/echo"
+        )
+        == "unknown"
+    )
+    assert (
+        q5._classify_subprocess_command(
+            ["git", "ls-tree", "HEAD"], executable="/tmp/unverified/git"
+        )
+        == "unknown"
+    )
+
+    # Monitor-level check 1: Popen(..., executable=sys.executable) spoofing argv[0]="git"
+    with q5._monitor_readback_effects(run_dir) as (c_py, eff_py):
+        subprocess.run(
+            ["git", "-c", "pass"],
+            executable=sys.executable,
+            check=True,
+            capture_output=True,
+        )
+    assert eff_py["tests"] == 1
+    assert c_py["git_reads"] == 0
+
+    # Monitor-level check 2: Popen(..., executable="/bin/echo") spoofing argv[0]="git"
+    echo_bin = shutil.which("echo")
+    if echo_bin:
+        with q5._monitor_readback_effects(run_dir) as (c_echo, eff_echo):
+            subprocess.run(
+                ["git", "ls-tree", "HEAD"],
+                executable=echo_bin,
+                check=True,
+                capture_output=True,
+            )
+        assert c_echo["unknown_commands"] == 1
+        assert c_echo["git_reads"] == 0
+        assert eff_echo["tests"] == 0
+
+    # Monitor-level check 3: git --config-env=... is refused as unknown, not git_read
+    with q5._monitor_readback_effects(run_dir) as (c_cfg, eff_cfg):
+        subprocess.run(
+            ["git", "--config-env=core.autocrlf=HOME", "-C", str(repo), "status"],
+            capture_output=True,
+        )
+    assert c_cfg["unknown_commands"] == 1
+    assert c_cfg["git_reads"] == 0
+    assert eff_cfg["tests"] == 0
+
+    # Monitor-level positive control: verified system git executable still counts as git_read
+    git_bin = shutil.which("git")
+    assert git_bin is not None
+    with q5._monitor_readback_effects(run_dir) as (c_ok, eff_ok):
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "ls-tree",
+                "-rz",
+                "HEAD",
+                "--",
+                ":(literal)checks/check_retry.py",
+            ],
+            executable=git_bin,
+            check=True,
+            capture_output=True,
+        )
+    assert c_ok["git_reads"] == 1
+    assert c_ok["unknown_commands"] == 0
+    assert eff_ok["tests"] == 0
+
+
+def test_rs_c70aaa_manifest_exact_allowlist_and_bounded_reads_all_platforms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """RS-C70AAA: exact 5-file manifest allowlist, aggregate budget, and bounded non-O_NOFOLLOW reads."""
+    import hashlib
+    import json
+
+    # 1. Extra unexpected manifest file (even with valid sha256) MUST be rejected.
+    exp_extra = _build_g1_shared_export(tmp_path / "extra_member")
+    extra_bytes = b'{"unexpected":true}\n'
+    (exp_extra["export_dir"] / "extra.json").write_bytes(extra_bytes)
+    man = json.loads(
+        (exp_extra["export_dir"] / "manifest.json").read_text(encoding="utf-8")
+    )
+    man["files"]["extra.json"] = hashlib.sha256(extra_bytes).hexdigest()
+    (exp_extra["export_dir"] / "manifest.json").write_bytes(
+        q5.canonical_bytes(man) + b"\n"
+    )
+    with pytest.raises(q5.WorkerCodeError) as exc_extra:
+        q5._load_shared_export_dir(exp_extra["export_dir"])
+    assert exc_extra.value.code == "shared_snapshot_mismatch"
+
+    # 2. Missing roots.json from manifest files allowlist MUST be rejected.
+    exp_missing = _build_g1_shared_export(tmp_path / "missing_roots_member")
+    man2 = json.loads(
+        (exp_missing["export_dir"] / "manifest.json").read_text(encoding="utf-8")
+    )
+    man2["files"].pop("roots.json")
+    (exp_missing["export_dir"] / "manifest.json").write_bytes(
+        q5.canonical_bytes(man2) + b"\n"
+    )
+    with pytest.raises(q5.WorkerCodeError) as exc_miss:
+        q5._load_shared_export_dir(exp_missing["export_dir"])
+    assert exc_miss.value.code == "shared_snapshot_mismatch"
+
+    # 3. Oversized file refusal on BOTH O_NOFOLLOW and fallback (no O_NOFOLLOW) paths,
+    #    proving Path.read_bytes() is never called unconditionally.
+    big_file = tmp_path / "oversized.json"
+    big_file.write_bytes(b"x" * 128)
+    with pytest.raises(q5.WorkerCodeError) as exc_big:
+        q5._read_bounded_regular_file(big_file, limit=64)
+    assert exc_big.value.code == "shared_snapshot_mismatch"
+
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    monkeypatch.setattr(
+        Path,
+        "read_bytes",
+        lambda _self: (_ for _ in ()).throw(
+            AssertionError("unbounded Path.read_bytes must not be called")
+        ),
+    )
+    assert q5._read_bounded_regular_file(big_file, limit=256) == b"x" * 128
+    with pytest.raises(q5.WorkerCodeError) as exc_big_fallback:
+        q5._read_bounded_regular_file(big_file, limit=64)
+    assert exc_big_fallback.value.code == "shared_snapshot_mismatch"
+
+    # 4. Aggregate byte budget refusal across manifest + members.
+    exp_budget = _build_g1_shared_export(tmp_path / "aggregate_budget")
+    monkeypatch.setattr(q5, "MAX_SHARED_EXPORT_TOTAL_BYTES", 512)
+    with pytest.raises(q5.WorkerCodeError) as exc_budget:
+        q5._load_shared_export_dir(exp_budget["export_dir"])
+    assert exc_budget.value.code == "shared_snapshot_mismatch"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="DispatchJournal requires POSIX")
+def test_rs_b22136_api_measurement_windows_cover_equivalent_operations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """RS-B22136: both standalone & integrated API windows include prompt, sanitize/privacy, pack, prep & dispatch."""
+    import hashlib
+    import tracemalloc
+
+    import review_sensei.request_packing as rp
+    import review_sensei.sanitization as san_mod
+    import review_sensei.transport_intent as ti_mod
+    import review_sensei.workspace_checkpoint.local_session as ls_mod
+    from review_sensei.llm_routing import NativeTransportPolicy, TransportRequest
+    from review_sensei.providers.ollama import OllamaProvider
+    from review_sensei.transport_intent import DispatchJournal
+    from tests.support.synthetic_knowledge import commit, fact, init, projection
+
+    work = tmp_path.resolve()
+    repo = init(work / "app")
+    pin = commit(repo, {"retry_service.py": "def service_invoke(): return 1\n"})
+    roots = {"app": repo}
+    paths = {"app": ["retry_service.py"]}
+    policy_dig = "2" * 64
+    snap_doc, snap_grant = projection(
+        [pin],
+        [fact(repo, "retry_service.py", "symbol", "service_invoke")],
+        paths,
+        policy_digest=policy_dig,
+    )
+    snap_grant["scope_digest"] = q5.canonical_digest(paths)
+    snap_doc["scope_digest"] = snap_grant["scope_digest"]
+    snap_doc.pop("digest", None)
+    snap_doc["digest"] = q5.canonical_digest(snap_doc)
+    snap_grant["snapshot_digest"] = snap_doc["digest"]
+    snap_bytes = q5.canonical_bytes(snap_doc)
+    blobs = {("app", "retry_service.py"): b"def service_invoke(): return 1\n"}
+
+    observed_tracing: dict[str, list[bool]] = {
+        "prompt": [],
+        "sanitize": [],
+        "pack": [],
+        "intent_digest": [],
+        "evidence_binding": [],
+        "grant_fence": [],
+        "dispatch": [],
+    }
+
+    orig_prompt = q5._build_review_prompt
+    orig_san = san_mod.sanitize_primary_request
+    orig_pack = rp.pack_primary
+    orig_idig = rp.primary_intent_digest
+    orig_ev = ls_mod.prepare_native_evidence_binding
+    orig_fence = ti_mod.DispatchGrantFence
+    orig_disp = rp.dispatch_primary
+
+    def spy_prompt(*a: Any, **k: Any):
+        observed_tracing["prompt"].append(tracemalloc.is_tracing())
+        return orig_prompt(*a, **k)
+
+    def spy_san(*a: Any, **k: Any):
+        observed_tracing["sanitize"].append(tracemalloc.is_tracing())
+        return orig_san(*a, **k)
+
+    def spy_pack(*a: Any, **k: Any):
+        observed_tracing["pack"].append(tracemalloc.is_tracing())
+        return orig_pack(*a, **k)
+
+    def spy_idig(*a: Any, **k: Any):
+        observed_tracing["intent_digest"].append(tracemalloc.is_tracing())
+        return orig_idig(*a, **k)
+
+    def spy_ev(*a: Any, **k: Any):
+        observed_tracing["evidence_binding"].append(tracemalloc.is_tracing())
+        return orig_ev(*a, **k)
+
+    class _SpyGrantFence(orig_fence):  # type: ignore[valid-type, misc]
+        def __init__(self, *a: Any, **k: Any) -> None:
+            observed_tracing["grant_fence"].append(tracemalloc.is_tracing())
+            super().__init__(*a, **k)
+
+    def spy_disp(*a: Any, **k: Any):
+        observed_tracing["dispatch"].append(tracemalloc.is_tracing())
+        return orig_disp(*a, **k)
+
+    monkeypatch.setattr(q5, "_build_review_prompt", spy_prompt)
+    monkeypatch.setattr(san_mod, "sanitize_primary_request", spy_san)
+    monkeypatch.setattr(rp, "pack_primary", spy_pack)
+    monkeypatch.setattr(rp, "primary_intent_digest", spy_idig)
+    monkeypatch.setattr(ls_mod, "prepare_native_evidence_binding", spy_ev)
+    monkeypatch.setattr(ti_mod, "DispatchGrantFence", _SpyGrantFence)
+    monkeypatch.setattr(rp, "dispatch_primary", spy_disp)
+
+    with q5._LoopbackOllamaServer() as server:
+        provider = OllamaProvider(
+            base_url=server.base_url, model="synthetic:1", max_output_tokens=128
+        )
+        # 1. Standalone API window
+        _, st_ns, st_pk = q5._run_standalone_api_review("amplified", blobs, provider)
+        assert st_ns > 0 and st_pk > 0
+        assert observed_tracing["prompt"] == [True]
+        assert observed_tracing["sanitize"] == [True]
+        assert observed_tracing["pack"] == [True]
+        assert observed_tracing["dispatch"] == [True]
+
+        # 2. Integrated API window
+        jdir = work / "priv_j"
+        jdir.mkdir(mode=0o700)
+        jdir.chmod(0o700)
+        task_hex = q5.canonical_digest(["task", "amplified", "api"])
+        req_hex = q5.canonical_digest(["request", "amplified"])
+        journal = DispatchJournal.create(
+            jdir / "dispatch.sqlite",
+            task=task_hex,
+            max_calls=4,
+            max_input_bytes=128 * 1024,
+            max_output_bytes=128 * 1024,
+        )
+        t_req = TransportRequest(
+            provider="ollama",
+            model="synthetic:1",
+            transport="api",
+            endpoint_profile="local-loopback",
+            origin="operator",
+            options=(("max_output_tokens", 128),),
+            required=("complete-text",),
+        )
+        t_policy = NativeTransportPolicy(
+            t_req, provider.endpoint, frozenset({"complete-text"})
+        )
+        route_digest = t_policy.resolve(t_req)
+        privacy = q5._PrivacyAdapter(canaries=("synthetic-opaque-canary",))
+        sel_bytes = q5.canonical_bytes({"selected": ["app:retry_service.py"]})
+        sel_digest = hashlib.sha256(sel_bytes).hexdigest()
+
+        _, _, _, _, _, in_ns, in_pk = q5._run_integrated_api_review(
+            "amplified",
+            blobs,
+            provider,
+            privacy=privacy,
+            journal=journal,
+            t_policy=t_policy,
+            t_req=t_req,
+            route_digest=route_digest,
+            task_hex=task_hex,
+            request_hex=req_hex,
+            snap_bytes=snap_bytes,
+            snap_grant=snap_grant,
+            cand_roots=roots,
+            selection_bytes=sel_bytes,
+            selection_digest=sel_digest,
+            approved_policy=policy_dig,
+        )
+        assert in_ns > 0 and in_pk > 0
+        assert observed_tracing["prompt"] == [True, True]
+        assert observed_tracing["pack"] == [True, True]
+        assert observed_tracing["intent_digest"] == [True]
+        assert observed_tracing["evidence_binding"] == [True]
+        assert observed_tracing["grant_fence"] == [True]
+        assert observed_tracing["dispatch"] == [True, True]
+
+
+def test_rs_27868e_disk_bytes_includes_persisted_native_audit_cache(tmp_path: Path):
+    """RS-27868E: persisted audit.cache inside measured_state is preserved and reflected in disk_bytes."""
+    state_dir = tmp_path / "measured_state"
+    state_dir.mkdir()
+    blobs = {("gateway", "retry_gateway.py"): b"def gateway_invoke(): return 1\n"}
+
+    cache_file = state_dir / "audit.cache"
+    cache_file.write_bytes(b"{" + (b"a" * 500) + b"}")
+    size_small_cache = q5._write_measured_scenario_state(
+        state_dir,
+        blobs=blobs,
+        audit_out=None,
+        preserve_names=frozenset({"audit.cache"}),
+    )
+    assert cache_file.is_file()
+
+    # Grow persisted cache by 2048 bytes -> disk_bytes MUST grow by the exact 2048-byte delta.
+    cache_file.write_bytes(cache_file.read_bytes() + (b"b" * 2048))
+    size_larger_cache = q5._write_measured_scenario_state(
+        state_dir,
+        blobs=blobs,
+        audit_out=None,
+        preserve_names=frozenset({"audit.cache"}),
+    )
+    assert size_larger_cache - size_small_cache == 2048

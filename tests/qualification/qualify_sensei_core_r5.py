@@ -54,9 +54,12 @@ SHARED_EXPORT_REQUIRED_FILES = (
     "baseline.json",
     "grant.json",
     "projection.json",
+    "roots.json",
     "snapshot.json",
 )
+SHARED_EXPORT_ALLOWED_FILES = frozenset(SHARED_EXPORT_REQUIRED_FILES)
 MAX_SHARED_EXPORT_BYTES = 2 * 1024 * 1024
+MAX_SHARED_EXPORT_TOTAL_BYTES = 4 * 1024 * 1024
 MEASUREMENT_SAMPLES = 3
 UNSUPPORTED_ROUTES = ["native_cli"]
 ALL_SCENARIOS = (
@@ -543,13 +546,26 @@ def _is_safe_git_config_override(spec: str) -> bool:
     return True
 
 
+def _is_verified_git_executable(exe: str) -> bool:
+    """Confirm an explicit executable override resolves to the system Git binary."""
+    if Path(exe).name.lower() not in {"git", "git.exe"}:
+        return False
+    which_git = shutil.which("git")
+    if not which_git:
+        return False
+    try:
+        return Path(exe).resolve(strict=True) == Path(which_git).resolve(strict=True)
+    except OSError:
+        return False
+
+
 def _classify_git_command(tokens: list[str]) -> str:
     """Classify a Git subprocess by global options, subcommand, and flag safety."""
     idx = 1
     subcmd: str | None = None
     while idx < len(tokens):
         tok = tokens[idx]
-        if tok in ("-C", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+        if tok in ("-C", "--git-dir", "--work-tree", "--namespace"):
             if idx + 1 >= len(tokens):
                 return "unknown"
             idx += 2
@@ -566,11 +582,11 @@ def _classify_git_command(tokens: list[str]) -> str:
                 return "unknown"
             idx += 1
             continue
-        if tok.startswith(
-            ("--git-dir=", "--work-tree=", "--namespace=", "--config-env=")
-        ):
+        if tok.startswith(("--git-dir=", "--work-tree=", "--namespace=")):
             idx += 1
             continue
+        if tok == "--config-env" or tok.startswith("--config-env="):
+            return "unknown"
         if tok in (
             "--no-pager",
             "--bare",
@@ -699,8 +715,21 @@ def _classify_shell_command_string(cmd_str: str) -> str:
     return "unknown"
 
 
-def _classify_subprocess_command(args: Any, *, shell: bool = False) -> str:
+def _classify_subprocess_command(
+    args: Any, *, shell: bool = False, executable: Any = None
+) -> str:
     """Classify subprocess command as 'git_read', 'test_execution', or 'unknown'."""
+    exe_override: str | None = None
+    if executable is not None:
+        if isinstance(executable, (bytes, os.PathLike)):
+            exe_override = os.fsdecode(executable)
+        elif isinstance(executable, str):
+            exe_override = executable
+        else:
+            return "unknown"
+        if not exe_override:
+            return "unknown"
+
     if shell:
         if isinstance(args, bytes):
             cmd_str = args.decode("utf-8", errors="replace")
@@ -710,6 +739,8 @@ def _classify_subprocess_command(args: Any, *, shell: bool = False) -> str:
             cmd_str = str(args[0])
         else:
             return "unknown"
+        if exe_override is not None and _is_python_executable(exe_override):
+            return "test_execution"
         return _classify_shell_command_string(cmd_str)
 
     if isinstance(args, (list, tuple)):
@@ -722,6 +753,28 @@ def _classify_subprocess_command(args: Any, *, shell: bool = False) -> str:
     elif isinstance(args, (str, bytes, os.PathLike)):
         tokens = [os.fsdecode(args)]
     else:
+        return "unknown"
+
+    # RS-7BF156: when Popen(..., executable=...) overrides argv[0], classify
+    # against the actual executable being launched and refuse unverified overrides.
+    if exe_override is not None:
+        effective_tokens = [exe_override, *tokens[1:]]
+        exe_override_name = Path(exe_override).name.lower()
+        if _is_python_executable(exe_override):
+            py_kind = _classify_python_command(effective_tokens)
+            return py_kind if py_kind == "test_execution" else "test_execution"
+        if (
+            exe_override_name in DIRECT_TEST_RUNNERS
+            or exe_override_name.startswith("pytest-")
+            or exe_override_name == "check_retry.py"
+            or exe_override_name.endswith(".py")
+        ):
+            return "test_execution"
+        if _is_verified_git_executable(exe_override):
+            return _classify_git_command(effective_tokens)
+        if exe_override_name in SHELL_EXECUTABLES:
+            shell_kind = _classify_subprocess_command(effective_tokens, shell=False)
+            return shell_kind if shell_kind == "test_execution" else "unknown"
         return "unknown"
 
     # Unwrap `env` wrappers conservatively (bounded to avoid pathological recursion).
@@ -807,8 +860,13 @@ def _classify_subprocess_command(args: Any, *, shell: bool = False) -> str:
     return "unknown"
 
 
-def _is_test_runner_command(args: Any, *, shell: bool = False) -> bool:
-    return _classify_subprocess_command(args, shell=shell) == "test_execution"
+def _is_test_runner_command(
+    args: Any, *, shell: bool = False, executable: Any = None
+) -> bool:
+    return (
+        _classify_subprocess_command(args, shell=shell, executable=executable)
+        == "test_execution"
+    )
 
 
 @contextmanager
@@ -884,7 +942,19 @@ def _monitor_readback_effects(
         return orig_http_request(self, *args, **kwargs)
 
     def tracked_sub_popen(cmd: Any, *args: Any, **kwargs: Any):
-        kind = _classify_subprocess_command(cmd, shell=bool(kwargs.get("shell", False)))
+        executable_arg = (
+            kwargs["executable"]
+            if "executable" in kwargs
+            else (args[1] if len(args) >= 2 else None)
+        )
+        shell_arg = bool(
+            kwargs["shell"]
+            if "shell" in kwargs
+            else (args[7] if len(args) >= 8 else False)
+        )
+        kind = _classify_subprocess_command(
+            cmd, shell=shell_arg, executable=executable_arg
+        )
         if kind == "git_read":
             counters["git_reads"] += 1
         elif kind == "test_execution":
@@ -2261,10 +2331,20 @@ def _write_measured_scenario_state(
     *,
     blobs: dict[tuple[str, str], bytes],
     audit_out: dict[str, Any] | None,
+    preserve_names: frozenset[str] = frozenset(),
 ) -> int:
-    """Persist isolated per-scenario native context and audit state for disk measurement."""
+    """Persist isolated per-scenario native context, audit summary, and cache for disk measurement."""
     if state_dir.exists():
-        shutil.rmtree(state_dir)
+        if preserve_names:
+            for child in list(state_dir.iterdir()):
+                if child.name in preserve_names:
+                    continue
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+        else:
+            shutil.rmtree(state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     context_doc = {
         f"{repo}:{rel}": raw.decode("utf-8", errors="replace")
@@ -2282,6 +2362,137 @@ def _write_measured_scenario_state(
         }
         (state_dir / "audit_summary.json").write_bytes(canonical_bytes(summary_doc))
     return _dir_disk_bytes(state_dir)
+
+
+def _run_standalone_api_review(
+    scenario_name: str,
+    blobs: dict[tuple[str, str], bytes],
+    provider: Any,
+) -> tuple[Any, int, int]:
+    """RS-B22136: measure equivalent standalone API prompt, sanitize, pack, and dispatch unit."""
+    from review_sensei.models import ProviderRequest
+    from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+    from review_sensei.request_packing import dispatch_primary, pack_primary
+    from review_sensei.sanitization import sanitize_primary_request
+
+    gc.collect()
+    tracemalloc.start()
+    t_api_ns = time.perf_counter_ns()
+    try:
+        prompt = _build_review_prompt(scenario_name, blobs)
+        req = ProviderRequest(prompt, max_response_bytes=4096)
+        sanitized, _ = sanitize_primary_request(req)
+        plan = pack_primary(provider, sanitized, require_wire=True)
+        tracker = ResourceBudgetTracker(ResourceBudget())
+        resp = dispatch_primary(provider, sanitized, tracker, plan=plan)
+        elapsed_ns = time.perf_counter_ns() - t_api_ns
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return resp, elapsed_ns, int(peak_bytes)
+
+
+def _run_integrated_api_review(
+    scenario_name: str,
+    selected_blobs: dict[tuple[str, str], bytes],
+    provider: Any,
+    *,
+    privacy: _PrivacyAdapter,
+    journal: Any,
+    t_policy: Any,
+    t_req: Any,
+    route_digest: str,
+    task_hex: str,
+    request_hex: str,
+    snap_bytes: bytes,
+    snap_grant: dict[str, Any],
+    cand_roots: dict[str, Path],
+    selection_bytes: bytes,
+    selection_digest: str,
+    approved_policy: str,
+) -> tuple[Any, Any, Any, str, tuple[Any, ...], int, int]:
+    """RS-B22136: measure equivalent integrated API prompt, privacy, pack, binding, fence, and dispatch."""
+    from review_sensei.models import ProviderRequest
+    from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
+    from review_sensei.provider_usage import capture_provider_usage
+    from review_sensei.request_packing import (
+        dispatch_primary,
+        pack_primary,
+        primary_intent_digest,
+    )
+    from review_sensei.transport_intent import (
+        AdaptedDispatch,
+        DispatchGrant,
+        DispatchGrantFence,
+    )
+    from review_sensei.workspace_checkpoint.local_session import (
+        prepare_native_evidence_binding,
+    )
+
+    gc.collect()
+    tracemalloc.start()
+    t_api_ns = time.perf_counter_ns()
+    try:
+        prompt = _build_review_prompt(scenario_name, selected_blobs)
+        req = ProviderRequest(prompt, max_response_bytes=4096)
+        with privacy.scope(
+            provider.endpoint,
+            combined_send_is_current=lambda ep, gr: (
+                ep == provider.endpoint and gr.task == task_hex
+            ),
+        ):
+            plan = pack_primary(provider, req, require_wire=True)
+            packet_digest = primary_intent_digest(provider, req, plan)
+            evidence = prepare_native_evidence_binding(
+                snapshot=snap_bytes,
+                snapshot_grant=snap_grant,
+                roots=cand_roots,
+                selection=selection_bytes,
+                selection_digest=selection_digest,
+                approved_policy=approved_policy,
+                request_digest=packet_digest,
+            )
+            grant = DispatchGrant(
+                journal=journal.identity,
+                task=task_hex,
+                stage="primary",
+                request=request_hex,
+                attempt=1,
+                route_digest=route_digest,
+                packet_digest=packet_digest,
+                response_bytes=req.max_response_bytes,
+                checkpoint=evidence.digest,
+            )
+            journal.bind_checkpoint(grant, evidence)
+            adapted = AdaptedDispatch(
+                t_policy,
+                t_req,
+                grant,
+                journal,
+                lambda _g: True,
+                fence=DispatchGrantFence(grant),
+            )
+            with capture_provider_usage() as usage_cap:
+                resp = dispatch_primary(
+                    provider,
+                    req,
+                    ResourceBudgetTracker(ResourceBudget()),
+                    plan=plan,
+                    adapted=adapted,
+                )
+        elapsed_ns = time.perf_counter_ns() - t_api_ns
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return (
+        resp,
+        grant,
+        evidence,
+        packet_digest,
+        usage_cap.snapshot(),
+        elapsed_ns,
+        int(peak_bytes),
+    )
 
 
 def _derive_decision_and_bounds(
@@ -2424,9 +2635,13 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
     from review_sensei.request_packing import (
         RequestHeld,
         dispatch_primary,
-        pack_primary,
     )
-    from review_sensei.sanitization import sanitize_primary_request
+    from review_sensei.request_packing import (
+        pack_primary as _pack_primary,  # noqa: F401
+    )
+    from review_sensei.sanitization import (
+        sanitize_primary_request as _sanitize_primary_request,  # noqa: F401
+    )
 
     callback_control = (
         _verify_unprovable_callback_control(work_root)
@@ -2443,8 +2658,8 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
         else None
     )
 
-    # Pre-import architecture audit modules before timing so first-cell import
-    # overhead never skews standalone vs integrated measurements.
+    # Pre-import architecture audit & provider modules before timing so first-cell
+    # import overhead never skews standalone vs integrated measurements.
     from review_sensei.architecture_audit import checks as _audit_checks  # noqa: F401
     from review_sensei.architecture_audit import (
         incremental as _audit_incremental,  # noqa: F401
@@ -2452,6 +2667,7 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
     from review_sensei.architecture_audit import (
         inventory as _audit_inventory,  # noqa: F401
     )
+    from review_sensei.providers import decision as _provider_decision  # noqa: F401
 
     results: dict[str, Any] = {}
     sample_count = 1 if run_kind == "rollback" else MEASUREMENT_SAMPLES
@@ -2631,19 +2847,9 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                         "feasible",
                         "already_fixed",
                     ):
-                        gc.collect()
-                        tracemalloc.start()
-                        t_api_ns = time.perf_counter_ns()
-                        prompt = _build_review_prompt(scenario_name, blobs)
-                        req = ProviderRequest(prompt, max_response_bytes=4096)
-                        sanitized, _ = sanitize_primary_request(req)
-                        plan = pack_primary(provider, sanitized, require_wire=True)
-                        tracker = ResourceBudgetTracker(ResourceBudget())
-                        resp = dispatch_primary(provider, sanitized, tracker, plan=plan)
-                        api_dispatch_ns = time.perf_counter_ns() - t_api_ns
-                        _, api_pk = tracemalloc.get_traced_memory()
-                        tracemalloc.stop()
-                        api_dispatch_peak = int(api_pk)
+                        resp, api_dispatch_ns, api_dispatch_peak = (
+                            _run_standalone_api_review(scenario_name, blobs, provider)
+                        )
                         if json.loads(resp.text)["summary"] != "Synthetic review":
                             raise WorkerCodeError("unexpected_provider_response")
                         dispatches = len(server.requests)
@@ -2843,7 +3049,9 @@ def _safe_export_child(
 def _read_bounded_regular_file(
     path: Path, *, limit: int = MAX_SHARED_EXPORT_BYTES
 ) -> bytes:
-    """Read a regular non-symlink file with bounded size and TOCTOU stat checks."""
+    """RS-C70AAA: read a regular non-symlink file with bounded limit+1 reads on all platforms."""
+    if limit < 0:
+        raise WorkerCodeError("shared_snapshot_mismatch")
     if hasattr(os, "O_NOFOLLOW"):
         flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
         if hasattr(os, "O_NOCTTY"):
@@ -2867,16 +3075,32 @@ def _read_bounded_regular_file(
             ):
                 raise WorkerCodeError("shared_snapshot_mismatch")
             return raw
-    if path.is_symlink() or not path.is_file():
+    if path.is_symlink():
         raise WorkerCodeError("shared_snapshot_mismatch")
-    raw = path.read_bytes()
-    if len(raw) > limit:
-        raise WorkerCodeError("shared_snapshot_mismatch")
-    return raw
+    try:
+        with path.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            after = os.fstat(stream.fileno())
+            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+            ):
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            return raw
+    except WorkerCodeError:
+        raise
+    except OSError:
+        raise WorkerCodeError("shared_snapshot_mismatch") from None
 
 
 def _extract_manifest_file_digests(manifest_doc: dict[str, Any]) -> dict[str, str]:
-    """Validate and extract the relative-path -> sha256 map from export manifest.json."""
+    """RS-C70AAA: enforce exact 5-file manifest allowlist and sha256 digests."""
     files_raw = manifest_doc.get("files")
     file_digests: dict[str, str] = {}
     if isinstance(files_raw, dict):
@@ -2904,13 +3128,13 @@ def _extract_manifest_file_digests(manifest_doc: dict[str, Any]) -> dict[str, st
     else:
         raise WorkerCodeError("shared_snapshot_mismatch")
 
-    if not set(SHARED_EXPORT_REQUIRED_FILES).issubset(file_digests):
+    if set(file_digests) != SHARED_EXPORT_ALLOWED_FILES:
         raise WorkerCodeError("shared_snapshot_mismatch")
     return file_digests
 
 
 def _load_shared_export_dir(export_dir: Path) -> dict[str, Any]:
-    """G1: strictly load & verify Core's canonical shared snapshot export directory."""
+    """G1 / RS-C70AAA: strictly load & verify Core's canonical shared snapshot export."""
     from review_sensei.architecture_audit.contract import digest as audit_digest
 
     target = Path(export_dir)
@@ -2921,8 +3145,15 @@ def _load_shared_export_dir(export_dir: Path) -> dict[str, Any]:
     except OSError:
         raise WorkerCodeError("shared_snapshot_mismatch") from None
 
+    remaining_budget = MAX_SHARED_EXPORT_TOTAL_BYTES
     manifest_path = _safe_export_child(root, "manifest.json", expect_dir=False)
-    manifest_doc = _parse_strict_export_json(_read_bounded_regular_file(manifest_path))
+    manifest_raw = _read_bounded_regular_file(
+        manifest_path, limit=min(MAX_SHARED_EXPORT_BYTES, remaining_budget)
+    )
+    remaining_budget -= len(manifest_raw)
+    if remaining_budget < 0:
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    manifest_doc = _parse_strict_export_json(manifest_raw)
     if not isinstance(manifest_doc, dict):
         raise WorkerCodeError("shared_snapshot_mismatch")
     if manifest_doc.get("schema") != SHARED_EXPORT_SCHEMA:
@@ -2932,10 +3163,29 @@ def _load_shared_export_dir(export_dir: Path) -> dict[str, Any]:
         raise WorkerCodeError("shared_snapshot_mismatch")
 
     file_digests = _extract_manifest_file_digests(manifest_doc)
-    raw_files: dict[str, bytes] = {}
+    member_paths: list[tuple[str, str, Path]] = []
+    planned_total = 0
     for rel, expected_sha in sorted(file_digests.items()):
         child = _safe_export_child(root, rel, expect_dir=False)
-        raw = _read_bounded_regular_file(child)
+        try:
+            member_size = os.lstat(child).st_size
+        except OSError:
+            raise WorkerCodeError("shared_snapshot_mismatch") from None
+        if member_size > MAX_SHARED_EXPORT_BYTES:
+            raise WorkerCodeError("shared_snapshot_mismatch")
+        planned_total += member_size
+        if planned_total > remaining_budget:
+            raise WorkerCodeError("shared_snapshot_mismatch")
+        member_paths.append((rel, expected_sha, child))
+
+    raw_files: dict[str, bytes] = {}
+    for rel, expected_sha, child in member_paths:
+        raw = _read_bounded_regular_file(
+            child, limit=min(MAX_SHARED_EXPORT_BYTES, remaining_budget)
+        )
+        remaining_budget -= len(raw)
+        if remaining_budget < 0:
+            raise WorkerCodeError("shared_snapshot_mismatch")
         if hashlib.sha256(raw).hexdigest() != expected_sha:
             raise WorkerCodeError("shared_snapshot_mismatch")
         raw_files[rel] = raw
@@ -3198,9 +3448,9 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
     from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
     from review_sensei.provider_usage import (
         DispatchUsage,
-        capture_provider_usage,
         reconcile_dispatch_usage,
     )
+    from review_sensei.providers import decision as _provider_decision  # noqa: F401
     from review_sensei.providers.ollama import OllamaProvider
     from review_sensei.request_packing import (
         RequestHeld,
@@ -3385,7 +3635,9 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 snapshot_path.write_bytes(snap_bytes)
                 snapshot_grant_path.write_bytes(canonical_bytes(snap_grant))
 
-                audit_cache = run_dir / "audit.cache"
+                # RS-27868E: persist native incremental audit.cache INSIDE measured_state_dir
+                # so disk_bytes genuinely captures persisted native cache and audit artifacts.
+                audit_cache = measured_state_dir / "audit.cache"
                 cold_out = None
                 warm_out = None
                 impact_summary: dict[str, Any] | None = None
@@ -3408,13 +3660,15 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 measured_disk_bytes = 0
 
                 for sample_idx in range(MEASUREMENT_SAMPLES):
-                    sample_cache = (
-                        audit_cache
+                    sample_state_dir = (
+                        measured_state_dir
                         if sample_idx == 0
-                        else run_dir / f".measure_audit_{sample_idx}.cache"
+                        else run_dir / f".measure_state_{sample_idx}"
                     )
-                    if sample_cache.exists():
-                        sample_cache.unlink()
+                    if sample_state_dir.exists():
+                        shutil.rmtree(sample_state_dir)
+                    sample_state_dir.mkdir(parents=True, exist_ok=True)
+                    sample_cache = sample_state_dir / "audit.cache"
                     gc.collect()
                     tracemalloc.start()
                     t0_ns = time.perf_counter_ns()
@@ -3441,9 +3695,10 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                                 full=False,
                             )
                     sample_disk = _write_measured_scenario_state(
-                        measured_state_dir,
+                        sample_state_dir,
                         blobs=sample_selected,
                         audit_out=sample_cold_out,
+                        preserve_names=frozenset({"audit.cache"}),
                     )
                     elapsed_ns = time.perf_counter_ns() - t0_ns
                     _, sample_peak = tracemalloc.get_traced_memory()
@@ -3456,8 +3711,8 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                         cold_parse_count = cold_ast_counter["count"]
                         cold_out = sample_cold_out
                         measured_disk_bytes = sample_disk
-                    elif sample_cache.exists():
-                        sample_cache.unlink()
+                    elif sample_state_dir.exists():
+                        shutil.rmtree(sample_state_dir)
 
                 source_bytes = sum(len(b) for b in selected_blobs.values())
 
@@ -3712,8 +3967,6 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                             raise WorkerCodeError("unredacted_transfer_not_blocked")
                         leaks += server.leaks
                     elif scenario_name in ("amplified", "feasible", "already_fixed"):
-                        prompt = _build_review_prompt(scenario_name, selected_blobs)
-                        req = ProviderRequest(prompt, max_response_bytes=4096)
                         private_dir = run_dir / "private_journal"
                         private_dir.mkdir(mode=0o700)
                         journal_path = private_dir / "dispatch.sqlite"
@@ -3762,58 +4015,34 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                         selection_path.write_bytes(selection_bytes)
                         approved_policy = snap_grant["policy_digest"]
 
-                        with privacy.scope(
-                            provider.endpoint,
-                            combined_send_is_current=lambda ep, gr: (
-                                ep == provider.endpoint and gr.task == task_hex
-                            ),
-                        ):
-                            plan = pack_primary(provider, req, require_wire=True)
-                            packet_digest = primary_intent_digest(provider, req, plan)
-                            evidence = prepare_native_evidence_binding(
-                                snapshot=snap_bytes,
-                                snapshot_grant=snap_grant,
-                                roots=cand_roots,
-                                selection=selection_bytes,
-                                selection_digest=selection_digest,
-                                approved_policy=approved_policy,
-                                request_digest=packet_digest,
-                            )
-                            grant = DispatchGrant(
-                                journal=journal.identity,
-                                task=task_hex,
-                                stage="primary",
-                                request=request_hex,
-                                attempt=1,
-                                route_digest=route_digest,
-                                packet_digest=packet_digest,
-                                response_bytes=req.max_response_bytes,
-                                checkpoint=evidence.digest,
-                            )
-                            journal.bind_checkpoint(grant, evidence)
-                            adapted = AdaptedDispatch(
-                                t_policy,
-                                t_req,
-                                grant,
-                                journal,
-                                lambda _g: True,
-                                fence=DispatchGrantFence(grant),
-                            )
-                            with capture_provider_usage() as usage_cap:
-                                gc.collect()
-                                tracemalloc.start()
-                                t_api_ns = time.perf_counter_ns()
-                                resp = dispatch_primary(
-                                    provider,
-                                    req,
-                                    ResourceBudgetTracker(ResourceBudget()),
-                                    plan=plan,
-                                    adapted=adapted,
-                                )
-                                api_dispatch_ns = time.perf_counter_ns() - t_api_ns
-                                _, api_pk = tracemalloc.get_traced_memory()
-                                tracemalloc.stop()
-                                api_dispatch_peak = int(api_pk)
+                        (
+                            resp,
+                            grant,
+                            _evidence,
+                            packet_digest,
+                            obs_snap,
+                            api_dispatch_ns,
+                            api_dispatch_peak,
+                        ) = _run_integrated_api_review(
+                            scenario_name,
+                            selected_blobs,
+                            provider,
+                            privacy=privacy,
+                            journal=journal,
+                            t_policy=t_policy,
+                            t_req=t_req,
+                            route_digest=route_digest,
+                            task_hex=task_hex,
+                            request_hex=request_hex,
+                            snap_bytes=snap_bytes,
+                            snap_grant=snap_grant,
+                            cand_roots=cand_roots,
+                            selection_bytes=selection_bytes,
+                            selection_digest=selection_digest,
+                            approved_policy=approved_policy,
+                        )
+                        prompt = _build_review_prompt(scenario_name, selected_blobs)
+                        req = ProviderRequest(prompt, max_response_bytes=4096)
 
                         if json.loads(resp.text)["summary"] != "Synthetic review":
                             raise WorkerCodeError("unexpected_provider_response")
@@ -3834,7 +4063,6 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                         parsed_rcpt = json.loads(raw_receipt)
                         if parsed_rcpt.get("grant_binding") != grant.binding:
                             raise WorkerCodeError("journal_settlement_failed")
-                        obs_snap = usage_cap.snapshot()
                         if not obs_snap:
                             raise WorkerCodeError("journal_settlement_failed")
                         from review_sensei.provider_usage import usage_receipt
