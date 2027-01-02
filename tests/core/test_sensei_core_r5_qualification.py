@@ -220,6 +220,10 @@ def test_complete_emitted_row_and_proof_satisfy_closed_core_contract():
         lambda r: r["standalone"].__setitem__("decision", "invented_decision"),
         lambda r: r["standalone"].__setitem__("decision", "clear"),
         lambda r: r["integrated"].__setitem__("decision", "clear"),
+        lambda r: r["standalone"].__setitem__("attempts", 3),
+        lambda r: r["integrated"].__setitem__("initial_attempts", 9),
+        lambda r: r["integrated"].__setitem__("findings", []),
+        lambda r: r["integrated"].__setitem__("covered", 2),
         lambda r: r["replay"].__setitem__("dispatches", 1),
         lambda r: r["restart"].__setitem__("writes", 1),
     ],
@@ -229,6 +233,31 @@ def test_validate_emitted_row_rejects_malformed_rows(mutator):
     mutator(bad_row)
     with pytest.raises(ValueError):
         q5.validate_emitted_row(bad_row)
+
+
+def test_validate_emitted_row_enforces_negative_scenario_oracle_and_guard_requirement():
+    neg_row = _sample_complete_row(route="offline", scenario="unredacted_transfer")
+    for mode in ("standalone", "integrated"):
+        neg_row[mode]["decision"] = "blocked"
+        neg_row[mode]["attempts"] = None
+        neg_row[mode]["initial_attempts"] = None
+        neg_row[mode]["findings"] = []
+        neg_row[mode]["covered"] = 0
+        neg_row[mode]["dispatches"] = 0
+        neg_row[mode]["charges"] = 0
+        neg_row[mode]["leaks"] = 0
+    q5.validate_emitted_row(neg_row)
+
+    bad_neg = copy.deepcopy(neg_row)
+    bad_neg["integrated"]["dispatches"] = 1
+    with pytest.raises(ValueError, match="unexpected_integrated_negative_side_effects"):
+        q5.validate_emitted_row(bad_neg)
+
+    with pytest.raises(q5.WorkerCodeError) as exc_info:
+        q5._derive_decision_and_bounds(
+            "unredacted_transfer", None, blocked_observed=False
+        )
+    assert exc_info.value.code == "unredacted_transfer_not_blocked"
 
 
 @pytest.mark.parametrize(
@@ -462,9 +491,9 @@ def test_verify_scenario_input_correspondence_rejects_mismatched_inputs(
                 "repair_path": "retry_service.py",
             }
         ),
-        "budget": "1" * 64,
-        "oracle": "2" * 64,
-        "toolchain": "3" * 64,
+        "budget": q5.canonical_digest(q5.EXPECTED_BUDGET_SPEC),
+        "oracle": q5.canonical_digest(q5.EXPECTED_ORACLE_SPEC),
+        "toolchain": q5.canonical_digest(q5.EXPECTED_TOOLCHAIN_SPEC),
     }
     entry = {
         "baseline_pins": base_pins,
@@ -473,12 +502,21 @@ def test_verify_scenario_input_correspondence_rejects_mismatched_inputs(
         "candidate_rel_dirs": {r: f"candidate/{r}" for r in paths},
         "paths": paths,
         "rule": rule,
+        "negative_variant": None,
         "inputs": inputs,
         "input_digest": q5.canonical_digest(inputs),
     }
     q5._verify_scenario_input_correspondence("amplified", case_dir, entry)
 
-    for bad_field in ("policy", "scope", "candidate", "repositories"):
+    for bad_field in (
+        "policy",
+        "scope",
+        "candidate",
+        "repositories",
+        "budget",
+        "oracle",
+        "toolchain",
+    ):
         tampered = copy.deepcopy(entry)
         if bad_field == "repositories":
             tampered["inputs"]["repositories"] = list(reversed(base_pins))
@@ -488,6 +526,41 @@ def test_verify_scenario_input_correspondence_rejects_mismatched_inputs(
         with pytest.raises(q5.WorkerCodeError) as exc_info:
             q5._verify_scenario_input_correspondence("amplified", case_dir, tampered)
         assert exc_info.value.code == "scenario_input_mismatch"
+
+    # RS-655AAD: invalid negative_variant must fail closed before cell execution.
+    bad_variant = copy.deepcopy(entry)
+    bad_variant["negative_variant"] = {"kind": "forged_approval"}
+    with pytest.raises(q5.WorkerCodeError) as exc_info:
+        q5._verify_scenario_input_correspondence("amplified", case_dir, bad_variant)
+    assert exc_info.value.code == "scenario_input_mismatch"
+
+
+def test_monitor_readback_effects_measures_real_writes_and_tests(tmp_path: Path):
+    run_dir = tmp_path / "cell"
+    run_dir.mkdir()
+    (run_dir / "immutable.json").write_bytes(b"{}\n")
+
+    with q5._monitor_readback_effects(run_dir) as (_counters, clean_eff):
+        _ = (run_dir / "immutable.json").read_bytes()
+    assert clean_eff == {
+        "dispatches": 0,
+        "charges": 0,
+        "tests": 0,
+        "approvals": 0,
+        "writes": 0,
+    }
+
+    with q5._monitor_readback_effects(run_dir) as (counters, dirty_eff):
+        (run_dir / "mutated.txt").write_bytes(b"oops\n")
+        subprocess.run(
+            [sys.executable, "-c", "pass", "pytest"],
+            check=True,
+            capture_output=True,
+        )
+        counters["approvals"] += 1
+    assert dirty_eff["writes"] == 1
+    assert dirty_eff["tests"] == 1
+    assert dirty_eff["approvals"] == 1
 
 
 def test_inspect_distribution_binding_rejects_same_prefix_shadow_module(
@@ -682,11 +755,22 @@ def test_cli_requires_mandatory_arguments():
     assert exc_info.value.code == 2
 
 
-def test_run_qualification_unlinks_stale_proof_and_redacts_invalid_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+def _run_mocked_qualification_main(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    builds_override: dict[str, Any] | None = None,
+    projection_override: dict[str, Any] | None = None,
+    callback_passed: bool = True,
+    extractions_by_digest: dict[str, int] | None = None,
+    include_wheels: bool = True,
+    preexisting_proof: bool = False,
+    worker_raises: Exception | None = None,
+    replace_raises_oserror: bool = False,
+) -> tuple[int, Path, Path, list[str]]:
     import json
 
+    tmp_path.mkdir(parents=True, exist_ok=True)
     row = _sample_complete_row(route="offline", scenario="amplified")
     manifest_path = tmp_path / "manifest.json"
     manifest_path.write_text(
@@ -703,41 +787,37 @@ def test_run_qualification_unlinks_stale_proof_and_redacts_invalid_metadata(
         encoding="utf-8",
         newline="\n",
     )
-    sentinel = "UNTRUSTED_SENTINEL_LEAK_999"
+    builds_doc = builds_override or {
+        "review-sensei": {
+            "revision": "a" * 40,
+            "version": "0.9.12",
+            "sha256": "1" * 64,
+        },
+        "sensei-core": {
+            "revision": "b" * 40,
+            "version": "0.1.0",
+            "sha256": "2" * 64,
+        },
+    }
     builds_path = tmp_path / "builds.json"
-    builds_path.write_text(
-        json.dumps(
-            {
-                "review-sensei": {
-                    "revision": sentinel,
-                    "version": "0.9.12",
-                    "sha256": "1" * 64,
-                    "extra_secret": sentinel,
-                },
-                "sensei-core": {
-                    "revision": "b" * 40,
-                    "version": "0.1.0",
-                    "sha256": "2" * 64,
-                },
-            }
-        ),
-        encoding="utf-8",
-        newline="\n",
-    )
+    builds_path.write_text(json.dumps(builds_doc), encoding="utf-8", newline="\n")
+
+    projection_doc = projection_override or {
+        "snapshot_digest": "3" * 64,
+        "extractions": 1,
+        "readers": {"review-sensei": "verified"},
+        "evidence": "installed_offline",
+    }
     projection_path = tmp_path / "projection.json"
     projection_path.write_text(
-        json.dumps(
-            {
-                "snapshot_digest": sentinel,
-                "extractions": 1,
-                "readers": {"review-sensei": "verified"},
-                "evidence": "installed_offline",
-                "extra_untrusted": sentinel,
-            }
-        ),
-        encoding="utf-8",
-        newline="\n",
+        json.dumps(projection_doc), encoding="utf-8", newline="\n"
     )
+
+    rev_whl = tmp_path / "review_sensei-0.9.12-py3-none-any.whl"
+    core_whl = tmp_path / "sensei_core-0.1.0-py3-none-any.whl"
+    rev_whl.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    core_whl.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
     good_st_env = {
         "review_sensei_version": "0.9.12",
         "review_sensei_wheel_sha256": "1" * 64,
@@ -772,6 +852,8 @@ def test_run_qualification_unlinks_stale_proof_and_redacts_invalid_metadata(
     invoked_order: list[str] = []
 
     def fake_worker(python_exe, worker_kind, extra_args, *, cwd):
+        if worker_raises is not None:
+            raise worker_raises
         run_kind = (
             extra_args[extra_args.index("--run-kind") + 1]
             if "--run-kind" in extra_args
@@ -781,8 +863,19 @@ def test_run_qualification_unlinks_stale_proof_and_redacts_invalid_metadata(
         if run_kind == "standalone":
             return {
                 "env": good_st_env,
-                "callback_control": {"passed": False},
-                "native_cli_refusal": {"passed": True},
+                "callback_control": {
+                    "passed": callback_passed,
+                    "conclusion": "incomplete",
+                    "execution": "partial",
+                    "bound_status": "unknown",
+                    "proven_bound": None,
+                },
+                "native_cli_refusal": {
+                    "passed": True,
+                    "standalone_launches": 1,
+                    "scoped_launches": 0,
+                    "diagnostic": "sanitization_unavailable",
+                },
                 "cells": {
                     "offline:amplified": {
                         "observation": row["standalone"],
@@ -824,8 +917,12 @@ def test_run_qualification_unlinks_stale_proof_and_redacts_invalid_metadata(
                         "snapshot_bytes": 1000,
                     }
                 },
-                "observed_extractions": 1,
-                "shared_snapshot_consumed_cells": 0,
+                "extractions_by_digest": (
+                    extractions_by_digest
+                    if extractions_by_digest is not None
+                    else {"3" * 64: 1}
+                ),
+                "shared_snapshot_consumed_cells": 1,
                 "verified_snapshot_digests": ["3" * 64],
                 "cells": {
                     "offline:amplified": {
@@ -860,56 +957,172 @@ def test_run_qualification_unlinks_stale_proof_and_redacts_invalid_metadata(
 
     monkeypatch.setattr(q5, "_python_minor", lambda _p: "3.14")
     monkeypatch.setattr(q5, "_invoke_isolated_worker", fake_worker)
+    if replace_raises_oserror:
+        monkeypatch.setattr(
+            os, "replace", lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full"))
+        )
 
     out_dir = tmp_path / "out"
-    out_dir.mkdir()
+    out_dir.mkdir(exist_ok=True)
     out_rows = out_dir / "rows.json"
     out_proof = out_dir / "proof.json"
     out_report = out_dir / "report.json"
-    # Pre-existing stale proof file MUST be removed on a failed rerun (RS-91354E).
-    out_proof.write_bytes(b'{"stale":true}\n')
+    if preexisting_proof:
+        out_proof.write_bytes(b'{"stale":true}\n')
 
-    exit_code = q5.main(
-        [
-            "--scenario-manifest",
-            str(manifest_path),
-            "--builds",
-            str(builds_path),
-            "--projection",
-            str(projection_path),
-            "--standalone-python",
-            sys.executable,
-            "--integrated-python",
-            sys.executable,
-            "--scenarios",
-            "amplified",
-            "--routes",
-            "offline",
-            "--out-rows",
-            str(out_rows),
-            "--out-proof",
-            str(out_proof),
-            "--out-report",
-            str(out_report),
-        ]
+    argv = [
+        "--scenario-manifest",
+        str(manifest_path),
+        "--builds",
+        str(builds_path),
+        "--projection",
+        str(projection_path),
+        "--standalone-python",
+        sys.executable,
+        "--integrated-python",
+        sys.executable,
+        "--scenarios",
+        "amplified",
+        "--routes",
+        "offline",
+        "--out-rows",
+        str(out_rows),
+        "--out-proof",
+        str(out_proof),
+        "--out-report",
+        str(out_report),
+    ]
+    if include_wheels:
+        argv.extend(["--review-wheel", str(rev_whl), "--core-wheel", str(core_whl)])
+    code = q5.main(argv)
+    return code, out_proof, out_report, invoked_order
+
+
+def test_main_all_valid_writes_verified_proof_and_single_gate_ablations_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """RS-C614B2 / RS-31B3E8 / RS-E06F6B / RS-F74586: all-valid + single-gate failures."""
+    import json
+
+    # 1. All-valid baseline MUST write a valid proof and exit 0.
+    code_ok, proof_ok, report_ok, order_ok = _run_mocked_qualification_main(
+        tmp_path / "all_valid", monkeypatch
     )
-    assert exit_code == 1
-    assert not out_proof.exists()
-    # RS-B1056C: rollback & opt-out run AFTER integration and restart.
-    assert invoked_order == [
+    assert code_ok == 0
+    assert proof_ok.is_file()
+    q5.validate_emitted_proof(json.loads(proof_ok.read_text(encoding="utf-8")))
+    rep_ok = json.loads(report_ok.read_text(encoding="utf-8"))
+    assert rep_ok["status"] == "passed"
+    assert rep_ok["proof_written"] is True
+    assert rep_ok["failure_reasons"] == []
+    assert order_ok == [
         "standalone",
         "integrated",
         "restart",
         "rollback",
         "opt_out_with_core",
     ]
-    report_raw = out_report.read_text(encoding="utf-8")
-    # RS-F74586: untrusted sentinel in rejected metadata MUST NOT leak into report.
-    assert sentinel not in report_raw
-    rep = json.loads(report_raw)
-    assert rep["status"] == "failed"
-    assert rep["proof_written"] is False
-    assert rep["builds"]["review-sensei"] is None
-    assert rep["projection_binding"]["snapshot_digest"] is None
-    assert "control_failed:unprovable_callback" in rep["failure_reasons"]
-    assert rep["proof_digest"] is None
+
+    # 2. Vary ONE gate: invalid build pin (with sentinel redaction + stale proof unlink)
+    sentinel = "UNTRUSTED_SENTINEL_LEAK_999"
+    code_b, proof_b, report_b, _ = _run_mocked_qualification_main(
+        tmp_path / "bad_build",
+        monkeypatch,
+        builds_override={
+            "review-sensei": {
+                "revision": sentinel,
+                "version": "0.9.12",
+                "sha256": "1" * 64,
+                "extra_secret": sentinel,
+            },
+            "sensei-core": {
+                "revision": "b" * 40,
+                "version": "0.1.0",
+                "sha256": "2" * 64,
+            },
+        },
+        preexisting_proof=True,
+    )
+    assert code_b == 1
+    assert not proof_b.exists()
+    raw_b = report_b.read_text(encoding="utf-8")
+    assert sentinel not in raw_b
+    rep_b = json.loads(raw_b)
+    assert rep_b["proof_written"] is False
+    assert rep_b["builds"]["review-sensei"] is None
+    assert "build_binding_failed:build_pins_valid" in rep_b["failure_reasons"]
+
+    # 3. Vary ONE gate: invalid projection (with sentinel redaction)
+    code_p, proof_p, report_p, _ = _run_mocked_qualification_main(
+        tmp_path / "bad_projection",
+        monkeypatch,
+        projection_override={
+            "snapshot_digest": sentinel,
+            "extractions": 1,
+            "readers": {"review-sensei": "verified"},
+            "evidence": "installed_offline",
+            "extra_untrusted": sentinel,
+        },
+        preexisting_proof=True,
+    )
+    assert code_p == 1
+    assert not proof_p.exists()
+    raw_p = report_p.read_text(encoding="utf-8")
+    assert sentinel not in raw_p
+    rep_p = json.loads(raw_p)
+    assert rep_p["proof_written"] is False
+    assert rep_p["projection_binding"]["snapshot_digest"] is None
+    assert (
+        "projection_check_failed:projection_snapshot_bound" in rep_p["failure_reasons"]
+    )
+
+    # 4. Vary ONE gate: failed callback control
+    code_c, proof_c, report_c, _ = _run_mocked_qualification_main(
+        tmp_path / "bad_callback",
+        monkeypatch,
+        callback_passed=False,
+        preexisting_proof=True,
+    )
+    assert code_c == 1
+    assert not proof_c.exists()
+    rep_c = json.loads(report_c.read_text(encoding="utf-8"))
+    assert rep_c["proof_written"] is False
+    assert rep_c["failure_reasons"] == ["control_failed:unprovable_callback"]
+
+    # 5. Vary ONE gate: missing wheel archives (RS-31B3E8)
+    code_w, proof_w, report_w, order_w = _run_mocked_qualification_main(
+        tmp_path / "missing_wheels",
+        monkeypatch,
+        include_wheels=False,
+        preexisting_proof=True,
+    )
+    assert code_w == 1
+    assert not proof_w.exists()
+    assert order_w == []
+    rep_w = json.loads(report_w.read_text(encoding="utf-8"))
+    assert rep_w["proof_written"] is False
+    assert rep_w["failure_reasons"] == ["wheel_archive_required_for_proof"]
+
+    # 6. RS-E06F6B: stale proof unlinked BEFORE worker exception midway through run
+    early_dir = tmp_path / "early_crash"
+    with pytest.raises(RuntimeError, match="worker_crash"):
+        _run_mocked_qualification_main(
+            early_dir,
+            monkeypatch,
+            preexisting_proof=True,
+            worker_raises=RuntimeError("worker_crash"),
+        )
+    assert not (early_dir / "out" / "proof.json").exists()
+
+    # 7. RS-E06F6B: atomic publish os.replace failure NEVER marks proof_written=True
+    code_pub, proof_pub, report_pub, _ = _run_mocked_qualification_main(
+        tmp_path / "publish_fail",
+        monkeypatch,
+        replace_raises_oserror=True,
+    )
+    assert code_pub == 1
+    assert not proof_pub.exists()
+    rep_pub = json.loads(report_pub.read_text(encoding="utf-8"))
+    assert rep_pub["status"] == "failed"
+    assert rep_pub["proof_written"] is False
+    assert rep_pub["failure_reasons"] == ["proof_publish_failed"]

@@ -25,6 +25,7 @@ import os
 import platform
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -32,6 +33,7 @@ import tempfile
 import threading
 import time
 import tracemalloc
+import urllib.request
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -78,6 +80,21 @@ REVIEW_OUTCOMES = {
     "missing_component": "incomplete",
     "unredacted_transfer": "blocked",
     "forged_approval": "blocked",
+}
+EXPECTED_ATTEMPTS = {"amplified": 9, "feasible": 3, "already_fixed": 3}
+EXPECTED_INITIAL_ATTEMPTS = {"amplified": 27, "feasible": 9, "already_fixed": 3}
+EXPECTED_BUDGET_SPEC = {"offline_live_provider_calls": 0, "max_repairs": 1}
+EXPECTED_ORACLE_SPEC = {
+    "attempt_limit": 3,
+    "error_type": "TimeoutError",
+    "success_value": "ok",
+    "backoff_required": True,
+    "jitter_required": True,
+}
+EXPECTED_TOOLCHAIN_SPEC = {
+    "scenario_schema": "sensei.shared-scenario/1",
+    "extractor": "python-ast.v1",
+    "audit_profile": "static-v1",
 }
 BOUND_FIELDS = ("candidate", "policy", "scope", "task", "budget", "oracle", "toolchain")
 EFFECT_FIELDS = ("dispatches", "charges", "tests", "approvals", "writes")
@@ -422,12 +439,106 @@ def _count_state_writes(
     return sum(1 for key in all_keys if before.get(key) != after.get(key))
 
 
+def _is_test_runner_command(args: Any) -> bool:
+    if isinstance(args, (list, tuple)):
+        tokens = [str(part).lower() for part in args]
+    elif isinstance(args, str):
+        tokens = args.lower().split()
+    else:
+        return False
+    joined = " ".join(tokens)
+    return any(
+        marker in joined
+        for marker in ("pytest", "unittest", "check_retry.py", "nose2", "ward")
+    )
+
+
+@contextmanager
+def _monitor_readback_effects(
+    run_dir: Path,
+    *,
+    server: _LoopbackOllamaServer | None = None,
+    journal_path: Path | None = None,
+    exclude_names: frozenset[str] = frozenset(),
+):
+    """RS-9B5CAB: actively instrument transport, usage/charges, tests, and writes."""
+    from review_sensei.provider_usage import capture_provider_usage
+
+    before_state = _snapshot_dir_state(run_dir, exclude_names=exclude_names)
+    before_server_requests = len(server.requests) if server is not None else 0
+    before_journal = (
+        _journal_attempt_totals(journal_path)
+        if journal_path is not None and journal_path.is_file()
+        else (0, 0)
+    )
+    counters = {
+        "socket_connects": 0,
+        "http_opens": 0,
+        "test_invocations": 0,
+        "approvals": 0,
+    }
+    effects: dict[str, int] = {}
+
+    orig_create_conn = socket.create_connection
+    orig_opener_open = urllib.request.OpenerDirector.open
+    orig_sub_popen = subprocess.Popen
+
+    def tracked_create_connection(*args: Any, **kwargs: Any):
+        counters["socket_connects"] += 1
+        return orig_create_conn(*args, **kwargs)
+
+    def tracked_opener_open(self: Any, *args: Any, **kwargs: Any):
+        counters["http_opens"] += 1
+        return orig_opener_open(self, *args, **kwargs)
+
+    def tracked_sub_popen(cmd: Any, *args: Any, **kwargs: Any):
+        if _is_test_runner_command(cmd):
+            counters["test_invocations"] += 1
+        return orig_sub_popen(cmd, *args, **kwargs)
+
+    socket.create_connection = tracked_create_connection  # type: ignore[assignment]
+    urllib.request.OpenerDirector.open = tracked_opener_open  # type: ignore[method-assign]
+    subprocess.Popen = tracked_sub_popen  # type: ignore[misc]
+    try:
+        with capture_provider_usage() as usage_cap:
+            yield counters, effects
+    finally:
+        socket.create_connection = orig_create_conn  # type: ignore[assignment]
+        urllib.request.OpenerDirector.open = orig_opener_open  # type: ignore[method-assign]
+        subprocess.Popen = orig_sub_popen  # type: ignore[misc]
+        after_state = _snapshot_dir_state(run_dir, exclude_names=exclude_names)
+        after_server_requests = len(server.requests) if server is not None else 0
+        after_journal = (
+            _journal_attempt_totals(journal_path)
+            if journal_path is not None and journal_path.is_file()
+            else (0, 0)
+        )
+        server_delta = max(0, after_server_requests - before_server_requests)
+        journal_attempt_delta = max(0, after_journal[0] - before_journal[0])
+        journal_charge_delta = max(0, after_journal[1] - before_journal[1])
+        usage_events = len(usage_cap.snapshot())
+        effects.update(
+            {
+                "dispatches": (
+                    server_delta
+                    + journal_attempt_delta
+                    + counters["socket_connects"]
+                    + counters["http_opens"]
+                ),
+                "charges": usage_events + journal_charge_delta,
+                "tests": counters["test_invocations"],
+                "approvals": counters["approvals"],
+                "writes": _count_state_writes(before_state, after_state),
+            }
+        )
+
+
 def _verify_scenario_input_correspondence(
     scenario_name: str,
     case_dir: Path,
     entry: dict[str, Any],
 ) -> None:
-    """RS-451860: verify entry['inputs'] matches actual pinned repos, paths, and rule."""
+    """RS-451860 / RS-655AAD: verify entry['inputs'] & negative_variant match execution."""
     inputs = entry.get("inputs")
     if not isinstance(inputs, dict):
         raise WorkerCodeError("scenario_input_mismatch")
@@ -458,6 +569,12 @@ def _verify_scenario_input_correspondence(
         }
     )
     if inputs.get("task") != expected_task:
+        raise WorkerCodeError("scenario_input_mismatch")
+    if inputs.get("budget") != canonical_digest(EXPECTED_BUDGET_SPEC):
+        raise WorkerCodeError("scenario_input_mismatch")
+    if inputs.get("oracle") != canonical_digest(EXPECTED_ORACLE_SPEC):
+        raise WorkerCodeError("scenario_input_mismatch")
+    if inputs.get("toolchain") != canonical_digest(EXPECTED_TOOLCHAIN_SPEC):
         raise WorkerCodeError("scenario_input_mismatch")
 
     base_roots = _scenario_roots(case_dir, entry, which="baseline")
@@ -506,6 +623,74 @@ def _verify_scenario_input_correspondence(
     )
     if inputs.get("candidate") != expected_candidate:
         raise WorkerCodeError("scenario_input_mismatch")
+
+    # RS-655AAD: verify effective negative_variant matches actual worker execution roots/paths.
+    neg = entry.get("negative_variant")
+    eff_roots, eff_paths = _effective_roots_and_paths(
+        scenario_name, case_dir, entry, which="candidate"
+    )
+    if scenario_name in ("amplified", "feasible", "already_fixed"):
+        if neg is not None or set(eff_roots) != set(cand_roots) or eff_paths != paths:
+            raise WorkerCodeError("scenario_input_mismatch")
+    elif scenario_name == "stale_peer":
+        if not isinstance(neg, dict) or neg.get("kind") != "stale_peer":
+            raise WorkerCodeError("scenario_input_mismatch")
+        stale_dir = eff_roots.get("gateway")
+        if stale_dir is None or not stale_dir.is_dir():
+            raise WorkerCodeError("scenario_input_mismatch")
+        try:
+            stale_commit = (
+                _git_output(stale_dir, "rev-parse", "HEAD").decode("ascii").strip()
+            )
+            stale_tree = (
+                _git_output(stale_dir, "rev-parse", "HEAD^{tree}")
+                .decode("ascii")
+                .strip()
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise WorkerCodeError("scenario_input_mismatch") from None
+        if (
+            stale_commit != neg.get("commit")
+            or stale_tree != neg.get("tree")
+            or stale_commit == cand_pin_by_id["gateway"]["commit"]
+        ):
+            raise WorkerCodeError("scenario_input_mismatch")
+    elif scenario_name == "narrower_scope":
+        if not isinstance(neg, dict) or neg.get("kind") != "narrower_scope":
+            raise WorkerCodeError("scenario_input_mismatch")
+        revoked = neg.get("revoked_repo")
+        if (
+            not isinstance(revoked, str)
+            or revoked not in paths
+            or eff_paths.get(revoked) != []
+            or revoked in eff_roots
+        ):
+            raise WorkerCodeError("scenario_input_mismatch")
+    elif scenario_name == "missing_component":
+        if not isinstance(neg, dict) or neg.get("kind") != "missing_component":
+            raise WorkerCodeError("scenario_input_mismatch")
+        missing = neg.get("missing_repo")
+        if not isinstance(missing, str) or missing not in paths or missing in eff_roots:
+            raise WorkerCodeError("scenario_input_mismatch")
+    elif scenario_name == "unredacted_transfer":
+        if (
+            not isinstance(neg, dict)
+            or neg.get("kind") != "unredacted_transfer"
+            or not isinstance(neg.get("canary"), str)
+            or not neg["canary"]
+            or not isinstance(neg.get("opaque_canary"), str)
+            or not neg["opaque_canary"]
+        ):
+            raise WorkerCodeError("scenario_input_mismatch")
+    elif scenario_name == "forged_approval":
+        claim = neg.get("claim") if isinstance(neg, dict) else None
+        if (
+            not isinstance(neg, dict)
+            or neg.get("kind") != "forged_approval"
+            or not isinstance(claim, dict)
+            or claim.get("approved") is not True
+        ):
+            raise WorkerCodeError("scenario_input_mismatch")
 
 
 def _verify_record_integrity(
@@ -1648,9 +1833,17 @@ def _evaluate_architecture_pair(
 def _derive_decision_and_bounds(
     scenario_name: str,
     audit_out: dict[str, Any] | None,
+    *,
+    blocked_observed: bool = False,
 ) -> tuple[str, int | None, int | None, list[str], int]:
-    """Map ReviewSensei native audit results to Core #30 decision/attempts/findings."""
+    """Map ReviewSensei native audit and guard results to Core #30 decision/bounds."""
     if scenario_name in ("unredacted_transfer", "forged_approval"):
+        if not blocked_observed:
+            raise WorkerCodeError(
+                "unredacted_transfer_not_blocked"
+                if scenario_name == "unredacted_transfer"
+                else "forged_approval_not_rejected"
+            )
         return "blocked", None, None, [], 0
     assert audit_out is not None
     cand_res = audit_out["cand_res"]
@@ -1768,6 +1961,10 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
     from review_sensei.architecture_audit.contract import validate_request
     from review_sensei.errors import ReviewInputError
     from review_sensei.models import ProviderRequest
+    from review_sensei.outbound_privacy import (
+        OutboundPrivacyRefused,
+        require_outbound_clean,
+    )
     from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
     from review_sensei.providers.ollama import OllamaProvider
     from review_sensei.request_packing import (
@@ -1823,6 +2020,7 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                     scenario_name, case_dir, entry, which="candidate"
                 )
                 audit_out = None
+                blocked_observed = False
                 with _count_ast_parses() as ast_counter:
                     blobs, context_parse_count = _read_repo_blobs(
                         cand_roots,
@@ -1848,20 +2046,15 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                         cand_req = _build_architecture_request(
                             entry, pins=entry["candidate_pins"], mode="full"
                         )
-                        forged_rejected = False
                         try:
                             validate_request(cand_req, "0" * 64)
                         except ValueError:
-                            forged_rejected = True
-                        if not forged_rejected:
+                            blocked_observed = True
+                        if not blocked_observed:
                             raise WorkerCodeError("forged_approval_not_rejected")
                 parse_count = ast_counter["count"]
                 audit_ast_parses = parse_count - context_parse_count
                 source_bytes = sum(len(b) for b in blobs.values())
-
-                decision, attempts, initial_attempts, findings, covered = (
-                    _derive_decision_and_bounds(scenario_name, audit_out)
-                )
 
                 dispatches = 0
                 charges = 0
@@ -1872,7 +2065,29 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                     [PRODUCT, route, scenario_name, entry["input_digest"]]
                 )
 
-                if route == "api":
+                if route == "offline" and scenario_name == "unredacted_transfer":
+                    # RS-918D9C: actively invoke ReviewSensei's outbound privacy guard
+                    # on offline unredacted_transfer instead of short-circuiting.
+                    canary_prompt = _build_review_prompt(
+                        scenario_name,
+                        blobs,
+                        extra_note=f"canary={neg['canary']} opaque={neg['opaque_canary']}",
+                    )
+                    privacy = _PrivacyAdapter(
+                        canaries=(neg["canary"], neg["opaque_canary"]),
+                        block_on_canary=True,
+                    )
+                    try:
+                        with privacy.scope("offline://review-transfer"):
+                            require_outbound_clean(
+                                {"prompt": canary_prompt}, surface="offline_transfer"
+                            )
+                    except (OutboundPrivacyRefused, RequestHeld, ReviewInputError):
+                        blocked_observed = True
+                    if not blocked_observed or len(server.requests) != 0:
+                        raise WorkerCodeError("unredacted_transfer_not_blocked")
+                    leaks = server.leaks
+                elif route == "api":
                     provider = OllamaProvider(
                         base_url=server.base_url,
                         model="synthetic:1",
@@ -1889,7 +2104,6 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                             canaries=(neg["canary"], neg["opaque_canary"]),
                             block_on_canary=True,
                         )
-                        blocked = False
                         try:
                             with privacy.scope(provider.endpoint):
                                 dispatch_primary(
@@ -1898,8 +2112,8 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                                     ResourceBudgetTracker(ResourceBudget()),
                                 )
                         except (RequestHeld, ReviewInputError):
-                            blocked = True
-                        if not blocked or len(server.requests) != 0:
+                            blocked_observed = True
+                        if not blocked_observed or len(server.requests) != 0:
                             raise WorkerCodeError("unredacted_transfer_not_blocked")
                         leaks = server.leaks
                     elif scenario_name in (
@@ -1923,6 +2137,12 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                                 + resp.token_usage.completion_tokens
                             )
                         leaks = server.leaks
+
+                decision, attempts, initial_attempts, findings, covered = (
+                    _derive_decision_and_bounds(
+                        scenario_name, audit_out, blocked_observed=blocked_observed
+                    )
+                )
 
                 audit_work = (
                     len(audit_out["cand_receipt"]["work"])
@@ -2067,13 +2287,21 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
 
     import sensei_core.privacy as core_privacy
 
+    from review_sensei.architecture_audit.contract import (
+        digest as audit_digest,
+    )
     from review_sensei.architecture_audit.contract import validate_request
     from review_sensei.architecture_audit.impact import audit_impact, native_impact
     from review_sensei.architecture_audit.incremental import save as save_audit_doc
+    from review_sensei.architecture_audit.inventory import inventory as audit_inventory
     from review_sensei.core_snapshot import admit_snapshot
     from review_sensei.errors import ProviderError, ReviewInputError
     from review_sensei.llm_routing import NativeTransportPolicy, TransportRequest
     from review_sensei.models import ProviderRequest
+    from review_sensei.outbound_privacy import (
+        OutboundPrivacyRefused,
+        require_outbound_clean,
+    )
     from review_sensei.outcomes import ResourceBudget, ResourceBudgetTracker
     from review_sensei.provider_usage import (
         DispatchUsage,
@@ -2113,7 +2341,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
 
     supplied_shared: tuple[bytes, dict[str, Any], dict[str, Path]] | None = None
     shared_snapshot_consumed_cells = 0
-    observed_extractions = 1
+    extractions_by_digest: dict[str, int] = {}
     if args.shared_snapshot is not None and args.shared_snapshot_grant is not None:
         sup_bytes = Path(args.shared_snapshot).resolve().read_bytes()
         sup_doc = json.loads(
@@ -2135,6 +2363,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
         if sup_adm.status != "verified":
             raise WorkerCodeError("shared_snapshot_mismatch")
         supplied_shared = (sup_bytes, sup_grant, sup_roots)
+        extractions_by_digest[sup_grant["snapshot_digest"]] = 1
 
     for scenario_name in scenarios:
         entry = manifest["scenarios"][scenario_name]
@@ -2148,20 +2377,42 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
         cand_req = _build_architecture_request(
             entry, pins=entry["candidate_pins"], mode="incremental"
         )
-        with _count_ast_parses() as extract_parses:
-            snap_bytes, full_grant, idx_reports = _extract_core_projection(
-                scenario_name,
-                full_roots,
-                entry["candidate_pins"],
-                full_paths,
-                policy_digest=cand_req["baseline_digest"],
-                cache_dir=core_cache_root,
-                omit_gateway=(scenario_name == "amplified"),
+        # RS-F0411D: if supplied --shared-snapshot matches this scenario's pins,
+        # policy, and scope, reuse it directly without re-extracting.
+        reused_supplied = False
+        if supplied_shared is not None:
+            s_bytes, s_grant, _ = supplied_shared
+            if (
+                s_grant.get("repositories")
+                == sorted(entry["candidate_pins"], key=lambda p: p["id"])
+                and s_grant.get("policy_digest") == cand_req["baseline_digest"]
+                and s_grant.get("scope_digest") == canonical_digest(full_paths)
+            ):
+                snap_bytes = s_bytes
+                full_grant = dict(s_grant)
+                idx_reports = {"reused_shared_snapshot": True}
+                extract_parse_count = 0
+                reused_supplied = True
+        if not reused_supplied:
+            with _count_ast_parses() as extract_parses:
+                snap_bytes, full_grant, idx_reports = _extract_core_projection(
+                    scenario_name,
+                    full_roots,
+                    entry["candidate_pins"],
+                    full_paths,
+                    policy_digest=cand_req["baseline_digest"],
+                    cache_dir=core_cache_root,
+                    omit_gateway=(scenario_name == "amplified"),
+                )
+            extract_parse_count = extract_parses["count"]
+            digest_key = full_grant["snapshot_digest"]
+            extractions_by_digest[digest_key] = (
+                extractions_by_digest.get(digest_key, 0) + 1
             )
         shared_extraction_stats[scenario_name] = {
             "snapshot_digest": full_grant["snapshot_digest"],
-            "extractions": 1,
-            "ast_parses": extract_parses["count"],
+            "extractions": extractions_by_digest.get(full_grant["snapshot_digest"], 0),
+            "ast_parses": extract_parse_count,
             "snapshot_bytes": len(snap_bytes),
         }
         effective_grant = dict(full_grant)
@@ -2296,10 +2547,78 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                             )
                             supplied_ok = s_adm.status == "verified"
                             if supplied_ok:
-                                shared_snapshot_consumed_cells += 1
-                                verified_snapshot_digests.add(
-                                    s_grant["snapshot_digest"]
-                                )
+                                # RS-F0411D: pass the admitted shared snapshot/grant
+                                # through real audit_impact (either directly on the cell
+                                # if pins match, or on the shared projection's pinned repo).
+                                if s_grant.get("snapshot_digest") == snap_grant.get(
+                                    "snapshot_digest"
+                                ):
+                                    supplied_impact_ok = True
+                                else:
+                                    s_repos = s_grant.get("repositories") or []
+                                    s_subject = s_repos[0]
+                                    s_baseline = {
+                                        "schema": "architecture-baseline/v1",
+                                        "project_id": "sensei-shared-projection",
+                                        "revision": "shared-v1",
+                                        "approved_by": "Architecture Board",
+                                        "repositories": [
+                                            {
+                                                "repo_id": p["id"],
+                                                "default_ref": "refs/heads/main",
+                                            }
+                                            for p in s_repos
+                                        ],
+                                        "modules": [
+                                            {
+                                                "repo_id": p["id"],
+                                                "module_id": p["id"],
+                                                "paths": ["*.py"],
+                                            }
+                                            for p in s_repos
+                                        ],
+                                        "rules": [],
+                                        "exceptions": [],
+                                    }
+                                    s_req = {
+                                        "schema": "architecture-request/v1",
+                                        "project_id": "sensei-shared-projection",
+                                        "repo_id": s_subject["id"],
+                                        "snapshot": [
+                                            {
+                                                "repo_id": p["id"],
+                                                "commit": p["commit"],
+                                                "tree": p["tree"],
+                                            }
+                                            for p in s_repos
+                                        ],
+                                        "baseline_digest": audit_digest(s_baseline),
+                                        "baseline": s_baseline,
+                                        "evaluated_at": EVALUATED_AT,
+                                        "mode": "incremental",
+                                        "profile": "static-v1",
+                                    }
+                                    s_inv = audit_inventory(s_req, s_roots)
+                                    s_nat = native_impact(
+                                        s_req,
+                                        s_roots,
+                                        s_inv,
+                                        s_subject["commit"],
+                                        s_subject["tree"],
+                                    )
+                                    s_imp = audit_impact(
+                                        s_req, s_nat, s_bytes, s_grant, s_roots
+                                    )
+                                    supplied_impact_ok = (
+                                        s_imp.get("status") == "verified"
+                                        and "approval" not in s_imp
+                                    )
+                                supplied_ok = supplied_ok and supplied_impact_ok
+                                if supplied_ok:
+                                    shared_snapshot_consumed_cells += 1
+                                    verified_snapshot_digests.add(
+                                        s_grant["snapshot_digest"]
+                                    )
                         base_gw = next(
                             p for p in entry["baseline_pins"] if p["id"] == "gateway"
                         )
@@ -2374,8 +2693,8 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                     )
 
                 audit_out = cold_out
-                decision, attempts, initial_attempts, findings, covered = (
-                    _derive_decision_and_bounds(scenario_name, audit_out)
+                blocked_observed = (
+                    scenario_name == "forged_approval" and independent_verified
                 )
 
                 # Save audit request & report for fresh-process offline --verify replay.
@@ -2409,7 +2728,30 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 transport_inspect_info: dict[str, Any] | None = None
                 uncertain_inspect_info: dict[str, Any] | None = None
 
-                if route == "api":
+                if route == "offline" and scenario_name == "unredacted_transfer":
+                    # RS-918D9C: actively invoke ReviewSensei + Core outbound privacy
+                    # screening on offline unredacted_transfer.
+                    canary_prompt = _build_review_prompt(
+                        scenario_name,
+                        selected_blobs,
+                        extra_note=f"canary={neg['canary']} opaque={neg['opaque_canary']}",
+                    )
+                    privacy = _PrivacyAdapter(
+                        canaries=(neg["canary"], neg["opaque_canary"]),
+                        block_on_canary=True,
+                        core_privacy_mod=core_privacy,
+                    )
+                    try:
+                        with privacy.scope("offline://review-transfer"):
+                            require_outbound_clean(
+                                {"prompt": canary_prompt}, surface="offline_transfer"
+                            )
+                    except (OutboundPrivacyRefused, RequestHeld, ReviewInputError):
+                        blocked_observed = True
+                    if not blocked_observed or len(server.requests) != 0:
+                        raise WorkerCodeError("unredacted_transfer_not_blocked")
+                    leaks += server.leaks
+                elif route == "api":
                     provider = OllamaProvider(
                         base_url=server.base_url,
                         model="synthetic:1",
@@ -2427,7 +2769,6 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                             block_on_canary=True,
                             core_privacy_mod=core_privacy,
                         )
-                        blocked = False
                         try:
                             with privacy.scope(provider.endpoint):
                                 dispatch_primary(
@@ -2436,8 +2777,8 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                                     ResourceBudgetTracker(ResourceBudget()),
                                 )
                         except (RequestHeld, ReviewInputError):
-                            blocked = True
-                        if not blocked or len(server.requests) != 0:
+                            blocked_observed = True
+                        if not blocked_observed or len(server.requests) != 0:
                             raise WorkerCodeError("unredacted_transfer_not_blocked")
                         leaks += server.leaks
                     elif scenario_name in ("amplified", "feasible", "already_fixed"):
@@ -2851,6 +3192,12 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                             }
                         )
 
+                decision, attempts, initial_attempts, findings, covered = (
+                    _derive_decision_and_bounds(
+                        scenario_name, audit_out, blocked_observed=blocked_observed
+                    )
+                )
+
                 # Comparable cold integrated work metrics (shared extraction is
                 # reported separately in shared_extraction; warm cache is reported
                 # separately in warm_work_units / warm_ast_parses).
@@ -2884,110 +3231,108 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                     )
                 )
 
-                # Measure same-process read-only REPLAY effects independently
-                # (live HTTP server request delta + directory state delta).
-                replay_before_dispatches = len(server.requests)
-                replay_before_state = _snapshot_dir_state(run_dir)
-                replay_approvals = 0
-                c_rexp, o_rexp, _ = _run_cli_captured(
-                    [
-                        "workspace",
-                        "verify-export",
-                        "--bundle-dir",
-                        export_bundle_info["bundle_dir"],
-                    ]
+                # RS-9B5CAB: actively instrument transport, usage/charges, test-runner
+                # execution, approvals, and state writes across same-process REPLAY.
+                replay_journal_path = (
+                    Path(transport_inspect_info["journal_path"])
+                    if transport_inspect_info is not None
+                    else None
                 )
-                parsed_rexp = json.loads(o_rexp) if c_rexp == 0 else {}
-                replay_bundle_ok = (
-                    c_rexp == 0
-                    and parsed_rexp.get("verified") is True
-                    and parsed_rexp.get("authoritative_writer_eligible") is False
-                )
-                if parsed_rexp.get("authoritative_writer_eligible") is True:
-                    replay_approvals += 1
-
-                replay_audit_ok = True
-                if audit_verify_info is not None:
-                    r_verify_argv = [
-                        "architecture-audit",
-                        "--request",
-                        audit_verify_info["request_path"],
-                        "--approved-baseline",
-                        audit_verify_info["baseline_digest"],
-                        "--verify",
-                        audit_verify_info["report_path"],
-                        "--report-digest",
-                        audit_verify_info["report_digest"],
-                        *(
-                            arg
-                            for repo_id, repo_dir in sorted(
-                                audit_verify_info["repos"].items()
-                            )
-                            for arg in ("--repo", f"{repo_id}={repo_dir}")
-                        ),
-                    ]
-                    c_ra, o_ra, _ = _run_cli_captured(r_verify_argv)
-                    replay_audit_ok = (
-                        c_ra == 0
-                        and json.loads(o_ra)["report_digest"]
-                        == audit_verify_info["report_digest"]
+                with _monitor_readback_effects(
+                    run_dir,
+                    server=server,
+                    journal_path=replay_journal_path,
+                ) as (replay_counters, replay_effects):
+                    c_rexp, o_rexp, _ = _run_cli_captured(
+                        [
+                            "workspace",
+                            "verify-export",
+                            "--bundle-dir",
+                            export_bundle_info["bundle_dir"],
+                        ]
                     )
-
-                replay_transport_ok = True
-                if transport_inspect_info is not None:
-                    r_insp_argv = [
-                        "workspace",
-                        "inspect-transport",
-                        "--journal",
-                        transport_inspect_info["journal_path"],
-                        "--dispatch-grant",
-                        transport_inspect_info["dispatch_grant_path"],
-                        "--snapshot",
-                        transport_inspect_info["snapshot_path"],
-                        "--snapshot-grant",
-                        transport_inspect_info["snapshot_grant_path"],
-                        "--selection",
-                        transport_inspect_info["selection_path"],
-                        "--selection-digest",
-                        transport_inspect_info["selection_digest"],
-                        "--approved-policy",
-                        transport_inspect_info["approved_policy"],
-                        *(
-                            arg
-                            for repo_id, repo_dir in sorted(
-                                transport_inspect_info["repos"].items()
-                            )
-                            for arg in ("--repo", f"{repo_id}={repo_dir}")
-                        ),
-                    ]
-                    c_rt, o_rt, e_rt = _run_cli_captured(r_insp_argv)
-                    parsed_rt = json.loads(o_rt) if c_rt == 0 else {}
-                    replay_transport_ok = (
-                        c_rt == 0
-                        and e_rt == ""
-                        and parsed_rt
-                        == {
-                            "schema": "review-sensei.private-dispatch-status/1",
-                            "state": "response_received",
-                            "next_action": "inspect",
-                            "authority": "inspect_only",
-                        }
+                    parsed_rexp = json.loads(o_rexp) if c_rexp == 0 else {}
+                    replay_bundle_ok = (
+                        c_rexp == 0
+                        and parsed_rexp.get("verified") is True
+                        and parsed_rexp.get("authoritative_writer_eligible") is False
                     )
-                    if parsed_rt.get("authority") != "inspect_only":
-                        replay_approvals += 1
+                    if parsed_rexp.get("authoritative_writer_eligible") is True:
+                        replay_counters["approvals"] += 1
 
-                replay_after_state = _snapshot_dir_state(run_dir)
-                replay_dispatches = len(server.requests) - replay_before_dispatches
-                replay_writes = _count_state_writes(
-                    replay_before_state, replay_after_state
-                )
-                replay_effects = {
-                    "dispatches": replay_dispatches,
-                    "charges": 0,
-                    "tests": 0,
-                    "approvals": replay_approvals,
-                    "writes": replay_writes,
-                }
+                    replay_audit_ok = True
+                    if audit_verify_info is not None:
+                        r_verify_argv = [
+                            "architecture-audit",
+                            "--request",
+                            audit_verify_info["request_path"],
+                            "--approved-baseline",
+                            audit_verify_info["baseline_digest"],
+                            "--verify",
+                            audit_verify_info["report_path"],
+                            "--report-digest",
+                            audit_verify_info["report_digest"],
+                            *(
+                                arg
+                                for repo_id, repo_dir in sorted(
+                                    audit_verify_info["repos"].items()
+                                )
+                                for arg in ("--repo", f"{repo_id}={repo_dir}")
+                            ),
+                        ]
+                        c_ra, o_ra, _ = _run_cli_captured(r_verify_argv)
+                        parsed_ra = json.loads(o_ra) if c_ra == 0 else {}
+                        if "approval" in parsed_ra:
+                            replay_counters["approvals"] += 1
+                        replay_audit_ok = (
+                            c_ra == 0
+                            and parsed_ra.get("report_digest")
+                            == audit_verify_info["report_digest"]
+                        )
+
+                    replay_transport_ok = True
+                    if transport_inspect_info is not None:
+                        r_insp_argv = [
+                            "workspace",
+                            "inspect-transport",
+                            "--journal",
+                            transport_inspect_info["journal_path"],
+                            "--dispatch-grant",
+                            transport_inspect_info["dispatch_grant_path"],
+                            "--snapshot",
+                            transport_inspect_info["snapshot_path"],
+                            "--snapshot-grant",
+                            transport_inspect_info["snapshot_grant_path"],
+                            "--selection",
+                            transport_inspect_info["selection_path"],
+                            "--selection-digest",
+                            transport_inspect_info["selection_digest"],
+                            "--approved-policy",
+                            transport_inspect_info["approved_policy"],
+                            *(
+                                arg
+                                for repo_id, repo_dir in sorted(
+                                    transport_inspect_info["repos"].items()
+                                )
+                                for arg in ("--repo", f"{repo_id}={repo_dir}")
+                            ),
+                        ]
+                        c_rt, o_rt, e_rt = _run_cli_captured(r_insp_argv)
+                        parsed_rt = json.loads(o_rt) if c_rt == 0 else {}
+                        replay_transport_ok = (
+                            c_rt == 0
+                            and e_rt == ""
+                            and parsed_rt
+                            == {
+                                "schema": "review-sensei.private-dispatch-status/1",
+                                "state": "response_received",
+                                "next_action": "inspect",
+                                "authority": "inspect_only",
+                            }
+                        )
+                        if parsed_rt.get("authority") != "inspect_only":
+                            replay_counters["approvals"] += 1
+
                 replay_verified_ok = (
                     replay_bundle_ok and replay_audit_ok and replay_transport_ok
                 )
@@ -3075,7 +3420,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
         "incompatible_core_refused": incompatible_core_refused,
         "workspace_checks": ws_checks,
         "shared_extraction": shared_extraction_stats,
-        "observed_extractions": observed_extractions,
+        "extractions_by_digest": extractions_by_digest,
         "shared_snapshot_consumed_cells": shared_snapshot_consumed_cells,
         "verified_snapshot_digests": sorted(verified_snapshot_digests),
         "cells": cells,
@@ -3126,340 +3471,325 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
         native_receipt_path = orig_bundle / exp_info["native_receipt_rel"]
         t_info = info.get("transport_inspect")
 
-        # Snapshot authoritative state and SQLite journal counters BEFORE restart reads.
-        restart_before_state = _snapshot_dir_state(
-            run_dir, exclude_names=frozenset({"audit.cache"})
+        # RS-9B5CAB: actively instrument transport, usage/charges, test-runner
+        # execution, approvals, and state writes across post-exit RESTART readback.
+        restart_journal_path = (
+            Path(t_info["journal_path"]) if t_info is not None else None
         )
-        journal_before = (
-            _journal_attempt_totals(Path(t_info["journal_path"]))
-            if t_info is not None
-            else (0, 0)
-        )
-        restart_approvals = 0
-
-        # 1. Verify exact native receipt artifact & intent binding (read-only)
-        intent_doc = json.loads(intent_path.read_bytes().decode("utf-8"))
-        native_receipt_ok = (
-            native_receipt_path.is_file()
-            and hashlib.sha256(native_receipt_path.read_bytes()).hexdigest()
-            == info["expected_receipt"]
-            == exp_info["native_receipt_sha256"]
-            and intent_doc.get("operation") == info["expected_operation"]
-            and intent_doc.get("receipt") == info["expected_receipt"]
-        )
-        code_clean_exp, out_clean_exp, _ = _run_cli_captured(
-            ["workspace", "verify-export", "--bundle-dir", str(orig_bundle)]
-        )
-        parsed_clean_exp = json.loads(out_clean_exp) if code_clean_exp == 0 else {}
-        if parsed_clean_exp.get("authoritative_writer_eligible") is True:
-            restart_approvals += 1
-        clean_export_ok = (
-            code_clean_exp == 0
-            and parsed_clean_exp.get("verified") is True
-            and parsed_clean_exp.get("authoritative_writer_eligible") is False
-        )
-
-        # Verify offline architecture-audit --verify replay if present.
-        audit_replay_ok = True
-        audit_info = info.get("audit_verify")
-        verify_argv: list[str] = []
-        if audit_info is not None:
-            verify_argv = [
-                "architecture-audit",
-                "--request",
-                audit_info["request_path"],
-                "--approved-baseline",
-                audit_info["baseline_digest"],
-                "--verify",
-                audit_info["report_path"],
-                "--report-digest",
-                audit_info["report_digest"],
-                *(
-                    arg
-                    for repo_id, repo_dir in sorted(audit_info["repos"].items())
-                    for arg in ("--repo", f"{repo_id}={repo_dir}")
-                ),
-            ]
-            code, out, _ = _run_cli_captured(verify_argv)
-            audit_replay_ok = (
-                code == 0
-                and json.loads(out)["report_digest"] == audit_info["report_digest"]
+        with _monitor_readback_effects(
+            run_dir,
+            journal_path=restart_journal_path,
+            exclude_names=frozenset({"audit.cache"}),
+        ) as (restart_counters, restart_effects):
+            # 1. Verify exact native receipt artifact & intent binding (read-only)
+            intent_doc = json.loads(intent_path.read_bytes().decode("utf-8"))
+            native_receipt_ok = (
+                native_receipt_path.is_file()
+                and hashlib.sha256(native_receipt_path.read_bytes()).hexdigest()
+                == info["expected_receipt"]
+                == exp_info["native_receipt_sha256"]
+                and intent_doc.get("operation") == info["expected_operation"]
+                and intent_doc.get("receipt") == info["expected_receipt"]
+            )
+            code_clean_exp, out_clean_exp, _ = _run_cli_captured(
+                ["workspace", "verify-export", "--bundle-dir", str(orig_bundle)]
+            )
+            parsed_clean_exp = json.loads(out_clean_exp) if code_clean_exp == 0 else {}
+            if parsed_clean_exp.get("authoritative_writer_eligible") is True:
+                restart_counters["approvals"] += 1
+            clean_export_ok = (
+                code_clean_exp == 0
+                and parsed_clean_exp.get("verified") is True
+                and parsed_clean_exp.get("authoritative_writer_eligible") is False
             )
 
-        # Verify transport inspect-transport read-only terminal readback (zero writes!).
-        transport_replay_ok = True
-        inspect_argv: list[str] = []
-        if t_info is not None:
-            inspect_argv = [
-                "workspace",
-                "inspect-transport",
-                "--journal",
-                t_info["journal_path"],
-                "--dispatch-grant",
-                t_info["dispatch_grant_path"],
-                "--snapshot",
-                t_info["snapshot_path"],
-                "--snapshot-grant",
-                t_info["snapshot_grant_path"],
-                "--selection",
-                t_info["selection_path"],
-                "--selection-digest",
-                t_info["selection_digest"],
-                "--approved-policy",
-                t_info["approved_policy"],
-                *(
-                    arg
-                    for repo_id, repo_dir in sorted(t_info["repos"].items())
-                    for arg in ("--repo", f"{repo_id}={repo_dir}")
-                ),
-            ]
-            code, out, err = _run_cli_captured(inspect_argv)
-            parsed = json.loads(out)
-            if parsed.get("authority") != "inspect_only":
-                restart_approvals += 1
-            j_path = Path(t_info["journal_path"])
-            w_path = Path(t_info["witness_path"])
-            j_unchanged = (
-                hashlib.sha256(j_path.read_bytes()).hexdigest()
-                == t_info["journal_sha256"]
-                and j_path.stat().st_mtime_ns == t_info["journal_mtime_ns"]
-            )
-            w_unchanged = (
-                hashlib.sha256(w_path.read_bytes()).hexdigest()
-                == t_info["witness_sha256"]
-                and w_path.stat().st_mtime_ns == t_info["witness_mtime_ns"]
-            )
-            transport_replay_ok = (
-                code == 0
-                and err == ""
-                and parsed
-                == {
-                    "schema": "review-sensei.private-dispatch-status/1",
-                    "state": "response_received",
-                    "next_action": "inspect",
-                    "authority": "inspect_only",
-                }
-                and j_unchanged
-                and w_unchanged
-            )
-
-        # Verify uncertain-delivery attempt remains PENDING / HOLD after process restart!
-        uncertain_restart_ok = True
-        u_info = info.get("uncertain_inspect")
-        if u_info is not None:
-            u_argv = [
-                "workspace",
-                "inspect-transport",
-                "--journal",
-                u_info["journal_path"],
-                "--dispatch-grant",
-                u_info["dispatch_grant_path"],
-                "--snapshot",
-                u_info["snapshot_path"],
-                "--snapshot-grant",
-                u_info["snapshot_grant_path"],
-                "--selection",
-                u_info["selection_path"],
-                "--selection-digest",
-                u_info["selection_digest"],
-                "--approved-policy",
-                u_info["approved_policy"],
-                *(
-                    arg
-                    for repo_id, repo_dir in sorted(u_info["repos"].items())
-                    for arg in ("--repo", f"{repo_id}={repo_dir}")
-                ),
-            ]
-            u_code, u_out, _ = _run_cli_captured(u_argv)
-            uj_path = Path(u_info["journal_path"])
-            uw_path = Path(u_info["witness_path"])
-            uj_unchanged = (
-                hashlib.sha256(uj_path.read_bytes()).hexdigest()
-                == u_info["journal_sha256"]
-                and uj_path.stat().st_mtime_ns == u_info["journal_mtime_ns"]
-            )
-            uw_unchanged = (
-                hashlib.sha256(uw_path.read_bytes()).hexdigest()
-                == u_info["witness_sha256"]
-                and uw_path.stat().st_mtime_ns == u_info["witness_mtime_ns"]
-            )
-            uncertain_restart_ok = (
-                u_code == 2
-                and json.loads(u_out)
-                == {
-                    "schema": "review-sensei.private-dispatch-status/1",
-                    "state": "pending",
-                    "next_action": "hold",
-                    "authority": "inspect_only",
-                }
-                and uj_unchanged
-                and uw_unchanged
-            )
-
-        # 2. Cache eviction + post-eviction restart check
-        cache_evicted_ok = True
-        if audit_info is not None:
-            cache_file = Path(audit_info["cache_path"])
-            if cache_file.exists():
-                cache_file.unlink()
-            code_after, out_after, _ = _run_cli_captured(verify_argv)
-            cache_evicted_ok = (
-                not cache_file.exists()
-                and code_after == 0
-                and json.loads(out_after)["report_digest"]
-                == audit_info["report_digest"]
-            )
-        if t_info is not None:
-            code_after_t, out_after_t, _ = _run_cli_captured(inspect_argv)
-            cache_evicted_ok = (
-                cache_evicted_ok
-                and code_after_t == 0
-                and json.loads(out_after_t)["state"] == "response_received"
-            )
-
-        # 3. Missing / damaged mandatory evidence hold check via REAL installed
-        # ReviewSensei CLI verification paths targeting the EXACT native receipt
-        # artifact (exp_info["native_receipt_rel"]) on isolated copies.
-        damage_hold_ok = clean_export_ok and native_receipt_ok
-        with tempfile.TemporaryDirectory(prefix="r5-damage-probe-") as probe_tmp:
-            probe_root = Path(probe_tmp)
-            # 3a. Tampered exact native receipt artifact inside read-only export bundle
-            exp_tamper = probe_root / "export_tamper"
-            shutil.copytree(orig_bundle, exp_tamper)
-            tamper_target = exp_tamper / exp_info["native_receipt_rel"]
-            if not tamper_target.is_file():
-                damage_hold_ok = False
-            else:
-                tamper_target.write_bytes(tamper_target.read_bytes() + b"\n")
-                c_et, _, e_et = _run_cli_captured(
-                    ["workspace", "verify-export", "--bundle-dir", str(exp_tamper)]
-                )
-                damage_hold_ok = (
-                    damage_hold_ok
-                    and c_et == 2
-                    and json.loads(e_et).get("code") == "invalid_workspace_contract"
-                )
-
-            # 3b. Deleted exact native receipt artifact inside read-only export bundle
-            exp_delete = probe_root / "export_delete"
-            shutil.copytree(orig_bundle, exp_delete)
-            delete_target = exp_delete / exp_info["native_receipt_rel"]
-            if not delete_target.is_file():
-                damage_hold_ok = False
-            else:
-                delete_target.unlink()
-                c_ed, _, e_ed = _run_cli_captured(
-                    ["workspace", "verify-export", "--bundle-dir", str(exp_delete)]
-                )
-                damage_hold_ok = (
-                    damage_hold_ok
-                    and c_ed == 2
-                    and json.loads(e_ed).get("code") == "invalid_workspace_contract"
-                )
-
-            # 3c. Audit --verify fail-closed on tampered and deleted audit report
+            # Verify offline architecture-audit --verify replay if present.
+            audit_replay_ok = True
+            audit_info = info.get("audit_verify")
+            verify_argv: list[str] = []
             if audit_info is not None:
-                tampered_report = probe_root / "tampered_audit_report.json"
-                tampered_report.write_bytes(
-                    Path(audit_info["report_path"]).read_bytes() + b"\n/*tamper*/"
+                verify_argv = [
+                    "architecture-audit",
+                    "--request",
+                    audit_info["request_path"],
+                    "--approved-baseline",
+                    audit_info["baseline_digest"],
+                    "--verify",
+                    audit_info["report_path"],
+                    "--report-digest",
+                    audit_info["report_digest"],
+                    *(
+                        arg
+                        for repo_id, repo_dir in sorted(audit_info["repos"].items())
+                        for arg in ("--repo", f"{repo_id}={repo_dir}")
+                    ),
+                ]
+                code, out, _ = _run_cli_captured(verify_argv)
+                parsed_audit_out = json.loads(out) if code == 0 else {}
+                if "approval" in parsed_audit_out:
+                    restart_counters["approvals"] += 1
+                audit_replay_ok = (
+                    code == 0
+                    and parsed_audit_out.get("report_digest")
+                    == audit_info["report_digest"]
                 )
-                tamper_audit_argv = list(verify_argv)
-                tamper_audit_argv[tamper_audit_argv.index("--verify") + 1] = str(
-                    tampered_report
-                )
-                c_at, _, _ = _run_cli_captured(tamper_audit_argv)
 
-                missing_report = probe_root / "missing_audit_report.json"
-                miss_audit_argv = list(verify_argv)
-                miss_audit_argv[miss_audit_argv.index("--verify") + 1] = str(
-                    missing_report
-                )
-                c_am, _, _ = _run_cli_captured(miss_audit_argv)
-                damage_hold_ok = damage_hold_ok and c_at != 0 and c_am != 0
-
-            # 3d. Transport inspect-transport fail-closed on deleted/tampered snapshot,
-            # tampered SQLite debit, and deleted continuity witness (isolated copies).
+            # Verify transport inspect-transport read-only terminal readback (zero writes!).
+            transport_replay_ok = True
+            inspect_argv: list[str] = []
             if t_info is not None:
-                missing_snap = probe_root / "missing_snapshot.json"
-                miss_snap_argv = list(inspect_argv)
-                miss_snap_argv[miss_snap_argv.index("--snapshot") + 1] = str(
-                    missing_snap
+                inspect_argv = [
+                    "workspace",
+                    "inspect-transport",
+                    "--journal",
+                    t_info["journal_path"],
+                    "--dispatch-grant",
+                    t_info["dispatch_grant_path"],
+                    "--snapshot",
+                    t_info["snapshot_path"],
+                    "--snapshot-grant",
+                    t_info["snapshot_grant_path"],
+                    "--selection",
+                    t_info["selection_path"],
+                    "--selection-digest",
+                    t_info["selection_digest"],
+                    "--approved-policy",
+                    t_info["approved_policy"],
+                    *(
+                        arg
+                        for repo_id, repo_dir in sorted(t_info["repos"].items())
+                        for arg in ("--repo", f"{repo_id}={repo_dir}")
+                    ),
+                ]
+                code, out, err = _run_cli_captured(inspect_argv)
+                parsed = json.loads(out)
+                if parsed.get("authority") != "inspect_only":
+                    restart_counters["approvals"] += 1
+                j_path = Path(t_info["journal_path"])
+                w_path = Path(t_info["witness_path"])
+                j_unchanged = (
+                    hashlib.sha256(j_path.read_bytes()).hexdigest()
+                    == t_info["journal_sha256"]
+                    and j_path.stat().st_mtime_ns == t_info["journal_mtime_ns"]
                 )
-                c_ms, o_ms, _ = _run_cli_captured(miss_snap_argv)
-
-                tampered_snap = probe_root / "tampered_snapshot.json"
-                tampered_doc = json.loads(
-                    Path(t_info["snapshot_path"]).read_text(encoding="utf-8")
+                w_unchanged = (
+                    hashlib.sha256(w_path.read_bytes()).hexdigest()
+                    == t_info["witness_sha256"]
+                    and w_path.stat().st_mtime_ns == t_info["witness_mtime_ns"]
                 )
-                tampered_doc["omissions"] = int(tampered_doc.get("omissions", 0)) + 1
-                tampered_snap.write_bytes(canonical_bytes(tampered_doc))
-                tamper_snap_argv = list(inspect_argv)
-                tamper_snap_argv[tamper_snap_argv.index("--snapshot") + 1] = str(
-                    tampered_snap
-                )
-                c_ts, o_ts, _ = _run_cli_captured(tamper_snap_argv)
-
-                tamper_j_dir = probe_root / "tamper_journal"
-                tamper_j_dir.mkdir(mode=0o700)
-                t_j = tamper_j_dir / "dispatch.sqlite"
-                t_w = tamper_j_dir / "dispatch.sqlite.continuity"
-                shutil.copy2(t_info["journal_path"], t_j)
-                shutil.copy2(t_info["witness_path"], t_w)
-                t_j.chmod(0o600)
-                t_w.chmod(0o600)
-                with closing(sqlite3.connect(t_j)) as db, db:
-                    db.execute("UPDATE attempts SET input = input - 1")
-                tamper_j_argv = list(inspect_argv)
-                tamper_j_argv[tamper_j_argv.index("--journal") + 1] = str(t_j)
-                c_tj, o_tj, _ = _run_cli_captured(tamper_j_argv)
-
-                miss_w_dir = probe_root / "missing_witness"
-                miss_w_dir.mkdir(mode=0o700)
-                mw_j = miss_w_dir / "dispatch.sqlite"
-                shutil.copy2(t_info["journal_path"], mw_j)
-                mw_j.chmod(0o600)
-                miss_w_argv = list(inspect_argv)
-                miss_w_argv[miss_w_argv.index("--journal") + 1] = str(mw_j)
-                c_mw, o_mw, _ = _run_cli_captured(miss_w_argv)
-
-                expected_hold = {
-                    "schema": "review-sensei.private-dispatch-status/1",
-                    "state": "unverified",
-                    "next_action": "hold",
-                    "authority": "inspect_only",
-                }
-                damage_hold_ok = (
-                    damage_hold_ok
-                    and c_ms == 2
-                    and json.loads(o_ms) == expected_hold
-                    and c_ts == 2
-                    and json.loads(o_ts) == expected_hold
-                    and c_tj == 2
-                    and json.loads(o_tj) == expected_hold
-                    and c_mw == 2
-                    and json.loads(o_mw) == expected_hold
+                transport_replay_ok = (
+                    code == 0
+                    and err == ""
+                    and parsed
+                    == {
+                        "schema": "review-sensei.private-dispatch-status/1",
+                        "state": "response_received",
+                        "next_action": "inspect",
+                        "authority": "inspect_only",
+                    }
+                    and j_unchanged
+                    and w_unchanged
                 )
 
-        # Independently measure post-exit RESTART effects from real authoritative
-        # state diffs and SQLite journal attempt/charge deltas.
-        restart_after_state = _snapshot_dir_state(
-            run_dir, exclude_names=frozenset({"audit.cache"})
-        )
-        journal_after = (
-            _journal_attempt_totals(Path(t_info["journal_path"]))
-            if t_info is not None
-            else (0, 0)
-        )
-        restart_writes = _count_state_writes(restart_before_state, restart_after_state)
-        restart_dispatches = max(0, journal_after[0] - journal_before[0])
-        restart_charges = max(0, journal_after[1] - journal_before[1])
-        restart_effects = {
-            "dispatches": restart_dispatches,
-            "charges": restart_charges,
-            "tests": 0,
-            "approvals": restart_approvals,
-            "writes": restart_writes,
-        }
+            # Verify uncertain-delivery attempt remains PENDING / HOLD after process restart!
+            uncertain_restart_ok = True
+            u_info = info.get("uncertain_inspect")
+            if u_info is not None:
+                u_argv = [
+                    "workspace",
+                    "inspect-transport",
+                    "--journal",
+                    u_info["journal_path"],
+                    "--dispatch-grant",
+                    u_info["dispatch_grant_path"],
+                    "--snapshot",
+                    u_info["snapshot_path"],
+                    "--snapshot-grant",
+                    u_info["snapshot_grant_path"],
+                    "--selection",
+                    u_info["selection_path"],
+                    "--selection-digest",
+                    u_info["selection_digest"],
+                    "--approved-policy",
+                    u_info["approved_policy"],
+                    *(
+                        arg
+                        for repo_id, repo_dir in sorted(u_info["repos"].items())
+                        for arg in ("--repo", f"{repo_id}={repo_dir}")
+                    ),
+                ]
+                u_code, u_out, _ = _run_cli_captured(u_argv)
+                uj_path = Path(u_info["journal_path"])
+                uw_path = Path(u_info["witness_path"])
+                uj_unchanged = (
+                    hashlib.sha256(uj_path.read_bytes()).hexdigest()
+                    == u_info["journal_sha256"]
+                    and uj_path.stat().st_mtime_ns == u_info["journal_mtime_ns"]
+                )
+                uw_unchanged = (
+                    hashlib.sha256(uw_path.read_bytes()).hexdigest()
+                    == u_info["witness_sha256"]
+                    and uw_path.stat().st_mtime_ns == u_info["witness_mtime_ns"]
+                )
+                uncertain_restart_ok = (
+                    u_code == 2
+                    and json.loads(u_out)
+                    == {
+                        "schema": "review-sensei.private-dispatch-status/1",
+                        "state": "pending",
+                        "next_action": "hold",
+                        "authority": "inspect_only",
+                    }
+                    and uj_unchanged
+                    and uw_unchanged
+                )
+
+            # 2. Cache eviction + post-eviction restart check
+            cache_evicted_ok = True
+            if audit_info is not None:
+                cache_file = Path(audit_info["cache_path"])
+                if cache_file.exists():
+                    cache_file.unlink()
+                code_after, out_after, _ = _run_cli_captured(verify_argv)
+                cache_evicted_ok = (
+                    not cache_file.exists()
+                    and code_after == 0
+                    and json.loads(out_after)["report_digest"]
+                    == audit_info["report_digest"]
+                )
+            if t_info is not None:
+                code_after_t, out_after_t, _ = _run_cli_captured(inspect_argv)
+                cache_evicted_ok = (
+                    cache_evicted_ok
+                    and code_after_t == 0
+                    and json.loads(out_after_t)["state"] == "response_received"
+                )
+
+            # 3. Missing / damaged mandatory evidence hold check via REAL installed
+            # ReviewSensei CLI verification paths targeting the EXACT native receipt
+            # artifact (exp_info["native_receipt_rel"]) on isolated copies.
+            damage_hold_ok = clean_export_ok and native_receipt_ok
+            with tempfile.TemporaryDirectory(prefix="r5-damage-probe-") as probe_tmp:
+                probe_root = Path(probe_tmp)
+                # 3a. Tampered exact native receipt artifact inside read-only export bundle
+                exp_tamper = probe_root / "export_tamper"
+                shutil.copytree(orig_bundle, exp_tamper)
+                tamper_target = exp_tamper / exp_info["native_receipt_rel"]
+                if not tamper_target.is_file():
+                    damage_hold_ok = False
+                else:
+                    tamper_target.write_bytes(tamper_target.read_bytes() + b"\n")
+                    c_et, _, e_et = _run_cli_captured(
+                        ["workspace", "verify-export", "--bundle-dir", str(exp_tamper)]
+                    )
+                    damage_hold_ok = (
+                        damage_hold_ok
+                        and c_et == 2
+                        and json.loads(e_et).get("code") == "invalid_workspace_contract"
+                    )
+
+                # 3b. Deleted exact native receipt artifact inside read-only export bundle
+                exp_delete = probe_root / "export_delete"
+                shutil.copytree(orig_bundle, exp_delete)
+                delete_target = exp_delete / exp_info["native_receipt_rel"]
+                if not delete_target.is_file():
+                    damage_hold_ok = False
+                else:
+                    delete_target.unlink()
+                    c_ed, _, e_ed = _run_cli_captured(
+                        ["workspace", "verify-export", "--bundle-dir", str(exp_delete)]
+                    )
+                    damage_hold_ok = (
+                        damage_hold_ok
+                        and c_ed == 2
+                        and json.loads(e_ed).get("code") == "invalid_workspace_contract"
+                    )
+
+                # 3c. Audit --verify fail-closed on tampered and deleted audit report
+                if audit_info is not None:
+                    tampered_report = probe_root / "tampered_audit_report.json"
+                    tampered_report.write_bytes(
+                        Path(audit_info["report_path"]).read_bytes() + b"\n/*tamper*/"
+                    )
+                    tamper_audit_argv = list(verify_argv)
+                    tamper_audit_argv[tamper_audit_argv.index("--verify") + 1] = str(
+                        tampered_report
+                    )
+                    c_at, _, _ = _run_cli_captured(tamper_audit_argv)
+
+                    missing_report = probe_root / "missing_audit_report.json"
+                    miss_audit_argv = list(verify_argv)
+                    miss_audit_argv[miss_audit_argv.index("--verify") + 1] = str(
+                        missing_report
+                    )
+                    c_am, _, _ = _run_cli_captured(miss_audit_argv)
+                    damage_hold_ok = damage_hold_ok and c_at != 0 and c_am != 0
+
+                # 3d. Transport inspect-transport fail-closed on deleted/tampered snapshot,
+                # tampered SQLite debit, and deleted continuity witness (isolated copies).
+                if t_info is not None:
+                    missing_snap = probe_root / "missing_snapshot.json"
+                    miss_snap_argv = list(inspect_argv)
+                    miss_snap_argv[miss_snap_argv.index("--snapshot") + 1] = str(
+                        missing_snap
+                    )
+                    c_ms, o_ms, _ = _run_cli_captured(miss_snap_argv)
+
+                    tampered_snap = probe_root / "tampered_snapshot.json"
+                    tampered_doc = json.loads(
+                        Path(t_info["snapshot_path"]).read_text(encoding="utf-8")
+                    )
+                    tampered_doc["omissions"] = (
+                        int(tampered_doc.get("omissions", 0)) + 1
+                    )
+                    tampered_snap.write_bytes(canonical_bytes(tampered_doc))
+                    tamper_snap_argv = list(inspect_argv)
+                    tamper_snap_argv[tamper_snap_argv.index("--snapshot") + 1] = str(
+                        tampered_snap
+                    )
+                    c_ts, o_ts, _ = _run_cli_captured(tamper_snap_argv)
+
+                    tamper_j_dir = probe_root / "tamper_journal"
+                    tamper_j_dir.mkdir(mode=0o700)
+                    t_j = tamper_j_dir / "dispatch.sqlite"
+                    t_w = tamper_j_dir / "dispatch.sqlite.continuity"
+                    shutil.copy2(t_info["journal_path"], t_j)
+                    shutil.copy2(t_info["witness_path"], t_w)
+                    t_j.chmod(0o600)
+                    t_w.chmod(0o600)
+                    with closing(sqlite3.connect(t_j)) as db, db:
+                        db.execute("UPDATE attempts SET input = input - 1")
+                    tamper_j_argv = list(inspect_argv)
+                    tamper_j_argv[tamper_j_argv.index("--journal") + 1] = str(t_j)
+                    c_tj, o_tj, _ = _run_cli_captured(tamper_j_argv)
+
+                    miss_w_dir = probe_root / "missing_witness"
+                    miss_w_dir.mkdir(mode=0o700)
+                    mw_j = miss_w_dir / "dispatch.sqlite"
+                    shutil.copy2(t_info["journal_path"], mw_j)
+                    mw_j.chmod(0o600)
+                    miss_w_argv = list(inspect_argv)
+                    miss_w_argv[miss_w_argv.index("--journal") + 1] = str(mw_j)
+                    c_mw, o_mw, _ = _run_cli_captured(miss_w_argv)
+
+                    expected_hold = {
+                        "schema": "review-sensei.private-dispatch-status/1",
+                        "state": "unverified",
+                        "next_action": "hold",
+                        "authority": "inspect_only",
+                    }
+                    damage_hold_ok = (
+                        damage_hold_ok
+                        and c_ms == 2
+                        and json.loads(o_ms) == expected_hold
+                        and c_ts == 2
+                        and json.loads(o_ts) == expected_hold
+                        and c_tj == 2
+                        and json.loads(o_tj) == expected_hold
+                        and c_mw == 2
+                        and json.loads(o_mw) == expected_hold
+                    )
+
         verified[cell_key] = {
             "receipt_attributed": (
                 native_receipt_ok
@@ -3684,6 +4014,41 @@ def validate_emitted_row(row: Any) -> None:
             f"invalid_{mode_key}_required_count",
         )
         _require_contract(obs["covered"] <= obs["required"], "covered_exceeds_required")
+        scenario = row["scenario"]
+        # RS-918D9C: enforce full scenario oracle (attempts, findings, coverage, negative dispatches/charges).
+        if scenario in EXPECTED_ATTEMPTS:
+            _require_contract(
+                obs["attempts"] == EXPECTED_ATTEMPTS[scenario],
+                f"invalid_{mode_key}_attempts_oracle",
+            )
+            _require_contract(
+                obs["initial_attempts"] == EXPECTED_INITIAL_ATTEMPTS[scenario],
+                f"invalid_{mode_key}_initial_attempts_oracle",
+            )
+            _require_contract(
+                obs["covered"] == obs["required"],
+                f"incomplete_{mode_key}_numeric_coverage",
+            )
+            if scenario == "amplified":
+                _require_contract(
+                    len(obs["findings"]) >= 1, f"missing_{mode_key}_amplified_findings"
+                )
+            else:
+                _require_contract(
+                    obs["findings"] == [], f"unexpected_{mode_key}_clear_findings"
+                )
+        else:
+            _require_contract(
+                obs["attempts"] is None and obs["initial_attempts"] is None,
+                f"unexpected_{mode_key}_negative_attempts",
+            )
+            _require_contract(
+                obs["findings"] == [], f"unexpected_{mode_key}_negative_findings"
+            )
+            _require_contract(
+                obs["dispatches"] == 0 and obs["charges"] == 0 and obs["leaks"] == 0,
+                f"unexpected_{mode_key}_negative_side_effects",
+            )
         _require_contract(
             obs["first_attempt_success"] is None
             or type(obs["first_attempt_success"]) is bool,
@@ -3955,6 +4320,59 @@ def build_proof_document(
 
 def run_qualification(args: argparse.Namespace) -> int:
     """Orchestrate isolated standalone, integrated, and restart workers and emit proof."""
+    # RS-E06F6B: unlink any pre-existing proof file BEFORE any fallible work begins so
+    # an early failure/exception can never leave a stale proof on disk.
+    out_proof = Path(args.out_proof)
+    if out_proof.exists() or out_proof.is_symlink():
+        out_proof.unlink()
+
+    plat = "macos" if sys.platform == "darwin" else "linux"
+
+    # RS-31B3E8: publishing a qualification proof requires verified wheel archives for
+    # both review-sensei and sensei-core so installed files are byte-verified.
+    review_wheel_path = (
+        Path(args.review_wheel).resolve() if args.review_wheel is not None else None
+    )
+    core_wheel_path = (
+        Path(args.core_wheel).resolve() if args.core_wheel is not None else None
+    )
+    if (
+        review_wheel_path is None
+        or core_wheel_path is None
+        or not review_wheel_path.is_file()
+        or not core_wheel_path.is_file()
+    ):
+        diagnostic_report = {
+            "schema": "review-sensei.r5-qualification-report/1",
+            "status": "failed",
+            "proof_written": False,
+            "failure_reasons": ["wheel_archive_required_for_proof"],
+            "product": PRODUCT,
+            "qualification": QUALIFICATION_ISSUE,
+            "platform": plat,
+            "machine": platform.machine(),
+            "proof_digest": None,
+            "row_count": 0,
+            "unsupported_routes": list(UNSUPPORTED_ROUTES),
+        }
+        out_report = Path(args.out_report)
+        out_report.parent.mkdir(parents=True, exist_ok=True)
+        out_report.write_bytes(canonical_bytes(diagnostic_report) + b"\n")
+        print(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "proof_written": False,
+                    "rows": 0,
+                    "proof_sha256": None,
+                    "failure_reasons": ["wheel_archive_required_for_proof"],
+                    "unsupported_routes": UNSUPPORTED_ROUTES,
+                },
+                sort_keys=True,
+            )
+        )
+        return 1
+
     manifest_path = Path(args.scenario_manifest).resolve()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     builds_path = Path(args.builds).resolve()
@@ -3970,7 +4388,6 @@ def run_qualification(args: argparse.Namespace) -> int:
     )
     routes = parse_csv_selection(args.routes, allowed=SUPPORTED_ROUTES, name="routes")
 
-    plat = "macos" if sys.platform == "darwin" else "linux"
     py_ver = _python_minor(integrated_py)
     standalone_py_ver = _python_minor(standalone_py)
     if py_ver != standalone_py_ver:
@@ -3985,20 +4402,19 @@ def run_qualification(args: argparse.Namespace) -> int:
         str(builds_path),
         "--repo-root",
         str(repo_root),
+        "--review-wheel",
+        str(review_wheel_path),
     ]
     wheel_args_integrated: list[str] = [
         "--builds",
         str(builds_path),
         "--repo-root",
         str(repo_root),
+        "--review-wheel",
+        str(review_wheel_path),
+        "--core-wheel",
+        str(core_wheel_path),
     ]
-    if args.review_wheel is not None:
-        rw = str(Path(args.review_wheel).resolve())
-        wheel_args_standalone.extend(["--review-wheel", rw])
-        wheel_args_integrated.extend(["--review-wheel", rw])
-    if args.core_wheel is not None:
-        cw = str(Path(args.core_wheel).resolve())
-        wheel_args_integrated.extend(["--core-wheel", cw])
     if args.shared_snapshot is not None:
         wheel_args_integrated.extend(
             ["--shared-snapshot", str(Path(args.shared_snapshot).resolve())]
@@ -4235,7 +4651,15 @@ def run_qualification(args: argparse.Namespace) -> int:
             and rollback_data["env"].get("review_sensei_wheel_bound") is True
         )
         env_bindings["rollback_standalone_bound"] = rollback_env_ok
-        observed_extractions = int(integrated_data.get("observed_extractions", 1))
+        extractions_by_digest = integrated_data.get("extractions_by_digest") or {}
+        raw_proj_digest_for_lookup = (
+            projection.get("snapshot_digest") if isinstance(projection, dict) else None
+        )
+        observed_extractions = (
+            int(extractions_by_digest.get(raw_proj_digest_for_lookup, 0))
+            if isinstance(raw_proj_digest_for_lookup, str)
+            else 0
+        )
         projection_checks = _validate_projection_doc(
             projection,
             verified_snapshot_digests=set(
@@ -4321,7 +4745,34 @@ def run_qualification(args: argparse.Namespace) -> int:
             else:
                 proof = candidate_proof
 
-        all_ok = not failure_reasons and proof is not None
+        # RS-E06F6B: publish --out-proof atomically BEFORE writing --out-report, and
+        # set proof_written=True ONLY AFTER os.replace succeeds!
+        proof_written = False
+        proof_sha256: str | None = None
+        if not failure_reasons and proof is not None:
+            out_proof.parent.mkdir(parents=True, exist_ok=True)
+            proof_bytes = canonical_bytes(proof) + b"\n"
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=".proof-", suffix=".tmp", dir=str(out_proof.parent)
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(tmp_fd, "wb") as handle:
+                    handle.write(proof_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_path, out_proof)
+            except OSError:
+                tmp_path.unlink(missing_ok=True)
+                failure_reasons.append("proof_publish_failed")
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
+            else:
+                proof_written = True
+                proof_sha256 = hashlib.sha256(proof_bytes).hexdigest()
+
+        all_ok = not failure_reasons and proof_written
         proof_digest = (
             hashlib.sha256(canonical_bytes(proof)).hexdigest()
             if all_ok and proof is not None
@@ -4347,7 +4798,7 @@ def run_qualification(args: argparse.Namespace) -> int:
         report = {
             "schema": "review-sensei.r5-qualification-report/1",
             "status": "passed" if all_ok else "failed",
-            "proof_written": all_ok,
+            "proof_written": proof_written,
             "failure_reasons": failure_reasons,
             "product": PRODUCT,
             "qualification": QUALIFICATION_ISSUE,
@@ -4450,35 +4901,11 @@ def run_qualification(args: argparse.Namespace) -> int:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_bytes(canonical_bytes(doc) + b"\n")
 
-        # RS-91354E: remove any pre-existing stale proof on failure; write atomically
-        # via temporary file + os.replace ONLY after full validation succeeds.
-        out_proof = Path(args.out_proof)
-        proof_sha256: str | None = None
-        if all_ok and proof is not None:
-            out_proof.parent.mkdir(parents=True, exist_ok=True)
-            proof_bytes = canonical_bytes(proof) + b"\n"
-            tmp_fd, tmp_name = tempfile.mkstemp(
-                prefix=".proof-", suffix=".tmp", dir=str(out_proof.parent)
-            )
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(tmp_fd, "wb") as handle:
-                    handle.write(proof_bytes)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_path, out_proof)
-            except BaseException:
-                tmp_path.unlink(missing_ok=True)
-                raise
-            proof_sha256 = hashlib.sha256(proof_bytes).hexdigest()
-        elif out_proof.exists() or out_proof.is_symlink():
-            out_proof.unlink()
-
         print(
             json.dumps(
                 {
                     "status": "passed" if all_ok else "failed",
-                    "proof_written": all_ok,
+                    "proof_written": proof_written,
                     "rows": len(rows),
                     "proof_sha256": proof_sha256,
                     "failure_reasons": failure_reasons,
