@@ -67,11 +67,12 @@ MAX_NOTE_BYTES = 256 * 1024
 # is independently waiting, failing, or absent.
 COMPATIBILITY_LANES = (
     ("3.11", "ubuntu-latest", 6),
-    ("3.12", "windows-latest", 3),
+    ("3.12", "windows-latest", 6),
     ("3.13", "macos-latest", 3),
     ("3.14", "ubuntu-latest", 2),
 )
 COVERAGE_SHARDS = 2
+WORKER_QUALIFICATION_SHARDS = 4
 CI_JOBS = frozenset(
     {
         *(
@@ -82,6 +83,10 @@ CI_JOBS = frozenset(
         *(
             f"Branch coverage shard ({shard}/{COVERAGE_SHARDS})"
             for shard in range(1, COVERAGE_SHARDS + 1)
+        ),
+        *(
+            f"Cloudflare Worker qualification ({shard}/{WORKER_QUALIFICATION_SHARDS})"
+            for shard in range(1, WORKER_QUALIFICATION_SHARDS + 1)
         ),
         "Quality gates",
         "Static quality checks",

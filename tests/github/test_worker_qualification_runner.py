@@ -191,6 +191,39 @@ class WorkerQualificationRunnerTests(unittest.TestCase):
             )
             self.assertEqual(document["results"][1]["returncode"], 0)
 
+    def test_parse_shard_spec_validates_bounds(self):
+        self.assertEqual(RUNNER.parse_shard_spec("1/4"), (1, 4))
+        self.assertEqual(RUNNER.parse_shard_spec("4/4"), (4, 4))
+        for raw in ("0/4", "5/4", "1/0", "-1/2", "abc"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                RUNNER.parse_shard_spec(raw)
+
+    def test_sharded_commands_partition_all_tests_disjointly_with_flags(self):
+        fake_by_module = {
+            modules[1]: [f"{modules[1]}.Case.test_{i:02d}" for i in range(10)]
+            for _name, modules, _env in RUNNER.QUALIFICATIONS
+        }
+        expected_ids = sorted(tid for ids in fake_by_module.values() for tid in ids)
+        seen: list[str] = []
+        for idx in range(1, 5):
+            plan, selected = RUNNER.sharded_commands(
+                idx, 4, discover=lambda module: fake_by_module[module]
+            )
+            self.assertEqual(len(plan), 2 * len(RUNNER.QUALIFICATIONS))
+            batched: list[str] = []
+            for _name, argv, env in plan:
+                self.assertEqual(
+                    argv[:5],
+                    (sys.executable, "-W", "error::ResourceWarning", "-m", "unittest"),
+                )
+                self.assertEqual(argv[-1], "-v")
+                self.assertEqual(env, {})
+                batched.extend(argv[5:-1])
+            self.assertEqual(sorted(batched), sorted(selected))
+            seen.extend(selected)
+        self.assertEqual(sorted(seen), expected_ids)
+        self.assertEqual(len(seen), len(set(seen)))
+
 
 if __name__ == "__main__":
     unittest.main()
