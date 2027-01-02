@@ -1395,6 +1395,50 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             ctx.split("<scope-repair-obligations>", 1)[1].split("</", 1)[0]
         )
         self.assertEqual(witness_payload, {"minimum_requests": 1, "references": {}})
+        self.assertIn("truncated, non-exhaustive", ctx)
+        self.assertNotIn("strictly from", ctx)
+
+        # Retained witness reference sorting past the byte cutoff is prioritized in the data block.
+        retained_ref = "pkg/zzz_retained_ref.py"
+        refs_with_retained = long_refs | {retained_ref}
+        retained_validator = TargetedScopeValidator(
+            refs_with_retained, lambda _r: False
+        )
+        with self.assertRaises(ScopeRequestDenied):
+            retained_validator.parse(
+                [
+                    {
+                        "reference": retained_ref,
+                        "kind": "discovery",
+                        "required_paths": [retained_ref],
+                        "reason": "valid retained",
+                    },
+                    {
+                        "reference": "UNTRUSTED_OUT_OF_BATCH.py",
+                        "kind": "discovery",
+                        "required_paths": [retained_ref],
+                        "reason": "out of batch",
+                    },
+                ],
+                "b-retained",
+                refs_with_retained,
+            )
+        retained_ctx = discovery_work._scope_repair_context(
+            retained_validator, "b-retained"
+        )
+        assert retained_ctx is not None
+        self.assertLessEqual(
+            len(retained_ctx.encode("utf-8")),
+            discovery_work._MAX_SCOPE_REPAIR_CONTEXT_BYTES,
+        )
+        self.assertIn("truncated, non-exhaustive", retained_ctx)
+        self.assertNotIn("strictly from", retained_ctx)
+        retained_refs_payload = json.loads(
+            retained_ctx.split("<permitted-batch-references>\n", 1)[1].split(
+                "\n</permitted-batch-references>", 1
+            )[0]
+        )
+        self.assertIn(retained_ref, retained_refs_payload)
 
         # Filenames with angle brackets are JSON-escaped inside the data block, never raw prose.
         tag_ref = "pkg/<tag>.py"

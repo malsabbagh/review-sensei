@@ -4018,6 +4018,8 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             plans: tuple[BatchPlanRecord, ...],
             cids: dict[str, int],
             manifests: tuple[BatchPlanManifestRecord, ...] = (),
+            plan_parts: tuple[Any, ...] = (),
+            request_override: RecoveryRequest | None = None,
         ) -> str:
             ledger = _CollectedLedger(
                 owners=(),
@@ -4034,11 +4036,13 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
                 owner_comment_ids_by_generation={},
                 batch_plans=plans,
                 batch_plan_manifests=manifests,
+                batch_plan_parts=plan_parts,
             )
+            effective_req = request_override or req
             _, _, _, _, _, _, _, _, _, hold = (
                 engine._run_restartable_batch_analysis_impl(
-                    request=req,
-                    guard=NoProgressGuard(operation_id=req.operation_id),
+                    request=effective_req,
+                    guard=NoProgressGuard(operation_id=effective_req.operation_id),
                     prior_hint=None,
                     collected=ledger,
                     owners=(),
@@ -4261,6 +4265,7 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
                 (normal_plan,),
                 {normal_plan.record_id: 100, cont_manifest.record_id: 200},
                 manifests=(cont_manifest,),
+                plan_parts=cont_parts,
             ),
             "used_prior",
         )
@@ -4269,8 +4274,66 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
                 (normal_plan,),
                 {normal_plan.record_id: 100, rescan_manifest.record_id: 200},
                 manifests=(rescan_manifest,),
+                plan_parts=rescan_parts,
             ),
             "used_no_prior",
+        )
+        # Split manifest missing its parts must fail closed without invoking either loader.
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan,),
+                {normal_plan.record_id: 100, rescan_manifest.record_id: 200},
+                manifests=(rescan_manifest,),
+                plan_parts=(),
+            ),
+            "v6_remaining_prior_mode_unverified",
+        )
+        # Newer plan with mismatched policy_digest must not override a scoped normal plan's mode.
+        mismatched_policy_rescan = replace(
+            rem1_same_content_rescan_plan, policy_digest="f" * 64
+        )
+        scoped_req = replace(
+            req,
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            inventory_sha256="1" * 64,
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+        )
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan, mismatched_policy_rescan),
+                {
+                    normal_plan.record_id: 100,
+                    mismatched_policy_rescan.record_id: 200,
+                },
+                request_override=scoped_req,
+            ),
+            "used_prior",
+        )
+        # Coverage adoption must agree with the continuation's prior-finding mode.
+        from review_sensei_github.v6_recovery_engine.engine_batch_runner import (
+            _plan_matches_prior_mode,
+        )
+
+        self.assertFalse(
+            _plan_matches_prior_mode(
+                normal_plan, pull_request=PR_NUMBER, exclude_prior_findings=True
+            )
+        )
+        self.assertTrue(
+            _plan_matches_prior_mode(
+                rem1_same_content_rescan_plan,
+                pull_request=PR_NUMBER,
+                exclude_prior_findings=True,
+            )
+        )
+        self.assertFalse(
+            _plan_matches_prior_mode(
+                rem1_legacy_plan,
+                pull_request=PR_NUMBER,
+                exclude_prior_findings=False,
+            )
         )
 
         # 4. End-to-end runner plan persistence -> marker reload -> next review remaining.
