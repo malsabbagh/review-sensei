@@ -6389,6 +6389,8 @@ class V6OneWriterRunnerTests(unittest.TestCase):
                 "GITHUB_EVENT_NAME": "pull_request",
                 "GITHUB_REPOSITORY": f"{OWNER}/{REPO}",
                 "GITHUB_REPOSITORY_ID": str(REPO_ID),
+                "GITHUB_RUN_ID": "1",
+                "GITHUB_RUN_ATTEMPT": "1",
             }
 
             # 1. Admission throttle: no check published -> exit 1 under strict mode, 0 otherwise.

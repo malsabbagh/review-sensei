@@ -39,7 +39,12 @@ from review_sensei.presentation import (
 from review_sensei.review_decision_receipt import LEGACY_COMPLETENESS_SCHEMA
 from review_sensei.validation import DEFAULT_REVIEW_LIMITS, validate_repository_path
 
-from .errors import GitHubHTTPError, GitHubResponseTooLargeError
+from .errors import (
+    GitHubHTTPError,
+    GitHubHTTPRateLimitError,
+    GitHubHTTPTransientError,
+    GitHubResponseTooLargeError,
+)
 from .v6_credential_matrix import (
     CredentialKind,
     GitHubEventKind,
@@ -775,6 +780,32 @@ def _reconstruct_partitioned_unresolved_record(
         return None
 
 
+_HISTORY_TRANSIENT_MAX_ATTEMPTS = 4
+_HISTORY_TRANSIENT_BASE_BACKOFF_SECONDS = 0.25
+
+
+def _execute_history_read_with_retry(
+    execute_fn: Callable[..., Any],
+    *args: Any,
+    max_attempts: int = _HISTORY_TRANSIENT_MAX_ATTEMPTS,
+    sleep_fn: Callable[[float], None] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Retry read-only history GETs on transient failures, never rate limits."""
+
+    effective_sleep = time.sleep if sleep_fn is None else sleep_fn
+    for attempt in range(max_attempts):
+        try:
+            return execute_fn(*args, **kwargs)
+        except GitHubHTTPRateLimitError:
+            raise
+        except GitHubHTTPTransientError:
+            if attempt + 1 >= max_attempts:
+                raise
+            effective_sleep(_HISTORY_TRANSIENT_BASE_BACKOFF_SECONDS * (2**attempt))
+    raise AssertionError("unreachable")
+
+
 def _scan_history_collection(
     paginator: StabilityVerifiedPaginator,
     *,
@@ -799,6 +830,9 @@ def _scan_history_collection(
         progress_guard=guard,
         phase_name=f"history_{endpoint_id}",
         now_epoch=now_epoch,
+        execute_fn=lambda *args, **kwargs: _execute_history_read_with_retry(
+            paginator.client.execute, *args, **kwargs
+        ),
     ).records
 
 
@@ -835,7 +869,8 @@ def _fetch_tree_blobs(
     """Return ``{path: (sha, mode, type)}`` for ``tree_ref``, or ``None`` if unavailable."""
 
     try:
-        resp = read_client.execute(
+        resp = _execute_history_read_with_retry(
+            read_client.execute,
             "git_tree",
             method="GET",
             path=f"/repos/{owner}/{repo}/git/trees/{tree_ref}?recursive=1",
@@ -873,7 +908,8 @@ def _fetch_blob_text(
     import base64
 
     try:
-        resp = read_client.execute(
+        resp = _execute_history_read_with_retry(
+            read_client.execute,
             "git_blob",
             method="GET",
             path=f"/repos/{owner}/{repo}/git/blobs/{blob_sha}",
@@ -1227,7 +1263,8 @@ def _fetch_incremental_diff_changes(
         f"/repos/{owner}/{repo}/compare/{prior_head_sha}...{current_head_sha}"
     )
     try:
-        cmp_resp = read_client.execute(
+        cmp_resp = _execute_history_read_with_retry(
+            read_client.execute,
             "pr_compare",
             method="GET",
             path=compare_path,
@@ -1314,7 +1351,8 @@ def _fetch_incremental_diff_changes(
 
                 # Try raw unified diff endpoint when compare files lacked patches.
                 try:
-                    diff_resp = read_client.execute(
+                    diff_resp = _execute_history_read_with_retry(
+                        read_client.execute,
                         "pr_compare",
                         method="GET",
                         path=compare_path,

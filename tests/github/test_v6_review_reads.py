@@ -537,3 +537,175 @@ class ReviewReadTests(unittest.TestCase):
             raised.exception.diagnostic, "v6_merge_base_ancestry_incomplete"
         )
         self.assertEqual(transport.calls, 2)
+
+    def test_finding_history_reads_retry_transient_errors_not_rate_limits(self) -> None:
+        from unittest.mock import patch
+
+        from review_sensei_github import v6_finding_history
+        from review_sensei_github.errors import GitHubHTTPTransientError
+        from review_sensei_github.v6_fresh_analysis.models import (
+            _ReadOnlyAppTransport,
+        )
+
+        class FlakyTransport:
+            def __init__(self, outcomes) -> None:
+                self._outcomes = list(outcomes)
+                self.calls = 0
+
+            def request(self, method, path, **kwargs):
+                self.calls += 1
+                outcome = self._outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+        # _scan_history_collection retries transient errors up to 3 times.
+        scan_transport = FlakyTransport(
+            [
+                GitHubHTTPTransientError("URLError"),
+                GitHubHTTPTransientError("TimeoutError"),
+                (200, {}, [{"id": 1, "body": "ok"}]),
+            ]
+        )
+        scan_client = DualCredentialGitHubClient(
+            workflow_token_transport=scan_transport,
+            broker_app_transport=_ReadOnlyAppTransport(),
+        )
+        with patch.object(v6_finding_history.time, "sleep") as sleep_mock:
+            records = v6_finding_history._scan_history_collection(
+                StabilityVerifiedPaginator(scan_client),
+                endpoint_id="pr_issue_comments",
+                path="/repos/o/r/issues/1/comments?per_page=100",
+                operation_id="op-1",
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                now_epoch=100.0,
+            )
+        self.assertEqual(len(records), 1)
+        self.assertEqual(scan_transport.calls, 3)
+        self.assertEqual([c.args[0] for c in sleep_mock.call_args_list], [0.25, 0.5])
+
+        # Rate limits must never be retried inside _execute_history_read_with_retry.
+        rl_transport = FlakyTransport(
+            [
+                GitHubHTTPRateLimitError(
+                    "rate limited",
+                    credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN.value,
+                    rate_limit_kind="secondary",
+                    remaining=0,
+                    reset_epoch=200,
+                    resource="core",
+                    http_status=429,
+                    endpoint_id="git_blob",
+                )
+            ]
+        )
+        rl_client = DualCredentialGitHubClient(
+            workflow_token_transport=rl_transport,
+            broker_app_transport=_ReadOnlyAppTransport(),
+        )
+        with (
+            patch.object(v6_finding_history.time, "sleep") as sleep_mock,
+            self.assertRaises(GitHubHTTPRateLimitError),
+        ):
+            v6_finding_history._execute_history_read_with_retry(
+                rl_client.execute,
+                "git_blob",
+                method="GET",
+                path=f"/repos/o/r/git/blobs/{'a' * 40}",
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                credential_kind=CredentialKind.WORKFLOW_GITHUB_TOKEN,
+                now_epoch=100.0,
+            )
+        self.assertEqual(rl_transport.calls, 1)
+        sleep_mock.assert_not_called()
+
+        # Exhausting all 4 attempts raises GitHubHTTPTransientError.
+        ex_transport = FlakyTransport(
+            [GitHubHTTPTransientError("URLError") for _ in range(4)]
+        )
+        ex_client = DualCredentialGitHubClient(
+            workflow_token_transport=ex_transport,
+            broker_app_transport=_ReadOnlyAppTransport(),
+        )
+        with (
+            patch.object(v6_finding_history.time, "sleep"),
+            self.assertRaises(GitHubHTTPTransientError),
+        ):
+            v6_finding_history._scan_history_collection(
+                StabilityVerifiedPaginator(ex_client),
+                endpoint_id="pr_issue_comments",
+                path="/repos/o/r/issues/1/comments?per_page=100",
+                operation_id="op-2",
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                now_epoch=100.0,
+            )
+        self.assertEqual(ex_transport.calls, 4)
+
+        # _fetch_tree_blobs and _fetch_blob_text retry transient failures.
+        tree_transport = FlakyTransport(
+            [
+                GitHubHTTPTransientError("URLError"),
+                (
+                    200,
+                    {},
+                    {
+                        "truncated": False,
+                        "tree": [
+                            {
+                                "path": "a.py",
+                                "sha": "b" * 40,
+                                "mode": "100644",
+                                "type": "blob",
+                            }
+                        ],
+                    },
+                ),
+            ]
+        )
+        tree_client = DualCredentialGitHubClient(
+            workflow_token_transport=tree_transport,
+            broker_app_transport=_ReadOnlyAppTransport(),
+        )
+        with patch.object(v6_finding_history.time, "sleep"):
+            blobs = v6_finding_history._fetch_tree_blobs(
+                read_client=tree_client,
+                owner="o",
+                repo="r",
+                tree_ref="a" * 40,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                clock=lambda: 100.0,
+            )
+        self.assertEqual(blobs, {"a.py": ("b" * 40, "100644", "blob")})
+        self.assertEqual(tree_transport.calls, 2)
+
+        blob_transport = FlakyTransport(
+            [
+                GitHubHTTPTransientError("URLError"),
+                (200, {}, {"content": "hello", "encoding": "utf-8"}),
+            ]
+        )
+        blob_client = DualCredentialGitHubClient(
+            workflow_token_transport=blob_transport,
+            broker_app_transport=_ReadOnlyAppTransport(),
+        )
+        with patch.object(v6_finding_history.time, "sleep"):
+            text = v6_finding_history._fetch_blob_text(
+                read_client=blob_client,
+                owner="o",
+                repo="r",
+                blob_sha="b" * 40,
+                event=GitHubEventKind.PULL_REQUEST,
+                visibility=RepositoryVisibility.PUBLIC,
+                granted_scopes=WORKFLOW_READ_ONLY_SCOPES,
+                clock=lambda: 100.0,
+            )
+        self.assertEqual(text, "hello")
+        self.assertEqual(blob_transport.calls, 2)

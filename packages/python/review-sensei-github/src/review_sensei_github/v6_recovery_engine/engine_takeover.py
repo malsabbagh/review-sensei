@@ -147,6 +147,7 @@ from .ledger_window import (
 )
 from .models import (
     _COMMAND_OWNER_OPERATION_RE,
+    _LOGGER,
     _MENTION_EFFECT,
     _SHA1_40_RE,
     ZERO_CALL_MENTION_HOLD_REASON_CODES,
@@ -1661,8 +1662,31 @@ class _V6TakeoverBase:
                 TimeoutError,
                 ConnectionError,
                 ReviewInputError,
-            ):
-                pass
+            ) as hold_exc:
+                if isinstance(hold_exc, StaleWriterOwnershipError):
+                    hold_failure_kind = "stale_writer"
+                elif isinstance(hold_exc, MutationSanityBoundError):
+                    hold_failure_kind = "mutation_bound"
+                elif isinstance(hold_exc, _AmbiguousWriteOutcomeError):
+                    hold_failure_kind = "ambiguous_write"
+                elif isinstance(hold_exc, GitHubHTTPPermissionError):
+                    hold_failure_kind = "permission_denied"
+                elif isinstance(hold_exc, GitHubHTTPRateLimitError):
+                    hold_failure_kind = "rate_limit"
+                elif isinstance(hold_exc, GitHubHTTPTransientError):
+                    hold_failure_kind = "transient_http"
+                elif isinstance(hold_exc, TimeoutError):
+                    hold_failure_kind = "timeout"
+                elif isinstance(hold_exc, ConnectionError):
+                    hold_failure_kind = "connection_error"
+                else:
+                    hold_failure_kind = "invalid_input"
+                _LOGGER.warning(
+                    "failed to persist durable hold %s for %s: %s",
+                    blocker,
+                    request.operation_id,
+                    hold_failure_kind,
+                )
 
         if blocker in (PART_DISPATCH_UNCONFIRMED, JOINT_DISPATCH_UNCONFIRMED):
             step_summary_detail = (
