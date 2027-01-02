@@ -8,18 +8,30 @@ import os
 import re
 import stat
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
+from .architecture_audit import git as _audit_git
 from .architecture_audit.contract import Record, parse
 from .architecture_audit.git import (
+    MAX_BLOB,
     MAX_TOTAL,
+    _BatchBlobReader,
+    _check_root_rev_parse,
+    _read_blob_chunks,
+    _resolve_non_overlapping_roots,
+    _root_ceiling,
     git,
-    read_blobs,
     validate_roots,
 )
 from .architecture_audit.inventory import source_exclusion
+
+_DEFAULT_GIT = git
+_DEFAULT_VALIDATE_ROOTS = validate_roots
 
 MAX_ARTIFACT_BYTES = 1_048_576
 MAX_FACTS = 2_048
@@ -197,54 +209,211 @@ def _source_lines(data: bytes) -> int:
     )
 
 
+_T = TypeVar("_T")
+
+
+def _run_ordered(
+    tasks: list[Callable[[], _T]],
+    *,
+    max_workers: int = 4,
+    pool: ThreadPoolExecutor | None = None,
+) -> list[_T]:
+    """Execute independent read-only tasks concurrently with deterministic error order."""
+    if len(tasks) <= 1:
+        return [task() for task in tasks]
+
+    def _collect(executor: ThreadPoolExecutor) -> list[_T]:
+        results: list[_T] = []
+        first_error: BaseException | None = None
+        futures = [executor.submit(task) for task in tasks]
+        for future in futures:
+            try:
+                value = future.result()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+            else:
+                if first_error is None:
+                    results.append(value)
+        if first_error is not None:
+            raise first_error
+        return results
+
+    if pool is not None:
+        return _collect(pool)
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(tasks))) as local_pool:
+        return _collect(local_pool)
+
+
+def _cited_blob_batches(cited: dict[str, list[Record]]) -> list[set[str]]:
+    # Even nonrecursive ls-tree can expand a directory if another pathspec
+    # names its descendant. Never place an ancestor prefix and descendant in
+    # the same batch; disjoint paths at different depths cannot expand one another.
+    batches: list[set[str]] = []
+    batch_prefixes: list[tuple[str, ...]] = []
+    for path in sorted(cited):
+        prefix = path + "/"
+        placed = False
+        for idx, batch in enumerate(batches):
+            if len(batch) >= 24:
+                continue
+            prefixes = batch_prefixes[idx]
+            if any(
+                path.startswith(existing_prefix) or existing.startswith(prefix)
+                for existing, existing_prefix in zip(batch, prefixes, strict=True)
+            ):
+                continue
+            batch.add(path)
+            batch_prefixes[idx] = (*prefixes, prefix)
+            placed = True
+            break
+        if not placed:
+            batches.append({path})
+            batch_prefixes.append((prefix,))
+    return batches
+
+
+def _cited_blob_batch(
+    root: Path, commit: str, batch: set[str], cited: dict[str, list[Record]]
+) -> tuple[dict[str, str], dict[str, int]]:
+    raw = git(
+        root,
+        "ls-tree",
+        "-z",
+        "-l",
+        "--full-tree",
+        commit,
+        "--",
+        *(":(literal)" + path for path in sorted(batch)),
+        # Allow one header with up to a 64-hex object ID and decimal size per path.
+        limit=sum(len(path) + 128 for path in batch),
+        ceiling=_root_ceiling(root),
+    )
+    found: dict[str, str] = {}
+    sizes: dict[str, int] = {}
+    for row in raw.split(b"\0"):
+        if not row:
+            continue
+        header, name = row.split(b"\t", 1)
+        path = name.decode("ascii")
+        _require(
+            path in batch and path not in found,
+            "local_pin_unavailable",
+            status="stale",
+        )
+        parts = header.decode("ascii").split()
+        _require(len(parts) == 4, "local_pin_unavailable", status="stale")
+        mode, kind, oid, size_text = parts
+        _require(
+            mode in {"100644", "100755"} and kind == "blob",
+            "restricted_object",
+            status="denied",
+        )
+        _require(
+            all(fact["blob"] == oid for fact in cited[path]),
+            "blob_pin_mismatch",
+            status="stale",
+        )
+        _require(
+            size_text.isdigit(),
+            "source_limit_or_missing",
+            status="incomplete",
+        )
+        size = int(size_text)
+        _require(0 <= size <= MAX_BLOB, "source_limit_or_missing", status="incomplete")
+        _require(
+            oid not in sizes or sizes[oid] == size,
+            "local_pin_unavailable",
+            status="stale",
+        )
+        found[path] = oid
+        sizes[oid] = size
+    _require(batch <= found.keys(), "source_unavailable", status="stale")
+    return found, sizes
+
+
 def _cited_blobs(
     root: Path, commit: str, cited: dict[str, list[Record]]
 ) -> dict[str, str]:
-    # Even nonrecursive ls-tree can expand a directory if another pathspec
-    # names its descendant. Same-depth batches cannot contain those pairs.
-    by_depth: dict[int, list[str]] = defaultdict(list)
-    for path in sorted(cited):
-        by_depth[path.count("/")].append(path)
     blobs: dict[str, str] = {}
-    for depth in sorted(by_depth):
-        paths = by_depth[depth]
-        for start in range(0, len(paths), 24):
-            batch = set(paths[start : start + 24])
-            raw = git(
-                root,
-                "ls-tree",
-                "-z",
-                "--full-tree",
-                commit,
-                "--",
-                *(":(literal)" + path for path in sorted(batch)),
-                # Allow one header with up to a 64-hex object ID per path.
-                limit=sum(len(path) + 96 for path in batch),
-            )
-            for row in raw.split(b"\0"):
-                if not row:
-                    continue
-                header, name = row.split(b"\t", 1)
-                path = name.decode("ascii")
-                _require(
-                    path in batch and path not in blobs,
-                    "local_pin_unavailable",
-                    status="stale",
-                )
-                mode, kind, oid = header.decode("ascii").split()
-                _require(
-                    mode in {"100644", "100755"} and kind == "blob",
-                    "restricted_object",
-                    status="denied",
-                )
-                _require(
-                    all(fact["blob"] == oid for fact in cited[path]),
-                    "blob_pin_mismatch",
-                    status="stale",
-                )
-                blobs[path] = oid
-            _require(batch <= blobs.keys(), "source_unavailable", status="stale")
+    for batch in _cited_blob_batches(cited):
+        found, _ = _cited_blob_batch(root, commit, batch, cited)
+        blobs.update(found)
     return blobs
+
+
+def _verify_root_and_pin(
+    path: Path, commit: str, expected_tree: str, *, root_already_validated: bool
+) -> None:
+    _require(path.is_dir(), "local_pin_unavailable", status="stale")
+    if root_already_validated:
+        raw = git(
+            path,
+            "rev-parse",
+            commit + "^{commit}",
+            commit + "^{tree}",
+            ceiling=_root_ceiling(path),
+        )
+        lines = raw.splitlines()
+        _require(
+            len(lines) == 2
+            and lines[0] == commit.encode("ascii")
+            and lines[1] == expected_tree.encode("ascii"),
+            "local_pin_unavailable",
+            status="stale",
+        )
+        return
+    raw = git(
+        path,
+        "rev-parse",
+        "--is-bare-repository",
+        "--is-inside-work-tree",
+        "--absolute-git-dir",
+        "--show-prefix",
+        commit + "^{commit}",
+        commit + "^{tree}",
+        ceiling=_root_ceiling(path),
+    )
+    lines = raw.splitlines()
+    _require(len(lines) == 6, "local_pin_unavailable", status="stale")
+    _check_root_rev_parse(path, lines[:4])
+    _require(
+        lines[4] == commit.encode("ascii")
+        and lines[5] == expected_tree.encode("ascii"),
+        "local_pin_unavailable",
+        status="stale",
+    )
+
+
+def _verify_repo_blobs(
+    root: Path,
+    listing: dict[str, str],
+    ids: list[str],
+    sizes: dict[str, int],
+    cited: dict[str, list[Record]],
+    *,
+    reader: _BatchBlobReader | None = None,
+) -> None:
+    if not ids:
+        return
+    if reader is not None:
+        blobs = reader.read(ids, expected_sizes=sizes)
+    else:
+        blobs = _read_blob_chunks(root, ids, expected_sizes=sizes)
+    _require(len(blobs) == len(ids), "source_limit_or_missing", status="incomplete")
+    evidence = {
+        oid: (hashlib.sha256(data).hexdigest(), _source_lines(data))
+        for oid, data in blobs.items()
+    }
+    for path, oid in listing.items():
+        signature, lines = evidence[oid]
+        _require(
+            all(
+                f["evidence_digest"] == signature and f["end"] <= lines
+                for f in cited[path]
+            ),
+            "source_evidence",
+        )
 
 
 def _verify_source(
@@ -255,41 +424,118 @@ def _verify_source(
     )
     for fact in facts:
         per_repo[fact["repo"]][fact["path"]].append(fact)
-    remaining = MAX_TOTAL
+    repo_order = list(pins)
     try:
-        validate_roots(roots)
-        for repo, pin in pins.items():
-            root = roots[repo]
+        custom_validator = validate_roots is not _DEFAULT_VALIDATE_ROOTS
+        if custom_validator:
+            validate_roots(roots)
+            resolved_roots = {repo: roots[repo].resolve() for repo in repo_order}
+        else:
+            resolved_roots = _resolve_non_overlapping_roots(roots)
+
+        # Wave 1: validate repository root boundaries, commit/tree pins, and
+        # cited blob metadata/sizes concurrently with strict ceiling isolation.
+        # Keep deterministic per-repo priority: root+pin checks before ls-tree.
+        wave1_tasks: list[
+            Callable[[], tuple[str, dict[str, str], dict[str, int]] | None]
+        ] = []
+        for repo in repo_order:
+            path = resolved_roots[repo]
+            pin = pins[repo]
             commit = pin["commit"]
-            _require(
-                git(root, "cat-file", "-t", commit) == b"commit\n"
-                and git(root, "rev-parse", commit + "^{tree}").strip()
-                == pin["tree"].encode(),
-                "local_pin_unavailable",
-                status="stale",
-            )
-            cited = per_repo[repo]
-            listing = _cited_blobs(root, commit, cited)
-            ids = sorted(set(listing.values()))
-            blobs = read_blobs(root, ids, total_limit=remaining)
-            _require(
-                len(blobs) == len(ids), "source_limit_or_missing", status="incomplete"
-            )
-            remaining -= sum(map(len, blobs.values()))
-            evidence = {
-                oid: (hashlib.sha256(data).hexdigest(), _source_lines(data))
-                for oid, data in blobs.items()
-            }
-            for path, oid in listing.items():
-                signature, lines = evidence[oid]
-                _require(
-                    all(
-                        f["evidence_digest"] == signature and f["end"] <= lines
-                        for f in cited[path]
-                    ),
-                    "source_evidence",
+            expected_tree = pin["tree"]
+            wave1_tasks.append(
+                lambda p=path, c=commit, t=expected_tree, v=custom_validator: (
+                    _verify_root_and_pin(p, c, t, root_already_validated=v)
                 )
-            del blobs
+            )
+        for repo in repo_order:
+            path = resolved_roots[repo]
+            if not path.is_dir():
+                continue
+            commit = pins[repo]["commit"]
+            cited = per_repo[repo]
+            for batch in _cited_blob_batches(cited):
+                wave1_tasks.append(
+                    lambda r=repo, p=path, c=commit, b=batch, ct=cited: (
+                        r,
+                        *_cited_blob_batch(p, c, b, ct),
+                    )
+                )
+
+        listings: dict[str, dict[str, str]] = {repo: {} for repo in repo_order}
+        repo_sizes: dict[str, dict[str, int]] = {repo: {} for repo in repo_order}
+        max_pool = min(6, max(len(wave1_tasks), 1))
+        can_prespawn = (
+            not custom_validator
+            and git is _DEFAULT_GIT
+            and _audit_git.git is _DEFAULT_GIT
+        )
+        with ExitStack() as stack:
+            # Pre-warm ceiling-bounded `cat-file --batch` readers for repos
+            # with cited facts so process startup overlaps Wave 1 verification.
+            # No OID is written or blob byte read until Wave 1 + MAX_TOTAL pass;
+            # on any refusal, ExitStack immediately closes stdin and reaps them.
+            readers: dict[str, _BatchBlobReader] = {}
+            if can_prespawn:
+                for repo in repo_order:
+                    if not per_repo[repo]:
+                        continue
+                    path = resolved_roots[repo]
+                    if path.is_dir():
+                        readers[repo] = stack.enter_context(
+                            _BatchBlobReader(path, ceiling=_root_ceiling(path))
+                        )
+            pool = (
+                stack.enter_context(ThreadPoolExecutor(max_workers=max_pool))
+                if max_pool > 1
+                else None
+            )
+            for outcome in _run_ordered(wave1_tasks, pool=pool):
+                if outcome is None:
+                    continue
+                repo, found, sizes = outcome
+                listings[repo].update(found)
+                for oid, size in sizes.items():
+                    _require(
+                        oid not in repo_sizes[repo] or repo_sizes[repo][oid] == size,
+                        "local_pin_unavailable",
+                        status="stale",
+                    )
+                    repo_sizes[repo][oid] = size
+
+            repo_ids = {
+                repo: sorted(set(listings[repo].values())) for repo in repo_order
+            }
+            remaining = MAX_TOTAL
+            for repo in repo_order:
+                sizes = repo_sizes[repo]
+                for oid in repo_ids[repo]:
+                    size = sizes[oid]
+                    _require(
+                        size <= remaining,
+                        "source_limit_or_missing",
+                        status="incomplete",
+                    )
+                    remaining -= size
+
+            # Wave 2: read verified blobs concurrently across repos after enforcing
+            # per-blob and cumulative MAX_TOTAL limits.
+            _run_ordered(
+                [
+                    lambda r=repo: _verify_repo_blobs(
+                        resolved_roots[r],
+                        listings[r],
+                        repo_ids[r],
+                        repo_sizes[r],
+                        per_repo[r],
+                        reader=readers.get(r),
+                    )
+                    for repo in repo_order
+                    if repo_ids[repo]
+                ],
+                pool=pool,
+            )
     except _Refusal:
         raise
     except UnicodeError:
