@@ -4112,7 +4112,7 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             )
         )
         assert legacy_hold is not None
-        self.assertEqual(legacy_hold.blocker, "v6_remaining_requires_retained_coverage")
+        self.assertEqual(legacy_hold.blocker, "v6_remaining_prior_mode_unverified")
         self.assertEqual(
             legacy_hold.missing_evidence,
             (f"prior_findings_mode:{rem1_legacy_plan.record_id}",),
@@ -4150,12 +4150,76 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             )
         )
         assert lone_legacy_hold is not None
-        self.assertEqual(
-            lone_legacy_hold.blocker, "v6_remaining_requires_retained_coverage"
-        )
+        self.assertEqual(lone_legacy_hold.blocker, "v6_remaining_prior_mode_unverified")
         self.assertEqual(
             lone_legacy_hold.missing_evidence,
             (f"prior_findings_mode:{rem1_legacy_plan.record_id}",),
+        )
+
+        # 2d. Even without no-prior loader, hold on ambiguous legacy plan or explicit no-prior plan.
+        req_without_no_prior = replace(req, fresh_analysis_context_loader_no_prior=None)
+        _, _, _, _, _, _, _, _, _, no_loader_ambig_hold = (
+            engine._run_restartable_batch_analysis_impl(
+                request=req_without_no_prior,
+                guard=NoProgressGuard(operation_id=req.operation_id),
+                prior_hint=None,
+                collected=lone_legacy_ledger,
+                owners=(),
+                owner_cid=None,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={rem1_legacy_plan.record_id: 200},
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert no_loader_ambig_hold is not None
+        self.assertEqual(
+            no_loader_ambig_hold.blocker, "v6_remaining_prior_mode_unverified"
+        )
+        self.assertEqual(
+            no_loader_ambig_hold.missing_evidence,
+            (f"prior_findings_mode:{rem1_legacy_plan.record_id}",),
+        )
+        explicit_rescan_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={rem1_same_content_rescan_plan.record_id: 200},
+            owner_comment_ids_by_generation={},
+            batch_plans=(rem1_same_content_rescan_plan,),
+        )
+        _, _, _, _, _, _, _, _, _, no_loader_rescan_hold = (
+            engine._run_restartable_batch_analysis_impl(
+                request=req_without_no_prior,
+                guard=NoProgressGuard(operation_id=req.operation_id),
+                prior_hint=None,
+                collected=explicit_rescan_ledger,
+                owners=(),
+                owner_cid=None,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={rem1_same_content_rescan_plan.record_id: 200},
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert no_loader_rescan_hold is not None
+        self.assertEqual(
+            no_loader_rescan_hold.blocker, "v6_remaining_prior_mode_unverified"
+        )
+        self.assertEqual(
+            no_loader_rescan_hold.missing_evidence,
+            (
+                f"prior_findings_loader_unavailable:{rem1_same_content_rescan_plan.record_id}",
+            ),
         )
 
         # 3. Split manifest selection, marker round-trip, and mismatch rejection.

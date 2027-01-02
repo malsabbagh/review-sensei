@@ -1348,7 +1348,13 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             "Last rejection: `reference` was outside this batch's assigned diff.",
             corrected,
         )
-        self.assertIn("Permitted reference paths in this batch: app.py.", corrected)
+        self.assertIn("<permitted-batch-references>", corrected)
+        permitted_refs = json.loads(
+            corrected.split("<permitted-batch-references>\n", 1)[1].split(
+                "\n</permitted-batch-references>", 1
+            )[0]
+        )
+        self.assertEqual(permitted_refs, ["app.py"])
         self.assertNotIn("Check the units used by the caller.", corrected)
         self.assertIn("+cents = 100", evidence)
         self.assertNotIn("UNRELATED_DIFF_BYTES", evidence)
@@ -1381,6 +1387,7 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertIn(
             "Last rejection: `reference` was outside this batch's assigned diff.", ctx
         )
+        self.assertIn("<permitted-batch-references>", ctx)
         self.assertNotIn("UNTRUSTED_OUT_OF_BATCH.py", ctx)
         self.assertNotIn("UNTRUSTED_REASON_TEXT", ctx)
         # Preserve exact JSON witness schema with empty references map.
@@ -1388,6 +1395,37 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
             ctx.split("<scope-repair-obligations>", 1)[1].split("</", 1)[0]
         )
         self.assertEqual(witness_payload, {"minimum_requests": 1, "references": {}})
+
+        # Filenames with angle brackets are JSON-escaped inside the data block, never raw prose.
+        tag_ref = "pkg/<tag>.py"
+        tag_validator = TargetedScopeValidator({tag_ref}, lambda _r: False)
+        with self.assertRaises(ScopeRequestDenied):
+            tag_validator.parse(
+                [
+                    {
+                        "reference": "other.py",
+                        "kind": "discovery",
+                        "required_paths": [tag_ref],
+                        "reason": "check",
+                    }
+                ],
+                "b-tag",
+                {tag_ref},
+            )
+        tag_ctx = discovery_work._scope_repair_context(tag_validator, "b-tag")
+        assert tag_ctx is not None
+        self.assertNotIn("<tag>", tag_ctx)
+        self.assertIn(r"\u003ctag\u003e", tag_ctx)
+        self.assertLessEqual(
+            len(tag_ctx.encode("utf-8")),
+            discovery_work._MAX_SCOPE_REPAIR_CONTEXT_BYTES,
+        )
+        tag_refs_payload = json.loads(
+            tag_ctx.split("<permitted-batch-references>\n", 1)[1].split(
+                "\n</permitted-batch-references>", 1
+            )[0]
+        )
+        self.assertEqual(tag_refs_payload, [tag_ref])
 
         # A subsequent non-denial invalid-metadata error clears the stale denial detail.
         valid_ref = next(iter(sorted(long_refs)))

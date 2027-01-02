@@ -421,6 +421,7 @@ _NON_ANALYSIS_HOLD_BLOCKERS = frozenset(
         "corrupted_pr_batch_plan",
         "v6_mention_prior_analysis_uncertain",
         "v6_remaining_requires_retained_coverage",
+        "v6_remaining_prior_mode_unverified",
         "v6_mutation_sanity_bound_exceeded",
         "v6_fresh_analysis_failed",
         "v6_batch_provider_calls_unknown",

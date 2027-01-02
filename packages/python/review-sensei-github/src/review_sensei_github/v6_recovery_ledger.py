@@ -2897,6 +2897,7 @@ _RESCAN_ONLY_ANALYSIS_HOLD_REASONS = {
 
 _RESCAN_GUIDANCE_ONLY_HOLD_REASONS = {
     "v6_remaining_requires_retained_coverage": "No matching retained batch coverage was found on this commit.",
+    "v6_remaining_prior_mode_unverified": "The retained batch plan's prior-finding mode could not be verified on this commit.",
 }
 
 _HOLD_REASON_DESCRIPTIONS = {

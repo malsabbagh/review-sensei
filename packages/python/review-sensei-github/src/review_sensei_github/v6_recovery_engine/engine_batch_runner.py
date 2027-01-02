@@ -849,16 +849,21 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         op_calls_unknown = bool(pause_accounting["op_calls_unknown"])
 
         use_no_prior = False
-        if (
-            request.review_remaining
-            and request.fresh_analysis_context_loader_no_prior is not None
-        ):
+        if request.review_remaining:
             prior_mode, latest_plan_id = _resolve_latest_plan_prior_mode(
                 collected,
                 pr_head_sha=request.ownership_proof.pr_head_sha,
                 pull_request=request.pull_request,
             )
-            if prior_mode == "ambiguous":
+            if prior_mode == "ambiguous" or (
+                prior_mode == "no_prior"
+                and request.fresh_analysis_context_loader_no_prior is None
+            ):
+                evidence_kind = (
+                    "prior_findings_mode"
+                    if prior_mode == "ambiguous"
+                    else "prior_findings_loader_unavailable"
+                )
                 return (
                     request,
                     None,
@@ -873,8 +878,8 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         request=replace(request, emit_durable_hold_on_pr=False),
                         guard=guard,
                         prior_hint=prior_hint,
-                        blocker="v6_remaining_requires_retained_coverage",
-                        missing_evidence=(f"prior_findings_mode:{latest_plan_id}",),
+                        blocker="v6_remaining_prior_mode_unverified",
+                        missing_evidence=(f"{evidence_kind}:{latest_plan_id}",),
                         model_calls_started=0,
                         operation_model_calls_total=(
                             None if op_calls_unknown else known_op_calls
