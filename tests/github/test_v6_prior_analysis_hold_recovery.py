@@ -4072,6 +4072,51 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             "used_no_prior",
         )
 
+        # 2b. Flagless legacy :rescan: plan after a normal PR plan is ambiguous -> fail closed.
+        rem1_legacy_plan = replace(rem1_continuation_plan, exclude_prior_findings=None)
+        legacy_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={
+                normal_plan.record_id: 100,
+                rem1_legacy_plan.record_id: 200,
+            },
+            owner_comment_ids_by_generation={},
+            batch_plans=(normal_plan, rem1_legacy_plan),
+        )
+        _, _, _, _, _, _, _, _, _, legacy_hold = (
+            engine._run_restartable_batch_analysis_impl(
+                request=req,
+                guard=NoProgressGuard(operation_id=req.operation_id),
+                prior_hint=None,
+                collected=legacy_ledger,
+                owners=(),
+                owner_cid=None,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={
+                    normal_plan.record_id: 100,
+                    rem1_legacy_plan.record_id: 200,
+                },
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert legacy_hold is not None
+        self.assertEqual(legacy_hold.blocker, "v6_remaining_requires_retained_coverage")
+        self.assertEqual(
+            legacy_hold.missing_evidence,
+            (f"prior_findings_mode:{rem1_legacy_plan.record_id}",),
+        )
+
         # 3. Split manifest selection, marker round-trip, and mismatch rejection.
         _, cont_parts, cont_manifest = _split_batch_plan_into_parts(
             rem1_continuation_plan, input_digest="a" * 12
@@ -4123,61 +4168,73 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             "used_no_prior",
         )
 
-        # 4. _ensure_pr_batch_plan persists exclude_prior_findings=False and True on new plans.
-        for expected_exclude in (False, True):
-            op_id = f"v6:{REPO_ID}:{PR_NUMBER}:persist:{int(expected_exclude)}"
-            persist_surface = _SimulatedPRSurface(head_sha=HEAD_B)
-            persist_engine = V6RecoveryEngine(
+        # 4. End-to-end runner plan persistence -> marker reload -> next review remaining.
+        class _StopAfterPlanCapture(RuntimeError):
+            pass
+
+        planned_batch = V6PlannedBatch(
+            batch_id="batch-000",
+            diff_text="diff --git a/a.py b/a.py\n",
+            diff_sha256="0" * 64,
+            paths=("a.py",),
+            primary_hunk_ids=("a.py#h1",),
+            parent_hunk_ids=("a.py#h1",),
+            prompt_bytes=100,
+        )
+        matching_normal_plan = replace(
+            normal_plan, batches=(planned_batch.to_plan_dict(),)
+        )
+        e2e_ctx = V6FreshAnalysisContext(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            pr_title="Test PR",
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            head_sha=HEAD_B,
+            inventory_sha256="1" * 64,
+            inventory=(),
+            non_text_changes=(),
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+            max_provider_calls=4,
+            planned_batches=(planned_batch,),
+            discovery_hunk_records=(),
+            all_expected_hunk_ids=("a.py#h1",),
+            combined_diff_sha256="0" * 64,
+            has_unsupported=False,
+            sub_hunks_by_parent={},
+            provider_name="openai-compatible",
+            model_name="test-model",
+            service=None,
+        )
+        for full_rescan, expected_exclude, expected_next_loader in (
+            (False, False, "used_prior"),
+            (True, True, "used_no_prior"),
+        ):
+            op_id = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:{9100 + int(full_rescan)}"
+            runner_surface = _SimulatedPRSurface(head_sha=HEAD_B)
+            runner_engine = V6RecoveryEngine(
                 DualCredentialGitHubClient(
                     workflow_token_transport=_ScriptedTransport(
-                        persist_surface.handle_wf
+                        runner_surface.handle_wf
                     ),
-                    broker_app_transport=_ScriptedTransport(persist_surface.handle_app),
+                    broker_app_transport=_ScriptedTransport(runner_surface.handle_app),
                     is_ghec=False,
                 ),
                 now_fn=lambda: 1_764_200_000.0,
             )
-            persist_req = replace(
+            run1_req = replace(
                 req,
                 operation_id=op_id,
                 ownership_proof=replace(req.ownership_proof, operation_id=op_id),
+                fresh_analysis_context_loader=lambda: e2e_ctx,
+                fresh_analysis_context_loader_no_prior=_fail_no_prior,
+                review_remaining=not full_rescan,
+                full_rescan=full_rescan,
             )
-            persist_ctx = V6FreshAnalysisContext(
-                owner=OWNER,
-                repo=REPO,
-                repository_id=REPO_ID,
-                pull_request=PR_NUMBER,
-                pr_title="Test PR",
-                base_sha="a" * 40,
-                merge_base_sha="b" * 40,
-                head_sha=HEAD_B,
-                inventory_sha256="1" * 64,
-                inventory=(),
-                non_text_changes=(),
-                policy_digest="2" * 64,
-                configuration_digest="3" * 64,
-                max_provider_calls=4,
-                planned_batches=(
-                    V6PlannedBatch(
-                        batch_id="batch-000",
-                        diff_text="diff --git a/a.py b/a.py\n",
-                        diff_sha256="0" * 64,
-                        paths=("a.py",),
-                        primary_hunk_ids=("a.py#h1",),
-                        parent_hunk_ids=("a.py#h1",),
-                        prompt_bytes=100,
-                    ),
-                ),
-                discovery_hunk_records=(),
-                all_expected_hunk_ids=("a.py#h1",),
-                combined_diff_sha256="0" * 64,
-                has_unsupported=False,
-                sub_hunks_by_parent={},
-                provider_name="openai-compatible",
-                model_name="test-model",
-                service=None,
-            )
-            persist_ledger = _CollectedLedger(
+            run1_ledger = _CollectedLedger(
                 owners=(),
                 intents=(),
                 receipts=(),
@@ -4188,38 +4245,51 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
                 app_marker_comments=(),
                 review_writers={},
                 anchor_comment_id=None,
-                comment_ids_by_record_id={},
+                comment_ids_by_record_id={matching_normal_plan.record_id: 100},
                 owner_comment_ids_by_generation={},
+                batch_plans=(matching_normal_plan,),
             )
-            captured_records: list[Any] = []
+            captured_markers: list[str] = []
 
-            def _fake_post_marker(**kwargs: Any) -> int:
-                captured_records.append(kwargs["record"])
-                return 300
+            def _capture_marker_and_stop(**kwargs: Any) -> int:
+                captured_markers.append(format_v6_record_comment(kwargs["record"]))
+                raise _StopAfterPlanCapture
 
-            with unittest.mock.patch.object(
-                persist_engine,
-                "_post_ledger_marker_with_rescan",
-                side_effect=_fake_post_marker,
+            with (
+                unittest.mock.patch.object(
+                    runner_engine,
+                    "_post_ledger_marker_with_rescan",
+                    side_effect=_capture_marker_and_stop,
+                ),
+                self.assertRaises(_StopAfterPlanCapture),
             ):
-                plan_rec, plan_hold = persist_engine._ensure_pr_batch_plan(
-                    request=persist_req,
-                    context=persist_ctx,
-                    input_digest="b" * 12,
+                runner_engine._run_restartable_batch_analysis_impl(
+                    request=run1_req,
                     guard=NoProgressGuard(operation_id=op_id),
                     prior_hint=None,
-                    collected=persist_ledger,
-                    comment_ids_by_record_id={},
-                    exclude_prior_findings=expected_exclude,
+                    collected=run1_ledger,
+                    owners=(),
+                    owner_cid=10,
+                    unresolved_results=(),
+                    result_parts=(),
+                    result_manifests=(),
+                    comment_ids_by_record_id={matching_normal_plan.record_id: 100},
+                    pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
                 )
-            self.assertIsNone(plan_hold)
-            assert plan_rec is not None
-            self.assertEqual(captured_records, [plan_rec])
-            self.assertIs(plan_rec.exclude_prior_findings, expected_exclude)
-            round_tripped = extract_v6_record_markers(
-                format_v6_record_comment(plan_rec)
+            self.assertEqual(len(captured_markers), 1)
+            (reloaded_plan,) = extract_v6_record_markers(captured_markers[0])
+            assert isinstance(reloaded_plan, BatchPlanRecord)
+            self.assertIs(reloaded_plan.exclude_prior_findings, expected_exclude)
+            self.assertEqual(
+                _run_with_ledger(
+                    (matching_normal_plan, reloaded_plan),
+                    {
+                        matching_normal_plan.record_id: 100,
+                        reloaded_plan.record_id: 200,
+                    },
+                ),
+                expected_next_loader,
             )
-            self.assertEqual(round_tripped, (plan_rec,))
 
     def test_zero_call_mention_binding_invalid_hold_is_reconcilable_and_fail_closed(
         self,

@@ -212,13 +212,13 @@ def _replay_preserves_batch_inputs(
     return True
 
 
-def _latest_plan_excludes_prior_findings(
+def _resolve_latest_plan_prior_mode(
     collected: _CollectedLedger,
     *,
     pr_head_sha: str,
     pull_request: int,
-) -> bool:
-    """Return True when the latest plan on ``pr_head_sha`` excluded prior findings."""
+) -> tuple[str, str | None]:
+    """Return ``("prior" | "no_prior" | "ambiguous", latest_plan_record_id)``."""
     head_plans: list[BatchPlanRecord | BatchPlanManifestRecord] = [
         p for p in collected.batch_plans if p.pr_head_sha == pr_head_sha
     ]
@@ -226,12 +226,32 @@ def _latest_plan_excludes_prior_findings(
         m for m in collected.batch_plan_manifests if m.pr_head_sha == pr_head_sha
     )
     if not head_plans:
-        return False
+        return "prior", None
     comment_ids = collected.comment_ids_by_record_id
     latest_plan = max(head_plans, key=lambda p: comment_ids.get(p.record_id, 0))
     if latest_plan.exclude_prior_findings is not None:
-        return latest_plan.exclude_prior_findings
-    return f":{pull_request}:rescan:" in latest_plan.operation_id
+        return (
+            "no_prior" if latest_plan.exclude_prior_findings else "prior",
+            latest_plan.record_id,
+        )
+    if f":{pull_request}:rescan:" not in latest_plan.operation_id:
+        return "prior", latest_plan.record_id
+    latest_cid = comment_ids.get(latest_plan.record_id, 0)
+    has_earlier_prior_plan = any(
+        p.record_id != latest_plan.record_id
+        and (latest_cid == 0 or comment_ids.get(p.record_id, 0) < latest_cid)
+        and (
+            p.exclude_prior_findings is False
+            or (
+                p.exclude_prior_findings is None
+                and f":{pull_request}:rescan:" not in p.operation_id
+            )
+        )
+        for p in head_plans
+    )
+    if has_earlier_prior_plan:
+        return "ambiguous", latest_plan.record_id
+    return "no_prior", latest_plan.record_id
 
 
 class _V6BatchRunnerMixin(_V6TakeoverBase):
@@ -843,15 +863,41 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         known_op_calls: int | None = pause_accounting["op_calls_total"]
         op_calls_unknown = bool(pause_accounting["op_calls_unknown"])
 
-        use_no_prior = (
+        use_no_prior = False
+        if (
             request.review_remaining
             and request.fresh_analysis_context_loader_no_prior is not None
-            and _latest_plan_excludes_prior_findings(
+        ):
+            prior_mode, latest_plan_id = _resolve_latest_plan_prior_mode(
                 collected,
                 pr_head_sha=request.ownership_proof.pr_head_sha,
                 pull_request=request.pull_request,
             )
-        )
+            if prior_mode == "ambiguous":
+                return (
+                    request,
+                    None,
+                    0,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=replace(request, emit_durable_hold_on_pr=False),
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="v6_remaining_requires_retained_coverage",
+                        missing_evidence=(f"prior_findings_mode:{latest_plan_id}",),
+                        model_calls_started=0,
+                        operation_model_calls_total=(
+                            None if op_calls_unknown else known_op_calls
+                        ),
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
+            use_no_prior = prior_mode == "no_prior"
         plan_excludes_prior_findings = bool(request.full_rescan or use_no_prior)
         context_loader = (
             request.fresh_analysis_context_loader_no_prior
