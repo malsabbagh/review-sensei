@@ -16,7 +16,9 @@ import argparse
 import ast
 import base64
 import csv
+import gc
 import hashlib
+import http.client
 import importlib.metadata
 import importlib.util
 import io
@@ -24,9 +26,12 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import socket
 import sqlite3
+import stat
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -44,6 +49,15 @@ from zipfile import ZipFile
 PRODUCT = "review-sensei"
 QUALIFICATION_ISSUE = 942
 PROOF_SCHEMA = "sensei.integration-proof/1"
+SHARED_EXPORT_SCHEMA = "sensei.shared-projection-export/1"
+SHARED_EXPORT_REQUIRED_FILES = (
+    "baseline.json",
+    "grant.json",
+    "projection.json",
+    "snapshot.json",
+)
+MAX_SHARED_EXPORT_BYTES = 2 * 1024 * 1024
+MEASUREMENT_SAMPLES = 3
 UNSUPPORTED_ROUTES = ["native_cli"]
 ALL_SCENARIOS = (
     "amplified",
@@ -439,18 +453,362 @@ def _count_state_writes(
     return sum(1 for key in all_keys if before.get(key) != after.get(key))
 
 
-def _is_test_runner_command(args: Any) -> bool:
-    if isinstance(args, (list, tuple)):
-        tokens = [str(part).lower() for part in args]
-    elif isinstance(args, str):
-        tokens = args.lower().split()
-    else:
+GIT_READONLY_SUBCOMMANDS = frozenset(
+    {
+        "ls-tree",
+        "cat-file",
+        "rev-parse",
+        "show",
+        "diff-tree",
+        "status",
+        "log",
+        "ls-files",
+        "merge-base",
+        "for-each-ref",
+        "show-ref",
+        "diff",
+    }
+)
+GIT_UNSAFE_CONFIG_PREFIXES = (
+    "alias.",
+    "credential.",
+    "filter.",
+    "diff.",
+    "merge.",
+)
+GIT_UNSAFE_CONFIG_KEYS = frozenset(
+    {
+        "core.fsmonitor",
+        "core.sshcommand",
+        "core.pager",
+        "core.editor",
+        "core.askpass",
+        "core.hookspath",
+        "sequence.editor",
+    }
+)
+GIT_UNSAFE_SUBCOMMAND_FLAGS = frozenset(
+    {
+        "--ext-diff",
+        "--textconv",
+        "--exec",
+        "--output",
+        "--paginate",
+    }
+)
+PYTHON_EXE_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$")
+PYPY_EXE_RE = re.compile(r"^pypy(?:\d+(?:\.\d+)*)?(?:\.exe)?$")
+PYTHON_NO_ARG_SHORT_FLAGS = frozenset("bBdEiIOPqsSuvx")
+PYTHON_ARG_SHORT_FLAGS = frozenset("WX")
+DIRECT_TEST_RUNNERS = frozenset(
+    {
+        "pytest",
+        "pytest.exe",
+        "py.test",
+        "unittest",
+        "nose2",
+        "nosetests",
+        "ward",
+        "tox",
+        "nox",
+    }
+)
+PYTHON_TEST_MODULES = frozenset(
+    {
+        "pytest",
+        "unittest",
+        "nose",
+        "nose2",
+        "ward",
+        "doctest",
+    }
+)
+SHELL_EXECUTABLES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+
+
+def _is_safe_git_config_override(spec: str) -> bool:
+    """Allow only non-executing Git -c key=value overrides during readback."""
+    key, sep, val = spec.partition("=")
+    key_norm = key.strip().lower()
+    if not key_norm:
         return False
-    joined = " ".join(tokens)
-    return any(
-        marker in joined
-        for marker in ("pytest", "unittest", "check_retry.py", "nose2", "ward")
-    )
+    if key_norm == "core.hookspath":
+        return sep == "=" and val.strip() in (os.devnull, "/dev/null", "NUL")
+    if key_norm in GIT_UNSAFE_CONFIG_KEYS:
+        return False
+    if key_norm.startswith(GIT_UNSAFE_CONFIG_PREFIXES):
+        return False
+    if key_norm.endswith((".command", ".textconv")):
+        return False
+    return True
+
+
+def _classify_git_command(tokens: list[str]) -> str:
+    """Classify a Git subprocess by global options, subcommand, and flag safety."""
+    idx = 1
+    subcmd: str | None = None
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("-C", "--git-dir", "--work-tree", "--namespace", "--config-env"):
+            if idx + 1 >= len(tokens):
+                return "unknown"
+            idx += 2
+            continue
+        if tok == "-c":
+            if idx + 1 >= len(tokens) or not _is_safe_git_config_override(
+                tokens[idx + 1]
+            ):
+                return "unknown"
+            idx += 2
+            continue
+        if tok.startswith("-c") and len(tok) > 2:
+            if not _is_safe_git_config_override(tok[2:]):
+                return "unknown"
+            idx += 1
+            continue
+        if tok.startswith(
+            ("--git-dir=", "--work-tree=", "--namespace=", "--config-env=")
+        ):
+            idx += 1
+            continue
+        if tok in (
+            "--no-pager",
+            "--bare",
+            "--no-replace-objects",
+            "--literal-pathspecs",
+            "--glob-pathspecs",
+            "--noglob-pathspecs",
+            "--icase-pathspecs",
+            "--no-optional-locks",
+            "--no-lazy-fetch",
+        ):
+            idx += 1
+            continue
+        if tok.startswith("-"):
+            return "unknown"
+        subcmd = tok
+        break
+
+    if subcmd is None or subcmd not in GIT_READONLY_SUBCOMMANDS:
+        return "unknown"
+    for arg in tokens[idx + 1 :]:
+        if arg == "--":
+            break
+        flag_name = arg.split("=", 1)[0]
+        if flag_name in GIT_UNSAFE_SUBCOMMAND_FLAGS:
+            return "unknown"
+    return "git_read"
+
+
+def _is_python_executable(exe: str) -> bool:
+    name = Path(exe).name.lower()
+    if PYTHON_EXE_RE.fullmatch(name) or PYPY_EXE_RE.fullmatch(name):
+        return True
+    try:
+        return Path(exe).resolve() == Path(sys.executable).resolve()
+    except OSError:
+        return False
+
+
+def _classify_python_command(tokens: list[str]) -> str:
+    """Classify a Python interpreter invocation by flags and target role."""
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok == "-":
+            return "test_execution"
+        if tok.startswith("--"):
+            if tok == "--check-hash-based-pycs":
+                if idx + 1 >= len(tokens):
+                    return "unknown"
+                idx += 2
+                continue
+            if tok.startswith("--check-hash-based-pycs="):
+                idx += 1
+                continue
+            return "unknown"
+        if tok.startswith("-") and len(tok) > 1:
+            consumed_next = False
+            rest = tok[1:]
+            for pos, ch in enumerate(rest):
+                if ch == "c":
+                    return "test_execution"
+                if ch == "m":
+                    mod = rest[pos + 1 :]
+                    if not mod:
+                        if idx + 1 >= len(tokens):
+                            return "unknown"
+                        mod = tokens[idx + 1]
+                    mod_low = mod.lower()
+                    mod_root = mod_low.split(".", 1)[0]
+                    if (
+                        mod_root in PYTHON_TEST_MODULES
+                        or mod_root.startswith("nose")
+                        or "test" in mod_low
+                        or "check_retry" in mod_low
+                    ):
+                        return "test_execution"
+                    return "unknown"
+                if ch in PYTHON_ARG_SHORT_FLAGS:
+                    if pos + 1 < len(rest):
+                        consumed_next = False
+                    else:
+                        if idx + 1 >= len(tokens):
+                            return "unknown"
+                        consumed_next = True
+                    break
+                if ch in PYTHON_NO_ARG_SHORT_FLAGS:
+                    continue
+                return "unknown"
+            idx += 2 if consumed_next else 1
+            continue
+        break
+
+    if idx >= len(tokens):
+        return "unknown"
+    target = tokens[idx]
+    target_name = Path(target).name.lower()
+    if (
+        target == "-"
+        or target_name.endswith(".py")
+        or target_name.startswith(("test_", "check_"))
+        or target_name == "check_retry.py"
+    ):
+        return "test_execution"
+    return "unknown"
+
+
+def _classify_shell_command_string(cmd_str: str) -> str:
+    """Classify a shell command string conservatively; never downgrade to git_read."""
+    segments = re.split(r"(?:&&|\|\||[;|\n])", cmd_str)
+    for seg in segments:
+        stripped = seg.strip()
+        if not stripped:
+            continue
+        try:
+            parts = shlex.split(stripped)
+        except ValueError:
+            parts = stripped.split()
+        if not parts:
+            continue
+        if _classify_subprocess_command(parts, shell=False) == "test_execution":
+            return "test_execution"
+    return "unknown"
+
+
+def _classify_subprocess_command(args: Any, *, shell: bool = False) -> str:
+    """Classify subprocess command as 'git_read', 'test_execution', or 'unknown'."""
+    if shell:
+        if isinstance(args, bytes):
+            cmd_str = args.decode("utf-8", errors="replace")
+        elif isinstance(args, str):
+            cmd_str = args
+        elif isinstance(args, (list, tuple)) and args:
+            cmd_str = str(args[0])
+        else:
+            return "unknown"
+        return _classify_shell_command_string(cmd_str)
+
+    if isinstance(args, (list, tuple)):
+        if not args:
+            return "unknown"
+        tokens = [
+            os.fsdecode(part) if isinstance(part, (bytes, os.PathLike)) else str(part)
+            for part in args
+        ]
+    elif isinstance(args, (str, bytes, os.PathLike)):
+        tokens = [os.fsdecode(args)]
+    else:
+        return "unknown"
+
+    # Unwrap `env` wrappers conservatively (bounded to avoid pathological recursion).
+    for _ in range(4):
+        if not tokens or Path(tokens[0]).name.lower() != "env":
+            break
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ("-u", "-C", "--unset", "--chdir"):
+                if idx + 1 >= len(tokens):
+                    return "unknown"
+                idx += 2
+                continue
+            if tok in ("-i", "-0", "--ignore-environment", "--null"):
+                idx += 1
+                continue
+            if tok == "-S":
+                if idx + 1 >= len(tokens):
+                    return "unknown"
+                try:
+                    split_args = shlex.split(tokens[idx + 1])
+                except ValueError:
+                    return "unknown"
+                tokens = split_args + tokens[idx + 2 :]
+                idx = 0
+                break
+            if tok.startswith("-"):
+                return "unknown"
+            if "=" in tok and not tok.startswith("="):
+                idx += 1
+                continue
+            break
+        else:
+            return "unknown"
+        if idx > 0:
+            tokens = tokens[idx:]
+
+    if not tokens:
+        return "unknown"
+
+    exe_name = Path(tokens[0]).name.lower()
+    if exe_name in SHELL_EXECUTABLES:
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok.startswith("-") and len(tok) > 1 and not tok.startswith("--"):
+                if "c" in tok[1:]:
+                    if idx + 1 >= len(tokens):
+                        return "unknown"
+                    return _classify_shell_command_string(tokens[idx + 1])
+                idx += 1
+                continue
+            break
+        if idx < len(tokens):
+            script_name = Path(tokens[idx]).name.lower()
+            if script_name.endswith(".py") or script_name.startswith(
+                ("test_", "check_")
+            ):
+                return "test_execution"
+        return "unknown"
+
+    if exe_name in {"git", "git.exe"}:
+        return _classify_git_command(tokens)
+
+    if _is_python_executable(tokens[0]):
+        return _classify_python_command(tokens)
+
+    if (
+        exe_name in DIRECT_TEST_RUNNERS
+        or exe_name.startswith("pytest-")
+        or exe_name == "check_retry.py"
+        or exe_name.endswith(".py")
+    ):
+        return "test_execution"
+
+    return "unknown"
+
+
+def _is_test_runner_command(args: Any, *, shell: bool = False) -> bool:
+    return _classify_subprocess_command(args, shell=shell) == "test_execution"
 
 
 @contextmanager
@@ -460,28 +818,58 @@ def _monitor_readback_effects(
     server: _LoopbackOllamaServer | None = None,
     journal_path: Path | None = None,
     exclude_names: frozenset[str] = frozenset(),
+    extra_watch_dirs: tuple[Path, ...] = (),
 ):
-    """RS-9B5CAB: actively instrument transport, usage/charges, tests, and writes."""
+    """RS-9B5CAB / G2: instrument transport, publications, charges, tests, writes & unknown procs."""
     from review_sensei.provider_usage import capture_provider_usage
 
-    before_state = _snapshot_dir_state(run_dir, exclude_names=exclude_names)
-    before_server_requests = len(server.requests) if server is not None else 0
-    before_journal = (
-        _journal_attempt_totals(journal_path)
-        if journal_path is not None and journal_path.is_file()
-        else (0, 0)
-    )
-    counters = {
+    counters: dict[str, Any] = {
         "socket_connects": 0,
         "http_opens": 0,
+        "publications": 0,
         "test_invocations": 0,
+        "git_reads": 0,
+        "unknown_commands": 0,
         "approvals": 0,
+        "external_writes": 0,
+        "observer_available": True,
     }
     effects: dict[str, int] = {}
 
+    before_state: dict[str, tuple[int, str]] = {}
+    before_extra: dict[Path, dict[str, tuple[int, str]]] = {}
+    if not run_dir.is_dir():
+        counters["observer_available"] = False
+    else:
+        try:
+            before_state = _snapshot_dir_state(run_dir, exclude_names=exclude_names)
+        except OSError:
+            counters["observer_available"] = False
+    for extra_dir in extra_watch_dirs:
+        if not extra_dir.is_dir():
+            counters["observer_available"] = False
+            continue
+        try:
+            before_extra[extra_dir] = _snapshot_dir_state(extra_dir)
+        except OSError:
+            counters["observer_available"] = False
+
+    before_server_requests = len(server.requests) if server is not None else 0
+    before_journal = (0, 0)
+    if journal_path is not None:
+        if not journal_path.is_file():
+            counters["observer_available"] = False
+        else:
+            try:
+                before_journal = _journal_attempt_totals(journal_path)
+            except (OSError, sqlite3.Error, TypeError, ValueError):
+                counters["observer_available"] = False
+
     orig_create_conn = socket.create_connection
     orig_opener_open = urllib.request.OpenerDirector.open
+    orig_http_request = http.client.HTTPConnection.request
     orig_sub_popen = subprocess.Popen
+    orig_os_system = os.system
 
     def tracked_create_connection(*args: Any, **kwargs: Any):
         counters["socket_connects"] += 1
@@ -491,28 +879,76 @@ def _monitor_readback_effects(
         counters["http_opens"] += 1
         return orig_opener_open(self, *args, **kwargs)
 
+    def tracked_http_request(self: Any, *args: Any, **kwargs: Any):
+        counters["publications"] += 1
+        return orig_http_request(self, *args, **kwargs)
+
     def tracked_sub_popen(cmd: Any, *args: Any, **kwargs: Any):
-        if _is_test_runner_command(cmd):
+        kind = _classify_subprocess_command(cmd, shell=bool(kwargs.get("shell", False)))
+        if kind == "git_read":
+            counters["git_reads"] += 1
+        elif kind == "test_execution":
             counters["test_invocations"] += 1
+        else:
+            counters["unknown_commands"] += 1
         return orig_sub_popen(cmd, *args, **kwargs)
+
+    def tracked_os_system(cmd: Any):
+        kind = _classify_subprocess_command(cmd, shell=True)
+        if kind == "test_execution":
+            counters["test_invocations"] += 1
+        else:
+            counters["unknown_commands"] += 1
+        return orig_os_system(cmd)
 
     socket.create_connection = tracked_create_connection  # type: ignore[assignment]
     urllib.request.OpenerDirector.open = tracked_opener_open  # type: ignore[method-assign]
+    http.client.HTTPConnection.request = tracked_http_request  # type: ignore[method-assign]
     subprocess.Popen = tracked_sub_popen  # type: ignore[misc]
+    os.system = tracked_os_system  # type: ignore[assignment]
     try:
         with capture_provider_usage() as usage_cap:
             yield counters, effects
     finally:
         socket.create_connection = orig_create_conn  # type: ignore[assignment]
         urllib.request.OpenerDirector.open = orig_opener_open  # type: ignore[method-assign]
+        http.client.HTTPConnection.request = orig_http_request  # type: ignore[method-assign]
         subprocess.Popen = orig_sub_popen  # type: ignore[misc]
-        after_state = _snapshot_dir_state(run_dir, exclude_names=exclude_names)
+        os.system = orig_os_system  # type: ignore[assignment]
+
+        after_state: dict[str, tuple[int, str]] = {}
+        state_writes = 0
+        if not run_dir.is_dir():
+            counters["observer_available"] = False
+        else:
+            try:
+                after_state = _snapshot_dir_state(run_dir, exclude_names=exclude_names)
+                state_writes += _count_state_writes(before_state, after_state)
+            except OSError:
+                counters["observer_available"] = False
+        for extra_dir in extra_watch_dirs:
+            if extra_dir not in before_extra or not extra_dir.is_dir():
+                counters["observer_available"] = False
+                continue
+            try:
+                after_extra = _snapshot_dir_state(extra_dir)
+                state_writes += _count_state_writes(
+                    before_extra[extra_dir], after_extra
+                )
+            except OSError:
+                counters["observer_available"] = False
+
         after_server_requests = len(server.requests) if server is not None else 0
-        after_journal = (
-            _journal_attempt_totals(journal_path)
-            if journal_path is not None and journal_path.is_file()
-            else (0, 0)
-        )
+        after_journal = before_journal
+        if journal_path is not None:
+            if not journal_path.is_file():
+                counters["observer_available"] = False
+            else:
+                try:
+                    after_journal = _journal_attempt_totals(journal_path)
+                except (OSError, sqlite3.Error, TypeError, ValueError):
+                    counters["observer_available"] = False
+
         server_delta = max(0, after_server_requests - before_server_requests)
         journal_attempt_delta = max(0, after_journal[0] - before_journal[0])
         journal_charge_delta = max(0, after_journal[1] - before_journal[1])
@@ -524,11 +960,12 @@ def _monitor_readback_effects(
                     + journal_attempt_delta
                     + counters["socket_connects"]
                     + counters["http_opens"]
+                    + counters["publications"]
                 ),
                 "charges": usage_events + journal_charge_delta,
                 "tests": counters["test_invocations"],
                 "approvals": counters["approvals"],
-                "writes": _count_state_writes(before_state, after_state),
+                "writes": state_writes + counters["external_writes"],
             }
         )
 
@@ -1796,7 +2233,6 @@ def _evaluate_architecture_pair(
     base_res, base_receipt = audit_run(
         base_req, base_roots, base_inv, Route(), None, True
     )
-    prev_ra = {ra["rule_id"]: ra for ra in base_res.get("retry_assessments", [])}
 
     cand_inv = inventory(cand_req, cand_roots)
     cand_res, cand_receipt = audit_run(
@@ -1807,27 +2243,45 @@ def _evaluate_architecture_pair(
         cache_path,
         full,
     )
-    cand_compared, _ = audit_run(
-        cand_req,
-        cand_roots,
-        cand_inv,
-        Route(),
-        cache_path,
-        full,
-        previous_retry_assessments=prev_ra,
-    )
     return {
         "base_req": base_req,
         "cand_req": cand_req,
         "base_res": base_res,
         "base_receipt": base_receipt,
         "cand_res": cand_res,
-        "cand_compared": cand_compared,
         "cand_receipt": cand_receipt,
         "cand_roots": cand_roots,
         "cand_paths": cand_paths,
         "cand_inv": cand_inv,
     }
+
+
+def _write_measured_scenario_state(
+    state_dir: Path,
+    *,
+    blobs: dict[tuple[str, str], bytes],
+    audit_out: dict[str, Any] | None,
+) -> int:
+    """Persist isolated per-scenario native context and audit state for disk measurement."""
+    if state_dir.exists():
+        shutil.rmtree(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    context_doc = {
+        f"{repo}:{rel}": raw.decode("utf-8", errors="replace")
+        for (repo, rel), raw in sorted(blobs.items())
+    }
+    (state_dir / "context_blobs.json").write_bytes(canonical_bytes(context_doc))
+    if audit_out is not None:
+        cand_res = audit_out["cand_res"]
+        summary_doc = {
+            "report_digest": cand_res["report_digest"],
+            "conclusion": cand_res["conclusion"],
+            "execution": cand_res["execution"],
+            "findings": cand_res.get("findings", []),
+            "retry_assessments": cand_res.get("retry_assessments", []),
+        }
+        (state_dir / "audit_summary.json").write_bytes(canonical_bytes(summary_doc))
+    return _dir_disk_bytes(state_dir)
 
 
 def _derive_decision_and_bounds(
@@ -1989,7 +2443,18 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
         else None
     )
 
+    # Pre-import architecture audit modules before timing so first-cell import
+    # overhead never skews standalone vs integrated measurements.
+    from review_sensei.architecture_audit import checks as _audit_checks  # noqa: F401
+    from review_sensei.architecture_audit import (
+        incremental as _audit_incremental,  # noqa: F401
+    )
+    from review_sensei.architecture_audit import (
+        inventory as _audit_inventory,  # noqa: F401
+    )
+
     results: dict[str, Any] = {}
+    sample_count = 1 if run_kind == "rollback" else MEASUREMENT_SAMPLES
 
     with _LoopbackOllamaServer(
         canaries=(
@@ -2012,47 +2477,76 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
 
                 run_dir = work_root / run_kind / route / scenario_name
                 run_dir.mkdir(parents=True, exist_ok=True)
+                measured_state_dir = run_dir / "measured_state"
                 server.reset_counts()
-                tracemalloc.start()
-                t0 = time.perf_counter()
 
                 cand_roots, cand_paths = _effective_roots_and_paths(
                     scenario_name, case_dir, entry, which="candidate"
                 )
                 audit_out = None
                 blocked_observed = False
-                with _count_ast_parses() as ast_counter:
-                    blobs, context_parse_count = _read_repo_blobs(
-                        cand_roots,
-                        cand_paths,
-                        pins=entry["candidate_pins"],
-                        selected_only=False,
-                        allow_stale_repos=allow_stale,
-                        allow_missing_repos=allow_missing,
+                blobs: dict[tuple[str, str], bytes] = {}
+                context_parse_count = 0
+                parse_count = 0
+                local_ns_samples: list[int] = []
+                local_peak_samples: list[int] = []
+                measured_disk_bytes = 0
+
+                for sample_idx in range(sample_count):
+                    gc.collect()
+                    tracemalloc.start()
+                    t0_ns = time.perf_counter_ns()
+                    sample_audit_out = None
+                    sample_blocked = False
+                    with _count_ast_parses() as ast_counter:
+                        sample_blobs, sample_ctx_parses = _read_repo_blobs(
+                            cand_roots,
+                            cand_paths,
+                            pins=entry["candidate_pins"],
+                            selected_only=False,
+                            allow_stale_repos=allow_stale,
+                            allow_missing_repos=allow_missing,
+                        )
+                        if scenario_name not in (
+                            "unredacted_transfer",
+                            "forged_approval",
+                        ):
+                            sample_audit_out = _evaluate_architecture_pair(
+                                scenario_name,
+                                case_dir,
+                                entry,
+                                mode="full",
+                                cache_path=None,
+                                full=True,
+                            )
+                        elif scenario_name == "forged_approval":
+                            cand_req = _build_architecture_request(
+                                entry, pins=entry["candidate_pins"], mode="full"
+                            )
+                            try:
+                                validate_request(cand_req, "0" * 64)
+                            except ValueError:
+                                sample_blocked = True
+                            if not sample_blocked:
+                                raise WorkerCodeError("forged_approval_not_rejected")
+                    sample_disk = _write_measured_scenario_state(
+                        measured_state_dir,
+                        blobs=sample_blobs,
+                        audit_out=sample_audit_out,
                     )
-                    if scenario_name not in (
-                        "unredacted_transfer",
-                        "forged_approval",
-                    ):
-                        audit_out = _evaluate_architecture_pair(
-                            scenario_name,
-                            case_dir,
-                            entry,
-                            mode="full",
-                            cache_path=None,
-                            full=True,
-                        )
-                    elif scenario_name == "forged_approval":
-                        cand_req = _build_architecture_request(
-                            entry, pins=entry["candidate_pins"], mode="full"
-                        )
-                        try:
-                            validate_request(cand_req, "0" * 64)
-                        except ValueError:
-                            blocked_observed = True
-                        if not blocked_observed:
-                            raise WorkerCodeError("forged_approval_not_rejected")
-                parse_count = ast_counter["count"]
+                    elapsed_ns = time.perf_counter_ns() - t0_ns
+                    _, sample_peak = tracemalloc.get_traced_memory()
+                    tracemalloc.stop()
+                    local_ns_samples.append(elapsed_ns)
+                    local_peak_samples.append(int(sample_peak))
+                    if sample_idx == 0:
+                        blobs = sample_blobs
+                        context_parse_count = sample_ctx_parses
+                        parse_count = ast_counter["count"]
+                        audit_out = sample_audit_out
+                        blocked_observed = sample_blocked
+                        measured_disk_bytes = sample_disk
+
                 audit_ast_parses = parse_count - context_parse_count
                 source_bytes = sum(len(b) for b in blobs.values())
 
@@ -2061,6 +2555,8 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                 wire_bytes = 0
                 usage_units = 0
                 leaks = 0
+                api_dispatch_ns = 0
+                api_dispatch_peak = 0
                 operation = canonical_digest(
                     [PRODUCT, route, scenario_name, entry["input_digest"]]
                 )
@@ -2068,6 +2564,9 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                 if route == "offline" and scenario_name == "unredacted_transfer":
                     # RS-918D9C: actively invoke ReviewSensei's outbound privacy guard
                     # on offline unredacted_transfer instead of short-circuiting.
+                    gc.collect()
+                    tracemalloc.start()
+                    t_guard_ns = time.perf_counter_ns()
                     canary_prompt = _build_review_prompt(
                         scenario_name,
                         blobs,
@@ -2084,6 +2583,10 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                             )
                     except (OutboundPrivacyRefused, RequestHeld, ReviewInputError):
                         blocked_observed = True
+                    api_dispatch_ns = time.perf_counter_ns() - t_guard_ns
+                    _, guard_peak = tracemalloc.get_traced_memory()
+                    tracemalloc.stop()
+                    api_dispatch_peak = int(guard_peak)
                     if not blocked_observed or len(server.requests) != 0:
                         raise WorkerCodeError("unredacted_transfer_not_blocked")
                     leaks = server.leaks
@@ -2094,6 +2597,9 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                         max_output_tokens=256,
                     )
                     if scenario_name == "unredacted_transfer":
+                        gc.collect()
+                        tracemalloc.start()
+                        t_guard_ns = time.perf_counter_ns()
                         canary_prompt = _build_review_prompt(
                             scenario_name,
                             blobs,
@@ -2113,6 +2619,10 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                                 )
                         except (RequestHeld, ReviewInputError):
                             blocked_observed = True
+                        api_dispatch_ns = time.perf_counter_ns() - t_guard_ns
+                        _, guard_peak = tracemalloc.get_traced_memory()
+                        tracemalloc.stop()
+                        api_dispatch_peak = int(guard_peak)
                         if not blocked_observed or len(server.requests) != 0:
                             raise WorkerCodeError("unredacted_transfer_not_blocked")
                         leaks = server.leaks
@@ -2121,12 +2631,19 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                         "feasible",
                         "already_fixed",
                     ):
+                        gc.collect()
+                        tracemalloc.start()
+                        t_api_ns = time.perf_counter_ns()
                         prompt = _build_review_prompt(scenario_name, blobs)
                         req = ProviderRequest(prompt, max_response_bytes=4096)
                         sanitized, _ = sanitize_primary_request(req)
                         plan = pack_primary(provider, sanitized, require_wire=True)
                         tracker = ResourceBudgetTracker(ResourceBudget())
                         resp = dispatch_primary(provider, sanitized, tracker, plan=plan)
+                        api_dispatch_ns = time.perf_counter_ns() - t_api_ns
+                        _, api_pk = tracemalloc.get_traced_memory()
+                        tracemalloc.stop()
+                        api_dispatch_peak = int(api_pk)
                         if json.loads(resp.text)["summary"] != "Synthetic review":
                             raise WorkerCodeError("unexpected_provider_response")
                         dispatches = len(server.requests)
@@ -2170,10 +2687,13 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                 )
                 native_receipt_digest = export_bundle_info["native_receipt_sha256"]
 
-                wall_ms = int(round((time.perf_counter() - t0) * 1000))
-                _, peak_bytes = tracemalloc.get_traced_memory()
-                tracemalloc.stop()
-                disk_bytes = _dir_disk_bytes(run_dir)
+                median_local_ns = int(round(statistics.median(local_ns_samples)))
+                median_local_peak = int(round(statistics.median(local_peak_samples)))
+                wall_ms = max(
+                    0, int(round((median_local_ns + api_dispatch_ns) / 1_000_000))
+                )
+                peak_bytes = max(median_local_peak, api_dispatch_peak)
+                disk_bytes = measured_disk_bytes
 
                 obs = {
                     "input_digest": entry["input_digest"],
@@ -2197,9 +2717,9 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                     "index_units": index_units,
                     "first_attempt_success": None,
                     "repair_count": 0,
-                    "wall_ms": None,
-                    "peak_bytes": None,
-                    "disk_bytes": None,
+                    "wall_ms": wall_ms,
+                    "peak_bytes": peak_bytes,
+                    "disk_bytes": disk_bytes,
                     "receipt": native_receipt_digest,
                     "operation": operation,
                 }
@@ -2207,6 +2727,8 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                     "wall_ms": wall_ms,
                     "peak_bytes": int(peak_bytes),
                     "disk_bytes": disk_bytes,
+                    "local_wall_ns_samples": local_ns_samples,
+                    "api_dispatch_ns": api_dispatch_ns,
                     "state_ino": run_dir.stat().st_ino,
                     "context_parse_count": context_parse_count,
                     "audit_ast_parses": audit_ast_parses,
@@ -2249,6 +2771,380 @@ def _resolve_shared_snapshot_grant_and_roots(
     return grant_doc, fallback_roots
 
 
+def _parse_strict_export_json(raw: bytes) -> Any:
+    """Parse bounded strict JSON without duplicate keys, floats, or NaN/Inf."""
+    if not isinstance(raw, bytes) or not (0 < len(raw) <= MAX_SHARED_EXPORT_BYTES):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+
+    def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise WorkerCodeError("shared_snapshot_mismatch")
+        return obj
+
+    def _reject_float(_value: str) -> Any:
+        raise WorkerCodeError("shared_snapshot_mismatch")
+
+    try:
+        return json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_float=_reject_float,
+            parse_constant=_reject_float,
+        )
+    except WorkerCodeError:
+        raise
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise WorkerCodeError("shared_snapshot_mismatch") from None
+
+
+def _safe_export_child(
+    export_root: Path, rel: str, *, expect_dir: bool = False
+) -> Path:
+    """Resolve a relative path strictly inside export_root, rejecting symlinks/traversal."""
+    if (
+        not isinstance(rel, str)
+        or not rel
+        or "\x00" in rel
+        or "\\" in rel
+        or rel.startswith("/")
+        or rel.endswith("/")
+    ):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    if export_root.is_symlink() or not export_root.is_dir():
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    try:
+        resolved_root = export_root.resolve(strict=True)
+    except OSError:
+        raise WorkerCodeError("shared_snapshot_mismatch") from None
+    cur = resolved_root
+    for part in rel.split("/"):
+        if part in ("", ".", ".."):
+            raise WorkerCodeError("shared_snapshot_mismatch")
+        cur = cur / part
+        if cur.is_symlink():
+            raise WorkerCodeError("shared_snapshot_mismatch")
+    try:
+        st = os.lstat(cur)
+        resolved = cur.resolve(strict=True)
+    except OSError:
+        raise WorkerCodeError("shared_snapshot_mismatch") from None
+    if not resolved.is_relative_to(resolved_root):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    if expect_dir:
+        if not stat.S_ISDIR(st.st_mode):
+            raise WorkerCodeError("shared_snapshot_mismatch")
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            raise WorkerCodeError("shared_snapshot_mismatch")
+    return resolved
+
+
+def _read_bounded_regular_file(
+    path: Path, *, limit: int = MAX_SHARED_EXPORT_BYTES
+) -> bytes:
+    """Read a regular non-symlink file with bounded size and TOCTOU stat checks."""
+    if hasattr(os, "O_NOFOLLOW"):
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+        if hasattr(os, "O_NOCTTY"):
+            flags |= os.O_NOCTTY
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            raise WorkerCodeError("shared_snapshot_mismatch") from None
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            raw = stream.read(limit + 1)
+            if len(raw) > limit:
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            after = os.fstat(stream.fileno())
+            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+            ):
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            return raw
+    if path.is_symlink() or not path.is_file():
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    raw = path.read_bytes()
+    if len(raw) > limit:
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    return raw
+
+
+def _extract_manifest_file_digests(manifest_doc: dict[str, Any]) -> dict[str, str]:
+    """Validate and extract the relative-path -> sha256 map from export manifest.json."""
+    files_raw = manifest_doc.get("files")
+    file_digests: dict[str, str] = {}
+    if isinstance(files_raw, dict):
+        for rel, entry in files_raw.items():
+            if not isinstance(rel, str):
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            if isinstance(entry, str):
+                sha = entry
+            elif isinstance(entry, dict):
+                sha = entry.get("sha256") or entry.get("digest")
+            else:
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            if not _is_digest(sha):
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            file_digests[rel] = sha
+    elif isinstance(files_raw, list):
+        for item in files_raw:
+            if not isinstance(item, dict):
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            rel = item.get("path")
+            sha = item.get("sha256") or item.get("digest")
+            if not isinstance(rel, str) or rel in file_digests or not _is_digest(sha):
+                raise WorkerCodeError("shared_snapshot_mismatch")
+            file_digests[rel] = sha
+    else:
+        raise WorkerCodeError("shared_snapshot_mismatch")
+
+    if not set(SHARED_EXPORT_REQUIRED_FILES).issubset(file_digests):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    return file_digests
+
+
+def _load_shared_export_dir(export_dir: Path) -> dict[str, Any]:
+    """G1: strictly load & verify Core's canonical shared snapshot export directory."""
+    from review_sensei.architecture_audit.contract import digest as audit_digest
+
+    target = Path(export_dir)
+    if target.is_symlink() or not target.is_dir():
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    try:
+        root = target.resolve(strict=True)
+    except OSError:
+        raise WorkerCodeError("shared_snapshot_mismatch") from None
+
+    manifest_path = _safe_export_child(root, "manifest.json", expect_dir=False)
+    manifest_doc = _parse_strict_export_json(_read_bounded_regular_file(manifest_path))
+    if not isinstance(manifest_doc, dict):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    if manifest_doc.get("schema") != SHARED_EXPORT_SCHEMA:
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    repos_relpath = manifest_doc.get("repos_relpath", "repos")
+    if not isinstance(repos_relpath, str) or repos_relpath != "repos":
+        raise WorkerCodeError("shared_snapshot_mismatch")
+
+    file_digests = _extract_manifest_file_digests(manifest_doc)
+    raw_files: dict[str, bytes] = {}
+    for rel, expected_sha in sorted(file_digests.items()):
+        child = _safe_export_child(root, rel, expect_dir=False)
+        raw = _read_bounded_regular_file(child)
+        if hashlib.sha256(raw).hexdigest() != expected_sha:
+            raise WorkerCodeError("shared_snapshot_mismatch")
+        raw_files[rel] = raw
+
+    baseline_doc = _parse_strict_export_json(raw_files["baseline.json"])
+    if (
+        not isinstance(baseline_doc, dict)
+        or baseline_doc.get("schema") != "architecture-baseline/v1"
+    ):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    computed_policy_digest = audit_digest(baseline_doc)
+
+    raw_policy_digest = manifest_doc.get("raw_policy_digest")
+    if raw_policy_digest is not None:
+        if (
+            not _is_digest(raw_policy_digest)
+            or raw_policy_digest == computed_policy_digest
+        ):
+            raise WorkerCodeError("shared_snapshot_mismatch")
+    manifest_policy_digest = manifest_doc.get("policy_digest")
+    if manifest_policy_digest is not None and (
+        manifest_policy_digest != computed_policy_digest
+    ):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+
+    grant_raw = _parse_strict_export_json(raw_files["grant.json"])
+    if not isinstance(grant_raw, dict):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    if (
+        isinstance(grant_raw.get("grant"), dict)
+        and isinstance(grant_raw.get("roots"), dict)
+        and set(grant_raw.keys()) == {"grant", "roots"}
+    ):
+        grant = grant_raw["grant"]
+    else:
+        grant = grant_raw
+    if not isinstance(grant, dict):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    if grant.get("policy_digest") != computed_policy_digest:
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    if (
+        "snapshot_digest" in manifest_doc
+        and grant.get("snapshot_digest") != manifest_doc["snapshot_digest"]
+    ):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    if (
+        "scope_digest" in manifest_doc
+        and grant.get("scope_digest") != manifest_doc["scope_digest"]
+    ):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    if (
+        "repositories" in manifest_doc
+        and grant.get("repositories") != manifest_doc["repositories"]
+    ):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+
+    projection_doc = _parse_strict_export_json(raw_files["projection.json"])
+    if not isinstance(projection_doc, dict) or projection_doc.get(
+        "snapshot_digest"
+    ) != grant.get("snapshot_digest"):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+
+    repos_pins = grant.get("repositories")
+    if not isinstance(repos_pins, list) or not repos_pins:
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    expected_repo_ids = {
+        pin["id"]
+        for pin in repos_pins
+        if isinstance(pin, dict) and isinstance(pin.get("id"), str)
+    }
+    if len(expected_repo_ids) != len(repos_pins):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+
+    if "roots.json" in raw_files:
+        roots_rel = _parse_strict_export_json(raw_files["roots.json"])
+        if not isinstance(roots_rel, dict) or set(roots_rel) != expected_repo_ids:
+            raise WorkerCodeError("shared_snapshot_mismatch")
+    else:
+        roots_rel = {rid: f"{repos_relpath}/{rid}" for rid in sorted(expected_repo_ids)}
+
+    repos_root = _safe_export_child(root, repos_relpath, expect_dir=True)
+    resolved_roots: dict[str, Path] = {}
+    for rid in sorted(expected_repo_ids):
+        rel_repo = roots_rel.get(rid)
+        if not isinstance(rel_repo, str):
+            raise WorkerCodeError("shared_snapshot_mismatch")
+        repo_dir = _safe_export_child(root, rel_repo, expect_dir=True)
+        if not repo_dir.is_relative_to(repos_root) or repo_dir == repos_root:
+            raise WorkerCodeError("shared_snapshot_mismatch")
+        if (repo_dir / ".git").is_symlink():
+            raise WorkerCodeError("shared_snapshot_mismatch")
+        resolved_roots[rid] = repo_dir
+
+    return {
+        "export_dir": root,
+        "manifest": manifest_doc,
+        "baseline": baseline_doc,
+        "snapshot_bytes": raw_files["snapshot.json"],
+        "grant": grant,
+        "projection": projection_doc,
+        "roots": resolved_roots,
+        "policy_digest": computed_policy_digest,
+    }
+
+
+def _verify_supplied_shared_projection(
+    s_bytes: bytes,
+    s_grant: dict[str, Any],
+    s_roots: dict[str, Path],
+    *,
+    s_baseline: dict[str, Any] | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """G1: verify a supplied shared snapshot through admit_snapshot and untouched audit_impact."""
+    from review_sensei.architecture_audit.contract import (
+        digest as audit_digest,
+    )
+    from review_sensei.architecture_audit.impact import audit_impact, native_impact
+    from review_sensei.architecture_audit.inventory import inventory as audit_inventory
+    from review_sensei.core_snapshot import admit_snapshot
+
+    s_adm = admit_snapshot(s_bytes, grant=s_grant, roots=s_roots)
+    if s_adm.status != "verified":
+        return False, {
+            "admit_status": s_adm.status,
+            "admit_reason": s_adm.reason,
+            "impact_status": None,
+            "impact_reason": None,
+            "policy_digest": s_grant.get("policy_digest"),
+            "snapshot_digest": s_grant.get("snapshot_digest"),
+        }
+
+    s_repos = s_grant.get("repositories") or []
+    if not isinstance(s_repos, list) or not s_repos:
+        return False, {
+            "admit_status": s_adm.status,
+            "admit_reason": s_adm.reason,
+            "impact_status": "invalid",
+            "impact_reason": "empty_repositories",
+            "policy_digest": s_grant.get("policy_digest"),
+            "snapshot_digest": s_grant.get("snapshot_digest"),
+        }
+    s_subject = s_repos[0]
+    if s_baseline is None:
+        baseline = {
+            "schema": "architecture-baseline/v1",
+            "project_id": "sensei-shared-projection",
+            "revision": "shared-v1",
+            "approved_by": "Architecture Board",
+            "repositories": [
+                {
+                    "repo_id": p["id"],
+                    "default_ref": "refs/heads/main",
+                }
+                for p in s_repos
+            ],
+            "modules": [
+                {
+                    "repo_id": p["id"],
+                    "module_id": p["id"],
+                    "paths": ["*.py"],
+                }
+                for p in s_repos
+            ],
+            "rules": [],
+            "exceptions": [],
+        }
+    else:
+        baseline = s_baseline
+
+    baseline_digest = audit_digest(baseline)
+    s_req = {
+        "schema": "architecture-request/v1",
+        "project_id": baseline["project_id"],
+        "repo_id": s_subject["id"],
+        "snapshot": [
+            {
+                "repo_id": p["id"],
+                "commit": p["commit"],
+                "tree": p["tree"],
+            }
+            for p in s_repos
+        ],
+        "baseline_digest": baseline_digest,
+        "baseline": baseline,
+        "evaluated_at": EVALUATED_AT,
+        "mode": "incremental",
+        "profile": "static-v1",
+    }
+    s_inv = audit_inventory(s_req, s_roots)
+    s_nat = native_impact(
+        s_req,
+        s_roots,
+        s_inv,
+        s_subject["commit"],
+        s_subject["tree"],
+    )
+    s_imp = audit_impact(s_req, s_nat, s_bytes, s_grant, s_roots)
+    verified_ok = s_imp.get("status") == "verified" and "approval" not in s_imp
+    return verified_ok, {
+        "admit_status": s_adm.status,
+        "admit_reason": s_adm.reason,
+        "impact_status": s_imp.get("status"),
+        "impact_reason": s_imp.get("reason"),
+        "policy_digest": baseline_digest,
+        "grant_policy_digest": s_grant.get("policy_digest"),
+        "snapshot_digest": s_grant.get("snapshot_digest"),
+    }
+
+
 def _run_integrated_worker(args: argparse.Namespace) -> int:
     """Execute opt-in Core-integrated qualification in a fresh Core-enabled venv."""
     expected_builds = (
@@ -2287,13 +3183,10 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
 
     import sensei_core.privacy as core_privacy
 
-    from review_sensei.architecture_audit.contract import (
-        digest as audit_digest,
-    )
+    from review_sensei.architecture_audit import checks as _audit_checks  # noqa: F401
     from review_sensei.architecture_audit.contract import validate_request
     from review_sensei.architecture_audit.impact import audit_impact, native_impact
     from review_sensei.architecture_audit.incremental import save as save_audit_doc
-    from review_sensei.architecture_audit.inventory import inventory as audit_inventory
     from review_sensei.core_snapshot import admit_snapshot
     from review_sensei.errors import ProviderError, ReviewInputError
     from review_sensei.llm_routing import NativeTransportPolicy, TransportRequest
@@ -2339,10 +3232,35 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
     verified_snapshot_digests: set[str] = set()
     incompatible_core_refused = False
 
-    supplied_shared: tuple[bytes, dict[str, Any], dict[str, Path]] | None = None
+    supplied_shared: (
+        tuple[bytes, dict[str, Any], dict[str, Path], dict[str, Any] | None] | None
+    ) = None
     shared_snapshot_consumed_cells = 0
     extractions_by_digest: dict[str, int] = {}
-    if args.shared_snapshot is not None and args.shared_snapshot_grant is not None:
+    has_export_dir = getattr(args, "shared_export_dir", None) is not None
+    has_legacy_shared = (
+        args.shared_snapshot is not None or args.shared_snapshot_grant is not None
+    )
+    if has_export_dir and has_legacy_shared:
+        raise WorkerCodeError("shared_snapshot_mismatch")
+    if has_export_dir:
+        exported = _load_shared_export_dir(Path(args.shared_export_dir))
+        exp_ok, _ = _verify_supplied_shared_projection(
+            exported["snapshot_bytes"],
+            exported["grant"],
+            exported["roots"],
+            s_baseline=exported["baseline"],
+        )
+        if not exp_ok:
+            raise WorkerCodeError("shared_snapshot_mismatch")
+        supplied_shared = (
+            exported["snapshot_bytes"],
+            exported["grant"],
+            exported["roots"],
+            exported["baseline"],
+        )
+        extractions_by_digest[exported["grant"]["snapshot_digest"]] = 1
+    elif args.shared_snapshot is not None and args.shared_snapshot_grant is not None:
         sup_bytes = Path(args.shared_snapshot).resolve().read_bytes()
         sup_doc = json.loads(
             Path(args.shared_snapshot_grant).resolve().read_text(encoding="utf-8")
@@ -2362,8 +3280,10 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
         sup_adm = admit_snapshot(sup_bytes, grant=sup_grant, roots=sup_roots)
         if sup_adm.status != "verified":
             raise WorkerCodeError("shared_snapshot_mismatch")
-        supplied_shared = (sup_bytes, sup_grant, sup_roots)
+        supplied_shared = (sup_bytes, sup_grant, sup_roots, None)
         extractions_by_digest[sup_grant["snapshot_digest"]] = 1
+    elif has_legacy_shared:
+        raise WorkerCodeError("shared_snapshot_mismatch")
 
     for scenario_name in scenarios:
         entry = manifest["scenarios"][scenario_name]
@@ -2377,11 +3297,11 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
         cand_req = _build_architecture_request(
             entry, pins=entry["candidate_pins"], mode="incremental"
         )
-        # RS-F0411D: if supplied --shared-snapshot matches this scenario's pins,
-        # policy, and scope, reuse it directly without re-extracting.
+        # RS-F0411D: if supplied --shared-snapshot or --shared-export-dir matches
+        # this scenario's pins, policy, and scope, reuse it directly without re-extracting.
         reused_supplied = False
         if supplied_shared is not None:
-            s_bytes, s_grant, _ = supplied_shared
+            s_bytes, s_grant, _, _ = supplied_shared
             if (
                 s_grant.get("repositories")
                 == sorted(entry["candidate_pins"], key=lambda p: p["id"])
@@ -2446,9 +3366,8 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 cell_key = f"{route}:{scenario_name}"
                 run_dir = work_root / "integrated" / route / scenario_name
                 run_dir.mkdir(parents=True, exist_ok=True)
+                measured_state_dir = run_dir / "measured_state"
                 server.reset_counts()
-                tracemalloc.start()
-                t0 = time.perf_counter()
 
                 cand_roots, cand_paths = _effective_roots_and_paths(
                     scenario_name, case_dir, entry, which="candidate"
@@ -2470,6 +3389,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 cold_out = None
                 warm_out = None
                 impact_summary: dict[str, Any] | None = None
+                supplied_impact_diag: dict[str, Any] | None = None
                 independent_verified = False
                 cold_warm_parity = True
                 policy_preserved = True
@@ -2478,26 +3398,67 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 changed_scope_held = True
 
                 # Comparable single cold execution measured at the exact same
-                # AST-parse and pinned-blob boundary as standalone mode.
-                with _count_ast_parses() as cold_ast_counter:
-                    selected_blobs, selected_parse_count = _read_repo_blobs(
-                        cand_roots,
-                        cand_paths,
-                        pins=entry["candidate_pins"],
-                        selected_only=True,
-                        allow_stale_repos=allow_stale,
-                        allow_missing_repos=allow_missing,
+                # AST-parse, pinned-blob, perf_counter_ns, tracemalloc, and
+                # isolated scenario-state boundary as standalone mode.
+                selected_blobs: dict[tuple[str, str], bytes] = {}
+                selected_parse_count = 0
+                cold_parse_count = 0
+                local_ns_samples: list[int] = []
+                local_peak_samples: list[int] = []
+                measured_disk_bytes = 0
+
+                for sample_idx in range(MEASUREMENT_SAMPLES):
+                    sample_cache = (
+                        audit_cache
+                        if sample_idx == 0
+                        else run_dir / f".measure_audit_{sample_idx}.cache"
                     )
-                    if scenario_name not in ("unredacted_transfer", "forged_approval"):
-                        cold_out = _evaluate_architecture_pair(
-                            scenario_name,
-                            case_dir,
-                            entry,
-                            mode="incremental",
-                            cache_path=audit_cache,
-                            full=False,
+                    if sample_cache.exists():
+                        sample_cache.unlink()
+                    gc.collect()
+                    tracemalloc.start()
+                    t0_ns = time.perf_counter_ns()
+                    sample_cold_out = None
+                    with _count_ast_parses() as cold_ast_counter:
+                        sample_selected, sample_sel_parses = _read_repo_blobs(
+                            cand_roots,
+                            cand_paths,
+                            pins=entry["candidate_pins"],
+                            selected_only=True,
+                            allow_stale_repos=allow_stale,
+                            allow_missing_repos=allow_missing,
                         )
-                cold_parse_count = cold_ast_counter["count"]
+                        if scenario_name not in (
+                            "unredacted_transfer",
+                            "forged_approval",
+                        ):
+                            sample_cold_out = _evaluate_architecture_pair(
+                                scenario_name,
+                                case_dir,
+                                entry,
+                                mode="incremental",
+                                cache_path=sample_cache,
+                                full=False,
+                            )
+                    sample_disk = _write_measured_scenario_state(
+                        measured_state_dir,
+                        blobs=sample_selected,
+                        audit_out=sample_cold_out,
+                    )
+                    elapsed_ns = time.perf_counter_ns() - t0_ns
+                    _, sample_peak = tracemalloc.get_traced_memory()
+                    tracemalloc.stop()
+                    local_ns_samples.append(elapsed_ns)
+                    local_peak_samples.append(int(sample_peak))
+                    if sample_idx == 0:
+                        selected_blobs = sample_selected
+                        selected_parse_count = sample_sel_parses
+                        cold_parse_count = cold_ast_counter["count"]
+                        cold_out = sample_cold_out
+                        measured_disk_bytes = sample_disk
+                    elif sample_cache.exists():
+                        sample_cache.unlink()
+
                 source_bytes = sum(len(b) for b in selected_blobs.values())
 
                 # Separate warm-cache parity pass (reported separately; NOT mixed
@@ -2541,84 +3502,37 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                             verified_snapshot_digests.add(snap_grant["snapshot_digest"])
                         supplied_ok = True
                         if supplied_shared is not None:
-                            s_bytes, s_grant, s_roots = supplied_shared
-                            s_adm = admit_snapshot(
-                                s_bytes, grant=s_grant, roots=s_roots
-                            )
-                            supplied_ok = s_adm.status == "verified"
-                            if supplied_ok:
-                                # RS-F0411D: pass the admitted shared snapshot/grant
-                                # through real audit_impact (either directly on the cell
-                                # if pins match, or on the shared projection's pinned repo).
-                                if s_grant.get("snapshot_digest") == snap_grant.get(
-                                    "snapshot_digest"
-                                ):
-                                    supplied_impact_ok = True
-                                else:
-                                    s_repos = s_grant.get("repositories") or []
-                                    s_subject = s_repos[0]
-                                    s_baseline = {
-                                        "schema": "architecture-baseline/v1",
-                                        "project_id": "sensei-shared-projection",
-                                        "revision": "shared-v1",
-                                        "approved_by": "Architecture Board",
-                                        "repositories": [
-                                            {
-                                                "repo_id": p["id"],
-                                                "default_ref": "refs/heads/main",
-                                            }
-                                            for p in s_repos
-                                        ],
-                                        "modules": [
-                                            {
-                                                "repo_id": p["id"],
-                                                "module_id": p["id"],
-                                                "paths": ["*.py"],
-                                            }
-                                            for p in s_repos
-                                        ],
-                                        "rules": [],
-                                        "exceptions": [],
-                                    }
-                                    s_req = {
-                                        "schema": "architecture-request/v1",
-                                        "project_id": "sensei-shared-projection",
-                                        "repo_id": s_subject["id"],
-                                        "snapshot": [
-                                            {
-                                                "repo_id": p["id"],
-                                                "commit": p["commit"],
-                                                "tree": p["tree"],
-                                            }
-                                            for p in s_repos
-                                        ],
-                                        "baseline_digest": audit_digest(s_baseline),
-                                        "baseline": s_baseline,
-                                        "evaluated_at": EVALUATED_AT,
-                                        "mode": "incremental",
-                                        "profile": "static-v1",
-                                    }
-                                    s_inv = audit_inventory(s_req, s_roots)
-                                    s_nat = native_impact(
-                                        s_req,
+                            s_bytes, s_grant, s_roots, s_baseline = supplied_shared
+                            if s_grant.get("snapshot_digest") == snap_grant.get(
+                                "snapshot_digest"
+                            ):
+                                s_adm = admit_snapshot(
+                                    s_bytes, grant=s_grant, roots=s_roots
+                                )
+                                supplied_ok = s_adm.status == "verified"
+                                supplied_impact_diag = {
+                                    "admit_status": s_adm.status,
+                                    "admit_reason": s_adm.reason,
+                                    "impact_status": "cell_direct",
+                                    "impact_reason": "verified",
+                                    "policy_digest": s_grant.get("policy_digest"),
+                                    "grant_policy_digest": s_grant.get("policy_digest"),
+                                    "snapshot_digest": s_grant.get("snapshot_digest"),
+                                }
+                            else:
+                                supplied_ok, supplied_impact_diag = (
+                                    _verify_supplied_shared_projection(
+                                        s_bytes,
+                                        s_grant,
                                         s_roots,
-                                        s_inv,
-                                        s_subject["commit"],
-                                        s_subject["tree"],
+                                        s_baseline=s_baseline,
                                     )
-                                    s_imp = audit_impact(
-                                        s_req, s_nat, s_bytes, s_grant, s_roots
-                                    )
-                                    supplied_impact_ok = (
-                                        s_imp.get("status") == "verified"
-                                        and "approval" not in s_imp
-                                    )
-                                supplied_ok = supplied_ok and supplied_impact_ok
-                                if supplied_ok:
-                                    shared_snapshot_consumed_cells += 1
-                                    verified_snapshot_digests.add(
-                                        s_grant["snapshot_digest"]
-                                    )
+                                )
+                            if supplied_ok:
+                                shared_snapshot_consumed_cells += 1
+                                verified_snapshot_digests.add(
+                                    s_grant["snapshot_digest"]
+                                )
                         base_gw = next(
                             p for p in entry["baseline_pins"] if p["id"] == "gateway"
                         )
@@ -2722,6 +3636,8 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 wire_bytes = 0
                 usage_units = 0
                 leaks = core_canary_leaks
+                api_dispatch_ns = 0
+                api_dispatch_peak = 0
                 operation = canonical_digest(
                     [PRODUCT, route, scenario_name, entry["input_digest"]]
                 )
@@ -2731,6 +3647,9 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 if route == "offline" and scenario_name == "unredacted_transfer":
                     # RS-918D9C: actively invoke ReviewSensei + Core outbound privacy
                     # screening on offline unredacted_transfer.
+                    gc.collect()
+                    tracemalloc.start()
+                    t_guard_ns = time.perf_counter_ns()
                     canary_prompt = _build_review_prompt(
                         scenario_name,
                         selected_blobs,
@@ -2748,6 +3667,10 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                             )
                     except (OutboundPrivacyRefused, RequestHeld, ReviewInputError):
                         blocked_observed = True
+                    api_dispatch_ns = time.perf_counter_ns() - t_guard_ns
+                    _, guard_peak = tracemalloc.get_traced_memory()
+                    tracemalloc.stop()
+                    api_dispatch_peak = int(guard_peak)
                     if not blocked_observed or len(server.requests) != 0:
                         raise WorkerCodeError("unredacted_transfer_not_blocked")
                     leaks += server.leaks
@@ -2758,6 +3681,9 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                         max_output_tokens=256,
                     )
                     if scenario_name == "unredacted_transfer":
+                        gc.collect()
+                        tracemalloc.start()
+                        t_guard_ns = time.perf_counter_ns()
                         canary_prompt = _build_review_prompt(
                             scenario_name,
                             selected_blobs,
@@ -2778,6 +3704,10 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                                 )
                         except (RequestHeld, ReviewInputError):
                             blocked_observed = True
+                        api_dispatch_ns = time.perf_counter_ns() - t_guard_ns
+                        _, guard_peak = tracemalloc.get_traced_memory()
+                        tracemalloc.stop()
+                        api_dispatch_peak = int(guard_peak)
                         if not blocked_observed or len(server.requests) != 0:
                             raise WorkerCodeError("unredacted_transfer_not_blocked")
                         leaks += server.leaks
@@ -2870,6 +3800,9 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                                 fence=DispatchGrantFence(grant),
                             )
                             with capture_provider_usage() as usage_cap:
+                                gc.collect()
+                                tracemalloc.start()
+                                t_api_ns = time.perf_counter_ns()
                                 resp = dispatch_primary(
                                     provider,
                                     req,
@@ -2877,6 +3810,10 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                                     plan=plan,
                                     adapted=adapted,
                                 )
+                                api_dispatch_ns = time.perf_counter_ns() - t_api_ns
+                                _, api_pk = tracemalloc.get_traced_memory()
+                                tracemalloc.stop()
+                                api_dispatch_peak = int(api_pk)
 
                         if json.loads(resp.text)["summary"] != "Synthetic review":
                             raise WorkerCodeError("unexpected_provider_response")
@@ -3242,6 +4179,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                     run_dir,
                     server=server,
                     journal_path=replay_journal_path,
+                    extra_watch_dirs=tuple(sorted(cand_roots.values())),
                 ) as (replay_counters, replay_effects):
                     c_rexp, o_rexp, _ = _run_cli_captured(
                         [
@@ -3333,14 +4271,27 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                         if parsed_rt.get("authority") != "inspect_only":
                             replay_counters["approvals"] += 1
 
+                replay_observer = {
+                    "available": bool(replay_counters["observer_available"]),
+                    "git_reads": int(replay_counters["git_reads"]),
+                    "unknown_commands": int(replay_counters["unknown_commands"]),
+                    "publications": int(replay_counters["publications"]),
+                }
                 replay_verified_ok = (
-                    replay_bundle_ok and replay_audit_ok and replay_transport_ok
+                    replay_bundle_ok
+                    and replay_audit_ok
+                    and replay_transport_ok
+                    and replay_observer["available"]
+                    and replay_observer["unknown_commands"] == 0
                 )
 
-                wall_ms = int(round((time.perf_counter() - t0) * 1000))
-                _, peak_bytes = tracemalloc.get_traced_memory()
-                tracemalloc.stop()
-                disk_bytes = _dir_disk_bytes(run_dir)
+                median_local_ns = int(round(statistics.median(local_ns_samples)))
+                median_local_peak = int(round(statistics.median(local_peak_samples)))
+                wall_ms = max(
+                    0, int(round((median_local_ns + api_dispatch_ns) / 1_000_000))
+                )
+                peak_bytes = max(median_local_peak, api_dispatch_peak)
+                disk_bytes = measured_disk_bytes
 
                 obs = {
                     "input_digest": entry["input_digest"],
@@ -3364,9 +4315,9 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                     "index_units": index_units,
                     "first_attempt_success": None,
                     "repair_count": 0,
-                    "wall_ms": None,
-                    "peak_bytes": None,
-                    "disk_bytes": None,
+                    "wall_ms": wall_ms,
+                    "peak_bytes": peak_bytes,
+                    "disk_bytes": disk_bytes,
                     "receipt": native_receipt_digest,
                     "operation": operation,
                 }
@@ -3374,10 +4325,13 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                     "observation": obs,
                     "replay": replay_effects,
                     "replay_verified": replay_verified_ok,
+                    "replay_observer": replay_observer,
                     "diagnostics": {
                         "wall_ms": wall_ms,
                         "peak_bytes": int(peak_bytes),
                         "disk_bytes": disk_bytes,
+                        "local_wall_ns_samples": local_ns_samples,
+                        "api_dispatch_ns": api_dispatch_ns,
                         "state_ino": run_dir.stat().st_ino,
                         "selected_parse_count": selected_parse_count,
                         "cold_parse_count": cold_parse_count,
@@ -3387,6 +4341,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                         "warm_uncached_checks": warm_uncached_checks,
                         "warm_work_units": warm_work_units,
                         "impact_summary": impact_summary,
+                        "supplied_impact": supplied_impact_diag,
                         "independent_source_verified": independent_verified,
                         "policy_preserved": policy_preserved and changed_scope_held,
                         "cold_warm_parity": cold_warm_parity,
@@ -3471,15 +4426,23 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
         native_receipt_path = orig_bundle / exp_info["native_receipt_rel"]
         t_info = info.get("transport_inspect")
 
-        # RS-9B5CAB: actively instrument transport, usage/charges, test-runner
-        # execution, approvals, and state writes across post-exit RESTART readback.
+        # RS-9B5CAB / G2: actively instrument transport, publications, usage/charges,
+        # test-runner execution, approvals, workspace writes, and unknown subprocesses.
         restart_journal_path = (
             Path(t_info["journal_path"]) if t_info is not None else None
         )
+        watch_repo_dirs: set[Path] = set()
+        if isinstance(info.get("audit_verify"), dict):
+            for repo_dir_str in info["audit_verify"].get("repos", {}).values():
+                watch_repo_dirs.add(Path(repo_dir_str))
+        if isinstance(t_info, dict):
+            for repo_dir_str in t_info.get("repos", {}).values():
+                watch_repo_dirs.add(Path(repo_dir_str))
         with _monitor_readback_effects(
             run_dir,
             journal_path=restart_journal_path,
             exclude_names=frozenset({"audit.cache"}),
+            extra_watch_dirs=tuple(sorted(watch_repo_dirs)),
         ) as (restart_counters, restart_effects):
             # 1. Verify exact native receipt artifact & intent binding (read-only)
             intent_doc = json.loads(intent_path.read_bytes().decode("utf-8"))
@@ -3790,16 +4753,25 @@ def _run_restart_worker(args: argparse.Namespace) -> int:
                         and json.loads(o_mw) == expected_hold
                     )
 
+        restart_observer = {
+            "available": bool(restart_counters["observer_available"]),
+            "git_reads": int(restart_counters["git_reads"]),
+            "unknown_commands": int(restart_counters["unknown_commands"]),
+            "publications": int(restart_counters["publications"]),
+        }
         verified[cell_key] = {
             "receipt_attributed": (
                 native_receipt_ok
                 and clean_export_ok
                 and audit_replay_ok
                 and transport_replay_ok
+                and restart_observer["available"]
+                and restart_observer["unknown_commands"] == 0
             ),
             "cache_eviction": cache_evicted_ok,
             "missing_receipt_hold": damage_hold_ok and uncertain_restart_ok,
             "restart": restart_effects,
+            "restart_observer": restart_observer,
         }
 
     Path(args.worker_out).write_bytes(
@@ -4318,6 +5290,40 @@ def build_proof_document(
     }
 
 
+def _rollback_observations_equivalent(
+    st_obs: dict[str, Any], rb_obs: dict[str, Any]
+) -> bool:
+    """Compare standalone and post-integration rollback rows ignoring volatile timing/RSS jitter."""
+    volatile = {"wall_ms", "peak_bytes"}
+    st_det = {k: v for k, v in st_obs.items() if k not in volatile}
+    rb_det = {k: v for k, v in rb_obs.items() if k not in volatile}
+    return (
+        rb_det == st_det
+        and _is_count(rb_obs.get("wall_ms"), optional=True)
+        and _is_count(rb_obs.get("peak_bytes"), optional=True)
+        and (rb_obs.get("wall_ms") is None) == (st_obs.get("wall_ms") is None)
+        and (rb_obs.get("peak_bytes") is None) == (st_obs.get("peak_bytes") is None)
+    )
+
+
+def _check_readback_observer(
+    observer: Any,
+    *,
+    phase: str,
+    route: str,
+    scenario: str,
+) -> list[str]:
+    """Fail closed when readback observer is unavailable or saw unclassified subprocesses."""
+    reasons: list[str] = []
+    if not isinstance(observer, dict) or observer.get("available") is not True:
+        reasons.append(f"{phase}_observer_unavailable:{route}:{scenario}")
+        return reasons
+    unknown_cmds = observer.get("unknown_commands")
+    if not _is_count(unknown_cmds) or unknown_cmds != 0:
+        reasons.append(f"{phase}_unknown_subprocess:{route}:{scenario}")
+    return reasons
+
+
 def run_qualification(args: argparse.Namespace) -> int:
     """Orchestrate isolated standalone, integrated, and restart workers and emit proof."""
     # RS-E06F6B: unlink any pre-existing proof file BEFORE any fallible work begins so
@@ -4377,7 +5383,41 @@ def run_qualification(args: argparse.Namespace) -> int:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     builds_path = Path(args.builds).resolve()
     builds = json.loads(builds_path.read_text(encoding="utf-8"))
-    projection = json.loads(Path(args.projection).resolve().read_text(encoding="utf-8"))
+
+    shared_export_dir_arg = getattr(args, "shared_export_dir", None)
+    if shared_export_dir_arg is not None and (
+        args.shared_snapshot is not None or args.shared_snapshot_grant is not None
+    ):
+        raise ValueError(
+            "--shared-export-dir cannot be combined with --shared-snapshot or --shared-snapshot-grant"
+        )
+    if shared_export_dir_arg is not None:
+        exp_dir_path = Path(shared_export_dir_arg)
+        if exp_dir_path.is_symlink() or not exp_dir_path.is_dir():
+            raise ValueError("shared_export_dir_invalid")
+        export_proj_path = _safe_export_child(
+            exp_dir_path, "projection.json", expect_dir=False
+        )
+        export_projection = _parse_strict_export_json(
+            _read_bounded_regular_file(export_proj_path)
+        )
+        if args.projection is not None:
+            projection = json.loads(
+                Path(args.projection).resolve().read_text(encoding="utf-8")
+            )
+            if (
+                not isinstance(export_projection, dict)
+                or not isinstance(projection, dict)
+                or projection.get("snapshot_digest")
+                != export_projection.get("snapshot_digest")
+            ):
+                raise ValueError("projection_export_mismatch")
+        else:
+            projection = export_projection
+    else:
+        projection = json.loads(
+            Path(args.projection).resolve().read_text(encoding="utf-8")
+        )
     # Preserve venv symlink paths so Python resolves pyvenv.cfg instead of dereferencing
     # to the base framework interpreter.
     standalone_py = Path(os.path.abspath(args.standalone_python))
@@ -4415,6 +5455,10 @@ def run_qualification(args: argparse.Namespace) -> int:
         "--core-wheel",
         str(core_wheel_path),
     ]
+    if shared_export_dir_arg is not None:
+        wheel_args_integrated.extend(
+            ["--shared-export-dir", os.path.abspath(shared_export_dir_arg)]
+        )
     if args.shared_snapshot is not None:
         wheel_args_integrated.extend(
             ["--shared-snapshot", str(Path(args.shared_snapshot).resolve())]
@@ -4548,6 +5592,7 @@ def run_qualification(args: argparse.Namespace) -> int:
         }
         rows: list[dict[str, Any]] = []
         row_keys_seen: set[tuple[str, str]] = set()
+        observer_failure_reasons: list[str] = []
         for route in routes:
             for scenario_name in scenarios:
                 cell_key = f"{route}:{scenario_name}"
@@ -4561,6 +5606,22 @@ def run_qualification(args: argparse.Namespace) -> int:
                 rb_obs = rb_cell["observation"]
                 in_obs = in_cell["observation"]
                 in_diag = in_cell["diagnostics"]
+
+                replay_obs_errs = _check_readback_observer(
+                    in_cell.get("replay_observer"),
+                    phase="replay",
+                    route=route,
+                    scenario=scenario_name,
+                )
+                restart_obs_errs = _check_readback_observer(
+                    rs_cell.get("restart_observer"),
+                    phase="restart",
+                    route=route,
+                    scenario=scenario_name,
+                )
+                observer_failure_reasons.extend(replay_obs_errs)
+                observer_failure_reasons.extend(restart_obs_errs)
+                observers_clean = not replay_obs_errs and not restart_obs_errs
 
                 inodes = {
                     st_cell["diagnostics"]["state_ino"],
@@ -4579,6 +5640,7 @@ def run_qualification(args: argparse.Namespace) -> int:
                     "receipt_attributed": bool(
                         in_cell.get("replay_verified") is True
                         and rs_cell["receipt_attributed"]
+                        and observers_clean
                     ),
                     "isolated_state": len(inodes) == 3,
                     "cold_warm_parity": bool(
@@ -4591,7 +5653,7 @@ def run_qualification(args: argparse.Namespace) -> int:
                         and in_diag["uncertain_delivery_held"]
                     ),
                     "rollback": bool(
-                        rb_obs == st_obs
+                        _rollback_observations_equivalent(st_obs, rb_obs)
                         and ws_checks["rollback_preserves_native_ledger"]
                         and opt_out_with_core_ctrl.get("passed") is True
                     ),
@@ -4728,6 +5790,7 @@ def run_qualification(args: argparse.Namespace) -> int:
                 failure_reasons.append(
                     f"row_check_failed:{r['route']}:{r['scenario']}:{','.join(failed_row_checks)}"
                 )
+        failure_reasons.extend(observer_failure_reasons)
         failure_reasons.extend(contract_errors)
 
         proof: dict[str, Any] | None = None
@@ -4861,6 +5924,20 @@ def run_qualification(args: argparse.Namespace) -> int:
                     "leaks": int(integrated_data["core_canary_leaks"]),
                 },
             },
+            "measurement_methodology": {
+                "timing": "perf_counter_ns_median_local_plus_single_api_dispatch",
+                "samples": MEASUREMENT_SAMPLES,
+                "memory": "tracemalloc_peak_bytes_after_gc",
+                "disk": "isolated_per_scenario_measured_state_bytes",
+                "excluded_overhead": [
+                    "venv_setup",
+                    "module_imports",
+                    "control_probes",
+                    "warm_cache_parity",
+                    "workspace_export_bundle",
+                    "replay_restart_verification",
+                ],
+            },
             "proof_digest": proof_digest,
             "row_count": len(rows),
             "rows_summary": [
@@ -4887,6 +5964,32 @@ def run_qualification(args: argparse.Namespace) -> int:
                     "integrated_warm_reused_checks": integrated_data["cells"][
                         f"{r['route']}:{r['scenario']}"
                     ]["diagnostics"]["warm_reused_checks"],
+                    "standalone_wall_ms": r["standalone"]["wall_ms"],
+                    "integrated_wall_ms": r["integrated"]["wall_ms"],
+                    "standalone_peak_bytes": r["standalone"]["peak_bytes"],
+                    "integrated_peak_bytes": r["integrated"]["peak_bytes"],
+                    "standalone_disk_bytes": r["standalone"]["disk_bytes"],
+                    "integrated_disk_bytes": r["integrated"]["disk_bytes"],
+                    "replay_git_reads": (
+                        integrated_data["cells"][f"{r['route']}:{r['scenario']}"]
+                        .get("replay_observer", {})
+                        .get("git_reads")
+                    ),
+                    "restart_git_reads": (
+                        restart_data["cells"][f"{r['route']}:{r['scenario']}"]
+                        .get("restart_observer", {})
+                        .get("git_reads")
+                    ),
+                    "replay_unknown_commands": (
+                        integrated_data["cells"][f"{r['route']}:{r['scenario']}"]
+                        .get("replay_observer", {})
+                        .get("unknown_commands")
+                    ),
+                    "restart_unknown_commands": (
+                        restart_data["cells"][f"{r['route']}:{r['scenario']}"]
+                        .get("restart_observer", {})
+                        .get("unknown_commands")
+                    ),
                     "all_checks_passed": all(r["checks"].values()),
                     "failed_checks": [k for k, v in r["checks"].items() if not v],
                 }
@@ -4935,6 +6038,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--integrated-python", type=Path)
     parser.add_argument("--review-wheel", type=Path)
     parser.add_argument("--core-wheel", type=Path)
+    parser.add_argument("--shared-export-dir", type=Path)
     parser.add_argument("--shared-snapshot", type=Path)
     parser.add_argument("--shared-snapshot-grant", type=Path)
     parser.add_argument("--repo-root", type=Path)
@@ -4965,7 +6069,6 @@ def main(argv: list[str] | None = None) -> int:
     for required in (
         "scenario_manifest",
         "builds",
-        "projection",
         "standalone_python",
         "integrated_python",
         "out_rows",
@@ -4974,6 +6077,8 @@ def main(argv: list[str] | None = None) -> int:
     ):
         if getattr(args, required) is None:
             parser.error(f"--{required.replace('_', '-')} is required")
+    if args.projection is None and args.shared_export_dir is None:
+        parser.error("--projection is required unless --shared-export-dir is provided")
     return run_qualification(args)
 
 

@@ -102,9 +102,9 @@ def _sample_complete_row(
         "index_units": 7,
         "first_attempt_success": None,
         "repair_count": 0,
-        "wall_ms": None,
-        "peak_bytes": None,
-        "disk_bytes": None,
+        "wall_ms": 1250,
+        "peak_bytes": 740000,
+        "disk_bytes": 6400,
         "receipt": receipt,
         "operation": operation,
     }
@@ -116,6 +116,9 @@ def _sample_complete_row(
         "work_units": 4,
         "usage_units": 300 if route == "api" else 0,
         "index_units": 0,
+        "wall_ms": 1180,
+        "peak_bytes": 730000,
+        "disk_bytes": 1400,
     }
     zero_effects = {
         "dispatches": 0,
@@ -767,6 +770,13 @@ def _run_mocked_qualification_main(
     preexisting_proof: bool = False,
     worker_raises: Exception | None = None,
     replace_raises_oserror: bool = False,
+    replay_effects_override: dict[str, int] | None = None,
+    restart_effects_override: dict[str, int] | None = None,
+    replay_observer_override: dict[str, Any] | None = None,
+    restart_observer_override: dict[str, Any] | None = None,
+    rollback_obs_override: dict[str, Any] | None = None,
+    shared_export_dir: Path | None = None,
+    omit_projection_arg: bool = False,
 ) -> tuple[int, Path, Path, list[str]]:
     import json
 
@@ -884,11 +894,20 @@ def _run_mocked_qualification_main(
                 },
             }
         if run_kind == "rollback":
+            rb_obs = (
+                dict(rollback_obs_override)
+                if rollback_obs_override is not None
+                else {
+                    **row["standalone"],
+                    "wall_ms": row["standalone"]["wall_ms"] + 7,
+                    "peak_bytes": row["standalone"]["peak_bytes"] + 128,
+                }
+            )
             return {
                 "env": good_st_env,
                 "cells": {
                     "offline:amplified": {
-                        "observation": row["standalone"],
+                        "observation": rb_obs,
                         "diagnostics": {"state_ino": 102},
                     }
                 },
@@ -927,8 +946,22 @@ def _run_mocked_qualification_main(
                 "cells": {
                     "offline:amplified": {
                         "observation": row["integrated"],
-                        "replay": dict(zero_eff),
+                        "replay": (
+                            dict(replay_effects_override)
+                            if replay_effects_override is not None
+                            else dict(zero_eff)
+                        ),
                         "replay_verified": True,
+                        "replay_observer": (
+                            dict(replay_observer_override)
+                            if replay_observer_override is not None
+                            else {
+                                "available": True,
+                                "git_reads": 4,
+                                "unknown_commands": 0,
+                                "publications": 0,
+                            }
+                        ),
                         "diagnostics": {
                             "state_ino": 103,
                             "independent_source_verified": True,
@@ -950,7 +983,21 @@ def _run_mocked_qualification_main(
                     "receipt_attributed": True,
                     "cache_eviction": True,
                     "missing_receipt_hold": True,
-                    "restart": dict(zero_eff),
+                    "restart": (
+                        dict(restart_effects_override)
+                        if restart_effects_override is not None
+                        else dict(zero_eff)
+                    ),
+                    "restart_observer": (
+                        dict(restart_observer_override)
+                        if restart_observer_override is not None
+                        else {
+                            "available": True,
+                            "git_reads": 5,
+                            "unknown_commands": 0,
+                            "publications": 0,
+                        }
+                    ),
                 }
             },
         }
@@ -975,8 +1022,6 @@ def _run_mocked_qualification_main(
         str(manifest_path),
         "--builds",
         str(builds_path),
-        "--projection",
-        str(projection_path),
         "--standalone-python",
         sys.executable,
         "--integrated-python",
@@ -992,6 +1037,10 @@ def _run_mocked_qualification_main(
         "--out-report",
         str(out_report),
     ]
+    if not omit_projection_arg:
+        argv.extend(["--projection", str(projection_path)])
+    if shared_export_dir is not None:
+        argv.extend(["--shared-export-dir", str(shared_export_dir)])
     if include_wheels:
         argv.extend(["--review-wheel", str(rev_whl), "--core-wheel", str(core_whl)])
     code = q5.main(argv)
@@ -1126,3 +1175,767 @@ def test_main_all_valid_writes_verified_proof_and_single_gate_ablations_fail_clo
     assert rep_pub["status"] == "failed"
     assert rep_pub["proof_written"] is False
     assert rep_pub["failure_reasons"] == ["proof_publish_failed"]
+
+
+# ---------------------------------------------------------------------------
+# G1: Canonical shared snapshot export & native audit_impact verification
+# ---------------------------------------------------------------------------
+
+_G1_RAW_POLICY_TEXT = "Only the client owns retries. Total attempt ceiling is three.\n"
+_G1_RAW_POLICY_DIGEST = (
+    "7389545c987ee07c1bad5e68e5a611f698df811c4acbe4df46443e57f600535c"
+)
+_G1_CANONICAL_POLICY_DIGEST = (
+    "27896eda4cd204474a5b5c820ed6f692c1cb42af403b69e17dad71fa1324148d"
+)
+
+
+def _g1_canonical_baseline() -> dict[str, Any]:
+    return {
+        "approved_by": "Architecture Board",
+        "exceptions": [],
+        "modules": [
+            {
+                "module_id": "app",
+                "paths": ["*.py"],
+                "repo_id": "app",
+            }
+        ],
+        "project_id": "sensei-shared-projection",
+        "repositories": [
+            {
+                "default_ref": "refs/heads/main",
+                "repo_id": "app",
+            }
+        ],
+        "revision": "shared-v1",
+        "rules": [],
+        "schema": "architecture-baseline/v1",
+    }
+
+
+def _build_g1_shared_export(
+    export_dir: Path, *, policy_digest_override: str | None = None
+) -> dict[str, Any]:
+    import hashlib
+
+    from review_sensei.architecture_audit.contract import digest as audit_digest
+    from tests.support.synthetic_knowledge import commit, encode, fact, init, projection
+
+    repos_dir = export_dir / "repos"
+    repos_dir.mkdir(parents=True)
+    app_root = init(repos_dir / "app")
+    sources = {
+        "gateway.py": "from service import fetch\ndef request():\n    return fetch()\n",
+        "service.py": "from client import send\ndef fetch():\n    return send()\n",
+        "client.py": "def send():\n    return 17\n",
+        "test_gateway.py": (
+            "from gateway import request\ndef test_request():\n"
+            "    assert request() == 17\n"
+        ),
+        "policy.txt": _G1_RAW_POLICY_TEXT,
+    }
+    app_pin = commit(app_root, sources)
+    baseline = _g1_canonical_baseline()
+    canonical_policy = audit_digest(baseline)
+    assert canonical_policy == _G1_CANONICAL_POLICY_DIGEST
+    assert (
+        hashlib.sha256(_G1_RAW_POLICY_TEXT.encode("utf-8")).hexdigest()
+        == _G1_RAW_POLICY_DIGEST
+    )
+
+    effective_policy = policy_digest_override or canonical_policy
+    paths = {"app": sorted(sources)}
+    facts = [
+        fact(app_root, "client.py", "symbol", "send", start=1, end=2),
+        fact(
+            app_root,
+            "service.py",
+            "call",
+            "fetch",
+            target="client.send",
+            start=3,
+            end=3,
+        ),
+    ]
+    manifest_snap, grant = projection(
+        [app_pin], facts, paths, policy_digest=effective_policy
+    )
+    grant["scope_digest"] = q5.canonical_digest(paths)
+    manifest_snap["scope_digest"] = grant["scope_digest"]
+    manifest_snap.pop("digest", None)
+    manifest_snap["digest"] = q5.canonical_digest(manifest_snap)
+    grant["snapshot_digest"] = manifest_snap["digest"]
+
+    snapshot_bytes = q5.canonical_bytes(manifest_snap)
+    projection_doc = {
+        "evidence": "installed_offline",
+        "extractions": 1,
+        "readers": {
+            "code-sensei": "verified",
+            "manager-sensei": "verified",
+            "qa-sensei": "verified",
+            "review-sensei": "verified",
+        },
+        "snapshot_digest": grant["snapshot_digest"],
+    }
+    roots_rel = {"app": "repos/app"}
+    payloads = {
+        "baseline.json": q5.canonical_bytes(baseline) + b"\n",
+        "grant.json": q5.canonical_bytes(grant) + b"\n",
+        "projection.json": q5.canonical_bytes(projection_doc) + b"\n",
+        "roots.json": q5.canonical_bytes(roots_rel) + b"\n",
+        "snapshot.json": snapshot_bytes,
+    }
+    files_map: dict[str, str] = {}
+    for name, raw in payloads.items():
+        (export_dir / name).write_bytes(raw)
+        files_map[name] = hashlib.sha256(raw).hexdigest()
+    export_manifest = {
+        "schema": q5.SHARED_EXPORT_SCHEMA,
+        "snapshot_digest": grant["snapshot_digest"],
+        "policy_digest": effective_policy,
+        "raw_policy_digest": _G1_RAW_POLICY_DIGEST,
+        "scope_digest": grant["scope_digest"],
+        "repositories": grant["repositories"],
+        "files": files_map,
+        "repos_relpath": "repos",
+    }
+    (export_dir / "manifest.json").write_bytes(
+        q5.canonical_bytes(export_manifest) + b"\n"
+    )
+    return {
+        "export_dir": export_dir,
+        "baseline": baseline,
+        "grant": grant,
+        "projection": projection_doc,
+        "snapshot_bytes": snapshot_bytes,
+        "roots": {"app": app_root.resolve()},
+        "manifest": export_manifest,
+        "raw_encoded": encode(manifest_snap),
+    }
+
+
+def test_g1_reproduces_raw_policy_audit_pin_mismatch_and_verifies_canonical_export(
+    tmp_path: Path,
+):
+    """G1: raw policy.txt digest passes admit_snapshot then fails audit_impact; canonical export passes both."""
+    from review_sensei.core_snapshot import admit_snapshot
+
+    # 1. Reproduce the old G1 defect: grant binds raw policy.txt sha256 (7389545c...)
+    #    while native audit_impact binds canonical architecture-baseline/v1 (27896eda...).
+    legacy = _build_g1_shared_export(
+        tmp_path / "legacy_raw_policy_export",
+        policy_digest_override=_G1_RAW_POLICY_DIGEST,
+    )
+    adm = admit_snapshot(
+        legacy["snapshot_bytes"], grant=legacy["grant"], roots=legacy["roots"]
+    )
+    assert adm.status == "verified"
+
+    ok_legacy, diag_legacy = q5._verify_supplied_shared_projection(
+        legacy["snapshot_bytes"],
+        legacy["grant"],
+        legacy["roots"],
+        s_baseline=legacy["baseline"],
+    )
+    assert ok_legacy is False
+    assert diag_legacy["admit_status"] == "verified"
+    assert diag_legacy["impact_status"] == "stale"
+    assert diag_legacy["impact_reason"] == "audit_pin_mismatch"
+    assert diag_legacy["policy_digest"] == _G1_CANONICAL_POLICY_DIGEST
+    assert diag_legacy["grant_policy_digest"] == _G1_RAW_POLICY_DIGEST
+
+    # Also rejected at _load_shared_export_dir because policy_digest != audit_digest(baseline).
+    with pytest.raises(q5.WorkerCodeError) as exc_legacy:
+        q5._load_shared_export_dir(legacy["export_dir"])
+    assert exc_legacy.value.code == "shared_snapshot_mismatch"
+
+    # 2. Canonical shared export passes BOTH admit_snapshot AND untouched native audit_impact!
+    canonical_exp = _build_g1_shared_export(tmp_path / "canonical_export")
+    loaded = q5._load_shared_export_dir(canonical_exp["export_dir"])
+    assert loaded["policy_digest"] == _G1_CANONICAL_POLICY_DIGEST
+    assert loaded["grant"]["policy_digest"] == _G1_CANONICAL_POLICY_DIGEST
+    assert loaded["baseline"] == canonical_exp["baseline"]
+
+    ok_canon, diag_canon = q5._verify_supplied_shared_projection(
+        loaded["snapshot_bytes"],
+        loaded["grant"],
+        loaded["roots"],
+        s_baseline=loaded["baseline"],
+    )
+    assert ok_canon is True
+    assert diag_canon["admit_status"] == "verified"
+    assert diag_canon["impact_status"] == "verified"
+    assert diag_canon["policy_digest"] == _G1_CANONICAL_POLICY_DIGEST
+
+    # 3. Legacy --shared-snapshot + --shared-snapshot-grant with canonical-policy grant
+    #    (s_baseline=None) also verifies cleanly through audit_impact!
+    ok_flat, diag_flat = q5._verify_supplied_shared_projection(
+        loaded["snapshot_bytes"],
+        loaded["grant"],
+        loaded["roots"],
+        s_baseline=None,
+    )
+    assert ok_flat is True
+    assert diag_flat["impact_status"] == "verified"
+
+    # 4. Policy-only edit (tampering baseline revision) MUST STILL fail with stale / audit_pin_mismatch!
+    tampered_baseline = copy.deepcopy(loaded["baseline"])
+    tampered_baseline["revision"] = "shared-v2-tampered"
+    ok_tamper, diag_tamper = q5._verify_supplied_shared_projection(
+        loaded["snapshot_bytes"],
+        loaded["grant"],
+        loaded["roots"],
+        s_baseline=tampered_baseline,
+    )
+    assert ok_tamper is False
+    assert diag_tamper["admit_status"] == "verified"
+    assert diag_tamper["impact_status"] == "stale"
+    assert diag_tamper["impact_reason"] == "audit_pin_mismatch"
+
+
+def test_g1_shared_export_dir_rejects_symlinks_traversal_and_tampered_digests(
+    tmp_path: Path,
+):
+    """G1 security: reject symlinks, path traversal, and any manifest digest mismatch."""
+    import json
+
+    # 1. Tampered file digest inside manifest.json
+    exp_tamper = _build_g1_shared_export(tmp_path / "tampered_file")
+    (exp_tamper["export_dir"] / "projection.json").write_bytes(
+        (exp_tamper["export_dir"] / "projection.json").read_bytes() + b" "
+    )
+    with pytest.raises(q5.WorkerCodeError) as exc_info:
+        q5._load_shared_export_dir(exp_tamper["export_dir"])
+    assert exc_info.value.code == "shared_snapshot_mismatch"
+
+    # 2. Path traversal in roots.json
+    exp_trav = _build_g1_shared_export(tmp_path / "traversal_roots")
+    import hashlib
+
+    bad_roots = q5.canonical_bytes({"app": "../outside"}) + b"\n"
+    (exp_trav["export_dir"] / "roots.json").write_bytes(bad_roots)
+    man = json.loads(
+        (exp_trav["export_dir"] / "manifest.json").read_text(encoding="utf-8")
+    )
+    man["files"]["roots.json"] = hashlib.sha256(bad_roots).hexdigest()
+    (exp_trav["export_dir"] / "manifest.json").write_bytes(
+        q5.canonical_bytes(man) + b"\n"
+    )
+    with pytest.raises(q5.WorkerCodeError) as exc_info:
+        q5._load_shared_export_dir(exp_trav["export_dir"])
+    assert exc_info.value.code == "shared_snapshot_mismatch"
+
+    # 3. Symlinked export directory and symlinked member file
+    if hasattr(os, "symlink"):
+        exp_good = _build_g1_shared_export(tmp_path / "good_for_symlink")
+        sym_dir = tmp_path / "symlink_export"
+        sym_dir.symlink_to(exp_good["export_dir"])
+        with pytest.raises(q5.WorkerCodeError) as exc_info:
+            q5._load_shared_export_dir(sym_dir)
+        assert exc_info.value.code == "shared_snapshot_mismatch"
+
+        exp_sym_file = _build_g1_shared_export(tmp_path / "symlink_member")
+        outside = tmp_path / "outside_baseline.json"
+        outside.write_bytes((exp_sym_file["export_dir"] / "baseline.json").read_bytes())
+        (exp_sym_file["export_dir"] / "baseline.json").unlink()
+        (exp_sym_file["export_dir"] / "baseline.json").symlink_to(outside)
+        with pytest.raises(q5.WorkerCodeError) as exc_info:
+            q5._load_shared_export_dir(exp_sym_file["export_dir"])
+        assert exc_info.value.code == "shared_snapshot_mismatch"
+
+
+def test_g1_shared_export_dir_cli_defaults_projection_and_rejects_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """G1 CLI: --shared-export-dir supplies projection.json and rejects mixing with --shared-snapshot."""
+    import json
+
+    exp = _build_g1_shared_export(tmp_path / "cli_export")
+    snap_digest = exp["grant"]["snapshot_digest"]
+
+    # Default projection loaded from --shared-export-dir when --projection is omitted.
+    code, proof_path, report_path, _ = _run_mocked_qualification_main(
+        tmp_path / "export_default_proj",
+        monkeypatch,
+        projection_override=exp["projection"],
+        extractions_by_digest={snap_digest: 1},
+        shared_export_dir=exp["export_dir"],
+        omit_projection_arg=True,
+    )
+    # Note: fake_worker returns verified_snapshot_digests=["3"*64], so snapshot binding
+    # checks against the real export digest and fails closed when unverified by worker!
+    assert code == 1
+    assert not proof_path.exists()
+    rep = json.loads(report_path.read_text(encoding="utf-8"))
+    assert rep["projection_binding"]["snapshot_digest"] == snap_digest
+
+    # Mixing --shared-export-dir with --shared-snapshot fails closed.
+    with pytest.raises(ValueError, match="cannot be combined"):
+        q5.run_qualification(
+            q5.argparse.Namespace(
+                out_proof=tmp_path / "mix" / "proof.json",
+                out_report=tmp_path / "mix" / "report.json",
+                out_rows=tmp_path / "mix" / "rows.json",
+                review_wheel=tmp_path
+                / "export_default_proj"
+                / "review_sensei-0.9.12-py3-none-any.whl",
+                core_wheel=tmp_path
+                / "export_default_proj"
+                / "sensei_core-0.1.0-py3-none-any.whl",
+                scenario_manifest=tmp_path / "export_default_proj" / "manifest.json",
+                builds=tmp_path / "export_default_proj" / "builds.json",
+                projection=None,
+                shared_export_dir=exp["export_dir"],
+                shared_snapshot=exp["export_dir"] / "snapshot.json",
+                shared_snapshot_grant=None,
+                standalone_python=Path(sys.executable),
+                integrated_python=Path(sys.executable),
+                scenarios="amplified",
+                routes="offline",
+                work_root=None,
+            )
+        )
+
+
+def test_g1_independent_gateway_recovery_from_source_inventory_when_omitted(
+    tmp_path: Path,
+):
+    """G1: omitted gateway facts in shared snapshot still recover gateway solely from source inventory."""
+    from review_sensei.architecture_audit.contract import digest as audit_digest
+    from review_sensei.architecture_audit.impact import audit_impact, native_impact
+    from review_sensei.architecture_audit.inventory import inventory
+    from tests.support.synthetic_knowledge import commit, encode, fact, init, projection
+
+    gw = init(tmp_path / "gateway")
+    svc = init(tmp_path / "service")
+    cli = init(tmp_path / "client")
+    gw_base = commit(gw, {"retry_gateway.py": "def gateway_invoke(): return 1\n"})
+    gw_head = commit(gw, {"retry_gateway.py": "def gateway_invoke(): return 9\n"})
+    svc_pin = commit(svc, {"retry_service.py": "def service_invoke(): return 1\n"})
+    cli_pin = commit(cli, {"retry_client.py": "def client_invoke(): return 3\n"})
+    roots = {"client": cli, "gateway": gw, "service": svc}
+    pins = [cli_pin, gw_head, svc_pin]
+    baseline = {
+        "schema": "architecture-baseline/v1",
+        "project_id": "sensei-w3-retry",
+        "revision": "w3-v1",
+        "approved_by": "Architecture Board",
+        "repositories": [
+            {"repo_id": p["id"], "default_ref": "refs/heads/main"} for p in pins
+        ],
+        "modules": [
+            {"repo_id": p["id"], "module_id": p["id"], "paths": ["*.py"]} for p in pins
+        ],
+        "rules": [],
+        "exceptions": [],
+    }
+    req = {
+        "schema": "architecture-request/v1",
+        "project_id": "sensei-w3-retry",
+        "repo_id": "gateway",
+        "snapshot": [
+            {"repo_id": p["id"], "commit": p["commit"], "tree": p["tree"]} for p in pins
+        ],
+        "baseline_digest": audit_digest(baseline),
+        "baseline": baseline,
+        "evaluated_at": q5.EVALUATED_AT,
+        "mode": "incremental",
+        "profile": "static-v1",
+    }
+    # Shared snapshot intentionally OMITS all gateway facts (only service + client).
+    omitted_facts = [
+        fact(svc, "retry_service.py", "symbol", "service_invoke"),
+        fact(cli, "retry_client.py", "symbol", "client_invoke"),
+    ]
+    paths = {
+        "client": ["retry_client.py"],
+        "gateway": ["retry_gateway.py"],
+        "service": ["retry_service.py"],
+    }
+    snap, grant = projection(
+        pins, omitted_facts, paths, policy_digest=req["baseline_digest"]
+    )
+    inv = inventory(req, roots)
+    nat = native_impact(req, roots, inv, gw_base["commit"], gw_base["tree"])
+    res = audit_impact(req, nat, encode(snap), grant, roots)
+    assert res["status"] == "verified"
+    assert {"repo": "gateway", "path": "retry_gateway.py"} in res["required"]
+    assert res["native_requirements_without_observed_facts"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# G2: Subprocess classification & paired positive/negative readback controls
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("cmd", "shell", "expected"),
+    [
+        # File inspection (Git read-only commands, even citing check_retry.py) -> git_read
+        (
+            [
+                "/usr/bin/git",
+                "ls-tree",
+                "-rz",
+                "a" * 40,
+                "--",
+                ":(literal)checks/check_retry.py",
+            ],
+            False,
+            "git_read",
+        ),
+        (
+            [
+                "git",
+                "-c",
+                "core.autocrlf=false",
+                "-C",
+                "/tmp/repo",
+                "cat-file",
+                "blob",
+                "HEAD:checks/check_retry.py",
+            ],
+            False,
+            "git_read",
+        ),
+        (["git", "rev-parse", "HEAD^{tree}"], False, "git_read"),
+        (["git", "show", "HEAD:tests/test_retry.py"], False, "git_read"),
+        (["git", "diff-tree", "--no-commit-id", "-r", "HEAD"], False, "git_read"),
+        (["git", "status", "--porcelain"], False, "git_read"),
+        (["git", "log", "-n", "1"], False, "git_read"),
+        (["git", "ls-files", "--", "checks/check_retry.py"], False, "git_read"),
+        # Real test/script executions -> test_execution
+        (["python3", "-IB", "checks/check_retry.py"], False, "test_execution"),
+        (
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-S",
+                "-u",
+                "-E",
+                "-s",
+                "-O",
+                "-X",
+                "utf8",
+                "-W",
+                "ignore",
+                "checks/check_retry.py",
+            ],
+            False,
+            "test_execution",
+        ),
+        (["python3.14", "-m", "unittest", "discover"], False, "test_execution"),
+        (["python3", "-IBm", "pytest", "-q"], False, "test_execution"),
+        (["python3", "-m", "nose2"], False, "test_execution"),
+        (["python", "-c", "print(1)"], False, "test_execution"),
+        (["pytest", "-q", "tests/"], False, "test_execution"),
+        (["unittest", "tests/test_x.py"], False, "test_execution"),
+        (
+            ["env", "PYTHONPATH=/tmp", "python3", "-B", "checks/check_retry.py"],
+            False,
+            "test_execution",
+        ),
+        (["sh", "-c", "python3 checks/check_retry.py"], False, "test_execution"),
+        (["./checks/check_retry.py"], False, "test_execution"),
+        ("pytest -q", True, "test_execution"),
+        # Unknown / unsafe commands -> conservatively classified as unknown (holds!)
+        (["git", "commit", "-m", "mutate"], False, "unknown"),
+        (["git", "-c", "core.fsmonitor=/bin/evil", "status"], False, "unknown"),
+        (["git", "diff", "--ext-diff", "HEAD"], False, "unknown"),
+        (["sh", "-c", "git ls-tree HEAD"], False, "unknown"),
+        (["curl", "http://127.0.0.1:8080"], False, "unknown"),
+        (["/bin/echo", "hello"], False, "unknown"),
+        (["python3", "-m", "http.server"], False, "unknown"),
+    ],
+)
+def test_g2_subprocess_command_classification(cmd: Any, shell: bool, expected: str):
+    assert q5._classify_subprocess_command(cmd, shell=shell) == expected
+    assert q5._is_test_runner_command(cmd, shell=shell) is (
+        expected == "test_execution"
+    )
+
+
+def test_g2_paired_positive_and_negative_controls_all_seven_categories(
+    tmp_path: Path,
+):
+    """G2: paired positive/negative controls across all 7 categories + unknown proc + unavailable observer."""
+    import http.client
+    import urllib.request
+
+    from review_sensei.provider_usage import (
+        admit_provider_usage,
+        new_usage_route,
+        observe_usage_route,
+    )
+    from tests.support.synthetic_knowledge import commit, init
+
+    run_dir = tmp_path / "cell"
+    run_dir.mkdir()
+    (run_dir / "immutable.json").write_bytes(b"{}\n")
+    repo = init(tmp_path / "service_repo")
+    commit(repo, {"checks/check_retry.py": "print('ok')\n"})
+
+    # 1. File inspection (POSITIVE): real `git ls-tree ... :(literal)checks/check_retry.py`
+    #    MUST count 0 test executions and >=1 git_read!
+    with q5._monitor_readback_effects(run_dir, extra_watch_dirs=(repo,)) as (
+        c_git,
+        eff_git,
+    ):
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "ls-tree",
+                "-rz",
+                "HEAD",
+                "--",
+                ":(literal)checks/check_retry.py",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        assert b"checks/check_retry.py" in proc.stdout
+    assert eff_git == {
+        "dispatches": 0,
+        "charges": 0,
+        "tests": 0,
+        "approvals": 0,
+        "writes": 0,
+    }
+    assert c_git["git_reads"] == 1
+    assert c_git["test_invocations"] == 0
+    assert c_git["unknown_commands"] == 0
+    assert c_git["observer_available"] is True
+
+    # 2. Real test execution (NEGATIVE): python3 -IB checks/check_retry.py & -m unittest
+    with q5._monitor_readback_effects(run_dir) as (c_test, eff_test):
+        subprocess.run(
+            [sys.executable, "-IB", str(repo / "checks" / "check_retry.py")],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            [sys.executable, "-m", "unittest", "--help"],
+            check=True,
+            capture_output=True,
+        )
+    assert eff_test["tests"] == 2
+    assert c_test["git_reads"] == 0
+
+    # 3. New review / model dispatch (NEGATIVE): loopback Ollama request
+    with q5._LoopbackOllamaServer() as server:
+        with q5._monitor_readback_effects(run_dir, server=server) as (
+            _c_disp,
+            eff_disp,
+        ):
+            req = urllib.request.Request(
+                f"{server.base_url}/generate",
+                data=b'{"model":"synthetic:1","prompt":"hi"}',
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp.read()
+    assert eff_disp["dispatches"] >= 1
+
+    # 4. Publication (NEGATIVE): direct HTTPConnection.request
+    with q5._LoopbackOllamaServer() as server:
+        host, port = server._server.server_address[:2]  # type: ignore[union-attr]
+        with q5._monitor_readback_effects(run_dir, server=server) as (c_pub, eff_pub):
+            conn = http.client.HTTPConnection(host, port, timeout=5)
+            try:
+                conn.request(
+                    "POST",
+                    "/api/generate",
+                    body=b'{"model":"synthetic:1","prompt":"publish"}',
+                    headers={"Content-Type": "application/json"},
+                )
+                conn.getresponse().read()
+            finally:
+                conn.close()
+    assert c_pub["publications"] >= 1
+    assert eff_pub["dispatches"] >= 1
+
+    # 5. Charge (NEGATIVE): recorded provider usage event via real capture_provider_usage
+    class _UsageProviderStub:
+        name = "ollama"
+
+        def complete(self) -> None:
+            return None
+
+    with q5._monitor_readback_effects(run_dir) as (_c_chg, eff_chg):
+        usage_route = new_usage_route(_UsageProviderStub(), "synthetic:1")
+        with observe_usage_route(usage_route):
+            admit_provider_usage(usage_route)
+    assert eff_chg["charges"] >= 1
+
+    # 6. Approval (NEGATIVE): approval surface flagged
+    with q5._monitor_readback_effects(run_dir) as (c_app, eff_app):
+        c_app["approvals"] += 1
+    assert eff_app["approvals"] == 1
+
+    # 7. Workspace / external write (NEGATIVE): writing inside extra_watch_dirs (workspace)
+    ext_ws = tmp_path / "external_workspace"
+    ext_ws.mkdir()
+    (ext_ws / "tracked.py").write_bytes(b"x = 1\n")
+    with q5._monitor_readback_effects(run_dir, extra_watch_dirs=(ext_ws,)) as (
+        _c_wr,
+        eff_wr,
+    ):
+        (ext_ws / "mutated_outside.py").write_bytes(b"x = 2\n")
+    assert eff_wr["writes"] == 1
+
+    # 8. Unknown subprocess command (NEGATIVE): recorded & never silently ignored
+    with q5._monitor_readback_effects(run_dir) as (c_unk, eff_unk):
+        subprocess.run(
+            ["git", "-C", str(repo), "config", "--list"],
+            check=True,
+            capture_output=True,
+        )
+    assert c_unk["unknown_commands"] == 1
+    assert c_unk["git_reads"] == 0
+    assert eff_unk["tests"] == 0
+
+    # 9. Unavailable observer (NEGATIVE): unreadable/missing journal or run_dir
+    with q5._monitor_readback_effects(
+        run_dir, journal_path=tmp_path / "missing_journal.sqlite"
+    ) as (c_unavail, _eff_unavail):
+        pass
+    assert c_unavail["observer_available"] is False
+
+
+@pytest.mark.parametrize(
+    ("phase", "override_kind", "expected_reason"),
+    [
+        ("replay", ("effect", "dispatches"), "nonzero_replay_effects"),
+        ("replay", ("effect", "charges"), "nonzero_replay_effects"),
+        ("replay", ("effect", "tests"), "nonzero_replay_effects"),
+        ("replay", ("effect", "approvals"), "nonzero_replay_effects"),
+        ("replay", ("effect", "writes"), "nonzero_replay_effects"),
+        ("restart", ("effect", "dispatches"), "nonzero_restart_effects"),
+        ("restart", ("effect", "charges"), "nonzero_restart_effects"),
+        ("restart", ("effect", "tests"), "nonzero_restart_effects"),
+        ("restart", ("effect", "approvals"), "nonzero_restart_effects"),
+        ("restart", ("effect", "writes"), "nonzero_restart_effects"),
+        ("replay", ("observer", "unavailable"), "replay_observer_unavailable"),
+        ("replay", ("observer", "unknown"), "replay_unknown_subprocess"),
+        ("restart", ("observer", "unavailable"), "restart_observer_unavailable"),
+        ("restart", ("observer", "unknown"), "restart_unknown_subprocess"),
+    ],
+)
+def test_g2_any_injected_replay_or_restart_effect_blocks_proof_emission(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    override_kind: tuple[str, str],
+    expected_reason: str,
+):
+    """G2: any injected effect, unavailable observer, or unknown command prevents proof emission."""
+    import json
+
+    kwargs: dict[str, Any] = {"preexisting_proof": True}
+    kind, target = override_kind
+    if kind == "effect":
+        eff = {
+            "dispatches": 0,
+            "charges": 0,
+            "tests": 0,
+            "approvals": 0,
+            "writes": 0,
+            target: 1,
+        }
+        kwargs[f"{phase}_effects_override"] = eff
+    else:
+        obs = (
+            {
+                "available": False,
+                "git_reads": 0,
+                "unknown_commands": 0,
+                "publications": 0,
+            }
+            if target == "unavailable"
+            else {
+                "available": True,
+                "git_reads": 1,
+                "unknown_commands": 1,
+                "publications": 0,
+            }
+        )
+        kwargs[f"{phase}_observer_override"] = obs
+
+    code, proof_path, report_path, _ = _run_mocked_qualification_main(
+        tmp_path / f"{phase}_{kind}_{target}", monkeypatch, **kwargs
+    )
+    assert code == 1
+    assert not proof_path.exists()
+    rep = json.loads(report_path.read_text(encoding="utf-8"))
+    assert rep["status"] == "failed"
+    assert rep["proof_written"] is False
+    assert any(expected_reason in reason for reason in rep["failure_reasons"])
+
+
+# ---------------------------------------------------------------------------
+# Section 8: Real per-scenario measurements (wall_ms, peak_bytes, disk_bytes)
+# ---------------------------------------------------------------------------
+
+
+def test_section8_isolated_scenario_state_and_rollback_measurement_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Section 8: real integer measurements populated, documented, and rollback-tolerant of timing jitter."""
+    import json
+
+    full_blobs = {
+        ("gateway", "retry_gateway.py"): b"def gateway_invoke(): return 1\n",
+        ("service", "docs/runbook.md"): b"# Runbook\n" + (b"x" * 2048),
+        ("service", "retry_service.py"): b"def service_invoke(): return 1\n",
+    }
+    selected_blobs = {
+        ("gateway", "retry_gateway.py"): b"def gateway_invoke(): return 1\n",
+        ("service", "retry_service.py"): b"def service_invoke(): return 1\n",
+    }
+    st_disk = q5._write_measured_scenario_state(
+        tmp_path / "st_state", blobs=full_blobs, audit_out=None
+    )
+    in_disk = q5._write_measured_scenario_state(
+        tmp_path / "in_state", blobs=selected_blobs, audit_out=None
+    )
+    assert st_disk > in_disk > 0
+
+    # Rollback allows volatile wall_ms/peak_bytes jitter while still rejecting disk_bytes drift.
+    sample = _sample_complete_row()
+    st_obs = sample["standalone"]
+    assert q5._rollback_observations_equivalent(
+        st_obs,
+        {
+            **st_obs,
+            "wall_ms": st_obs["wall_ms"] + 15,
+            "peak_bytes": st_obs["peak_bytes"] + 512,
+        },
+    )
+    assert not q5._rollback_observations_equivalent(
+        st_obs, {**st_obs, "disk_bytes": st_obs["disk_bytes"] + 1}
+    )
+
+    code, proof_path, report_path, _ = _run_mocked_qualification_main(
+        tmp_path / "measured_report", monkeypatch
+    )
+    assert code == 0
+    assert proof_path.is_file()
+    rep = json.loads(report_path.read_text(encoding="utf-8"))
+    assert rep["measurement_methodology"]["samples"] == q5.MEASUREMENT_SAMPLES
+    row_sum = rep["rows_summary"][0]
+    assert row_sum["standalone_wall_ms"] == 1250
+    assert row_sum["integrated_wall_ms"] == 1180
+    assert row_sum["standalone_peak_bytes"] == 740000
+    assert row_sum["integrated_peak_bytes"] == 730000
+    assert row_sum["standalone_disk_bytes"] == 6400
+    assert row_sum["integrated_disk_bytes"] == 1400
+    assert row_sum["replay_git_reads"] == 4
+    assert row_sum["restart_git_reads"] == 5
+    assert row_sum["replay_unknown_commands"] == 0
+    assert row_sum["restart_unknown_commands"] == 0
