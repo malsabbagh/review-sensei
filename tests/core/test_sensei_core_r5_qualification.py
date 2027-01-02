@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -1576,7 +1577,7 @@ def test_g1_independent_gateway_recovery_from_source_inventory_when_omitted(
         # File inspection (Git read-only commands, even citing check_retry.py) -> git_read
         (
             [
-                "/usr/bin/git",
+                shutil.which("git") or "git",
                 "ls-tree",
                 "-rz",
                 "a" * 40,
@@ -1646,6 +1647,9 @@ def test_g1_independent_gateway_recovery_from_source_inventory_when_omitted(
         (["git", "-c", "core.fsmonitor=/bin/evil", "status"], False, "unknown"),
         (["git", "diff", "--ext-diff", "HEAD"], False, "unknown"),
         (["sh", "-c", "git ls-tree HEAD"], False, "unknown"),
+        (["env", "git", "status"], False, "unknown"),
+        (["env", "GIT_PAGER=cat", "git", "ls-tree", "HEAD"], False, "unknown"),
+        (["env", "PATH=/tmp", "git", "status"], False, "unknown"),
         (["curl", "http://127.0.0.1:8080"], False, "unknown"),
         (["/bin/echo", "hello"], False, "unknown"),
         (["python3", "-m", "http.server"], False, "unknown"),
@@ -2315,11 +2319,9 @@ def test_rs_27868e_disk_bytes_includes_persisted_native_audit_cache(tmp_path: Pa
 
 
 def test_rs_07479f_git_child_env_path_and_relative_cwd_executable_hardening(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """RS-07479F: dangerous Git/loader env overrides, poisoned PATH, and relative cwd overrides fail closed."""
-    import shutil
-
     from tests.support.synthetic_knowledge import commit, init
 
     repo = init(tmp_path / "repo")
@@ -2327,6 +2329,12 @@ def test_rs_07479f_git_child_env_path_and_relative_cwd_executable_hardening(
     run_dir = tmp_path / "cell"
     run_dir.mkdir()
     base_env = {"PATH": os.environ.get("PATH", os.defpath)}
+
+    # 0. Ambient runner env vars (e.g. GitHub Actions GIT_CONFIG_COUNT=1) MUST NOT break
+    #    default env=None classification when the child inherits parent env untouched.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'safe.directory=*'")
+    assert q5._classify_subprocess_command(["git", "status"], env=None) == "git_read"
 
     # 1. Safe ReviewSensei git env (GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1) -> git_read
     safe_git_env = {
@@ -2340,6 +2348,13 @@ def test_rs_07479f_git_child_env_path_and_relative_cwd_executable_hardening(
     }
     assert (
         q5._classify_subprocess_command(["git", "status"], env=safe_git_env)
+        == "git_read"
+    )
+    # Windows mixed-case "Path" key with trusted PATH must also work cleanly
+    assert (
+        q5._classify_subprocess_command(
+            ["git", "status"], env={"Path": base_env["PATH"]}
+        )
         == "git_read"
     )
 
@@ -2364,20 +2379,36 @@ def test_rs_07479f_git_child_env_path_and_relative_cwd_executable_hardening(
             == "unknown"
         ), f"expected {bad_key} to be refused"
 
-    # 3. Poisoned child PATH pointing `git` to a fake binary -> unknown
+    # 3. Poisoned child PATH (both PATH and Windows-style Path casing) pointing `git`
+    #    to a fake binary (with PATHEXT-discoverable .cmd on Windows) -> unknown
     fake_bin_dir = tmp_path / "fake_bin"
     fake_bin_dir.mkdir()
-    fake_git = fake_bin_dir / "git"
-    fake_git.write_bytes(b"#!/bin/sh\necho fake\n")
-    fake_git.chmod(0o755)
-    poisoned_env = {"PATH": f"{fake_bin_dir}{os.pathsep}{base_env['PATH']}"}
+    if os.name == "nt":
+        fake_git = fake_bin_dir / "git.cmd"
+        fake_git.write_bytes(b"@echo fake\r\n")
+    else:
+        fake_git = fake_bin_dir / "git"
+        fake_git.write_bytes(b"#!/bin/sh\necho fake\n")
+        fake_git.chmod(0o755)
+    poisoned_path = f"{fake_bin_dir}{os.pathsep}{base_env['PATH']}"
+    poisoned_env = {"PATH": poisoned_path}
     assert (
         q5._classify_subprocess_command(["git", "status"], env=poisoned_env)
         == "unknown"
     )
+    assert (
+        q5._classify_subprocess_command(["git", "status"], env={"Path": poisoned_path})
+        == "unknown"
+    )
+    # Duplicate PATH/Path keys MUST fail closed as unknown
+    assert (
+        q5._classify_subprocess_command(
+            ["git", "status"], env={"PATH": base_env["PATH"], "Path": base_env["PATH"]}
+        )
+        == "unknown"
+    )
 
-    # 4. Relative executable resolved against child cwd -> untrusted ./git is unknown,
-    #    while relative executable resolving to python is test_execution
+    # 4. Relative executable resolved against child cwd -> untrusted ./git is unknown
     assert (
         q5._classify_subprocess_command(
             ["git", "ls-tree", "HEAD"], executable="./git", cwd=fake_bin_dir
@@ -2500,3 +2531,150 @@ def test_rs_4c4fa8_write_measured_state_clean_existing_false_skips_rmtree(
         clean_existing=False,
     )
     assert size > 0
+
+
+def test_rs_51d6fe_rejects_git_commondir_alternates_and_metadata_symlinks(
+    tmp_path: Path,
+):
+    """RS-51D6FE: reject .git/commondir, .git/objects/info/alternates, and .git metadata symlinks."""
+    # 1. .git/commondir escape
+    exp_cd = _build_g1_shared_export(tmp_path / "commondir_export")
+    (exp_cd["export_dir"] / "repos" / "app" / ".git" / "commondir").write_text(
+        "../../outside\n", encoding="utf-8"
+    )
+    with pytest.raises(q5.WorkerCodeError) as exc_cd:
+        q5._load_shared_export_dir(exp_cd["export_dir"])
+    assert exc_cd.value.code == "shared_snapshot_mismatch"
+
+    # 2. .git/objects/info/alternates escape
+    exp_alt = _build_g1_shared_export(tmp_path / "alternates_export")
+    info_dir = exp_alt["export_dir"] / "repos" / "app" / ".git" / "objects" / "info"
+    info_dir.mkdir(parents=True, exist_ok=True)
+    (info_dir / "alternates").write_text("/outside/objects\n", encoding="utf-8")
+    with pytest.raises(q5.WorkerCodeError) as exc_alt:
+        q5._load_shared_export_dir(exp_alt["export_dir"])
+    assert exc_alt.value.code == "shared_snapshot_mismatch"
+
+    # 3. Symlinked .git/config metadata entry
+    if hasattr(os, "symlink"):
+        exp_sym = _build_g1_shared_export(tmp_path / "git_config_symlink")
+        outside_cfg = tmp_path / "outside_config"
+        cfg_path = exp_sym["export_dir"] / "repos" / "app" / ".git" / "config"
+        outside_cfg.write_bytes(cfg_path.read_bytes())
+        cfg_path.unlink()
+        cfg_path.symlink_to(outside_cfg)
+        with pytest.raises(q5.WorkerCodeError) as exc_sym:
+            q5._load_shared_export_dir(exp_sym["export_dir"])
+        assert exc_sym.value.code == "shared_snapshot_mismatch"
+
+
+def test_rs_e2c107_manifest_sha256_pin_verified_before_loading_members_and_forwarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """RS-E2C107: worker verifies expected_manifest_sha256 before loading members & orchestrator forwards it."""
+    import hashlib
+
+    exp = _build_g1_shared_export(tmp_path / "pinned_export")
+    exp_dir = exp["export_dir"]
+    manifest_sha = hashlib.sha256((exp_dir / "manifest.json").read_bytes()).hexdigest()
+
+    # 1. Exact manifest SHA-256 succeeds
+    loaded = q5._load_shared_export_dir(exp_dir, expected_manifest_sha256=manifest_sha)
+    assert loaded["manifest_sha256"] == manifest_sha
+
+    # 2. Mismatched manifest SHA-256 fails closed BEFORE reading any member files!
+    orig_read = q5._read_bounded_regular_file
+    read_names: list[str] = []
+
+    def tracking_read(path: Path, *, limit: int = q5.MAX_SHARED_EXPORT_BYTES) -> bytes:
+        read_names.append(path.name)
+        return orig_read(path, limit=limit)
+
+    monkeypatch.setattr(q5, "_read_bounded_regular_file", tracking_read)
+    with pytest.raises(q5.WorkerCodeError) as exc_pin:
+        q5._load_shared_export_dir(exp_dir, expected_manifest_sha256="0" * 64)
+    assert exc_pin.value.code == "shared_snapshot_mismatch"
+    assert read_names == ["manifest.json"]
+    monkeypatch.setattr(q5, "_read_bounded_regular_file", orig_read)
+
+    # 3. Orchestrator forwards --expected-shared-export-manifest-sha256 to integrated worker
+    captured_integrated_args: list[str] = []
+    out_dir = tmp_path / "forward_check"
+    out_dir.mkdir()
+    rev_whl = out_dir / "review_sensei-0.9.12-py3-none-any.whl"
+    core_whl = out_dir / "sensei_core-0.1.0-py3-none-any.whl"
+    rev_whl.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    core_whl.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    row = _sample_complete_row(route="offline", scenario="amplified")
+    man_path = out_dir / "scenario_manifest.json"
+    man_path.write_text(
+        q5.canonical_bytes(
+            {
+                "scenarios": {
+                    "amplified": {
+                        "inputs": row["inputs"],
+                        "input_digest": row["standalone"]["input_digest"],
+                    }
+                }
+            }
+        ).decode("ascii"),
+        encoding="utf-8",
+    )
+    builds_path = out_dir / "builds.json"
+    builds_path.write_text(
+        q5.canonical_bytes(
+            {
+                "review-sensei": {
+                    "revision": "a" * 40,
+                    "version": "0.9.12",
+                    "sha256": "1" * 64,
+                },
+                "sensei-core": {
+                    "revision": "b" * 40,
+                    "version": "0.1.0",
+                    "sha256": "2" * 64,
+                },
+            }
+        ).decode("ascii"),
+        encoding="utf-8",
+    )
+
+    def stop_on_integrated(_py, worker_kind, extra_args, *, cwd):
+        if worker_kind == "integrated":
+            captured_integrated_args.extend(extra_args)
+            raise RuntimeError("captured_integrated_args")
+        return {"env": {}, "cells": {}}
+
+    monkeypatch.setattr(q5, "_python_minor", lambda _p: "3.14")
+    monkeypatch.setattr(q5, "_invoke_isolated_worker", stop_on_integrated)
+    with pytest.raises(RuntimeError, match="captured_integrated_args"):
+        q5.main(
+            [
+                "--scenario-manifest",
+                str(man_path),
+                "--builds",
+                str(builds_path),
+                "--shared-export-dir",
+                str(exp_dir),
+                "--standalone-python",
+                sys.executable,
+                "--integrated-python",
+                sys.executable,
+                "--review-wheel",
+                str(rev_whl),
+                "--core-wheel",
+                str(core_whl),
+                "--scenarios",
+                "amplified",
+                "--routes",
+                "offline",
+                "--out-rows",
+                str(out_dir / "rows.json"),
+                "--out-proof",
+                str(out_dir / "proof.json"),
+                "--out-report",
+                str(out_dir / "report.json"),
+            ]
+        )
+    idx = captured_integrated_args.index("--expected-shared-export-manifest-sha256")
+    assert captured_integrated_args[idx + 1] == manifest_sha

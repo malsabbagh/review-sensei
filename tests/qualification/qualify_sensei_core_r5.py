@@ -568,17 +568,24 @@ GIT_UNSAFE_ENV_KEYS = frozenset(
 )
 
 
-def _extract_env_path(env: Any) -> tuple[bool, str | None]:
-    """Return (has_path_override, path_value) from a child subprocess env mapping."""
+def _extract_env_path(env: Any) -> tuple[bool, str | None, bool]:
+    """Return (has_path_override, path_value, has_duplicate_keys) handling Windows Path casing."""
     if not isinstance(env, Mapping):
-        return False, None
+        return False, None, False
+    found_val: str | None = None
+    count = 0
     for raw_k, raw_v in env.items():
         if not isinstance(raw_k, (str, bytes)) or not isinstance(raw_v, (str, bytes)):
             continue
         k = os.fsdecode(raw_k)
-        if k == "PATH" or (os.name == "nt" and k.upper() == "PATH"):
-            return True, os.fsdecode(raw_v)
-    return False, None
+        if k.upper() == "PATH":
+            found_val = os.fsdecode(raw_v)
+            count += 1
+    return count > 0, found_val, count > 1
+
+
+def _same_resolved_path(a: Path, b: Path) -> bool:
+    return os.path.normcase(str(a)) == os.path.normcase(str(b))
 
 
 def _is_safe_git_child_env(env: Any) -> bool:
@@ -608,7 +615,9 @@ def _is_safe_git_child_env(env: Any) -> bool:
             ):
                 continue
             return False
-    has_path, child_path = _extract_env_path(env)
+    has_path, child_path, dup_path = _extract_env_path(env)
+    if dup_path:
+        return False
     if has_path:
         trusted_git = shutil.which("git")
         if not trusted_git or not child_path:
@@ -617,8 +626,9 @@ def _is_safe_git_child_env(env: Any) -> bool:
         if not child_git:
             return False
         try:
-            if Path(child_git).resolve(strict=True) != Path(trusted_git).resolve(
-                strict=True
+            if not _same_resolved_path(
+                Path(child_git).resolve(strict=True),
+                Path(trusted_git).resolve(strict=True),
             ):
                 return False
         except OSError:
@@ -658,15 +668,17 @@ def _is_verified_git_executable(exe: str, *, cwd: Any = None, env: Any = None) -
     has_sep = os.sep in exe or (os.altsep is not None and os.altsep in exe)
     if has_sep:
         resolved = _resolve_subprocess_path(exe, cwd=cwd)
-        return resolved is not None and resolved == trusted_resolved
+        return resolved is not None and _same_resolved_path(resolved, trusted_resolved)
 
-    has_path, child_path = _extract_env_path(env)
+    has_path, child_path, dup_path = _extract_env_path(env)
+    if dup_path:
+        return False
     lookup_path = child_path if has_path else None
     found = shutil.which(exe, path=lookup_path)
     if not found:
         return False
     try:
-        return Path(found).resolve(strict=True) == trusted_resolved
+        return _same_resolved_path(Path(found).resolve(strict=True), trusted_resolved)
     except OSError:
         return False
 
@@ -908,9 +920,12 @@ def _classify_subprocess_command(
         return "unknown"
 
     # Unwrap `env` wrappers conservatively (bounded to avoid pathological recursion).
+    # RS-6E46F1: never classify an `env`-wrapped git command as `git_read`!
+    wrapped_by_env = False
     for _ in range(4):
         if not tokens or Path(tokens[0]).name.lower() != "env":
             break
+        wrapped_by_env = True
         idx = 1
         while idx < len(tokens):
             tok = tokens[idx]
@@ -974,6 +989,8 @@ def _classify_subprocess_command(
         return "unknown"
 
     if exe_name in {"git", "git.exe"}:
+        if wrapped_by_env:
+            return "unknown"
         if not _is_verified_git_executable(
             tokens[0], cwd=cwd, env=env
         ) or not _is_safe_git_child_env(env):
@@ -3298,8 +3315,50 @@ def _extract_manifest_file_digests(manifest_doc: dict[str, Any]) -> dict[str, st
     return file_digests
 
 
-def _load_shared_export_dir(export_dir: Path) -> dict[str, Any]:
-    """G1 / RS-C70AAA: strictly load & verify Core's canonical shared snapshot export."""
+def _verify_self_contained_git_dir(repo_dir: Path) -> None:
+    """RS-7F9ADD / RS-51D6FE: require a strictly self-contained real .git directory."""
+    git_dir = repo_dir / ".git"
+    try:
+        git_meta_stat = os.lstat(git_dir)
+    except OSError:
+        raise WorkerCodeError("shared_snapshot_mismatch") from None
+    if not stat.S_ISDIR(git_meta_stat.st_mode):
+        raise WorkerCodeError("shared_snapshot_mismatch")
+
+    # Reject worktree/alternate object redirects that can escape the export dir.
+    for forbidden_rel in (
+        ("commondir",),
+        ("objects", "info", "alternates"),
+        ("objects", "info", "http-alternates"),
+    ):
+        probe = git_dir.joinpath(*forbidden_rel)
+        if probe.is_symlink() or probe.exists():
+            raise WorkerCodeError("shared_snapshot_mismatch")
+
+    # Reject symlinks in top-level .git metadata or objects/info.
+    for meta_name in (
+        "HEAD",
+        "config",
+        "objects",
+        "refs",
+        "packed-refs",
+        "info",
+        "hooks",
+    ):
+        entry = git_dir / meta_name
+        if entry.is_symlink():
+            raise WorkerCodeError("shared_snapshot_mismatch")
+    objects_info = git_dir / "objects" / "info"
+    if objects_info.is_symlink():
+        raise WorkerCodeError("shared_snapshot_mismatch")
+
+
+def _load_shared_export_dir(
+    export_dir: Path,
+    *,
+    expected_manifest_sha256: str | None = None,
+) -> dict[str, Any]:
+    """G1 / RS-C70AAA / RS-51D6FE / RS-E2C107: load & verify Core's canonical export."""
     from review_sensei.architecture_audit.contract import digest as audit_digest
 
     target = Path(export_dir)
@@ -3315,6 +3374,14 @@ def _load_shared_export_dir(export_dir: Path) -> dict[str, Any]:
     manifest_raw = _read_bounded_regular_file(
         manifest_path, limit=min(MAX_SHARED_EXPORT_BYTES, remaining_budget)
     )
+    actual_manifest_sha256 = hashlib.sha256(manifest_raw).hexdigest()
+    # RS-E2C107: verify expected manifest SHA-256 BEFORE parsing or loading members!
+    if expected_manifest_sha256 is not None:
+        if (
+            not _is_digest(expected_manifest_sha256)
+            or actual_manifest_sha256 != expected_manifest_sha256
+        ):
+            raise WorkerCodeError("shared_snapshot_mismatch")
     remaining_budget -= len(manifest_raw)
     if remaining_budget < 0:
         raise WorkerCodeError("shared_snapshot_mismatch")
@@ -3440,19 +3507,13 @@ def _load_shared_export_dir(export_dir: Path) -> dict[str, Any]:
         repo_dir = _safe_export_child(root, rel_repo, expect_dir=True)
         if not repo_dir.is_relative_to(repos_root) or repo_dir == repos_root:
             raise WorkerCodeError("shared_snapshot_mismatch")
-        # RS-7F9ADD: require .git to be a real directory (reject both symlinks
-        # AND regular .git file redirects such as `gitdir: /outside`).
-        try:
-            git_meta_stat = os.lstat(repo_dir / ".git")
-        except OSError:
-            raise WorkerCodeError("shared_snapshot_mismatch") from None
-        if not stat.S_ISDIR(git_meta_stat.st_mode):
-            raise WorkerCodeError("shared_snapshot_mismatch")
+        _verify_self_contained_git_dir(repo_dir)
         resolved_roots[rid] = repo_dir
 
     return {
         "export_dir": root,
         "manifest": manifest_doc,
+        "manifest_sha256": actual_manifest_sha256,
         "baseline": baseline_doc,
         "snapshot_bytes": raw_files["snapshot.json"],
         "grant": grant,
@@ -3659,13 +3720,21 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
     shared_snapshot_consumed_cells = 0
     extractions_by_digest: dict[str, int] = {}
     has_export_dir = getattr(args, "shared_export_dir", None) is not None
+    expected_manifest_sha = getattr(
+        args, "expected_shared_export_manifest_sha256", None
+    )
     has_legacy_shared = (
         args.shared_snapshot is not None or args.shared_snapshot_grant is not None
     )
-    if has_export_dir and has_legacy_shared:
+    if (has_export_dir and has_legacy_shared) or (
+        expected_manifest_sha is not None and not has_export_dir
+    ):
         raise WorkerCodeError("shared_snapshot_mismatch")
     if has_export_dir:
-        exported = _load_shared_export_dir(Path(args.shared_export_dir))
+        exported = _load_shared_export_dir(
+            Path(args.shared_export_dir),
+            expected_manifest_sha256=expected_manifest_sha,
+        )
         exp_ok, _ = _verify_supplied_shared_projection(
             exported["snapshot_bytes"],
             exported["grant"],
@@ -5796,6 +5865,7 @@ def run_qualification(args: argparse.Namespace) -> int:
         raise ValueError(
             "--shared-export-dir cannot be combined with --shared-snapshot or --shared-snapshot-grant"
         )
+    export_manifest_sha256: str | None = None
     if shared_export_dir_arg is not None:
         exp_dir_path = Path(shared_export_dir_arg)
         if exp_dir_path.is_symlink() or not exp_dir_path.is_dir():
@@ -5803,9 +5873,9 @@ def run_qualification(args: argparse.Namespace) -> int:
         export_manifest_path = _safe_export_child(
             exp_dir_path, "manifest.json", expect_dir=False
         )
-        export_manifest_doc = _parse_strict_export_json(
-            _read_bounded_regular_file(export_manifest_path)
-        )
+        export_manifest_raw = _read_bounded_regular_file(export_manifest_path)
+        export_manifest_sha256 = hashlib.sha256(export_manifest_raw).hexdigest()
+        export_manifest_doc = _parse_strict_export_json(export_manifest_raw)
         if (
             not isinstance(export_manifest_doc, dict)
             or export_manifest_doc.get("schema") != SHARED_EXPORT_SCHEMA
@@ -5878,8 +5948,14 @@ def run_qualification(args: argparse.Namespace) -> int:
         str(core_wheel_path),
     ]
     if shared_export_dir_arg is not None:
+        assert export_manifest_sha256 is not None
         wheel_args_integrated.extend(
-            ["--shared-export-dir", os.path.abspath(shared_export_dir_arg)]
+            [
+                "--shared-export-dir",
+                os.path.abspath(shared_export_dir_arg),
+                "--expected-shared-export-manifest-sha256",
+                export_manifest_sha256,
+            ]
         )
     if args.shared_snapshot is not None:
         wheel_args_integrated.extend(
@@ -6461,6 +6537,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-wheel", type=Path)
     parser.add_argument("--core-wheel", type=Path)
     parser.add_argument("--shared-export-dir", type=Path)
+    parser.add_argument("--expected-shared-export-manifest-sha256", type=str)
     parser.add_argument("--shared-snapshot", type=Path)
     parser.add_argument("--shared-snapshot-grant", type=Path)
     parser.add_argument("--repo-root", type=Path)
