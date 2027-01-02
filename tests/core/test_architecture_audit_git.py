@@ -310,3 +310,34 @@ def test_batch_blob_reader_reads_verified_blobs_and_reaps_on_abort(tmp_path):
         assert child is not None
     assert child.returncode is not None
     assert child.stdout is not None and child.stdout.closed
+
+
+def test_batch_blob_reader_fallback_enforces_ceiling_on_removed_dot_git(tmp_path):
+    import shutil
+
+    # Parent repo contains the same blob object; child is a nested repo.
+    parent = tmp_path / "parent"
+    parent_meta = _init_real_repo(parent)
+    child = parent / "child"
+    child_meta = _init_real_repo(child)
+    assert child_meta["blob"] == parent_meta["blob"]
+    expected = (child / "sub" / "mod.py").read_bytes()
+
+    # Remove child/.git after initialization and force the _read_blob_chunks fallback.
+    shutil.rmtree(child / ".git")
+    reader = git_io._BatchBlobReader(child, ceiling=git_io._root_ceiling(child))
+    with pytest.raises(ValueError, match="Git object unavailable"):
+        reader.read(
+            [child_meta["blob"]], expected_sizes={child_meta["blob"]: len(expected)}
+        )
+
+
+@pytest.mark.skipif(
+    os.name != "posix", reason="POSIX supports embedded newlines in paths"
+)
+def test_validate_roots_handles_embedded_newline_in_repo_path(tmp_path):
+    repo = tmp_path / "repo\nwith-newline"
+    _init_real_repo(repo)
+    git_io.validate_roots({"nl": repo})
+    with pytest.raises(ValueError, match="repository root"):
+        git_io.validate_roots({"nl": repo / "sub"})

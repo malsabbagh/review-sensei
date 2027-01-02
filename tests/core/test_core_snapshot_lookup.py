@@ -424,3 +424,45 @@ def test_multi_repo_verify_source_missing_mismatch_symlink_and_restricted_path(
         encode(m_both), grant=g_both, roots={"alpha": roots["alpha"], "beta": beta}
     )
     assert (res["status"], res["reason"]) == ("stale", "local_pin_unavailable")
+
+
+def test_verify_source_fallback_blob_read_refuses_ancestor_repo_when_git_removed(
+    tmp_path, monkeypatch
+):
+    import shutil
+
+    # Parent repo contains the same committed file/blob as nested child repo.
+    parent = init(tmp_path / "parent")
+    commit(parent, {"mod.py": "def fn():\n    return 1\n"})
+    child = init(parent / "child")
+    child_pin = commit(child, {"mod.py": "def fn():\n    return 1\n"})
+    manifest, grant = projection(
+        [child_pin],
+        [fact(child, "mod.py", "symbol", "fn", end=2)],
+        {"child": ["mod.py"]},
+    )
+
+    real_git = audit_git.git
+    removed = False
+
+    def remove_git_after_ls_tree(root, *args, **kwargs):
+        nonlocal removed
+        raw = real_git(root, *args, **kwargs)
+        if args[0] == "ls-tree" and not removed:
+            removed = True
+            shutil.rmtree(child / ".git")
+        return raw
+
+    # Patching git forces the _read_blob_chunks fallback path; ceiling must
+    # block fallback from discovering the parent repository after .git removal.
+    monkeypatch.setattr(audit_git, "git", remove_git_after_ls_tree)
+    monkeypatch.setattr(core_snapshot, "git", remove_git_after_ls_tree)
+    res = core_snapshot.verify_snapshot(
+        encode(manifest), grant=grant, roots={"child": child}
+    )
+    assert removed
+    assert (res["status"], res["reason"], res["verified_facts"]) == (
+        "stale",
+        "local_pin_unavailable",
+        0,
+    )

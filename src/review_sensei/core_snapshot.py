@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TypeVar
 
@@ -342,6 +343,17 @@ def _cited_blobs(
     return blobs
 
 
+def _run_cited_batch(
+    repo: str,
+    root: Path,
+    commit: str,
+    batch: set[str],
+    cited: dict[str, list[Record]],
+) -> tuple[str, dict[str, str], dict[str, int]]:
+    found, sizes = _cited_blob_batch(root, commit, batch, cited)
+    return repo, found, sizes
+
+
 def _verify_root_and_pin(
     path: Path, commit: str, expected_tree: str, *, root_already_validated: bool
 ) -> None:
@@ -374,12 +386,14 @@ def _verify_root_and_pin(
         commit + "^{tree}",
         ceiling=_root_ceiling(path),
     )
-    lines = raw.splitlines()
-    _require(len(lines) == 6, "local_pin_unavailable", status="stale")
-    _check_root_rev_parse(path, lines[:4])
+    _require(raw.endswith(b"\n"), "local_pin_unavailable", status="stale")
+    tail = raw[:-1].rsplit(b"\n", 2)
+    _require(len(tail) == 3, "local_pin_unavailable", status="stale")
+    root_body, commit_line, tree_line = tail
+    _check_root_rev_parse(path, root_body + b"\n")
     _require(
-        lines[4] == commit.encode("ascii")
-        and lines[5] == expected_tree.encode("ascii"),
+        commit_line.removesuffix(b"\r") == commit.encode("ascii")
+        and tree_line.removesuffix(b"\r") == expected_tree.encode("ascii"),
         "local_pin_unavailable",
         status="stale",
     )
@@ -399,7 +413,9 @@ def _verify_repo_blobs(
     if reader is not None:
         blobs = reader.read(ids, expected_sizes=sizes)
     else:
-        blobs = _read_blob_chunks(root, ids, expected_sizes=sizes)
+        blobs = _read_blob_chunks(
+            root, ids, expected_sizes=sizes, ceiling=_root_ceiling(root)
+        )
     _require(len(blobs) == len(ids), "source_limit_or_missing", status="incomplete")
     evidence = {
         oid: (hashlib.sha256(data).hexdigest(), _source_lines(data))
@@ -445,8 +461,12 @@ def _verify_source(
             commit = pin["commit"]
             expected_tree = pin["tree"]
             wave1_tasks.append(
-                lambda p=path, c=commit, t=expected_tree, v=custom_validator: (
-                    _verify_root_and_pin(p, c, t, root_already_validated=v)
+                partial(
+                    _verify_root_and_pin,
+                    path,
+                    commit,
+                    expected_tree,
+                    root_already_validated=custom_validator,
                 )
             )
         for repo in repo_order:
@@ -457,10 +477,7 @@ def _verify_source(
             cited = per_repo[repo]
             for batch in _cited_blob_batches(cited):
                 wave1_tasks.append(
-                    lambda r=repo, p=path, c=commit, b=batch, ct=cited: (
-                        r,
-                        *_cited_blob_batch(p, c, b, ct),
-                    )
+                    partial(_run_cited_batch, repo, path, commit, batch, cited)
                 )
 
         listings: dict[str, dict[str, str]] = {repo: {} for repo in repo_order}
@@ -521,21 +538,20 @@ def _verify_source(
 
             # Wave 2: read verified blobs concurrently across repos after enforcing
             # per-blob and cumulative MAX_TOTAL limits.
-            _run_ordered(
-                [
-                    lambda r=repo: _verify_repo_blobs(
-                        resolved_roots[r],
-                        listings[r],
-                        repo_ids[r],
-                        repo_sizes[r],
-                        per_repo[r],
-                        reader=readers.get(r),
-                    )
-                    for repo in repo_order
-                    if repo_ids[repo]
-                ],
-                pool=pool,
-            )
+            wave2_tasks: list[Callable[[], None]] = [
+                partial(
+                    _verify_repo_blobs,
+                    resolved_roots[repo],
+                    listings[repo],
+                    repo_ids[repo],
+                    repo_sizes[repo],
+                    per_repo[repo],
+                    reader=readers.get(repo),
+                )
+                for repo in repo_order
+                if repo_ids[repo]
+            ]
+            _run_ordered(wave2_tasks, pool=pool)
     except _Refusal:
         raise
     except UnicodeError:

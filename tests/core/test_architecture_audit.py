@@ -943,3 +943,166 @@ def test_semantic_sanitization_keeps_citation_lines(roots, monkeypatch):
 
     monkeypatch.setattr(planner, "sanitize_text", collapse)
     assert plan(q, inv, 4096)["semantic_frames"][0]["reason"] == "admission_failed"
+
+
+def test_inventory_targeted_evidence_has_separate_budget_from_bulk_subject(
+    roots, monkeypatch
+):
+    from review_sensei.architecture_audit import git as git_io
+    from review_sensei.architecture_audit import inventory as inv_mod
+
+    q = fixture("boundary.request")
+    # Add large unrelated subject blobs with distinct OIDs that exhaust the
+    # bulk read_blobs cap, while peer contract and retry layer modules stay
+    # small and must still load cleanly in separate budgets.
+    filler_1 = b"# 1 " + (b"x" * 200) + b"\n"
+    filler_2 = b"# 2 " + (b"y" * 200) + b"\n"
+    filler_3 = b"# 3 " + (b"z" * 200) + b"\n"
+    subject_pin = commit(
+        roots["app"],
+        {
+            "aaa_filler_1.py": filler_1,
+            "aaa_filler_2.py": filler_2,
+            "aaa_filler_3.py": filler_3,
+            "core/retry_layer.py": b"def send():\n    return 'ok'\n",
+        },
+        "bulk-filler",
+    )
+    peer_pin = commit(
+        roots["peer"],
+        {"peer_retry.py": b"def downstream():\n    return 'ok'\n"},
+        "peer-retry",
+    )
+    q["snapshot"] = [subject_pin, peer_pin]
+    rule = {
+        **q["baseline"]["rules"][0],
+        "rule_id": "retry",
+        "kind": "retry_amplification",
+        "scope": ["core/retry_layer.py"],
+        "target": "peer-api",
+        "peer": "",
+        "retry_policy": {
+            "id": "retry",
+            "operation": "POST /v1/send",
+            "dependency": "peer-api",
+            "max_total_attempts": 3,
+            "max_retry_layers": 1,
+            "retry_owner": "gateway",
+            "require_backoff": False,
+            "require_jitter": False,
+            "unit": "attempts_per_request",
+            "path": [
+                {
+                    "layer": "gateway",
+                    "repo_id": "app",
+                    "module": "core/retry_layer.py",
+                    "entry": "send",
+                },
+                {
+                    "layer": "service",
+                    "repo_id": "peer",
+                    "module": "peer_retry.py",
+                    "entry": "downstream",
+                },
+            ],
+        },
+    }
+    q["baseline"]["rules"].append(rule)
+    q["baseline_digest"] = digest(q["baseline"])
+    validate_request(q, q["baseline_digest"])
+
+    real_read_blobs = git_io.read_blobs
+    observed_calls = []
+
+    def capped_read_blobs(root, oids, *, total_limit=git_io.MAX_TOTAL):
+        observed_calls.append((root.name, len(oids)))
+        # Cap each read_blobs call at 260 bytes so bulk subject reads drop
+        # later blobs after one filler, while separate targeted reads succeed.
+        return real_read_blobs(root, oids, total_limit=min(total_limit, 260))
+
+    monkeypatch.setattr(inv_mod, "read_blobs", capped_read_blobs)
+    inv = inventory(q, roots)
+
+    # Unrelated bulk subject files hit the cap, but contract peer and retry layers loaded.
+    assert any(
+        s.reason == "missing_or_oversized_blob"
+        for p, s in inv.files.items()
+        if p.startswith("aaa_filler_")
+    )
+    assert "wire" in inv.peers and inv.peers["wire"].text
+    assert inv.layer_files[("app", "core/retry_layer.py")].reason == ""
+    assert "def send" in inv.layer_files[("app", "core/retry_layer.py")].text
+    assert inv.layer_files[("peer", "peer_retry.py")].reason == ""
+    assert "def downstream" in inv.layer_files[("peer", "peer_retry.py")].text
+
+
+def test_inventory_falls_back_to_targeted_peer_entries_on_full_listing_limit(
+    roots, monkeypatch
+):
+    from review_sensei.architecture_audit import git as git_io
+    from review_sensei.architecture_audit import inventory as inv_mod
+
+    q = fixture("boundary.request")
+    peer_pin = commit(
+        roots["peer"],
+        {"peer_retry.py": b"def downstream():\n    return 'ok'\n"},
+        "peer-retry",
+    )
+    q["snapshot"][1] = peer_pin
+    q["baseline"]["rules"].append(
+        {
+            **q["baseline"]["rules"][0],
+            "rule_id": "retry",
+            "kind": "retry_amplification",
+            "scope": ["core/service.py"],
+            "target": "peer-api",
+            "peer": "",
+            "retry_policy": {
+                "id": "retry",
+                "operation": "POST /v1/send",
+                "dependency": "peer-api",
+                "max_total_attempts": 3,
+                "max_retry_layers": 1,
+                "retry_owner": "gateway",
+                "require_backoff": False,
+                "require_jitter": False,
+                "unit": "attempts_per_request",
+                "path": [
+                    {
+                        "layer": "gateway",
+                        "repo_id": "app",
+                        "module": "core/service.py",
+                        "entry": "service",
+                    },
+                    {
+                        "layer": "service",
+                        "repo_id": "peer",
+                        "module": "peer_retry.py",
+                        "entry": "downstream",
+                    },
+                ],
+            },
+        }
+    )
+    q["baseline_digest"] = digest(q["baseline"])
+    validate_request(q, q["baseline_digest"])
+
+    real_entries = git_io.entries
+    targeted_peer_calls = []
+
+    def limited_peer_entries(root, commit_oid, tree_oid=None, path=None):
+        if root.resolve() == roots["peer"].resolve():
+            if path is None:
+                raise git_io.GitOutputLimit("Git inventory over limit")
+            targeted_peer_calls.append(path)
+        return real_entries(root, commit_oid, tree_oid, path)
+
+    monkeypatch.setattr(inv_mod, "entries", limited_peer_entries)
+    inv = inventory(q, roots)
+
+    assert "peer" not in inv.present_repos
+    assert "public/api.txt" in targeted_peer_calls
+    assert "peer_retry.py" in targeted_peer_calls
+    assert "wire" in inv.peers and inv.peers["wire"].text
+    assert inv.layer_files[("peer", "peer_retry.py")].reason == ""
+    assert "def downstream" in inv.layer_files[("peer", "peer_retry.py")].text

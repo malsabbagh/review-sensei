@@ -207,10 +207,22 @@ def _root_ceiling(path: Path) -> Path | None:
     return parent if parent != path else None
 
 
-def _check_root_rev_parse(path: Path, lines: list[bytes]) -> None:
-    if len(lines) != 4:
+def _check_root_rev_parse(path: Path, raw: bytes) -> None:
+    if not raw.endswith(b"\n"):
         raise ValueError("unverified repository root")
-    bare_flag, inside_flag, abs_git_dir, prefix = lines
+    parts = raw[:-1].split(b"\n", 2)
+    if len(parts) != 3:
+        raise ValueError("unverified repository root")
+    bare_flag = parts[0].removesuffix(b"\r")
+    inside_flag = parts[1].removesuffix(b"\r")
+    rest = parts[2]
+    # Non-empty --show-prefix always ends with '/'; empty --show-prefix leaves
+    # a single trailing '\n' (or '\r\n') immediately after --absolute-git-dir,
+    # even when the repository path itself contains embedded '\n' or '\r'.
+    has_empty_prefix = rest.endswith(b"\n")
+    abs_git_dir = (
+        rest[:-1].removesuffix(b"\r") if has_empty_prefix else rest.rsplit(b"\n", 1)[0]
+    )
     if bare_flag == b"true":
         if inside_flag != b"false":
             raise ValueError("unverified repository root")
@@ -222,7 +234,7 @@ def _check_root_rev_parse(path: Path, lines: list[bytes]) -> None:
     elif bare_flag == b"false":
         if inside_flag != b"true":
             raise ValueError("unverified repository root")
-        require(prefix == b"", "binding is not a repository root")
+        require(has_empty_prefix, "binding is not a repository root")
     else:
         raise ValueError("unverified repository root")
 
@@ -240,7 +252,7 @@ def _validate_single_root(path: Path) -> None:
         )
     except ValueError:
         raise ValueError("unverified repository root") from None
-    _check_root_rev_parse(path, raw.splitlines())
+    _check_root_rev_parse(path, raw)
 
 
 def _resolve_non_overlapping_roots(roots: dict[str, Path]) -> dict[str, Path]:
@@ -386,7 +398,12 @@ class _BatchBlobReader:
         child = self._child
         if child is None or len(wanted) > 512 or len(payload) > 4096:
             self._close_child()
-            return _read_blob_chunks(self._root, wanted, expected_sizes=expected_sizes)
+            return _read_blob_chunks(
+                self._root,
+                wanted,
+                expected_sizes=expected_sizes,
+                ceiling=self._ceiling,
+            )
         chunk_limit = min(
             MAX_TOTAL + 65536,
             sum(expected_sizes[oid] for oid in wanted) + len(wanted) * 128,
@@ -435,6 +452,7 @@ def _read_blob_chunks(
     wanted: list[str],
     *,
     expected_sizes: dict[str, int] | None = None,
+    ceiling: Path | None = None,
 ) -> dict[str, bytes]:
     if not wanted:
         return {}
@@ -452,7 +470,14 @@ def _read_blob_chunks(
             )
         else:
             chunk_limit = MAX_TOTAL + 65536
-        raw = git(root, "cat-file", "--batch", data=lines(chunk), limit=chunk_limit)
+        raw = git(
+            root,
+            "cat-file",
+            "--batch",
+            data=lines(chunk),
+            limit=chunk_limit,
+            ceiling=ceiling,
+        )
         blobs.update(_parse_batch_blobs(raw, chunk, expected_sizes=expected_sizes))
     return blobs
 
