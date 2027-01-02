@@ -419,6 +419,33 @@ def _parser(*, include_hosted: bool = False) -> argparse.ArgumentParser:
             "--oidc-token",
             help="Optional GitHub Actions OIDC assertion for the hosted ledger.",
         )
+    parser.add_argument(
+        "--core-profile",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Explicit local sensei.activation/1 operator profile JSON path",
+    )
+    parser.add_argument(
+        "--core-mode",
+        choices=("standalone", "preview", "enabled"),
+        default=None,
+        help="Per-invocation Core activation mode (standalone, preview, enabled)",
+    )
+    parser.add_argument(
+        "--core-explain",
+        action="store_true",
+        help=(
+            "Emit redacted Core activation readiness and refusal diagnostics "
+            "with zero side effects or credential reads"
+        ),
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Format Core activation diagnostics or preview output as JSON",
+    )
     return parser
 
 

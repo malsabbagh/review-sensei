@@ -117,7 +117,7 @@ class DecisionExecution:
             response_limit = self._reserve(payload, decision_api=decision_api)
             if not decision_api:
                 self.tracker.charge_stage(stage_limits)
-            admit_provider_usage()
+            admit_provider_usage(if_unadmitted=True)
         if decision_api:
             # Extensions without a transport witness may refuse in the callback.
             mark_opaque_dispatch()

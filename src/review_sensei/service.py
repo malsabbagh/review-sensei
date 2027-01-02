@@ -38,6 +38,7 @@ from .errors import (
     ReviewInputError,
     ReviewSenseiError,
 )
+from .execution_ledger import record_review_created
 from .models import (
     FindingLifecycleRecord,
     LearningProposal,
@@ -2485,6 +2486,8 @@ class ReviewService:
         analysis_accounted: bool = False,
         reconciliation_coverage: _CoverageDecision | None = None,
     ) -> ReviewRun:
+        if result is not None:
+            record_review_created(boundary="service.review_run")
         return ReviewRun(
             RunOutcome(
                 status,

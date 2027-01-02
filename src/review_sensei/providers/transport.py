@@ -21,6 +21,7 @@ from urllib.request import HTTPHandler, HTTPSHandler, Request
 
 from .._cancellation import defer_interrupt
 from ..errors import ProviderError
+from ..execution_ledger import mark_native_provider_http
 
 _TRANSIENT_NETWORK_ERRNOS = frozenset(
     {
@@ -256,19 +257,20 @@ def response_read_deadline(
     timeout: float | None, *, deadline_limit: float | None = None
 ) -> Iterator[None]:
     """Carry one deadline through urllib, capped by an earlier send deadline."""
-    if timeout is None:
-        yield
-        return
-    deadline = monotonic() + timeout
-    if deadline_limit is not None:
-        deadline = min(deadline, deadline_limit)
-    token = _RESPONSE_DEADLINE.set(deadline)
-    try:
-        _remaining(deadline)
-        yield
-        _remaining(deadline)
-    finally:
-        _RESPONSE_DEADLINE.reset(token)
+    with mark_native_provider_http():
+        if timeout is None:
+            yield
+            return
+        deadline = monotonic() + timeout
+        if deadline_limit is not None:
+            deadline = min(deadline, deadline_limit)
+        token = _RESPONSE_DEADLINE.set(deadline)
+        try:
+            _remaining(deadline)
+            yield
+            _remaining(deadline)
+        finally:
+            _RESPONSE_DEADLINE.reset(token)
 
 
 class _DeadlineReader(io.RawIOBase):

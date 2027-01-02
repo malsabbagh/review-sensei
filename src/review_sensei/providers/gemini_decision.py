@@ -34,6 +34,10 @@ class GeminiDecisionProvider:
         self.model = settings.model
         self._api = GeminiAPI(key)
 
+    @property
+    def endpoint(self) -> str:
+        return f"{GEMINI_BASE_URL}/decisions"
+
     def serialize_request(self, request: ReviewDecisionRequest) -> str:
         """Return the same UTF-8 body that execute meters and Gemini receives."""
         if request.provider != self.name or request.model != self.model:

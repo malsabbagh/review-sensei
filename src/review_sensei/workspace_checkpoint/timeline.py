@@ -9,6 +9,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ..execution_ledger import (
+    record_read_only_export,
+    record_unresolved_acknowledgement,
+)
 from .contract import (
     CONTRACT_VERSION,
     DERIVED_STATUS_FILENAME,
@@ -802,6 +806,11 @@ def inspect_native_dispatch(
         "Invalid native dispatch state.",
     )
     assert next_action is not None
+    record_read_only_export(boundary="workspace.inspect_native_dispatch", detail=status)
+    if status == "pending":
+        record_unresolved_acknowledgement(
+            boundary="workspace.inspect_native_dispatch", detail="pending"
+        )
     return {
         "schema": "review-sensei.private-dispatch-status/1",
         "state": status,

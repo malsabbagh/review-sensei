@@ -14,6 +14,7 @@ from threading import Lock
 from typing import Literal
 
 from .errors import ReviewInputError
+from .execution_ledger import record_charge, record_provider_attempt
 from .models import (
     MAX_PROVIDER_TOKEN_COUNT,
     ProviderResponse,
@@ -317,10 +318,16 @@ def observe_usage_route(route: _Route | None) -> Iterator[None]:
         _route.reset(token)
 
 
-def admit_provider_usage(route: _Route | None = None) -> None:
+def admit_provider_usage(
+    route: _Route | None = None, *, if_unadmitted: bool = False
+) -> None:
     route = route or _route.get()
-    if route is not None:
+    if route is not None and (not if_unadmitted or route.attempt is None):
         route.admit()
+        record_charge(
+            kind="decision" if route.stage.startswith("decision") else "review",
+            boundary="provider_usage.admit",
+        )
 
 
 def mark_opaque_dispatch(*, preflight_refused: bool = False) -> None:
@@ -364,6 +371,12 @@ def mark_provider_sent(*, preauthorized: bool = False) -> None:
             if attempt.state in ("not_dispatched", "dispatch_unobserved"):
                 attempt.state = "outcome_unknown"
                 attempt.dispatched_at_ms = int(route.capture.clock() * 1000)
+        record_provider_attempt(
+            kind="decision" if route.stage.startswith("decision") else "review",
+            boundary="provider_usage.sent",
+        )
+    else:
+        record_provider_attempt(kind="review", boundary="provider_usage.sent")
 
 
 def report_provider_usage(
@@ -385,6 +398,11 @@ def report_provider_usage(
         )
         attempt.tokens = attempt.tokens or tokens
         attempt.charge = attempt.charge or charge
+    if charge is not None:
+        record_charge(
+            kind="decision" if route.stage.startswith("decision") else "review",
+            boundary="provider_usage.charge",
+        )
 
 
 def report_primary_response(response: object) -> None:

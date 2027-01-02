@@ -530,6 +530,7 @@ def _public_transport_options(request: TransportRequest, endpoint: str) -> bool:
 
     if request.provider not in {
         "ollama",
+        "cloud-ollama",
         "gemini",
         "openai",
         "openai-compatible",

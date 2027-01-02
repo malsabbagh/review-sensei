@@ -751,6 +751,36 @@ def _require_adapted_primary_adapter(adapter: object, *, owner: object) -> None:
         )
 
 
+def _decision_http_evaluators() -> tuple[tuple[type, object], ...]:
+    from .providers.decision import (
+        OllamaCloudDecisionProvider,
+        OllamaDecisionProvider,
+        OpenAIDecisionProvider,
+        OpenRouterDecisionProvider,
+    )
+    from .providers.gemini_decision import GeminiDecisionProvider
+
+    return (
+        (GeminiDecisionProvider, GeminiDecisionProvider.evaluate),
+        (OllamaCloudDecisionProvider, OllamaCloudDecisionProvider.evaluate),
+        (OllamaDecisionProvider, OllamaDecisionProvider.evaluate),
+        (OpenAIDecisionProvider, OpenAIDecisionProvider.evaluate),
+        (OpenRouterDecisionProvider, OpenRouterDecisionProvider.evaluate),
+    )
+
+
+def _require_adapted_decision_adapter(adapter: object, *, owner: object) -> None:
+    from .providers.decision import _DecisionHTTP
+
+    if not _is_bound_native_adapter(adapter, _decision_http_evaluators(), owner=owner):
+        raise RequestHeld("transport_route_denied")
+    provider = adapter.__self__
+    if isinstance(provider, _DecisionHTTP) and provider._opener is not None:
+        raise ReviewInputError(
+            "transport_route_denied", diagnostic="transport_route_denied"
+        )
+
+
 def _require_privacy_http_adapter(
     adapter: object, *, owner: object | None = None
 ) -> None:
@@ -1622,6 +1652,83 @@ def pack_decision(
     )
 
 
+def _decision_payload_digest(
+    request: ReviewDecisionRequest,
+    plan: PlannedRequest,
+    *,
+    max_output_bytes: int,
+    bind_original: bool = False,
+) -> str:
+    """Bind exact HTTP Decision wire bytes and response ceiling under a distinct domain."""
+    import json
+
+    identity: dict[str, object] = (
+        {"wire_sha256": plan.wire.digest}
+        if plan.wire is not None
+        else {"request_sha256": request.digest()}
+    )
+    if bind_original and plan._privacy is not None:
+        identity["original_wire_sha256"] = plan._privacy.original_sha256
+    raw = json.dumps(
+        {
+            **identity,
+            "provider": request.provider,
+            "model": request.model,
+            "request_sha256": request.digest(),
+            "response_bytes": max_output_bytes,
+            "decision_policy": "decision-v1",
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return sha256(raw).hexdigest()
+
+
+def decision_intent_digest(
+    provider: ReviewDecisionProvider,
+    request: ReviewDecisionRequest,
+    plan: PlannedRequest,
+    *,
+    max_output_bytes: int,
+) -> str:
+    """Return the native identity of an already packed HTTP Decision request."""
+    _require_adapted_decision_adapter(
+        getattr(provider, "evaluate", None), owner=provider
+    )
+    if plan.wire is None:
+        raise RequestHeld("request_encoding_unavailable")
+    if type(max_output_bytes) is not int or max_output_bytes < 1:
+        raise RequestHeld("request_encoding_unavailable")
+    sanitized, _ = sanitize_decision_request(request)
+    return _decision_payload_digest(
+        sanitized,
+        plan,
+        max_output_bytes=max_output_bytes,
+        bind_original=True,
+    )
+
+
+def _screen_decision_response(
+    response: ReviewDecisionResponse,
+) -> ReviewDecisionResponse:
+    if privacy_run() is not None:
+        require_outbound_clean(
+            {
+                "provider": response.provider,
+                "requested_model": response.requested_model,
+                "actual_model": response.actual_model,
+                "actual_provider": response.actual_provider,
+                "answers": [
+                    {"name": ans.name, "choice": ans.choice} for ans in response.answers
+                ],
+            },
+            surface="decision_response_metadata",
+        )
+    return response
+
+
 def dispatch_decision(
     provider: ReviewDecisionProvider,
     request: ReviewDecisionRequest,
@@ -1631,9 +1738,31 @@ def dispatch_decision(
     require_wire: bool = False,
     allow_cache: bool = False,
     evidence_followup: bool = False,
+    adapted: AdaptedDispatch | None = None,
 ) -> ReviewDecisionResponse:
     """Require one adapter debit by default. Only reuse-aware callers opt in."""
-    from .decision_diagnostics import DecisionReason, DecisionUnavailable
+    from .decision_diagnostics import (
+        DecisionAnswerError,
+        DecisionReason,
+        DecisionUnavailable,
+    )
+    from .outbound_privacy import OutboundPrivacyRefused
+
+    evaluate = provider.evaluate
+    if adapted is not None:
+        _require_privacy_http_adapter(evaluate, owner=provider)
+        run = privacy_run()
+        if run is not None and run.combined_send_is_current is None:
+            raise RequestHeld("sanitization_unavailable")
+        if (
+            plan is None
+            or plan.wire is None
+            or not getattr(evaluate, "observes_provider_transport", False)
+        ):
+            raise RequestHeld("transport_route_denied")
+        _require_adapted_decision_adapter(evaluate, owner=provider)
+        require_wire = True
+        allow_cache = False
 
     window = work.remaining_input_bytes()
     try:
@@ -1644,6 +1773,8 @@ def dispatch_decision(
         try:
             sanitized, _ = sanitize_decision_request(request)
         except SanitizationUnavailableError:
+            if adapted is not None:
+                raise RequestHeld("sanitization_unavailable") from None
             raise DecisionUnavailable(
                 DecisionReason.UNKNOWN, "decision sanitization unavailable"
             ) from None
@@ -1652,16 +1783,34 @@ def dispatch_decision(
         )
         if require_wire and plan.wire is None:
             raise RequestHeld("request_encoding_unavailable")
+        _require_current_privacy_proof(plan)
         route_ceiling = route_input_ceiling(provider, min(window, plan.window))
         if window <= 0 or plan.input_bytes > route_ceiling:
             raise RequestHeld("prompt_budget")
+        if adapted is not None and plan.source_bytes != utf8_size(
+            sanitized.state, label="decision state"
+        ):
+            raise RequestHeld("request_admission_mismatch")
 
         endpoint = (
             plan.wire.endpoint
             if plan.wire is not None
             else (getattr(provider, "endpoint", "") or "")
         )
-        payload_sha = plan.wire.digest if plan.wire is not None else sanitized.digest()
+        stage = "decision-followup" if evidence_followup else "decision"
+        response_limit = work.remaining_response_bytes()
+        if adapted is not None and response_limit <= 0:
+            raise RequestHeld("output_budget")
+        payload_sha = (
+            _decision_payload_digest(
+                sanitized,
+                plan,
+                max_output_bytes=response_limit,
+                bind_original=True,
+            )
+            if adapted is not None
+            else (plan.wire.digest if plan.wire is not None else sanitized.digest())
+        )
         channel_limits = ChannelLimits(
             channel="decision_api",
             max_input_bytes=max(1, route_ceiling),
@@ -1673,64 +1822,188 @@ def dispatch_decision(
             # A cache hit never enters here. Verify live adapter accounting
             # before the gateway can store the response, including for an
             # extension that has no wire encoder to enforce one admission.
+            if adapted is not None and _attempt.get() is not None:
+                raise RequestHeld("request_admission_mismatch")
+
+            def remaining_for_claim() -> float:
+                _require_current_privacy_proof(plan)
+                return work.remaining_seconds()
+
+            route_digest = (
+                adapted._preflight(remaining_for_claim) if adapted is not None else None
+            )
+            encode_native = (
+                adapted._bind_native_decision_encoder(provider)
+                if adapted is not None
+                else None
+            )
+            if (
+                adapted is not None
+                and (active_run := _require_current_privacy_proof(plan)) is not None
+            ):
+                wire = plan.wire
+                assert wire is not None
+                try:
+                    active_run.check_destination(wire.endpoint)
+                except SanitizationUnavailableError:
+                    raise RequestHeld("sanitization_unavailable") from None
+                adapted._require_local(remaining_for_claim)
+
+            sender_token = None
+            if adapted is not None:
+                sender_token = active_sender.enter_context(
+                    adapted.journal._dispatch_guard(grant=adapted.grant)
+                )
+
             before = work.calls
-            route = new_usage_route(
+            before_output_bytes = work.output_bytes
+            before_output_reserved = work.output_reserved
+            before_tracker_reserved = work.tracker.response_bytes_reserved
+            scoped = plan._privacy is not None
+            usage_route = new_usage_route(
                 provider,
                 sanitized.model,
-                stage="decision-followup" if evidence_followup else "decision",
+                stage=stage,
                 decision=True,
+                local_capture=UsageCapture() if adapted is not None or scoped else None,
+                before_send=(lambda: adapted.require_current(work.remaining_seconds))
+                if adapted is not None
+                else None,
             )
-            evaluate = provider.evaluate
-            with observe_usage_route(route):
-                result = _dispatch(
-                    plan,
-                    work.remaining_seconds,
-                    lambda _: evaluate(sanitized, work),
-                    adapter=evaluate,
-                    clock=getattr(work, "monotonic", None),
-                )
-                from .review_decision_contract import ReviewDecisionResponse
 
-                if isinstance(result, ReviewDecisionResponse):
-                    report_provider_usage(
-                        model=result.actual_model
-                        if result.actual_model != "unreported"
-                        else None,
-                        provider=result.actual_provider,
-                        tokens=normalize_usage(
-                            prompt=result.input_tokens,
-                            output=result.output_tokens,
-                            reasoning_in_completion=True,
-                        ),
+            if adapted is not None:
+                with work.tracker.dispatch_lock:
+                    if work.remaining_seconds() <= 0:
+                        raise RequestHeld("deadline_exceeded")
+                    live_response_limit = work.remaining_response_bytes()
+                    if live_response_limit <= 0:
+                        raise RequestHeld("output_budget")
+                    wire = plan.wire
+                    assert wire is not None
+                    assert route_digest is not None
+                    assert encode_native is not None
+                    with plan._use.reserve_for_journal():
+                        adapted._claim_decision(
+                            wire,
+                            route_digest=route_digest,
+                            provider=provider,
+                            native_request=sanitized,
+                            encode_native=encode_native,
+                            packet_digest=payload_sha,
+                            response_bytes=live_response_limit,
+                            stage=stage,
+                            remaining_seconds=remaining_for_claim,
+                            original_body_sha256=(
+                                plan._privacy.original_sha256
+                                if plan._privacy is not None
+                                else None
+                            ),
+                        )
+                    if usage_route is not None:
+                        admit_provider_usage(usage_route)
+
+            try:
+                with observe_usage_route(usage_route):
+                    if adapted is not None:
+                        adapted.require_current(work.remaining_seconds)
+                    result = _dispatch(
+                        plan,
+                        work.remaining_seconds,
+                        lambda _: evaluate(sanitized, work),
+                        adapter=evaluate,
+                        dispatch_fence=adapted.fence if adapted is not None else None,
+                        plan_reserved=adapted is not None,
+                        clock=getattr(work, "monotonic", None),
                     )
+                    from .review_decision_contract import ReviewDecisionResponse
+
+                    if isinstance(result, ReviewDecisionResponse):
+                        _screen_decision_response(result)
+                        report_provider_usage(
+                            model=result.actual_model
+                            if result.actual_model != "unreported"
+                            else None,
+                            provider=result.actual_provider,
+                            tokens=normalize_usage(
+                                prompt=result.input_tokens,
+                                output=result.output_tokens,
+                                reasoning_in_completion=True,
+                            ),
+                        )
+            except (
+                RequestHeld,
+                OutboundPrivacyRefused,
+                ReviewInputError,
+                DecisionUnavailable,
+                DecisionAnswerError,
+                ProviderError,
+            ):
+                if adapted is not None and usage_route is not None:
+                    observation = usage_route.observation()
+                    if observation.state == "not_dispatched":
+                        adapted.record(
+                            observation,
+                            output_bytes=None,
+                            _sender_token=sender_token,
+                        )
+                        with work.tracker.dispatch_lock:
+                            delta_reserved = (
+                                work.output_reserved - before_output_reserved
+                            )
+                            if delta_reserved > 0:
+                                work.output_reserved = before_output_reserved
+                                work.tracker.response_bytes_reserved = (
+                                    before_tracker_reserved
+                                )
+                    elif (
+                        observation.state == "response_received"
+                        and work.output_bytes > before_output_bytes
+                    ):
+                        adapted.record(
+                            observation,
+                            output_bytes=work.output_bytes - before_output_bytes,
+                            _sender_token=sender_token,
+                        )
+                raise
+
             if work.calls != before + 1:
                 raise ReviewInputError(
                     "decision adapter did not use one admitted dispatch"
                 )
             result.validate(sanitized)
+            if adapted is not None and usage_route is not None:
+                actual_bytes = max(0, work.output_bytes - before_output_bytes)
+                adapted.record(
+                    usage_route.observation(),
+                    output_bytes=actual_bytes,
+                    _sender_token=sender_token,
+                )
             return result
 
-        response = DEFAULT_REQUEST_GATEWAY.execute(
-            channel_limits=channel_limits,
-            provider=sanitized.provider,
-            model=sanitized.model,
-            endpoint=str(endpoint),
-            payload_sha256=payload_sha,
-            input_bytes=plan.input_bytes,
-            policy_version=PACKING_POLICY,
-            admit_and_send=_admit_and_send,
-            allow_cache=allow_cache,
-            validate_cached=lambda payload: _validate_cached_decision_response(
-                payload, request=sanitized
-            ),
-            serialize_for_cache=lambda resp: _serialize_decision_response(
-                resp, request=sanitized
-            ),
-        )
+        with ExitStack() as active_sender:
+            response = DEFAULT_REQUEST_GATEWAY.execute(
+                channel_limits=channel_limits,
+                provider=sanitized.provider,
+                model=sanitized.model,
+                endpoint=str(endpoint),
+                payload_sha256=payload_sha,
+                input_bytes=plan.input_bytes,
+                policy_version=PACKING_POLICY,
+                admit_and_send=_admit_and_send,
+                allow_cache=allow_cache and adapted is None,
+                validate_cached=lambda payload: _validate_cached_decision_response(
+                    payload, request=sanitized
+                ),
+                serialize_for_cache=lambda resp: _serialize_decision_response(
+                    resp, request=sanitized
+                ),
+            )
         if sanitized != request:
             return replace(response, request_sha256=request.digest())
         return response
     except RequestHeld as exc:
+        if adapted is not None:
+            raise
         reason = {
             "deadline_exceeded": DecisionReason.DEADLINE,
             "prompt_budget": DecisionReason.BUDGET,

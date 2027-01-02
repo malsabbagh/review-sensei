@@ -48,6 +48,60 @@ class OutboundPrivacyRefused(SanitizationUnavailableError):
     """A static refusal safe to expose to callers and diagnostics."""
 
 
+# Hosted and publication surfaces that remain explicitly held under protected
+# execution until each route has its own qualified end-to-end verification.
+HELD_HOSTED_AND_PUBLICATION_PATHS: tuple[dict[str, str], ...] = (
+    {
+        "path": "review_sensei_github.v6_pilot_runner.V6PilotRunner",
+        "category": "hosted_publication",
+        "status": "held",
+        "reason": "unverified_hosted_writer",
+    },
+    {
+        "path": "review_sensei_github.v6_workflow_event",
+        "category": "hosted_publication",
+        "status": "held",
+        "reason": "unverified_hosted_writer",
+    },
+    {
+        "path": "review_sensei.autofix.publish.invoke_publisher",
+        "category": "publication",
+        "status": "held",
+        "reason": "unverified_external_publisher",
+    },
+    {
+        "path": "review_sensei.autofix.delegation",
+        "category": "hosted_publication",
+        "status": "held",
+        "reason": "unverified_external_publisher",
+    },
+    {
+        "path": "review_sensei.writer_containment.LIVE_CANONICAL_CUTOVER_ENABLED",
+        "category": "hosted_writer",
+        "status": "held",
+        "reason": "live_canonical_cutover_disabled",
+    },
+    {
+        "path": "review_sensei.cli.review_command[transaction|session-ledger|github-session-ledger|local-session|workspace|hosted_hooks]",
+        "category": "transactional_and_hosted_cli",
+        "status": "held",
+        "reason": "opaque_outbound_refused",
+    },
+    {
+        "path": "review_sensei.providers.native_cli.NativeCLIProvider",
+        "category": "native_cli",
+        "status": "held",
+        "reason": "opaque_native_cli_refused_under_privacy",
+    },
+    {
+        "path": "review_sensei.providers.ollama_cli.OllamaCLIDecisionProvider",
+        "category": "native_cli",
+        "status": "held",
+        "reason": "opaque_native_cli_refused_under_privacy",
+    },
+)
+
+
 def _refused() -> OutboundPrivacyRefused:
     return OutboundPrivacyRefused("outbound privacy verification refused")
 
