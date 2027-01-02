@@ -816,6 +816,13 @@ def _validate_plan_call_budget(plan: BatchPlanRecord | BatchPlanManifestRecord) 
         raise ReviewInputError(
             "invalid primary call budget", diagnostic="v6_invalid_ledger_field"
         )
+    if (
+        plan.exclude_prior_findings is not None
+        and type(plan.exclude_prior_findings) is not bool
+    ):
+        raise ReviewInputError(
+            "invalid exclude_prior_findings", diagnostic="v6_invalid_ledger_field"
+        )
 
 
 @dataclass(frozen=True)
@@ -836,6 +843,7 @@ class BatchPlanRecord:
     schema: str = BATCH_PLAN_SCHEMA
     primary_call_budget: bool = False
     provider_call_reserve: int = 0
+    exclude_prior_findings: bool | None = None
 
     @property
     def effective_provider_calls(self) -> int:
@@ -1013,6 +1021,7 @@ class BatchPlanManifestRecord:
     schema: str = BATCH_PLAN_MANIFEST_SCHEMA
     primary_call_budget: bool = False
     provider_call_reserve: int = 0
+    exclude_prior_findings: bool | None = None
 
     @property
     def effective_provider_calls(self) -> int:
@@ -1627,6 +1636,8 @@ def _plan_call_fields(
         fields["primary_call_budget"] = True
     if plan.provider_call_reserve:
         fields["provider_call_reserve"] = plan.provider_call_reserve
+    if plan.exclude_prior_findings is not None:
+        fields["exclude_prior_findings"] = plan.exclude_prior_findings
     return fields
 
 
@@ -2338,12 +2349,22 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "batches",
                 "non_text_changes",
             }
-            if set(payload) - {
-                "primary_call_budget",
-                "provider_call_reserve",
-            } != expected_keys or (
-                "primary_call_budget" in payload
-                and payload["primary_call_budget"] is not True
+            if (
+                set(payload)
+                - {
+                    "primary_call_budget",
+                    "provider_call_reserve",
+                    "exclude_prior_findings",
+                }
+                != expected_keys
+                or (
+                    "primary_call_budget" in payload
+                    and payload["primary_call_budget"] is not True
+                )
+                or (
+                    "exclude_prior_findings" in payload
+                    and type(payload["exclude_prior_findings"]) is not bool
+                )
             ):
                 raise V6LedgerIntegrityError(
                     "BatchPlanRecord has unexpected or missing keys",
@@ -2380,6 +2401,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 max_provider_calls=_require_mapping_int(payload, "max_provider_calls"),
                 primary_call_budget=payload.get("primary_call_budget") is True,
                 provider_call_reserve=_read_plan_reserve(payload),
+                exclude_prior_findings=payload.get("exclude_prior_findings"),
                 batches=tuple(raw_batches),
                 non_text_changes=tuple(raw_non_text),
             )
@@ -2437,12 +2459,22 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 "part_sha256s",
                 "batch_count",
             }
-            if set(payload) - {
-                "primary_call_budget",
-                "provider_call_reserve",
-            } != expected_keys or (
-                "primary_call_budget" in payload
-                and payload["primary_call_budget"] is not True
+            if (
+                set(payload)
+                - {
+                    "primary_call_budget",
+                    "provider_call_reserve",
+                    "exclude_prior_findings",
+                }
+                != expected_keys
+                or (
+                    "primary_call_budget" in payload
+                    and payload["primary_call_budget"] is not True
+                )
+                or (
+                    "exclude_prior_findings" in payload
+                    and type(payload["exclude_prior_findings"]) is not bool
+                )
             ):
                 raise V6LedgerIntegrityError(
                     "BatchPlanManifestRecord has unexpected or missing keys",
@@ -2479,6 +2511,7 @@ def _record_from_mapping(payload: Mapping[str, Any]) -> V6LedgerRecord:
                 max_provider_calls=_require_mapping_int(payload, "max_provider_calls"),
                 primary_call_budget=payload.get("primary_call_budget") is True,
                 provider_call_reserve=_read_plan_reserve(payload),
+                exclude_prior_findings=payload.get("exclude_prior_findings"),
                 plan_sha256=_require_mapping_str(payload, "plan_sha256"),
                 total_parts=_require_mapping_int(payload, "total_parts"),
                 part_record_ids=tuple(raw_part_ids),

@@ -633,6 +633,7 @@ def _split_batch_plan_into_parts(
         max_provider_calls=plan_rec.max_provider_calls,
         primary_call_budget=plan_rec.primary_call_budget,
         provider_call_reserve=plan_rec.provider_call_reserve,
+        exclude_prior_findings=plan_rec.exclude_prior_findings,
         plan_sha256=plan_sha256,
         total_parts=total_parts,
         part_record_ids=tuple(part.record_id for part in parts),

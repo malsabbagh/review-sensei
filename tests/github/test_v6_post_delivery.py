@@ -5211,9 +5211,7 @@ class V6PostDeliveryTests(unittest.TestCase):
             policy="auto-approve",
             head_sha=HEAD_A,
         )
-        self.assertIn(
-            f"@reviewsensei rescan commit {HEAD_A}", no_retained_hold.summary
-        )
+        self.assertIn(f"@reviewsensei rescan commit {HEAD_A}", no_retained_hold.summary)
         self.assertNotIn("@reviewsensei review remaining", no_retained_hold.summary)
         guidance = format_hold_guidance(
             "v6_remaining_requires_retained_coverage", pr_head_sha=HEAD_A
