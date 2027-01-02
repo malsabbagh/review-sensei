@@ -196,10 +196,55 @@ def main(argv: list[str]) -> int:
         allow_abbrev=False,
         description="Advisory audit of pinned Git objects. No PR status or writes.",
     )
-    p.add_argument("--request", type=Path, required=True)
+    p.add_argument("--request", type=Path, required=False, default=None)
     p.add_argument("--approved-baseline", metavar="SHA256")
     p.add_argument("--repo", action="append", default=[], metavar="ID=DIR")
     p.add_argument("--format", choices=["markdown", "json"], default="json")
+    p.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Format Core activation diagnostics or audit output as canonical JSON",
+    )
+    p.add_argument(
+        "--core-profile",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Explicit local sensei.activation/1 operator profile JSON path",
+    )
+    p.add_argument(
+        "--core-mode",
+        choices=("standalone", "preview", "enabled"),
+        default=None,
+        help="Per-invocation Core activation mode (standalone, preview, enabled)",
+    )
+    p.add_argument(
+        "--core-explain",
+        action="store_true",
+        help="Emit redacted Core activation readiness and refusal diagnostics with zero effects",
+    )
+    p.add_argument(
+        "--managed-cache-dir",
+        type=Path,
+        default=None,
+        help="Optional private parent directory for Core managed index reuse",
+    )
+    p.add_argument(
+        "--managed-trust-domain",
+        default=None,
+        help="Optional explicit trust domain for Core managed index partitioning",
+    )
+    p.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Bypass Core managed index cache reuse (cold no-cache path)",
+    )
+    p.add_argument(
+        "--allow-refresh",
+        action="store_true",
+        help="Authorize Core managed index refresh on changed source pins",
+    )
     p.add_argument(
         "--max-bytes",
         type=int,
@@ -267,6 +312,111 @@ def main(argv: list[str]) -> int:
     )
     args = p.parse_args(argv)
     try:
+        core_requested = (
+            args.core_explain
+            or args.core_profile is not None
+            or args.core_mode is not None
+        )
+        if core_requested:
+            from ..core_enablement import (
+                CoreActivationOptions,
+                format_review_activation_human,
+                run_architecture_audit_with_activation,
+            )
+
+            options = CoreActivationOptions(
+                profile_path=args.core_profile,
+                mode=args.core_mode,
+                explain=bool(args.core_explain),
+                as_json=bool(args.as_json),
+            )
+            if args.core_explain:
+                q_opt = read(args.request) if args.request is not None else None
+                res = run_architecture_audit_with_activation(
+                    request=q_opt,
+                    approved_baseline=args.approved_baseline,
+                    roots={},
+                    options=options,
+                    max_bytes=args.max_bytes,
+                )
+                doc = res["document"]
+                if args.as_json or "--format" in argv and args.format == "json":
+                    print(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False))
+                else:
+                    sys.stdout.write(format_review_activation_human(doc))
+                return int(res["exit_code"])
+
+            # Non-explain Core mode (standalone | preview | enabled):
+            # explicit standalone without profile falls through cleanly to native path.
+            if not (args.core_mode == "standalone" and args.core_profile is None):
+                require(args.request is not None, "missing --request")
+                assert args.request is not None
+                require(
+                    args.model is None or args.provider_profile is not None,
+                    "--model requires --provider-profile",
+                )
+                require(
+                    256 <= args.max_bytes <= 262144 and 0 <= args.max_calls <= 64,
+                    "invalid budget",
+                )
+                q = read(args.request)
+                roots = {}
+                for binding in args.repo:
+                    key, _, value = binding.partition("=")
+                    require(key and value and key not in roots, "invalid binding")
+                    roots[key] = Path(value)
+                outcome = run_architecture_audit_with_activation(
+                    request=q,
+                    approved_baseline=args.approved_baseline,
+                    roots=roots,
+                    options=options,
+                    max_bytes=args.max_bytes,
+                    knowledge_snapshot=args.knowledge_snapshot,
+                    knowledge_grant=args.knowledge_grant,
+                    impact_base=args.impact_base,
+                    impact_base_tree=args.impact_base_tree,
+                    cache_path=None if args.core_mode == "preview" else args.cache,
+                    receipt_path=None if args.core_mode == "preview" else args.receipt,
+                    managed_cache_parent=args.managed_cache_dir,
+                    managed_trust_domain=args.managed_trust_domain,
+                    managed_no_cache=bool(args.no_cache),
+                    managed_allow_refresh=bool(args.allow_refresh),
+                    full=bool(args.full),
+                )
+                if outcome["kind"] == "hold":
+                    if args.as_json or args.format == "json":
+                        print(
+                            json.dumps(
+                                outcome, sort_keys=True, indent=2, ensure_ascii=False
+                            )
+                        )
+                    else:
+                        sys.stdout.write(
+                            format_review_activation_human(outcome["activation"])
+                        )
+                    return int(outcome["exit_code"])
+                if outcome["kind"] == "preview":
+                    print(
+                        json.dumps(
+                            outcome, sort_keys=True, indent=2, ensure_ascii=False
+                        )
+                    )
+                    return int(outcome["exit_code"])
+                if outcome["kind"] == "audit":
+                    if outcome["mode"] == "standalone" and args.format == "markdown":
+                        print(markdown(outcome["report"], q))
+                    else:
+                        print(
+                            json.dumps(
+                                {k: v for k, v in outcome.items() if k != "report"},
+                                sort_keys=True,
+                                indent=2,
+                                ensure_ascii=False,
+                            )
+                        )
+                    return int(outcome["exit_code"])
+        require(args.request is not None, "missing --request")
+        assert args.request is not None
         require(
             args.model is None or args.provider_profile is not None,
             "--model requires --provider-profile",

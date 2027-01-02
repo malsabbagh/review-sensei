@@ -315,3 +315,67 @@ python3 -I scripts/qualify_architecture_audit.py \
   --executable "$installed_bin" --source "$(git rev-parse HEAD)" \
   --output "$private/new-qualification"
 ```
+
+## Optional Sensei Core activation modes (`standalone`, `preview`, `enabled`)
+
+Standalone ReviewSensei requires no Sensei Core installation and never imports
+`sensei_core` when invoked without Core activation flags. Operators who install
+a compatible pinned `sensei-core` wheel into the same interpreter can opt in per
+invocation or through a local `sensei.activation/1` profile:
+
+- `--core-profile PATH`: explicit local `sensei.activation/1` JSON profile.
+- `--core-mode standalone|preview|enabled`: per-invocation override within
+  operator ceilings (cannot widen budgets, destinations, or lower protections).
+- `--core-explain --json`: redacted readiness and refusal diagnostics with zero
+  credential reads, zero side effects, and `authorization_granted: false`.
+
+### Runnable synthetic examples per mode
+
+```sh
+# 1. Standalone (default — works identically with or without sensei-core installed)
+review-sensei architecture-audit --request "$request" \
+  --approved-baseline "$owner_pin" --repo "app=$app_dir"
+
+# 2. Read-only readiness diagnostic (zero credential reads, zero side effects)
+review-sensei architecture-audit --core-profile "$profile" \
+  --core-mode preview --core-explain --json
+
+# 3. Preview (verifies policy/candidate/peer pins, snapshot & mandatory coverage;
+#    zero provider/Decision calls, zero cache/receipt writes, zero approvals)
+review-sensei architecture-audit --core-profile "$profile" --core-mode preview \
+  --request "$request" --approved-baseline "$owner_pin" \
+  --repo "client=$client_dir" --repo "gateway=$gateway_dir" --repo "service=$service_dir" \
+  --knowledge-snapshot "$snapshot" --knowledge-grant "$grant" \
+  --impact-base "$base_commit" --impact-base-tree "$base_tree"
+
+# 4. Enabled (verifies Core + Review build compatibility, consumes verified
+#    impact/managed index, and runs full independent source discovery)
+review-sensei architecture-audit --core-profile "$profile" --core-mode enabled \
+  --request "$request" --approved-baseline "$owner_pin" \
+  --repo "client=$client_dir" --repo "gateway=$gateway_dir" --repo "service=$service_dir" \
+  --knowledge-snapshot "$snapshot" --knowledge-grant "$grant" \
+  --impact-base "$base_commit" --impact-base-tree "$base_tree"
+```
+
+### Exit behavior, refusal recovery, hosted holds, and rollback
+
+- **Exit codes:** `0` = ready / audit document emitted; `1` = Core activation
+  hold or refusal (e.g. `core_absent`, `incompatible_build`, `unsupported_route`,
+  `admitted_downgrade_forbidden`); `2` = invalid arguments, malformed profile, or
+  baseline/pin/snapshot refusal (`audit_pin_mismatch`, stale grant, missing root).
+- **Same-version incompatible builds:** A build advertising the same version
+  (such as published `0.9.12` predating snapshot, impact, privacy, dispatch, and
+  execution-ledger adapters) is refused with `incompatible_build` before any
+  effect. Upgrade both wheels to pinned compatible digests; standalone commands
+  remain functional in the meantime.
+- **Hosted publication holds:** Hosted writers (`V6PilotRunner`, workflow event
+  publishers, external `autofix.publish`, and `LIVE_CANONICAL_CUTOVER_ENABLED`)
+  remain explicitly held under protected Core activation until independently
+  qualified against trusted deployment settings. Repository changes under review
+  cannot opt themselves into a different provider or publisher.
+- **Rollback to standalone:** Omit `--core-profile` and `--core-mode` (or pass
+  `--core-mode standalone`) for **new** work. Previously admitted operations keep
+  their original protection, private `DispatchJournal`, continuity witness,
+  checkpoint binding, reservation, and settlement receipts. Never delete an
+  unsettled (`pending`) journal to force a rerun; reconcile with an independently
+  verified native receipt first, and purge only disposable caches.

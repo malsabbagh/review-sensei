@@ -352,6 +352,94 @@ def _main(argv: list[str] | None = None, *, hosted_hooks: object | None = None) 
         if args.version:
             print(_package_version())
             return 0
+        core_profile = getattr(args, "core_profile", None)
+        core_mode = getattr(args, "core_mode", None)
+        core_explain = bool(getattr(args, "core_explain", False))
+        if core_explain or core_profile is not None or core_mode is not None:
+            from ..core_enablement import (
+                CoreActivationOptions,
+                format_review_activation_human,
+                resolve_review_activation,
+            )
+
+            as_json = bool(getattr(args, "as_json", False)) or args.format == "json"
+            selected_provider = getattr(args, "provider", None)
+            if selected_provider in ("codex", "muse-cli", "gemini-cli", "ollama-cli"):
+                route_class = "native_cli"
+            elif selected_provider == "fixture" or selected_provider is None:
+                route_class = "offline"
+            else:
+                route_class = "api"
+            fingerprints: list[tuple[str, str]] = []
+            source_state = "unspecified"
+            if args.diff is not None:
+                if args.diff.is_file():
+                    import hashlib
+
+                    source_state = "verified"
+                    fingerprints.append(
+                        (
+                            "diff_sha256",
+                            hashlib.sha256(args.diff.read_bytes()).hexdigest(),
+                        )
+                    )
+                else:
+                    source_state = "stale"
+            hosted_requested = hosted_hooks is not None or bool(
+                getattr(args, "github_session_ledger", False)
+            )
+            outcome = resolve_review_activation(
+                workflow="review",
+                options=CoreActivationOptions(
+                    profile_path=core_profile,
+                    mode=core_mode,
+                    explain=core_explain,
+                    as_json=as_json,
+                ),
+                route_class=route_class,
+                source_state=source_state,
+                input_fingerprints=tuple(fingerprints),
+                hosted=hosted_requested,
+            )
+            if core_explain:
+                if as_json:
+                    sys.stdout.write(
+                        json.dumps(outcome.explanation, sort_keys=True, indent=2) + "\n"
+                    )
+                else:
+                    sys.stdout.write(
+                        format_review_activation_human(outcome.explanation)
+                    )
+                return outcome.exit_code
+            if not outcome.is_ready:
+                if as_json:
+                    sys.stdout.write(
+                        json.dumps(outcome.explanation, sort_keys=True, indent=2) + "\n"
+                    )
+                else:
+                    sys.stdout.write(
+                        format_review_activation_human(outcome.explanation)
+                    )
+                return outcome.exit_code
+            if outcome.effective_mode == "preview":
+                preview_doc = {
+                    "schema": "review-sensei.review-preview/1",
+                    "mode": "preview",
+                    "status": "ready" if source_state != "stale" else "hold",
+                    "activation": outcome.explanation,
+                    "grants_approval": False,
+                    "publication_authorized": False,
+                    "effects_occurred": False,
+                }
+                if as_json:
+                    sys.stdout.write(
+                        json.dumps(preview_doc, sort_keys=True, indent=2) + "\n"
+                    )
+                else:
+                    sys.stdout.write(
+                        format_review_activation_human(outcome.explanation)
+                    )
+                return 0 if source_state != "stale" else 1
         if not args.diff:
             raise ReviewInputError("--diff is required")
         _facade()._validate_live_profile_gates(args, args_list)
