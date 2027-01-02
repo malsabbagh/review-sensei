@@ -3773,6 +3773,7 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             configuration_digest="3" * 64,
             max_provider_calls=4,
             batches=common_batches,
+            exclude_prior_findings=True,
         )
         normal_plan = BatchPlanRecord(
             record_id=f"batch-plan:{pr_op}:0",
@@ -4114,6 +4115,46 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         self.assertEqual(legacy_hold.blocker, "v6_remaining_requires_retained_coverage")
         self.assertEqual(
             legacy_hold.missing_evidence,
+            (f"prior_findings_mode:{rem1_legacy_plan.record_id}",),
+        )
+
+        # 2c. Flagless legacy :rescan: plan with NO predecessor visible is still ambiguous -> fail closed.
+        lone_legacy_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={rem1_legacy_plan.record_id: 200},
+            owner_comment_ids_by_generation={},
+            batch_plans=(rem1_legacy_plan,),
+        )
+        _, _, _, _, _, _, _, _, _, lone_legacy_hold = (
+            engine._run_restartable_batch_analysis_impl(
+                request=req,
+                guard=NoProgressGuard(operation_id=req.operation_id),
+                prior_hint=None,
+                collected=lone_legacy_ledger,
+                owners=(),
+                owner_cid=None,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={rem1_legacy_plan.record_id: 200},
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert lone_legacy_hold is not None
+        self.assertEqual(
+            lone_legacy_hold.blocker, "v6_remaining_requires_retained_coverage"
+        )
+        self.assertEqual(
+            lone_legacy_hold.missing_evidence,
             (f"prior_findings_mode:{rem1_legacy_plan.record_id}",),
         )
 

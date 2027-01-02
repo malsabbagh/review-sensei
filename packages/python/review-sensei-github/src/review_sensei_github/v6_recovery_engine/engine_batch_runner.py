@@ -236,22 +236,7 @@ def _resolve_latest_plan_prior_mode(
         )
     if f":{pull_request}:rescan:" not in latest_plan.operation_id:
         return "prior", latest_plan.record_id
-    latest_cid = comment_ids.get(latest_plan.record_id, 0)
-    has_earlier_prior_plan = any(
-        p.record_id != latest_plan.record_id
-        and (latest_cid == 0 or comment_ids.get(p.record_id, 0) < latest_cid)
-        and (
-            p.exclude_prior_findings is False
-            or (
-                p.exclude_prior_findings is None
-                and f":{pull_request}:rescan:" not in p.operation_id
-            )
-        )
-        for p in head_plans
-    )
-    if has_earlier_prior_plan:
-        return "ambiguous", latest_plan.record_id
-    return "no_prior", latest_plan.record_id
+    return "ambiguous", latest_plan.record_id
 
 
 class _V6BatchRunnerMixin(_V6TakeoverBase):
