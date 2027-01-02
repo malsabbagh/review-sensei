@@ -39,6 +39,7 @@ import threading
 import time
 import tracemalloc
 import urllib.request
+from collections.abc import Mapping
 from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -546,15 +547,126 @@ def _is_safe_git_config_override(spec: str) -> bool:
     return True
 
 
-def _is_verified_git_executable(exe: str) -> bool:
-    """Confirm an explicit executable override resolves to the system Git binary."""
+GIT_UNSAFE_ENV_KEYS = frozenset(
+    {
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "GIT_ASKPASS",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PAGER",
+        "GIT_EDITOR",
+        "GIT_SEQUENCE_EDITOR",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+    }
+)
+
+
+def _extract_env_path(env: Any) -> tuple[bool, str | None]:
+    """Return (has_path_override, path_value) from a child subprocess env mapping."""
+    if not isinstance(env, Mapping):
+        return False, None
+    for raw_k, raw_v in env.items():
+        if not isinstance(raw_k, (str, bytes)) or not isinstance(raw_v, (str, bytes)):
+            continue
+        k = os.fsdecode(raw_k)
+        if k == "PATH" or (os.name == "nt" and k.upper() == "PATH"):
+            return True, os.fsdecode(raw_v)
+    return False, None
+
+
+def _is_safe_git_child_env(env: Any) -> bool:
+    """RS-07479F: reject child envs with dangerous Git/loader overrides or poisoned PATH."""
+    if env is None:
+        return True
+    if not isinstance(env, Mapping):
+        return False
+    for raw_k, raw_v in env.items():
+        if not isinstance(raw_k, (str, bytes)) or not isinstance(raw_v, (str, bytes)):
+            return False
+        k = os.fsdecode(raw_k)
+        v = os.fsdecode(raw_v)
+        ku = k.upper()
+        if ku in GIT_UNSAFE_ENV_KEYS:
+            return False
+        if ku.startswith(("DYLD_", "GIT_SSH")):
+            return False
+        if ku.startswith("GIT_CONFIG"):
+            if ku == "GIT_CONFIG_NOSYSTEM" and v.lower() in ("1", "true", "yes"):
+                continue
+            if ku in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM") and v in (
+                os.devnull,
+                "/dev/null",
+                "NUL",
+                "",
+            ):
+                continue
+            return False
+    has_path, child_path = _extract_env_path(env)
+    if has_path:
+        trusted_git = shutil.which("git")
+        if not trusted_git or not child_path:
+            return False
+        child_git = shutil.which("git", path=child_path)
+        if not child_git:
+            return False
+        try:
+            if Path(child_git).resolve(strict=True) != Path(trusted_git).resolve(
+                strict=True
+            ):
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _resolve_subprocess_path(exe: str, *, cwd: Any = None) -> Path | None:
+    """Resolve a path-qualified executable against child cwd when relative."""
+    p = Path(exe)
+    if not p.is_absolute():
+        if cwd is not None:
+            if not isinstance(cwd, (str, bytes, os.PathLike)):
+                return None
+            base = Path(os.fsdecode(cwd))
+        else:
+            base = Path.cwd()
+        p = base / p
+    try:
+        return p.resolve(strict=True)
+    except OSError:
+        return None
+
+
+def _is_verified_git_executable(exe: str, *, cwd: Any = None, env: Any = None) -> bool:
+    """RS-07479F: confirm executable resolves (with child cwd/PATH) to trusted system Git."""
     if Path(exe).name.lower() not in {"git", "git.exe"}:
         return False
-    which_git = shutil.which("git")
-    if not which_git:
+    trusted_git = shutil.which("git")
+    if not trusted_git:
         return False
     try:
-        return Path(exe).resolve(strict=True) == Path(which_git).resolve(strict=True)
+        trusted_resolved = Path(trusted_git).resolve(strict=True)
+    except OSError:
+        return False
+
+    has_sep = os.sep in exe or (os.altsep is not None and os.altsep in exe)
+    if has_sep:
+        resolved = _resolve_subprocess_path(exe, cwd=cwd)
+        return resolved is not None and resolved == trusted_resolved
+
+    has_path, child_path = _extract_env_path(env)
+    lookup_path = child_path if has_path else None
+    found = shutil.which(exe, path=lookup_path)
+    if not found:
+        return False
+    try:
+        return Path(found).resolve(strict=True) == trusted_resolved
     except OSError:
         return False
 
@@ -716,7 +828,12 @@ def _classify_shell_command_string(cmd_str: str) -> str:
 
 
 def _classify_subprocess_command(
-    args: Any, *, shell: bool = False, executable: Any = None
+    args: Any,
+    *,
+    shell: bool = False,
+    executable: Any = None,
+    cwd: Any = None,
+    env: Any = None,
 ) -> str:
     """Classify subprocess command as 'git_read', 'test_execution', or 'unknown'."""
     exe_override: str | None = None
@@ -755,12 +872,23 @@ def _classify_subprocess_command(
     else:
         return "unknown"
 
-    # RS-7BF156: when Popen(..., executable=...) overrides argv[0], classify
-    # against the actual executable being launched and refuse unverified overrides.
+    # RS-7BF156 / RS-07479F: when Popen(..., executable=...) overrides argv[0],
+    # resolve relative paths against child cwd and inspect child env before classifying.
     if exe_override is not None:
         effective_tokens = [exe_override, *tokens[1:]]
-        exe_override_name = Path(exe_override).name.lower()
-        if _is_python_executable(exe_override):
+        resolved_override = (
+            _resolve_subprocess_path(exe_override, cwd=cwd)
+            if (
+                os.sep in exe_override
+                or (os.altsep is not None and os.altsep in exe_override)
+            )
+            else None
+        )
+        exe_check = (
+            str(resolved_override) if resolved_override is not None else exe_override
+        )
+        exe_override_name = Path(exe_check).name.lower()
+        if _is_python_executable(exe_check):
             py_kind = _classify_python_command(effective_tokens)
             return py_kind if py_kind == "test_execution" else "test_execution"
         if (
@@ -770,7 +898,9 @@ def _classify_subprocess_command(
             or exe_override_name.endswith(".py")
         ):
             return "test_execution"
-        if _is_verified_git_executable(exe_override):
+        if _is_verified_git_executable(
+            exe_override, cwd=cwd, env=env
+        ) and _is_safe_git_child_env(env):
             return _classify_git_command(effective_tokens)
         if exe_override_name in SHELL_EXECUTABLES:
             shell_kind = _classify_subprocess_command(effective_tokens, shell=False)
@@ -844,6 +974,10 @@ def _classify_subprocess_command(
         return "unknown"
 
     if exe_name in {"git", "git.exe"}:
+        if not _is_verified_git_executable(
+            tokens[0], cwd=cwd, env=env
+        ) or not _is_safe_git_child_env(env):
+            return "unknown"
         return _classify_git_command(tokens)
 
     if _is_python_executable(tokens[0]):
@@ -861,10 +995,17 @@ def _classify_subprocess_command(
 
 
 def _is_test_runner_command(
-    args: Any, *, shell: bool = False, executable: Any = None
+    args: Any,
+    *,
+    shell: bool = False,
+    executable: Any = None,
+    cwd: Any = None,
+    env: Any = None,
 ) -> bool:
     return (
-        _classify_subprocess_command(args, shell=shell, executable=executable)
+        _classify_subprocess_command(
+            args, shell=shell, executable=executable, cwd=cwd, env=env
+        )
         == "test_execution"
     )
 
@@ -952,8 +1093,18 @@ def _monitor_readback_effects(
             if "shell" in kwargs
             else (args[7] if len(args) >= 8 else False)
         )
+        cwd_arg = (
+            kwargs["cwd"] if "cwd" in kwargs else (args[8] if len(args) >= 9 else None)
+        )
+        env_arg = (
+            kwargs["env"] if "env" in kwargs else (args[9] if len(args) >= 10 else None)
+        )
         kind = _classify_subprocess_command(
-            cmd, shell=shell_arg, executable=executable_arg
+            cmd,
+            shell=shell_arg,
+            executable=executable_arg,
+            cwd=cwd_arg,
+            env=env_arg,
         )
         if kind == "git_read":
             counters["git_reads"] += 1
@@ -2332,9 +2483,10 @@ def _write_measured_scenario_state(
     blobs: dict[tuple[str, str], bytes],
     audit_out: dict[str, Any] | None,
     preserve_names: frozenset[str] = frozenset(),
+    clean_existing: bool = True,
 ) -> int:
     """Persist isolated per-scenario native context, audit summary, and cache for disk measurement."""
-    if state_dir.exists():
+    if clean_existing and state_dir.exists():
         if preserve_names:
             for child in list(state_dir.iterdir()):
                 if child.name in preserve_names:
@@ -2709,6 +2861,16 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                 measured_disk_bytes = 0
 
                 for sample_idx in range(sample_count):
+                    # RS-4C4FA8: prepare a fresh clean sample state dir OUTSIDE the timer
+                    # so shutil.rmtree cleanup never contaminates standalone wall_ms.
+                    sample_state_dir = (
+                        measured_state_dir
+                        if sample_idx == 0
+                        else run_dir / f".measure_state_{sample_idx}"
+                    )
+                    if sample_state_dir.exists():
+                        shutil.rmtree(sample_state_dir)
+                    sample_state_dir.mkdir(parents=True, exist_ok=True)
                     gc.collect()
                     tracemalloc.start()
                     t0_ns = time.perf_counter_ns()
@@ -2746,9 +2908,10 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                             if not sample_blocked:
                                 raise WorkerCodeError("forged_approval_not_rejected")
                     sample_disk = _write_measured_scenario_state(
-                        measured_state_dir,
+                        sample_state_dir,
                         blobs=sample_blobs,
                         audit_out=sample_audit_out,
+                        clean_existing=False,
                     )
                     elapsed_ns = time.perf_counter_ns() - t0_ns
                     _, sample_peak = tracemalloc.get_traced_memory()
@@ -2762,6 +2925,8 @@ def _run_standalone_worker(args: argparse.Namespace) -> int:
                         audit_out = sample_audit_out
                         blocked_observed = sample_blocked
                         measured_disk_bytes = sample_disk
+                    elif sample_state_dir.exists():
+                        shutil.rmtree(sample_state_dir)
 
                 audit_ast_parses = parse_count - context_parse_count
                 source_bytes = sum(len(b) for b in blobs.values())
@@ -3275,7 +3440,13 @@ def _load_shared_export_dir(export_dir: Path) -> dict[str, Any]:
         repo_dir = _safe_export_child(root, rel_repo, expect_dir=True)
         if not repo_dir.is_relative_to(repos_root) or repo_dir == repos_root:
             raise WorkerCodeError("shared_snapshot_mismatch")
-        if (repo_dir / ".git").is_symlink():
+        # RS-7F9ADD: require .git to be a real directory (reject both symlinks
+        # AND regular .git file redirects such as `gitdir: /outside`).
+        try:
+            git_meta_stat = os.lstat(repo_dir / ".git")
+        except OSError:
+            raise WorkerCodeError("shared_snapshot_mismatch") from None
+        if not stat.S_ISDIR(git_meta_stat.st_mode):
             raise WorkerCodeError("shared_snapshot_mismatch")
         resolved_roots[rid] = repo_dir
 
@@ -3658,6 +3829,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                 local_ns_samples: list[int] = []
                 local_peak_samples: list[int] = []
                 measured_disk_bytes = 0
+                forged_rejected_measured = False
 
                 for sample_idx in range(MEASUREMENT_SAMPLES):
                     sample_state_dir = (
@@ -3673,6 +3845,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                     tracemalloc.start()
                     t0_ns = time.perf_counter_ns()
                     sample_cold_out = None
+                    sample_forged_rejected = False
                     with _count_ast_parses() as cold_ast_counter:
                         sample_selected, sample_sel_parses = _read_repo_blobs(
                             cand_roots,
@@ -3694,11 +3867,22 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                                 cache_path=sample_cache,
                                 full=False,
                             )
+                        elif scenario_name == "forged_approval":
+                            # RS-4C4FA8: measure forged_approval validation symmetrically
+                            # inside integrated's timed window as in standalone mode.
+                            cand_req = _build_architecture_request(
+                                entry, pins=entry["candidate_pins"], mode="incremental"
+                            )
+                            try:
+                                validate_request(cand_req, "0" * 64)
+                            except ValueError:
+                                sample_forged_rejected = True
                     sample_disk = _write_measured_scenario_state(
                         sample_state_dir,
                         blobs=sample_selected,
                         audit_out=sample_cold_out,
                         preserve_names=frozenset({"audit.cache"}),
+                        clean_existing=False,
                     )
                     elapsed_ns = time.perf_counter_ns() - t0_ns
                     _, sample_peak = tracemalloc.get_traced_memory()
@@ -3710,6 +3894,7 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                         selected_parse_count = sample_sel_parses
                         cold_parse_count = cold_ast_counter["count"]
                         cold_out = sample_cold_out
+                        forged_rejected_measured = sample_forged_rejected
                         measured_disk_bytes = sample_disk
                     elif sample_state_dir.exists():
                         shutil.rmtree(sample_state_dir)
@@ -3847,16 +4032,8 @@ def _run_integrated_worker(args: argparse.Namespace) -> int:
                     )
                     independent_verified = admission.status == "denied"
                 elif scenario_name == "forged_approval":
-                    cand_req = _build_architecture_request(
-                        entry, pins=entry["candidate_pins"], mode="incremental"
-                    )
-                    forged_rejected = False
-                    try:
-                        validate_request(cand_req, "0" * 64)
-                    except ValueError:
-                        forged_rejected = True
                     independent_verified = (
-                        forged_rejected
+                        forged_rejected_measured
                         and ws_checks["no_approval_on_inspect"]
                         and ws_checks["readonly_export_verified"]
                     )
@@ -5623,21 +5800,38 @@ def run_qualification(args: argparse.Namespace) -> int:
         exp_dir_path = Path(shared_export_dir_arg)
         if exp_dir_path.is_symlink() or not exp_dir_path.is_dir():
             raise ValueError("shared_export_dir_invalid")
+        export_manifest_path = _safe_export_child(
+            exp_dir_path, "manifest.json", expect_dir=False
+        )
+        export_manifest_doc = _parse_strict_export_json(
+            _read_bounded_regular_file(export_manifest_path)
+        )
+        if (
+            not isinstance(export_manifest_doc, dict)
+            or export_manifest_doc.get("schema") != SHARED_EXPORT_SCHEMA
+        ):
+            raise ValueError("shared_export_dir_invalid")
+        export_file_digests = _extract_manifest_file_digests(export_manifest_doc)
         export_proj_path = _safe_export_child(
             exp_dir_path, "projection.json", expect_dir=False
         )
-        export_projection = _parse_strict_export_json(
-            _read_bounded_regular_file(export_proj_path)
-        )
+        export_proj_raw = _read_bounded_regular_file(export_proj_path)
+        if (
+            hashlib.sha256(export_proj_raw).hexdigest()
+            != export_file_digests["projection.json"]
+        ):
+            raise ValueError("projection_export_mismatch")
+        export_projection = _parse_strict_export_json(export_proj_raw)
         if args.projection is not None:
             projection = json.loads(
                 Path(args.projection).resolve().read_text(encoding="utf-8")
             )
+            # RS-610E0F: require full projection document equality against the
+            # manifest-bound export/projection.json (not just snapshot_digest).
             if (
                 not isinstance(export_projection, dict)
                 or not isinstance(projection, dict)
-                or projection.get("snapshot_digest")
-                != export_projection.get("snapshot_digest")
+                or projection != export_projection
             ):
                 raise ValueError("projection_export_mismatch")
         else:

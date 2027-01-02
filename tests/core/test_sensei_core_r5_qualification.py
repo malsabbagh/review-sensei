@@ -2101,12 +2101,29 @@ def test_rs_c70aaa_manifest_exact_allowlist_and_bounded_reads_all_platforms(
         q5._read_bounded_regular_file(big_file, limit=64)
     assert exc_big_fallback.value.code == "shared_snapshot_mismatch"
 
-    # 4. Aggregate byte budget refusal across manifest + members.
+    # 4. RS-3A5E22: Aggregate byte budget refusal strictly above manifest and any
+    #    single member size but 1 byte below combined size, plus exact combined size succeeds!
     exp_budget = _build_g1_shared_export(tmp_path / "aggregate_budget")
-    monkeypatch.setattr(q5, "MAX_SHARED_EXPORT_TOTAL_BYTES", 512)
+    exp_root = exp_budget["export_dir"]
+    manifest_sz = (exp_root / "manifest.json").stat().st_size
+    member_sizes = [
+        (exp_root / name).stat().st_size for name in q5.SHARED_EXPORT_REQUIRED_FILES
+    ]
+    total_sz = manifest_sz + sum(member_sizes)
+    largest_single = max(manifest_sz, *member_sizes)
+    assert total_sz - 1 > largest_single
+
+    monkeypatch.setattr(q5, "MAX_SHARED_EXPORT_TOTAL_BYTES", total_sz - 1)
     with pytest.raises(q5.WorkerCodeError) as exc_budget:
-        q5._load_shared_export_dir(exp_budget["export_dir"])
+        q5._load_shared_export_dir(exp_root)
     assert exc_budget.value.code == "shared_snapshot_mismatch"
+
+    monkeypatch.setattr(q5, "MAX_SHARED_EXPORT_TOTAL_BYTES", total_sz)
+    loaded_exact = q5._load_shared_export_dir(exp_root)
+    assert (
+        loaded_exact["grant"]["snapshot_digest"]
+        == exp_budget["grant"]["snapshot_digest"]
+    )
 
 
 @pytest.mark.skipif(os.name != "posix", reason="DispatchJournal requires POSIX")
@@ -2295,3 +2312,191 @@ def test_rs_27868e_disk_bytes_includes_persisted_native_audit_cache(tmp_path: Pa
         preserve_names=frozenset({"audit.cache"}),
     )
     assert size_larger_cache - size_small_cache == 2048
+
+
+def test_rs_07479f_git_child_env_path_and_relative_cwd_executable_hardening(
+    tmp_path: Path,
+):
+    """RS-07479F: dangerous Git/loader env overrides, poisoned PATH, and relative cwd overrides fail closed."""
+    import shutil
+
+    from tests.support.synthetic_knowledge import commit, init
+
+    repo = init(tmp_path / "repo")
+    commit(repo, {"checks/check_retry.py": "print('ok')\n"})
+    run_dir = tmp_path / "cell"
+    run_dir.mkdir()
+    base_env = {"PATH": os.environ.get("PATH", os.defpath)}
+
+    # 1. Safe ReviewSensei git env (GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1) -> git_read
+    safe_git_env = {
+        **base_env,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_ALLOW_PROTOCOL": "",
+    }
+    assert (
+        q5._classify_subprocess_command(["git", "status"], env=safe_git_env)
+        == "git_read"
+    )
+
+    # 2. Dangerous env overrides MUST classify as unknown (never git_read)
+    for bad_key, bad_val in (
+        ("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=/bin/evil'"),
+        ("GIT_CONFIG_GLOBAL", "/tmp/evil.gitconfig"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_EXEC_PATH", "/tmp/evil_git_exec"),
+        ("GIT_TEMPLATE_DIR", "/tmp/evil_templates"),
+        ("GIT_SSH_COMMAND", "/bin/evil"),
+        ("GIT_ASKPASS", "/bin/evil"),
+        ("GIT_EXTERNAL_DIFF", "/bin/evil"),
+        ("GIT_PAGER", "/bin/evil"),
+        ("LD_PRELOAD", "/tmp/evil.so"),
+        ("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib"),
+    ):
+        assert (
+            q5._classify_subprocess_command(
+                ["git", "status"], env={**base_env, bad_key: bad_val}
+            )
+            == "unknown"
+        ), f"expected {bad_key} to be refused"
+
+    # 3. Poisoned child PATH pointing `git` to a fake binary -> unknown
+    fake_bin_dir = tmp_path / "fake_bin"
+    fake_bin_dir.mkdir()
+    fake_git = fake_bin_dir / "git"
+    fake_git.write_bytes(b"#!/bin/sh\necho fake\n")
+    fake_git.chmod(0o755)
+    poisoned_env = {"PATH": f"{fake_bin_dir}{os.pathsep}{base_env['PATH']}"}
+    assert (
+        q5._classify_subprocess_command(["git", "status"], env=poisoned_env)
+        == "unknown"
+    )
+
+    # 4. Relative executable resolved against child cwd -> untrusted ./git is unknown,
+    #    while relative executable resolving to python is test_execution
+    assert (
+        q5._classify_subprocess_command(
+            ["git", "ls-tree", "HEAD"], executable="./git", cwd=fake_bin_dir
+        )
+        == "unknown"
+    )
+
+    # 5. Monitor-level check with poisoned PATH and dangerous env var
+    if os.name == "posix":
+        with q5._monitor_readback_effects(run_dir) as (c_env, eff_env):
+            subprocess.run(
+                ["git", "-C", str(repo), "status"],
+                env={**base_env, "GIT_PAGER": "cat"},
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "ls-tree", "HEAD"],
+                env=poisoned_env,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "ls-tree", "HEAD"],
+                executable="./git",
+                cwd=fake_bin_dir,
+                capture_output=True,
+            )
+        assert c_env["unknown_commands"] == 3
+        assert c_env["git_reads"] == 0
+        assert eff_env["tests"] == 0
+
+        # Monitor-level positive control with safe ReviewSensei git env
+        git_bin = shutil.which("git")
+        assert git_bin is not None
+        with q5._monitor_readback_effects(run_dir) as (c_safe, eff_safe):
+            subprocess.run(
+                [git_bin, "-C", str(repo), "rev-parse", "HEAD"],
+                env=safe_git_env,
+                check=True,
+                capture_output=True,
+            )
+        assert c_safe["git_reads"] == 1
+        assert c_safe["unknown_commands"] == 0
+        assert eff_safe["tests"] == 0
+
+
+def test_rs_7f9add_rejects_regular_dot_git_file_redirect(tmp_path: Path):
+    """RS-7F9ADD: _load_shared_export_dir rejects regular .git file redirects (`gitdir: /outside`)."""
+    import shutil
+
+    exp = _build_g1_shared_export(tmp_path / "gitdir_redirect_export")
+    app_repo = exp["export_dir"] / "repos" / "app"
+    outside_git = tmp_path / "outside_git_meta"
+    shutil.move(str(app_repo / ".git"), str(outside_git))
+    (app_repo / ".git").write_text(f"gitdir: {outside_git}\n", encoding="utf-8")
+
+    with pytest.raises(q5.WorkerCodeError) as exc_info:
+        q5._load_shared_export_dir(exp["export_dir"])
+    assert exc_info.value.code == "shared_snapshot_mismatch"
+
+
+def test_rs_610e0f_explicit_projection_must_match_manifest_bound_export_projection_in_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """RS-610E0F: explicit --projection with same snapshot_digest but altered readers/extractions is rejected."""
+    exp = _build_g1_shared_export(tmp_path / "full_proj_match")
+
+    # 1. Altered readers with identical snapshot_digest MUST raise projection_export_mismatch
+    altered_readers = copy.deepcopy(exp["projection"])
+    altered_readers["readers"]["qa-sensei"] = "incomplete"
+    with pytest.raises(ValueError, match="projection_export_mismatch"):
+        _run_mocked_qualification_main(
+            tmp_path / "altered_readers",
+            monkeypatch,
+            projection_override=altered_readers,
+            shared_export_dir=exp["export_dir"],
+        )
+
+    # 2. Altered extractions with identical snapshot_digest MUST raise projection_export_mismatch
+    altered_extractions = copy.deepcopy(exp["projection"])
+    altered_extractions["extractions"] = 2
+    with pytest.raises(ValueError, match="projection_export_mismatch"):
+        _run_mocked_qualification_main(
+            tmp_path / "altered_extractions",
+            monkeypatch,
+            projection_override=altered_extractions,
+            shared_export_dir=exp["export_dir"],
+        )
+
+    # 3. Tampered export/projection.json vs manifest.json MUST raise projection_export_mismatch
+    exp_tampered = _build_g1_shared_export(tmp_path / "tampered_export_proj")
+    (exp_tampered["export_dir"] / "projection.json").write_bytes(
+        (exp_tampered["export_dir"] / "projection.json").read_bytes() + b" "
+    )
+    with pytest.raises(ValueError, match="projection_export_mismatch"):
+        _run_mocked_qualification_main(
+            tmp_path / "tampered_proj_run",
+            monkeypatch,
+            shared_export_dir=exp_tampered["export_dir"],
+            omit_projection_arg=True,
+        )
+
+
+def test_rs_4c4fa8_write_measured_state_clean_existing_false_skips_rmtree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """RS-4C4FA8: clean_existing=False does not invoke shutil.rmtree inside the timed write."""
+    state_dir = tmp_path / "fresh_state"
+    state_dir.mkdir()
+    monkeypatch.setattr(
+        q5.shutil,
+        "rmtree",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("rmtree must not run inside timed write")
+        ),
+    )
+    size = q5._write_measured_scenario_state(
+        state_dir,
+        blobs={("gateway", "retry_gateway.py"): b"x = 1\n"},
+        audit_out=None,
+        clean_existing=False,
+    )
+    assert size > 0
