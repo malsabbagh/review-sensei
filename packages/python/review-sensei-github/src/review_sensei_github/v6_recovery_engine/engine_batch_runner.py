@@ -107,7 +107,9 @@ from ..v6_recovery_ledger import (
 )
 from ..v6_remaining_review import (
     V6RetainedCoverageSummary,
+    _receipted_result_has_resumable_decision_incomplete,
     compute_plan_content_sha256,
+    reconstruct_split_batch_plan,
     require_retained_coverage,
     verified_remaining_primary_batches,
 )
@@ -209,6 +211,106 @@ def _replay_preserves_batch_inputs(
         for key in ("primary_complete", "candidate_inventory_changed"):
             if key in new and new[key] != old.get(key):
                 return False
+    return True
+
+
+def _latest_plan_excludes_prior_findings(
+    collected: _CollectedLedger,
+    *,
+    pr_head_sha: str,
+    pull_request: int,
+) -> bool:
+    """Return True when the latest plan on ``pr_head_sha`` is an explicit full rescan.
+
+    Both ``@reviewsensei rescan`` (no prior findings) and ``@reviewsensei review
+    remaining`` (inherits prior-finding mode from the active window) use the
+    ``:rescan:<comment_id>`` operation ID shape. Treat the latest ``:rescan:``
+    plan as a continuation of an earlier normal PR review when it shares the
+    exact same plan content SHA-256 and no non-resumable publication receipt
+    closed that window between them.
+    """
+    head_plans: list[BatchPlanRecord | BatchPlanManifestRecord] = [
+        p for p in collected.batch_plans if p.pr_head_sha == pr_head_sha
+    ]
+    head_plans.extend(
+        m for m in collected.batch_plan_manifests if m.pr_head_sha == pr_head_sha
+    )
+    if not head_plans:
+        return False
+    comment_ids = collected.comment_ids_by_record_id
+    latest_plan = max(head_plans, key=lambda p: comment_ids.get(p.record_id, 0))
+    if f":{pull_request}:rescan:" not in latest_plan.operation_id:
+        return False
+
+    def _resolve_plan(
+        entry: BatchPlanRecord | BatchPlanManifestRecord,
+    ) -> BatchPlanRecord | None:
+        if isinstance(entry, BatchPlanRecord):
+            return entry
+        try:
+            return reconstruct_split_batch_plan(
+                manifest_rec=entry,
+                plan_parts=collected.batch_plan_parts,
+            )
+        except ReviewInputError:
+            return None
+
+    resolved_latest = _resolve_plan(latest_plan)
+    if resolved_latest is None:
+        return True
+    latest_content_sha = compute_plan_content_sha256(
+        base_sha=resolved_latest.base_sha,
+        merge_base_sha=resolved_latest.merge_base_sha,
+        pr_head_sha=resolved_latest.pr_head_sha,
+        inventory_sha256=resolved_latest.inventory_sha256,
+        policy_digest=resolved_latest.policy_digest,
+        configuration_digest=resolved_latest.configuration_digest,
+        batches=resolved_latest.batches,
+        non_text_changes=resolved_latest.non_text_changes,
+    )
+    latest_cid = comment_ids.get(latest_plan.record_id, 0)
+    head_plan_ops = {p.operation_id for p in head_plans}
+    window_cutoff = 0
+    completed_non_resumable_ops: set[str] = set()
+    for receipt in collected.receipts:
+        if receipt.operation_id not in head_plan_ops:
+            continue
+        if _receipted_result_has_resumable_decision_incomplete(
+            receipt,
+            unresolved_results=collected.unresolved_results,
+            pr_head_sha=pr_head_sha,
+        ):
+            continue
+        completed_non_resumable_ops.add(receipt.operation_id)
+        rcpt_cid = comment_ids.get(receipt.record_id, 0)
+        if 0 < rcpt_cid < latest_cid:
+            window_cutoff = max(window_cutoff, rcpt_cid)
+
+    for candidate in head_plans:
+        if f":{pull_request}:rescan:" in candidate.operation_id:
+            continue
+        if candidate.operation_id in completed_non_resumable_ops:
+            continue
+        cand_cid = comment_ids.get(candidate.record_id, 0)
+        if latest_cid > 0 and cand_cid >= latest_cid:
+            continue
+        if window_cutoff > 0 and cand_cid <= window_cutoff:
+            continue
+        resolved_candidate = _resolve_plan(candidate)
+        if resolved_candidate is None:
+            continue
+        cand_content_sha = compute_plan_content_sha256(
+            base_sha=resolved_candidate.base_sha,
+            merge_base_sha=resolved_candidate.merge_base_sha,
+            pr_head_sha=resolved_candidate.pr_head_sha,
+            inventory_sha256=resolved_candidate.inventory_sha256,
+            policy_digest=resolved_candidate.policy_digest,
+            configuration_digest=resolved_candidate.configuration_digest,
+            batches=resolved_candidate.batches,
+            non_text_changes=resolved_candidate.non_text_changes,
+        )
+        if cand_content_sha == latest_content_sha:
+            return False
     return True
 
 
@@ -823,26 +925,13 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         if (
             request.review_remaining
             and request.fresh_analysis_context_loader_no_prior is not None
-        ):
-            head_plans: list[BatchPlanRecord | BatchPlanManifestRecord] = [
-                p
-                for p in collected.batch_plans
-                if p.pr_head_sha == request.ownership_proof.pr_head_sha
-            ]
-            head_plans.extend(
-                m
-                for m in collected.batch_plan_manifests
-                if m.pr_head_sha == request.ownership_proof.pr_head_sha
+            and _latest_plan_excludes_prior_findings(
+                collected,
+                pr_head_sha=request.ownership_proof.pr_head_sha,
+                pull_request=request.pull_request,
             )
-            if head_plans:
-                latest_plan = max(
-                    head_plans,
-                    key=lambda p: collected.comment_ids_by_record_id.get(
-                        p.record_id, 0
-                    ),
-                )
-                if f":{request.pull_request}:rescan:" in latest_plan.operation_id:
-                    context_loader = request.fresh_analysis_context_loader_no_prior
+        ):
+            context_loader = request.fresh_analysis_context_loader_no_prior
         assert context_loader is not None
         try:
             context = context_loader()

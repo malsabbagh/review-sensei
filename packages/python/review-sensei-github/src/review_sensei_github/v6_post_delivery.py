@@ -1280,6 +1280,11 @@ def _hold_recovery_guidance(blocker: str, *, head_sha: str | None) -> str:
             " Recovery: verify no duplicate review landed, then push an updated "
             "commit to advance the PR head and clear this hold."
         )
+    if blocker == "v6_remaining_requires_retained_coverage":
+        return (
+            f" Recovery: comment `@reviewsensei rescan{commit_ref}` to start a "
+            "fresh review on this commit."
+        )
     if blocker == "v6_lease_reconciling":
         return (
             f" Recovery: comment `@reviewsensei rescan{commit_ref}` or "

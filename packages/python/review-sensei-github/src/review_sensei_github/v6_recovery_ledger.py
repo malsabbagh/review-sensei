@@ -2862,6 +2862,10 @@ _RESCAN_ONLY_ANALYSIS_HOLD_REASONS = {
     "v6_batch_continuation_unverified": "A saved batch checkpoint could not be verified.",
 }
 
+_RESCAN_GUIDANCE_ONLY_HOLD_REASONS = {
+    "v6_remaining_requires_retained_coverage": "No matching retained batch coverage was found on this commit.",
+}
+
 _HOLD_REASON_DESCRIPTIONS = {
     **PARTIAL_BATCH_REASONS,
     "review_provider_call_budget_exhausted": "The review provider call budget was exhausted.",
@@ -2875,6 +2879,7 @@ _HOLD_REASON_DESCRIPTIONS = {
     "v6_deferred_decision_budget_exhausted": "Deferred decision triage exhausted its call or byte budget with remaining candidates.",
     "v6_deferred_decision_deadline_exceeded": "Deferred decision triage reached the time limit with remaining candidates.",
     **_RESCAN_ONLY_ANALYSIS_HOLD_REASONS,
+    **_RESCAN_GUIDANCE_ONLY_HOLD_REASONS,
 }
 
 
@@ -2907,6 +2912,13 @@ def format_hold_guidance(
         )
     if reason_code in _RESCAN_ONLY_ANALYSIS_HOLD_REASONS:
         reason_text = _RESCAN_ONLY_ANALYSIS_HOLD_REASONS[reason_code]
+        cmd_suffix = f" commit {short_sha}" if short_sha else ""
+        return (
+            f"{reason_text} To start a fresh review on this commit, post "
+            f"`@reviewsensei rescan{cmd_suffix}`."
+        )
+    if reason_code in _RESCAN_GUIDANCE_ONLY_HOLD_REASONS:
+        reason_text = _RESCAN_GUIDANCE_ONLY_HOLD_REASONS[reason_code]
         cmd_suffix = f" commit {short_sha}" if short_sha else ""
         return (
             f"{reason_text} To start a fresh review on this commit, post "

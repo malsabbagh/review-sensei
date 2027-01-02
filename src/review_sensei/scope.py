@@ -209,6 +209,14 @@ class TargetedScopeValidator:
         self.range_available = range_available
         self.denied: dict[str, tuple[int, dict[str, _ScopeObligations]]] = {}
         self._validated: dict[str, tuple[int, dict[str, _ScopeObligations]]] = {}
+        self._last_denial_detail: dict[str, ScopeDenialDetail | None] = {}
+        self._batch_references: dict[str, tuple[str, ...]] = {}
+
+    def last_denial_detail(self, batch_id: str) -> ScopeDenialDetail | None:
+        return self._last_denial_detail.get(batch_id)
+
+    def batch_references(self, batch_id: str) -> tuple[str, ...]:
+        return self._batch_references.get(batch_id, ())
 
     def parse_with_output_validation(
         self,
@@ -467,15 +475,23 @@ class TargetedScopeValidator:
             # Keep only approved identifiers. The denied selector and free-form
             # explanation never enter the correction or diagnostics. A
             # later denial cannot add obligations to an already exact scope.
-            if live_response and batch_id not in self._validated:
-                self.denied.setdefault(
-                    batch_id, (len(value), self._obligations(value, references))
-                )
+            if live_response:
+                self._last_denial_detail[batch_id] = exc.detail
+                self._batch_references[batch_id] = tuple(sorted(references))
+                if batch_id not in self._validated:
+                    self.denied.setdefault(
+                        batch_id, (len(value), self._obligations(value, references))
+                    )
             raise ScopeRequestDenied(str(exc), detail=exc.detail) from None
         except _InvalidScopeMetadata:
-            if live_response and self._retain_selectors(value, batch_id, references):
-                raise ScopeValueInvalid("scope request is invalid") from None
+            if live_response:
+                self._last_denial_detail.pop(batch_id, None)
+                if self._retain_selectors(value, batch_id, references):
+                    raise ScopeValueInvalid("scope request is invalid") from None
             raise
+        if live_response:
+            self._last_denial_detail.pop(batch_id, None)
+            self._batch_references[batch_id] = tuple(sorted(references))
         replacements = {item.reference: item for item in requests}
         for count, retained, exact in self._requirements(batch_id):
             if (

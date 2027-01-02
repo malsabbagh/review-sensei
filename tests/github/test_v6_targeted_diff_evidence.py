@@ -1344,9 +1344,75 @@ class V6TargetedDiffEvidenceTests(_Wave2BHarness):
         self.assertIn("Copy reference from the current diff", corrected)
         self.assertIn("Permitted required_paths", corrected)
         self.assertIn("app.py, notes.txt, units.py", corrected)
+        self.assertIn(
+            "Last rejection: `reference` was outside this batch's assigned diff.",
+            corrected,
+        )
+        self.assertIn("Permitted reference paths in this batch: app.py.", corrected)
         self.assertNotIn("Check the units used by the caller.", corrected)
         self.assertIn("+cents = 100", evidence)
         self.assertNotIn("UNRELATED_DIFF_BYTES", evidence)
+
+    def test_scope_repair_context_bounds_denial_guidance_and_clears_stale_detail(self):
+        from review_sensei import discovery_work
+        from review_sensei.scope import ScopeRequestDenied
+
+        long_refs = {f"pkg/{'x' * 120}_{i}.py" for i in range(30)}
+        validator = TargetedScopeValidator(long_refs, lambda _r: False)
+        with self.assertRaises(ScopeRequestDenied):
+            validator.parse(
+                [
+                    {
+                        "reference": "UNTRUSTED_OUT_OF_BATCH.py",
+                        "kind": "discovery",
+                        "required_paths": [next(iter(long_refs))],
+                        "reason": "UNTRUSTED_REASON_TEXT",
+                    }
+                ],
+                "b1",
+                long_refs,
+            )
+        ctx = discovery_work._scope_repair_context(validator, "b1")
+        assert ctx is not None
+        self.assertLessEqual(
+            len(ctx.encode("utf-8")), discovery_work._MAX_SCOPE_REPAIR_CONTEXT_BYTES
+        )
+        self.assertIn("<scope-repair-obligations>", ctx)
+        self.assertIn(
+            "Last rejection: `reference` was outside this batch's assigned diff.", ctx
+        )
+        self.assertNotIn("UNTRUSTED_OUT_OF_BATCH.py", ctx)
+        self.assertNotIn("UNTRUSTED_REASON_TEXT", ctx)
+        # Preserve exact JSON witness schema with empty references map.
+        witness_payload = json.loads(
+            ctx.split("<scope-repair-obligations>", 1)[1].split("</", 1)[0]
+        )
+        self.assertEqual(witness_payload, {"minimum_requests": 1, "references": {}})
+
+        # A subsequent non-denial invalid-metadata error clears the stale denial detail.
+        valid_ref = next(iter(sorted(long_refs)))
+        with self.assertRaises(Exception):
+            validator.parse(
+                [
+                    {
+                        "reference": valid_ref,
+                        "kind": "invalid-kind",
+                        "required_paths": [valid_ref],
+                        "reason": "bad kind",
+                    }
+                ],
+                "b1",
+                long_refs,
+            )
+        self.assertIsNone(validator.last_denial_detail("b1"))
+        cleared_ctx = discovery_work._scope_repair_context(validator, "b1")
+        assert cleared_ctx is not None
+        self.assertNotIn("Last rejection:", cleared_ctx)
+        self.assertNotIn("UNTRUSTED_OUT_OF_BATCH.py", cleared_ctx)
+        self.assertLessEqual(
+            len(cleared_ctx.encode("utf-8")),
+            discovery_work._MAX_SCOPE_REPAIR_CONTEXT_BYTES,
+        )
 
     def test_sibling_cannot_be_the_reference_for_another_batch(self):
         with self.assertLogs("review_sensei.execution"):

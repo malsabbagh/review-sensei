@@ -74,6 +74,7 @@ from .scope import (
     MAX_REQUESTED_HEAD_LINES,
     ContextRequest,
     RequestedHeadRange,
+    ScopeDenialDetail,
     ScopeRequestDenied,
     ScopeValueInvalid,
     TargetedScopeValidator,
@@ -142,12 +143,66 @@ def _scope_repair_context(
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
     )
-    context = _SCOPE_REPAIR_CONTEXT.format(witness=encoded)
-    return (
-        context
-        if len(context.encode("utf-8")) <= _MAX_SCOPE_REPAIR_CONTEXT_BYTES
-        else None
-    )
+    base = _SCOPE_REPAIR_CONTEXT.format(witness=encoded)
+    base_bytes = len(base.encode("utf-8"))
+    if base_bytes > _MAX_SCOPE_REPAIR_CONTEXT_BYTES:
+        return None
+    remaining = _MAX_SCOPE_REPAIR_CONTEXT_BYTES - base_bytes
+    denial_detail = validator.last_denial_detail(batch_id)
+    batch_refs = validator.batch_references(batch_id)
+    suffix = ""
+    if denial_detail == ScopeDenialDetail.REFERENCE_OUT_OF_BATCH:
+        template_prefix = (
+            "\nLast rejection: `reference` was outside this batch's assigned diff. "
+            "Permitted reference paths in this batch: "
+        )
+        template_suffix = (
+            ". Put sibling PR files in `required_paths`, never in `reference`."
+        )
+        fallback = (
+            "\nLast rejection: `reference` was outside this batch's assigned diff. "
+            "Put sibling PR files in `required_paths`, never in `reference`."
+        )
+        if batch_refs:
+            overhead = len((template_prefix + template_suffix).encode("utf-8"))
+            if remaining > overhead:
+                manifest, _ = _bounded_scope_manifest(
+                    batch_refs, max_bytes=remaining - overhead
+                )
+                candidate = f"{template_prefix}{manifest}{template_suffix}"
+                if manifest and len(candidate.encode("utf-8")) <= remaining:
+                    suffix = candidate
+        if not suffix and len(fallback.encode("utf-8")) <= remaining:
+            suffix = fallback
+    elif denial_detail == ScopeDenialDetail.INVALID_REQUIRED_PATH:
+        candidate = (
+            "\nLast rejection: a `required_paths` entry was not a valid canonical "
+            "repository path. Use exact canonical paths from Permitted required_paths only."
+        )
+        if len(candidate.encode("utf-8")) <= remaining:
+            suffix = candidate
+    elif denial_detail == ScopeDenialDetail.REQUIRED_PATH_INELIGIBLE:
+        candidate = (
+            "\nLast rejection: a `required_paths` entry is not eligible in this PR "
+            "review. Choose `required_paths` strictly from Permitted required_paths "
+            "(or the reference itself)."
+        )
+        if len(candidate.encode("utf-8")) <= remaining:
+            suffix = candidate
+    elif denial_detail is None and not witness["references"] and batch_refs:
+        template_prefix = "\nPermitted reference paths in this batch: "
+        template_suffix = (
+            ". Put sibling PR files in `required_paths`, never in `reference`."
+        )
+        overhead = len((template_prefix + template_suffix).encode("utf-8"))
+        if remaining > overhead:
+            manifest, _ = _bounded_scope_manifest(
+                batch_refs, max_bytes=remaining - overhead
+            )
+            candidate = f"{template_prefix}{manifest}{template_suffix}"
+            if manifest and len(candidate.encode("utf-8")) <= remaining:
+                suffix = candidate
+    return base + suffix
 
 
 def _decode_discovery_json(text: str) -> object:

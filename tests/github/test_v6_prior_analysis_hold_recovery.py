@@ -3899,6 +3899,193 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         assert hold_normal is not None
         self.assertEqual(hold_normal.blocker, "used_prior")
 
+    def test_chained_review_remaining_preserves_prior_findings_after_normal_pr_plan(
+        self,
+    ) -> None:
+        from review_sensei_github.v6_fresh_analysis import V6FreshAnalysisError
+        from review_sensei_github.v6_pagination import NoProgressGuard
+        from review_sensei_github.v6_recovery_engine import (
+            RecoveryRequest,
+            V6RecoveryEngine,
+            _CollectedLedger,
+        )
+        from review_sensei_github.v6_recovery_ledger import (
+            BatchPlanRecord,
+            CompletionReceiptRecord,
+            WriterOwnershipProof,
+        )
+
+        pr_op = f"v6:{REPO_ID}:{PR_NUMBER}:{HEAD_B[:12]}:pr_review_publish"
+        rem1_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9001"
+        rem2_op = f"v6:{REPO_ID}:{PR_NUMBER}:rescan:9002"
+        common_batches = (
+            {
+                "batch_id": "batch-000",
+                "diff_sha256": "0" * 64,
+                "primary_hunk_ids": ("a.py#h1",),
+            },
+        )
+        shifted_batches = (
+            {
+                "batch_id": "batch-000",
+                "diff_sha256": "1" * 64,
+                "primary_hunk_ids": ("a.py#h1", "a.py#h2"),
+            },
+        )
+
+        normal_plan = BatchPlanRecord(
+            record_id=f"batch-plan:{pr_op}:0",
+            operation_id=pr_op,
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            pr_head_sha=HEAD_B,
+            inventory_sha256="1" * 64,
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+            max_provider_calls=4,
+            batches=common_batches,
+        )
+        rem1_same_plan = BatchPlanRecord(
+            record_id=f"batch-plan:{rem1_op}:0",
+            operation_id=rem1_op,
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            pr_head_sha=HEAD_B,
+            inventory_sha256="1" * 64,
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+            max_provider_calls=4,
+            batches=common_batches,
+        )
+        rem1_shifted_plan = BatchPlanRecord(
+            record_id=f"batch-plan:{rem1_op}:0",
+            operation_id=rem1_op,
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            pr_head_sha=HEAD_B,
+            inventory_sha256="1" * 64,
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+            max_provider_calls=4,
+            batches=shifted_batches,
+        )
+        normal_receipt = CompletionReceiptRecord(
+            record_id=f"receipt:{pr_op}:1",
+            operation_id=pr_op,
+            writer_epoch=1,
+            github_effect_id=555,
+            payload_sha256="9" * 64,
+            completed_at="2027-01-02T06:00:00Z",
+        )
+
+        def _fail_prior() -> Any:
+            raise V6FreshAnalysisError("used_prior", "used_prior")
+
+        def _fail_no_prior() -> Any:
+            raise V6FreshAnalysisError("used_no_prior", "used_no_prior")
+
+        pr_surface = _SimulatedPRSurface(head_sha=HEAD_B)
+        engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(pr_surface.handle_wf),
+                broker_app_transport=_ScriptedTransport(pr_surface.handle_app),
+                is_ghec=False,
+            ),
+            now_fn=lambda: 1_764_200_000.0,
+        )
+        req = RecoveryRequest(
+            owner=OWNER,
+            repo=REPO,
+            repository_id=REPO_ID,
+            pull_request=PR_NUMBER,
+            operation_id=rem2_op,
+            ownership_proof=WriterOwnershipProof(
+                repository_id=REPO_ID,
+                pull_request=PR_NUMBER,
+                operation_id=rem2_op,
+                run_id=101,
+                run_attempt=1,
+                writer_epoch=5,
+                pr_head_sha=HEAD_B,
+                verified_by_broker=True,
+            ),
+            event=GitHubEventKind.ISSUE_COMMENT,
+            visibility=RepositoryVisibility.PUBLIC,
+            granted_scopes=(),
+            emit_durable_hold_on_pr=False,
+            fresh_analysis_context_loader=_fail_prior,
+            fresh_analysis_context_loader_no_prior=_fail_no_prior,
+            review_remaining=True,
+        )
+
+        def _run_with_ledger(
+            plans: tuple[BatchPlanRecord, ...],
+            cids: dict[str, int],
+            receipts: tuple[CompletionReceiptRecord, ...] = (),
+        ) -> str:
+            ledger = _CollectedLedger(
+                owners=(),
+                intents=(),
+                receipts=receipts,
+                non_submissions=(),
+                holds=(),
+                unresolved_results=(),
+                hints=(),
+                app_marker_comments=(),
+                review_writers={},
+                anchor_comment_id=None,
+                comment_ids_by_record_id=cids,
+                owner_comment_ids_by_generation={},
+                batch_plans=plans,
+            )
+            _, _, _, _, _, _, _, _, _, hold = (
+                engine._run_restartable_batch_analysis_impl(
+                    request=req,
+                    guard=NoProgressGuard(operation_id=req.operation_id),
+                    prior_hint=None,
+                    collected=ledger,
+                    owners=(),
+                    owner_cid=None,
+                    unresolved_results=(),
+                    result_parts=(),
+                    result_manifests=(),
+                    comment_ids_by_record_id=cids,
+                    pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+                )
+            )
+            assert hold is not None
+            return hold.blocker
+
+        # 1. Normal PR plan + 1st review remaining (same content SHA) -> 2nd keeps prior findings.
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan, rem1_same_plan),
+                {normal_plan.record_id: 100, rem1_same_plan.record_id: 200},
+            ),
+            "used_prior",
+        )
+        # 2. Normal PR plan + explicit rescan (different partition/content SHA) -> skips prior findings.
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan, rem1_shifted_plan),
+                {normal_plan.record_id: 100, rem1_shifted_plan.record_id: 200},
+            ),
+            "used_no_prior",
+        )
+        # 3. Completed normal PR plan + explicit rescan (even same batches) -> skips prior findings.
+        self.assertEqual(
+            _run_with_ledger(
+                (normal_plan, rem1_same_plan),
+                {
+                    normal_plan.record_id: 100,
+                    normal_receipt.record_id: 150,
+                    rem1_same_plan.record_id: 200,
+                },
+                receipts=(normal_receipt,),
+            ),
+            "used_no_prior",
+        )
+
     def test_zero_call_mention_binding_invalid_hold_is_reconcilable_and_fail_closed(
         self,
     ) -> None:
