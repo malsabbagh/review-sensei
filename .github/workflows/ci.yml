@@ -29,9 +29,12 @@ jobs:
           - {os: ubuntu-latest, python-version: "3.11", shard: 4, shards: 6}
           - {os: ubuntu-latest, python-version: "3.11", shard: 5, shards: 6}
           - {os: ubuntu-latest, python-version: "3.11", shard: 6, shards: 6}
-          - {os: windows-latest, python-version: "3.12", shard: 1, shards: 3}
-          - {os: windows-latest, python-version: "3.12", shard: 2, shards: 3}
-          - {os: windows-latest, python-version: "3.12", shard: 3, shards: 3}
+          - {os: windows-latest, python-version: "3.12", shard: 1, shards: 6}
+          - {os: windows-latest, python-version: "3.12", shard: 2, shards: 6}
+          - {os: windows-latest, python-version: "3.12", shard: 3, shards: 6}
+          - {os: windows-latest, python-version: "3.12", shard: 4, shards: 6}
+          - {os: windows-latest, python-version: "3.12", shard: 5, shards: 6}
+          - {os: windows-latest, python-version: "3.12", shard: 6, shards: 6}
           - {os: macos-latest, python-version: "3.13", shard: 1, shards: 3}
           - {os: macos-latest, python-version: "3.13", shard: 2, shards: 3}
           - {os: macos-latest, python-version: "3.13", shard: 3, shards: 3}
@@ -683,8 +686,12 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  workers:
-    name: Cloudflare Worker
+  workers-qualification:
+    name: Cloudflare Worker qualification (${{ matrix.shard }}/4)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -712,17 +719,31 @@ jobs:
       - name: Qualify every production Worker composition in isolated processes
         env:
           EPIC238_F_MEASUREMENTS: ${{ runner.temp }}/feedback-broker-ipc-metrics.json
-        run: python scripts/run_worker_qualifications.py --report "${{ runner.temp }}/worker-qualification-timings.json"
+        run: python scripts/run_worker_qualifications.py --shard "${{ matrix.shard }}/4" --report "${{ runner.temp }}/worker-qualification-timings.json"
       - name: Retain complete Worker qualification outcomes and timings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: worker-qualification-timings
+          name: worker-qualification-timings-${{ matrix.shard }}
           path: |
             ${{ runner.temp }}/worker-qualification-timings.json
             ${{ runner.temp }}/feedback-broker-ipc-metrics.json
           if-no-files-found: error
           retention-days: 7
+
+  workers:
+    name: Cloudflare Worker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: deploy/cloudflare/package-lock.json
+      - name: Install Worker dependencies
+        working-directory: deploy/cloudflare
+        run: npm ci
       - name: Run Worker tests
         working-directory: deploy/cloudflare
         run: npm test
@@ -778,7 +799,7 @@ jobs:
   required-checks:
     name: Required checks
     if: ${{ !cancelled() }}
-    needs: [compatibility, quality, schemas, package, npm, linux-standalone, intel-standalone, native-candidate, candidate-npm, candidate-consumer, workers, codeql, static-quality, coverage-shard, package-build, package-verify]
+    needs: [compatibility, quality, schemas, package, npm, linux-standalone, intel-standalone, native-candidate, candidate-npm, candidate-consumer, workers-qualification, workers, codeql, static-quality, coverage-shard, package-build, package-verify]
     runs-on: ubuntu-latest
     steps:
       - name: Require every gate
@@ -801,6 +822,7 @@ jobs:
           require_success "${{ needs.native-candidate.result }}"
           require_success "${{ needs.candidate-npm.result }}"
           require_success "${{ needs.candidate-consumer.result }}"
+          require_success "${{ needs.workers-qualification.result }}"
           require_success "${{ needs.workers.result }}"
           require_success "${{ needs.codeql.result }}"
           require_success "${{ needs.static-quality.result }}"

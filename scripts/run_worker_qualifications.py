@@ -6,12 +6,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import unittest
 from pathlib import Path
+
+_SHARD_RE = re.compile(r"^([1-9][0-9]*)/([1-9][0-9]*)$")
 
 # Every entry retains the original interpreter flags and module entry point.
 # Body and tail wrappers have independent fixtures and no module/class hooks.
@@ -59,7 +63,101 @@ def stop(process):
         process.wait()
 
 
-def run(plan, report, *, interruption=None):
+def parse_shard_spec(raw: str) -> tuple[int, int]:
+    """Parse a 1-based ``INDEX/TOTAL`` shard specifier."""
+    match = _SHARD_RE.fullmatch(raw.strip())
+    if match is None:
+        raise ValueError(
+            f"Invalid --shard={raw!r}; expected 1-based 'INDEX/TOTAL' (e.g. '1/4')."
+        )
+    shard_index, total_shards = int(match.group(1)), int(match.group(2))
+    if shard_index > total_shards:
+        raise ValueError(
+            f"Invalid --shard={raw!r}; shard index {shard_index} exceeds total {total_shards}."
+        )
+    return shard_index, total_shards
+
+
+def discover_test_ids(module_name: str) -> list[str]:
+    """Deterministically discover all unittest IDs in ``module_name``."""
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    loader = unittest.TestLoader()
+    suite = loader.loadTestsFromName(module_name)
+    if loader.errors:
+        raise ValueError(
+            f"Test discovery failed for {module_name}:\n" + "\n".join(loader.errors)
+        )
+    ids: list[str] = []
+
+    def flatten(node):
+        for item in node:
+            if isinstance(item, unittest.TestSuite):
+                flatten(item)
+            else:
+                ids.append(item.id())
+
+    flatten(suite)
+    if not ids or any("._FailedTest." in tid for tid in ids):
+        raise ValueError(f"Invalid or empty test discovery for {module_name}")
+    return sorted(ids)
+
+
+def sharded_commands(
+    shard_index: int,
+    total_shards: int,
+    *,
+    discover=discover_test_ids,
+):
+    """Split each qualification module across ``total_shards`` and up to 2 local processes."""
+    if shard_index < 1 or total_shards < 1 or shard_index > total_shards:
+        raise ValueError("Invalid shard bounds")
+    plan = []
+    selected_ids: list[str] = []
+    for name, modules, env in QUALIFICATIONS:
+        if modules[0] != "unittest" or len(modules) != 2:
+            raise ValueError(f"Unsupported sharded qualification entry: {name}")
+        all_ids = discover(modules[1])
+        shard_ids = [
+            tid
+            for pos, tid in enumerate(all_ids)
+            if pos % total_shards == shard_index - 1
+        ]
+        selected_ids.extend(shard_ids)
+        if not shard_ids:
+            continue
+        # Partition this shard's tests into up to two sub-batches so the existing
+        # two-process pool runs them concurrently inside the CI runner.
+        batches = (
+            [shard_ids[0::2], shard_ids[1::2]] if len(shard_ids) > 1 else [shard_ids]
+        )
+        for suffix, batch in zip(("a", "b"), batches):
+            if not batch:
+                continue
+            plan.append(
+                (
+                    f"{name}-s{shard_index}of{total_shards}-{suffix}",
+                    (
+                        sys.executable,
+                        "-W",
+                        "error::ResourceWarning",
+                        "-m",
+                        "unittest",
+                        *batch,
+                        "-v",
+                    ),
+                    env,
+                )
+            )
+    if not plan:
+        raise ValueError(
+            f"Shard {shard_index}/{total_shards} selected zero qualification tests"
+        )
+    return tuple(plan), selected_ids
+
+
+def run(plan, report, *, interruption=None, shard_meta=None):
     names = [name for name, _argv, _env in plan]
     if not names or len(names) != len(set(names)):
         raise ValueError("qualification names must be nonempty and unique")
@@ -151,6 +249,8 @@ def run(plan, report, *, interruption=None):
             "success": complete
             and all(row["returncode"] == 0 for row in results.values()),
         }
+        if shard_meta is not None:
+            document.update(shard_meta)
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
     return 0 if document["success"] else 1
@@ -159,7 +259,22 @@ def run(plan, report, *, interruption=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument(
+        "--shard",
+        default=None,
+        help="Optional 1-based shard INDEX/TOTAL (e.g. --shard 1/4).",
+    )
     args = parser.parse_args()
+    shard_meta = None
+    if args.shard is not None:
+        shard_index, total_shards = parse_shard_spec(args.shard)
+        plan, selected_ids = sharded_commands(shard_index, total_shards)
+        shard_meta = {
+            "shard": {"index": shard_index, "total": total_shards},
+            "test_ids": selected_ids,
+        }
+    else:
+        plan = commands()
     interruption = [None]
 
     def request_stop(signum, _frame):
@@ -172,7 +287,7 @@ def main():
     try:
         for signum in (signal.SIGINT, signal.SIGTERM):
             previous[signum] = signal.signal(signum, request_stop)
-        code = run(commands(), args.report, interruption=interruption)
+        code = run(plan, args.report, interruption=interruption, shard_meta=shard_meta)
         return code if interruption[0] is None else 128 + interruption[0]
     finally:
         for signum, handler in previous.items():

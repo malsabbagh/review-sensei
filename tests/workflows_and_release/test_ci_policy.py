@@ -45,7 +45,8 @@ def _run_blocks(text: str) -> list[str]:
 REQUIRED_CHECKS_NEEDS = (
     "needs: [compatibility, quality, schemas, package, npm, linux-standalone, "
     "intel-standalone, native-candidate, candidate-npm, candidate-consumer, "
-    "workers, codeql, static-quality, coverage-shard, package-build, package-verify]"
+    "workers-qualification, workers, codeql, static-quality, coverage-shard, "
+    "package-build, package-verify]"
 )
 
 
@@ -472,7 +473,7 @@ class ActionPinPolicyTests(unittest.TestCase):
         jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
         expected_shards = {
             ("ubuntu-latest", "3.11"): 6,
-            ("windows-latest", "3.12"): 3,
+            ("windows-latest", "3.12"): 6,
             ("macos-latest", "3.13"): 3,
             ("ubuntu-latest", "3.14"): 2,
         }
