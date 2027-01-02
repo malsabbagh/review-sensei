@@ -4077,6 +4077,15 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
             "used_no_prior",
         )
 
+        scoped_req = replace(
+            req,
+            base_sha="a" * 40,
+            merge_base_sha="b" * 40,
+            inventory_sha256="1" * 64,
+            policy_digest="2" * 64,
+            configuration_digest="3" * 64,
+        )
+
         # 2b. Flagless legacy :rescan: plan after a normal PR plan is ambiguous -> fail closed.
         rem1_legacy_plan = replace(rem1_continuation_plan, exclude_prior_findings=None)
         legacy_ledger = _CollectedLedger(
@@ -4099,8 +4108,8 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         )
         _, _, _, _, _, _, _, _, _, legacy_hold = (
             engine._run_restartable_batch_analysis_impl(
-                request=req,
-                guard=NoProgressGuard(operation_id=req.operation_id),
+                request=scoped_req,
+                guard=NoProgressGuard(operation_id=scoped_req.operation_id),
                 prior_hint=None,
                 collected=legacy_ledger,
                 owners=(),
@@ -4140,8 +4149,8 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         )
         _, _, _, _, _, _, _, _, _, lone_legacy_hold = (
             engine._run_restartable_batch_analysis_impl(
-                request=req,
-                guard=NoProgressGuard(operation_id=req.operation_id),
+                request=scoped_req,
+                guard=NoProgressGuard(operation_id=scoped_req.operation_id),
                 prior_hint=None,
                 collected=lone_legacy_ledger,
                 owners=(),
@@ -4161,7 +4170,9 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         )
 
         # 2d. Even without no-prior loader, hold on ambiguous legacy plan or explicit no-prior plan.
-        req_without_no_prior = replace(req, fresh_analysis_context_loader_no_prior=None)
+        req_without_no_prior = replace(
+            scoped_req, fresh_analysis_context_loader_no_prior=None
+        )
         _, _, _, _, _, _, _, _, _, no_loader_ambig_hold = (
             engine._run_restartable_batch_analysis_impl(
                 request=req_without_no_prior,
@@ -4285,20 +4296,13 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
                 {normal_plan.record_id: 100, rescan_manifest.record_id: 200},
                 manifests=(rescan_manifest,),
                 plan_parts=(),
+                request_override=scoped_req,
             ),
             "v6_remaining_prior_mode_unverified",
         )
         # Newer plan with mismatched policy_digest must not override a scoped normal plan's mode.
         mismatched_policy_rescan = replace(
             rem1_same_content_rescan_plan, policy_digest="f" * 64
-        )
-        scoped_req = replace(
-            req,
-            base_sha="a" * 40,
-            merge_base_sha="b" * 40,
-            inventory_sha256="1" * 64,
-            policy_digest="2" * 64,
-            configuration_digest="3" * 64,
         )
         self.assertEqual(
             _run_with_ledger(
@@ -4314,6 +4318,35 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
         # Coverage adoption must agree with the continuation's prior-finding mode.
         from review_sensei_github.v6_recovery_engine.engine_batch_runner import (
             _plan_matches_prior_mode,
+            _resolve_latest_plan_prior_mode,
+        )
+
+        # allowed_operations filters out newer opposite-mode plans outside the window.
+        self.assertEqual(
+            _resolve_latest_plan_prior_mode(
+                _CollectedLedger(
+                    owners=(),
+                    intents=(),
+                    receipts=(),
+                    non_submissions=(),
+                    holds=(),
+                    unresolved_results=(),
+                    hints=(),
+                    app_marker_comments=(),
+                    review_writers={},
+                    anchor_comment_id=None,
+                    comment_ids_by_record_id={
+                        normal_plan.record_id: 100,
+                        rem1_same_content_rescan_plan.record_id: 200,
+                    },
+                    owner_comment_ids_by_generation={},
+                    batch_plans=(normal_plan, rem1_same_content_rescan_plan),
+                ),
+                pr_head_sha=HEAD_B,
+                pull_request=PR_NUMBER,
+                allowed_operations=frozenset({normal_plan.operation_id}),
+            ),
+            ("prior", normal_plan.record_id),
         )
 
         self.assertFalse(
@@ -4458,6 +4491,153 @@ class FreshHeadWorkflowTests(_Wave2BHarness):
                 ),
                 expected_next_loader,
             )
+
+        # 5. Unset request bindings must resolve live scope before treating ambiguity as terminal.
+        mismatched_legacy = replace(
+            rem1_legacy_plan,
+            policy_digest="f" * 64,
+            batches=(planned_batch.to_plan_dict(),),
+        )
+        unset_surface = _SimulatedPRSurface(head_sha=HEAD_B)
+        unset_engine = V6RecoveryEngine(
+            DualCredentialGitHubClient(
+                workflow_token_transport=_ScriptedTransport(unset_surface.handle_wf),
+                broker_app_transport=_ScriptedTransport(unset_surface.handle_app),
+                is_ghec=False,
+            ),
+            now_fn=lambda: 1_764_200_000.0,
+        )
+        unset_markers: list[str] = []
+
+        def _capture_unset(**kwargs: Any) -> int:
+            unset_markers.append(format_v6_record_comment(kwargs["record"]))
+            raise _StopAfterPlanCapture
+
+        unset_req = replace(
+            req,
+            base_sha=None,
+            merge_base_sha=None,
+            inventory_sha256=None,
+            policy_digest=None,
+            configuration_digest=None,
+            fresh_analysis_context_loader=lambda: e2e_ctx,
+            fresh_analysis_context_loader_no_prior=_fail_no_prior,
+        )
+        unset_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={
+                matching_normal_plan.record_id: 100,
+                mismatched_legacy.record_id: 200,
+            },
+            owner_comment_ids_by_generation={},
+            batch_plans=(matching_normal_plan, mismatched_legacy),
+        )
+        with (
+            unittest.mock.patch.object(
+                unset_engine,
+                "_post_ledger_marker_with_rescan",
+                side_effect=_capture_unset,
+            ),
+            self.assertRaises(_StopAfterPlanCapture),
+        ):
+            unset_engine._run_restartable_batch_analysis_impl(
+                request=unset_req,
+                guard=NoProgressGuard(operation_id=unset_req.operation_id),
+                prior_hint=None,
+                collected=unset_ledger,
+                owners=(),
+                owner_cid=10,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={
+                    matching_normal_plan.record_id: 100,
+                    mismatched_legacy.record_id: 200,
+                },
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        (unset_reloaded,) = extract_v6_record_markers(unset_markers[0])
+        assert isinstance(unset_reloaded, BatchPlanRecord)
+        self.assertIs(unset_reloaded.exclude_prior_findings, False)
+
+        # 6. Shifting scope bindings across two loads must hold instead of accepting mismatch.
+        prior_plan_for_4 = replace(
+            matching_normal_plan,
+            record_id=f"batch-plan:v6:{REPO_ID}:{PR_NUMBER}:p4:0",
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:p4",
+            policy_digest="4" * 64,
+            exclude_prior_findings=False,
+        )
+        no_prior_plan_for_2 = replace(
+            rem1_same_content_rescan_plan,
+            record_id=f"batch-plan:v6:{REPO_ID}:{PR_NUMBER}:np2:0",
+            operation_id=f"v6:{REPO_ID}:{PR_NUMBER}:np2",
+            policy_digest="2" * 64,
+            batches=(planned_batch.to_plan_dict(),),
+            exclude_prior_findings=True,
+        )
+        shift_ctx_4 = replace(e2e_ctx, policy_digest="4" * 64)
+        shift_ledger = _CollectedLedger(
+            owners=(),
+            intents=(),
+            receipts=(),
+            non_submissions=(),
+            holds=(),
+            unresolved_results=(),
+            hints=(),
+            app_marker_comments=(),
+            review_writers={},
+            anchor_comment_id=None,
+            comment_ids_by_record_id={
+                prior_plan_for_4.record_id: 100,
+                no_prior_plan_for_2.record_id: 200,
+            },
+            owner_comment_ids_by_generation={},
+            batch_plans=(prior_plan_for_4, no_prior_plan_for_2),
+        )
+        shift_req = replace(
+            req,
+            base_sha=None,
+            merge_base_sha=None,
+            inventory_sha256=None,
+            policy_digest=None,
+            configuration_digest=None,
+            fresh_analysis_context_loader=lambda: e2e_ctx,
+            fresh_analysis_context_loader_no_prior=lambda: shift_ctx_4,
+        )
+        _, _, _, _, _, _, _, _, _, shift_hold = (
+            unset_engine._run_restartable_batch_analysis_impl(
+                request=shift_req,
+                guard=NoProgressGuard(operation_id=shift_req.operation_id),
+                prior_hint=None,
+                collected=shift_ledger,
+                owners=(),
+                owner_cid=10,
+                unresolved_results=(),
+                result_parts=(),
+                result_manifests=(),
+                comment_ids_by_record_id={
+                    prior_plan_for_4.record_id: 100,
+                    no_prior_plan_for_2.record_id: 200,
+                },
+                pause_accounting={"op_calls_total": 0, "op_calls_unknown": False},
+            )
+        )
+        assert shift_hold is not None
+        self.assertEqual(shift_hold.blocker, "v6_remaining_prior_mode_unverified")
+        self.assertEqual(
+            shift_hold.missing_evidence,
+            (f"prior_findings_mode_mismatch:{no_prior_plan_for_2.record_id}",),
+        )
 
     def test_zero_call_mention_binding_invalid_hold_is_reconcilable_and_fail_closed(
         self,

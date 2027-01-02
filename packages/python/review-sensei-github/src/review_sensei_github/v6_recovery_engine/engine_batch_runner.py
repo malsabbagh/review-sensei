@@ -246,12 +246,14 @@ def _resolve_latest_plan_prior_mode(
     inventory_sha256: str | None = None,
     policy_digest: str | None = None,
     configuration_digest: str | None = None,
+    allowed_operations: frozenset[str] | None = None,
 ) -> tuple[str, str | None]:
     """Return ``("prior" | "no_prior" | "ambiguous", latest_plan_record_id)``."""
     head_plans: list[BatchPlanRecord | BatchPlanManifestRecord] = [
         p
         for p in collected.batch_plans
-        if _plan_matches_scope_bindings(
+        if (allowed_operations is None or p.operation_id in allowed_operations)
+        and _plan_matches_scope_bindings(
             p,
             pr_head_sha=pr_head_sha,
             base_sha=base_sha,
@@ -264,7 +266,8 @@ def _resolve_latest_plan_prior_mode(
     head_plans.extend(
         m
         for m in collected.batch_plan_manifests
-        if _plan_matches_scope_bindings(
+        if (allowed_operations is None or m.operation_id in allowed_operations)
+        and _plan_matches_scope_bindings(
             m,
             pr_head_sha=pr_head_sha,
             base_sha=base_sha,
@@ -922,6 +925,16 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
         known_op_calls: int | None = pause_accounting["op_calls_total"]
         op_calls_unknown = bool(pause_accounting["op_calls_unknown"])
 
+        has_complete_request_bindings = all(
+            value is not None
+            for value in (
+                request.base_sha,
+                request.merge_base_sha,
+                request.inventory_sha256,
+                request.policy_digest,
+                request.configuration_digest,
+            )
+        )
         use_no_prior = False
         if request.review_remaining:
             prior_mode, latest_plan_id = _resolve_latest_plan_prior_mode(
@@ -934,9 +947,12 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 policy_digest=request.policy_digest,
                 configuration_digest=request.configuration_digest,
             )
-            if prior_mode == "ambiguous" or (
-                prior_mode == "no_prior"
-                and request.fresh_analysis_context_loader_no_prior is None
+            if has_complete_request_bindings and (
+                prior_mode == "ambiguous"
+                or (
+                    prior_mode == "no_prior"
+                    and request.fresh_analysis_context_loader_no_prior is None
+                )
             ):
                 evidence_kind = (
                     "prior_findings_mode"
@@ -966,7 +982,10 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                         operation_model_calls_unknown=op_calls_unknown,
                     ),
                 )
-            use_no_prior = prior_mode == "no_prior"
+            use_no_prior = (
+                prior_mode == "no_prior"
+                and request.fresh_analysis_context_loader_no_prior is not None
+            )
         plan_excludes_prior_findings = bool(request.full_rescan or use_no_prior)
         context_loader = (
             request.fresh_analysis_context_loader_no_prior
@@ -1120,6 +1139,14 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 )
             if not request.review_remaining:
                 break
+            probe_window = _PriorBatchWindow(context.max_provider_calls, 0)
+            _retain_prior_window(
+                collected,
+                context,
+                request.operation_id,
+                probe_window,
+                review_remaining=True,
+            )
             verified_mode, verified_plan_id = _resolve_latest_plan_prior_mode(
                 collected,
                 pr_head_sha=request.ownership_proof.pr_head_sha,
@@ -1129,6 +1156,7 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                 inventory_sha256=context.inventory_sha256,
                 policy_digest=context.policy_digest,
                 configuration_digest=context.configuration_digest,
+                allowed_operations=probe_window.remaining_operations,
             )
             if verified_mode == "ambiguous" or (
                 verified_mode == "no_prior"
@@ -1163,8 +1191,34 @@ class _V6BatchRunnerMixin(_V6TakeoverBase):
                     ),
                 )
             verified_no_prior = verified_mode == "no_prior"
-            if verified_no_prior == use_no_prior or _load_attempt == 1:
+            if verified_no_prior == use_no_prior:
                 break
+            if _load_attempt == 1:
+                return (
+                    request,
+                    None,
+                    0,
+                    owners,
+                    owner_cid,
+                    unresolved_results,
+                    result_parts,
+                    result_manifests,
+                    comment_ids_by_record_id,
+                    self._finalize_hold(
+                        request=replace(request, emit_durable_hold_on_pr=False),
+                        guard=guard,
+                        prior_hint=prior_hint,
+                        blocker="v6_remaining_prior_mode_unverified",
+                        missing_evidence=(
+                            f"prior_findings_mode_mismatch:{verified_plan_id}",
+                        ),
+                        model_calls_started=0,
+                        operation_model_calls_total=(
+                            None if op_calls_unknown else known_op_calls
+                        ),
+                        operation_model_calls_unknown=op_calls_unknown,
+                    ),
+                )
             use_no_prior = verified_no_prior
             plan_excludes_prior_findings = bool(request.full_rescan or use_no_prior)
             context_loader = (
